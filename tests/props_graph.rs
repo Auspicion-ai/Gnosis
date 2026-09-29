@@ -42,6 +42,34 @@ use gnosis::{
 };
 
 // ---------------------------------------------------------------------------
+// A1 (authorship-provenance) — the call-site argument helper.
+//
+// Every one of the seven authorship-bearing surfaces (`declare_community`,
+// `update_community_summary`, `resolve_entities`, `merge_facts`, `create_fact`,
+// `update_fact`, `propose_candidate_fact`) takes a **required seventh positional
+// `authorship: &Authorship`** (`docs/specs/authorship-provenance-spec.md` §3).
+// The parameter is per-call and NOT an option-struct field (§2.6), so every call
+// site must supply one: this helper is that argument. It is fully qualified so
+// this landing pass adds **argument only** to each call site and touches no
+// import list.
+//
+// The value these landed targets present is the SYSTEM provenance
+// (`{System, System}`, the lowest rank). These targets assert the pre-existing
+// §4.2/§4.3 behaviour, not provenance — the provenance the engine must record is
+// asserted by the unit's own two targets
+// (`tests/a1_authorship_provenance_conformance.rs`, `tests/props_a1.rs`), which
+// present every rank and assert verbatim persistence.
+// ---------------------------------------------------------------------------
+
+#[allow(dead_code)]
+fn a1_authorship() -> gnosis::Authorship {
+    gnosis::Authorship {
+        source: gnosis::AuthorshipSource::System,
+        authority: gnosis::Authority::System,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Deterministic PRNG (SplitMix64) + fixture helpers
 // ---------------------------------------------------------------------------
 
@@ -1250,7 +1278,7 @@ async fn p_tp2_resolve_entities_idempotent() {
             wiki_id: w.clone(),
         };
 
-        let r1 = match store.resolve_entities(&ids, &opts).await {
+        let r1 = match store.resolve_entities(&ids, &opts, &a1_authorship()).await {
             Ok(v) => v,
             Err(e) => {
                 if cex.len() < 5 {
@@ -1277,7 +1305,10 @@ async fn p_tp2_resolve_entities_idempotent() {
         }
 
         // Re-apply the identical call → equal result, mapping unchanged.
-        let r2 = store.resolve_entities(&ids, &opts).await.unwrap();
+        let r2 = store
+            .resolve_entities(&ids, &opts, &a1_authorship())
+            .await
+            .unwrap();
         if r2 != r1 && cex.len() < 5 {
             cex.push(format!(
                 "case {budget}: re-applied resolveEntities returned a different result"
@@ -1301,7 +1332,9 @@ async fn p_tp2_resolve_entities_idempotent() {
         // the recorded aliases.
         let unrelated: Vec<(DocumentId, NodeId)> =
             vec![(did.clone(), nid("e5")), (did.clone(), nid("e6"))];
-        let _ = store.resolve_entities(&unrelated, &opts_none).await;
+        let _ = store
+            .resolve_entities(&unrelated, &opts_none, &a1_authorship())
+            .await;
         for (alias, canon) in &snapshot {
             let now = store.entity_alias_canonical(alias).await.unwrap();
             if now != Some(canon.clone()) && cex.len() < 5 {
@@ -1378,7 +1411,7 @@ async fn p_tp3_merge_facts_union_stable() {
                 }
             }
             store
-                .create_fact(&w, &did, k, "same-value", &cites)
+                .create_fact(&w, &did, k, "same-value", &cites, &a1_authorship())
                 .await
                 .unwrap();
         }
@@ -1398,7 +1431,7 @@ async fn p_tp3_merge_facts_union_stable() {
             wiki_id: w.clone(),
         };
         // Application 1.
-        let m1 = match store.merge_facts(&keys, &opts).await {
+        let m1 = match store.merge_facts(&keys, &opts, &a1_authorship()).await {
             Ok(v) => v,
             Err(e) => {
                 if cex.len() < 5 {
@@ -1423,7 +1456,10 @@ async fn p_tp3_merge_facts_union_stable() {
             ));
         }
         // Application 2 (identical).
-        let m2 = store.merge_facts(&keys, &opts).await.unwrap();
+        let m2 = store
+            .merge_facts(&keys, &opts, &a1_authorship())
+            .await
+            .unwrap();
         if m2.value != "same-value" && cex.len() < 5 {
             cex.push(format!("case {budget}: value drifted on re-merge"));
         }
@@ -1440,7 +1476,10 @@ async fn p_tp3_merge_facts_union_stable() {
         if !keys_plus.contains(&canonical_key) {
             keys_plus.push(canonical_key.clone());
         }
-        let m3 = store.merge_facts(&keys_plus, &opts).await.unwrap();
+        let m3 = store
+            .merge_facts(&keys_plus, &opts, &a1_authorship())
+            .await
+            .unwrap();
         if m3.value != "same-value" && cex.len() < 5 {
             cex.push(format!(
                 "case {budget}: value changed on keys∪{{canonical}} re-merge"
@@ -1508,6 +1547,7 @@ async fn p_tp4_community_summary_manual_override() {
                     summary: manual.clone(),
                     wiki_id: w.clone(),
                 },
+                &a1_authorship(),
             )
             .await
             .unwrap();
@@ -1556,6 +1596,7 @@ async fn p_tp4_community_summary_manual_override() {
                         summary: c2_manual.clone(),
                         wiki_id: w.clone(),
                     },
+                    &a1_authorship(),
                 )
                 .await
                 .unwrap();
@@ -1569,7 +1610,10 @@ async fn p_tp4_community_summary_manual_override() {
 
         // Only an explicit update changes it.
         let new = format!("updated summary {budget}");
-        let upd = store.update_community_summary(&cid, &new).await.unwrap();
+        let upd = store
+            .update_community_summary(&cid, &new, &a1_authorship())
+            .await
+            .unwrap();
         if upd.summary != new && cex.len() < 5 {
             cex.push(format!(
                 "case {budget}: updateCommunitySummary returned {:?}",
@@ -1819,7 +1863,10 @@ async fn p_tp2_resolve_entities_overlap_and_convergence() {
         canonical_id: Some(e1.clone()),
         wiki_id: w.clone(),
     };
-    let r1 = store.resolve_entities(&a_ids, &a_opts).await.unwrap();
+    let r1 = store
+        .resolve_entities(&a_ids, &a_opts, &a1_authorship())
+        .await
+        .unwrap();
     assert_eq!(
         r1.canonical_id, e1,
         "P-TP-2: explicit canonical e1 not honored"
@@ -1843,7 +1890,10 @@ async fn p_tp2_resolve_entities_overlap_and_convergence() {
     );
 
     // SAME-CALL IDEMPOTENCE: identical re-apply → equal result, no alias flips.
-    let r1b = store.resolve_entities(&a_ids, &a_opts).await.unwrap();
+    let r1b = store
+        .resolve_entities(&a_ids, &a_opts, &a1_authorship())
+        .await
+        .unwrap();
     assert_eq!(
         r1b, r1,
         "P-TP-2: identical re-apply of (ids,e1) returned a different result"
@@ -1868,7 +1918,10 @@ async fn p_tp2_resolve_entities_overlap_and_convergence() {
         canonical_id: Some(e2.clone()),
         wiki_id: w.clone(),
     };
-    let rb = store.resolve_entities(&b_ids, &b_opts).await.unwrap();
+    let rb = store
+        .resolve_entities(&b_ids, &b_opts, &a1_authorship())
+        .await
+        .unwrap();
     assert_eq!(
         rb.canonical_id, e2,
         "P-TP-2: overlapping canonical e2 not honored"
@@ -1886,10 +1939,13 @@ async fn p_tp2_resolve_entities_overlap_and_convergence() {
 
     // --- re-apply the ORIGINAL identical call ([e1,e2,e3], e1) ---
     // Authoritative overwrite: the map FULLY converges back to {e2→e1, e3→e1}.
-    // The overlapping call's residual `e1 → e2` entry is DROPPED (the chosen
+    //The overlapping call's residual `e1 → e2` entry is DROPPED (the chosen
     // canonical e1 is never itself an alias), so `aliased(e1) == None` — no
     // residual alias, no cycle.
-    let r2 = store.resolve_entities(&a_ids, &a_opts).await.unwrap();
+    let r2 = store
+        .resolve_entities(&a_ids, &a_opts, &a1_authorship())
+        .await
+        .unwrap();
     assert_eq!(
         aliased(&store, &e2).await,
         Some(e1.clone()),
@@ -1915,7 +1971,10 @@ async fn p_tp2_resolve_entities_overlap_and_convergence() {
 
     // SAME-CALL IDEMPOTENCE also holds for the re-apply: a further identical call
     // is a no-op (equal result, no alias flips).
-    let r2b = store.resolve_entities(&a_ids, &a_opts).await.unwrap();
+    let r2b = store
+        .resolve_entities(&a_ids, &a_opts, &a1_authorship())
+        .await
+        .unwrap();
     assert_eq!(
         r2b, r2,
         "P-TP-2: second identical re-apply changed the result"
@@ -1963,6 +2022,7 @@ async fn p_tp2_resolve_entities_overlap_flip_no_residual() {
                 canonical_id: Some(e1.clone()),
                 wiki_id: w.clone(),
             },
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -1986,6 +2046,7 @@ async fn p_tp2_resolve_entities_overlap_flip_no_residual() {
                 canonical_id: Some(e2.clone()),
                 wiki_id: w.clone(),
             },
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -2000,7 +2061,7 @@ async fn p_tp2_resolve_entities_overlap_flip_no_residual() {
     assert_eq!(
         aliased(&store, &e2).await,
         None,
-        "P-TP-2: authoritative overwrite must drop the prior e2→e1 entry (canonical e2 is never an alias)"
+       "P-TP-2: authoritative overwrite must drop the prior e2→e1 entry (canonical e2 is never an alias)"
     );
 }
 
@@ -2009,7 +2070,7 @@ async fn p_tp2_resolve_entities_overlap_flip_no_residual() {
 // (TP, deterministic)
 // ---------------------------------------------------------------------------
 // RESOLVE-ENTITIES-AUTHORITATIVE-OVERWRITE: any prior alias that pointed to a
-// now-re-aliased node is re-pointed (path-compression) to the canonical, so the
+// now-re-aliased node is re-pointed (path-compression) to the canonical, sothe
 // durable map stays acyclic and flat. Resolving `[e2,e3]` with canonical=e2
 // records `{e3→e2}`; then resolving `[e1,e2]` with canonical=e1 re-aliases e2 to
 // e1 and must re-point e3 directly to e1 — `entity_alias_canonical(e3) ==
@@ -2030,6 +2091,7 @@ async fn p_tp2_resolve_entities_chain_flatten() {
                 canonical_id: Some(e2.clone()),
                 wiki_id: w.clone(),
             },
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -2048,6 +2110,7 @@ async fn p_tp2_resolve_entities_chain_flatten() {
                 canonical_id: Some(e1.clone()),
                 wiki_id: w.clone(),
             },
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -2097,6 +2160,7 @@ async fn p_tp2_resolve_entities_three_hop_chain_flatten() {
                 canonical_id: Some(e3.clone()),
                 wiki_id: w.clone(),
             },
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -2115,6 +2179,7 @@ async fn p_tp2_resolve_entities_three_hop_chain_flatten() {
                 canonical_id: Some(e2.clone()),
                 wiki_id: w.clone(),
             },
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -2138,6 +2203,7 @@ async fn p_tp2_resolve_entities_three_hop_chain_flatten() {
                 canonical_id: Some(e1.clone()),
                 wiki_id: w.clone(),
             },
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -2191,6 +2257,7 @@ async fn p_tp2_resolve_entities_flip_root_with_aliases() {
                 canonical_id: Some(e2.clone()),
                 wiki_id: w.clone(),
             },
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -2209,6 +2276,7 @@ async fn p_tp2_resolve_entities_flip_root_with_aliases() {
                 canonical_id: Some(e1.clone()),
                 wiki_id: w.clone(),
             },
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -2232,6 +2300,7 @@ async fn p_tp2_resolve_entities_flip_root_with_aliases() {
                 canonical_id: Some(e2.clone()),
                 wiki_id: w.clone(),
             },
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -2277,6 +2346,7 @@ async fn p_tp2_resolve_entities_duplicate_ids() {
                 canonical_id: Some(e1.clone()),
                 wiki_id: w.clone(),
             },
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -2330,6 +2400,7 @@ async fn p_tp2_resolve_entities_multiple_roots_acyclic() {
                 canonical_id: Some(e1.clone()),
                 wiki_id: w.clone(),
             },
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -2341,6 +2412,7 @@ async fn p_tp2_resolve_entities_multiple_roots_acyclic() {
                 canonical_id: Some(e3.clone()),
                 wiki_id: w.clone(),
             },
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -2364,6 +2436,7 @@ async fn p_tp2_resolve_entities_multiple_roots_acyclic() {
                 canonical_id: Some(e1.clone()),
                 wiki_id: w.clone(),
             },
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -2425,6 +2498,7 @@ async fn p_tp2_resolve_entities_canonical_was_alias() {
                 canonical_id: Some(e1.clone()),
                 wiki_id: w.clone(),
             },
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -2443,6 +2517,7 @@ async fn p_tp2_resolve_entities_canonical_was_alias() {
                 canonical_id: Some(e2.clone()),
                 wiki_id: w.clone(),
             },
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -2482,7 +2557,10 @@ async fn p_tp2_resolve_entities_reaffirm_noop_idempotent() {
     };
 
     // --- first call: canonical = e1 → {e2→e1} ---
-    let r1 = store.resolve_entities(&ids, &opts).await.unwrap();
+    let r1 = store
+        .resolve_entities(&ids, &opts, &a1_authorship())
+        .await
+        .unwrap();
     assert_eq!(r1.canonical_id, e1);
     assert_eq!(
         aliased(&store, &e2).await,
@@ -2491,7 +2569,10 @@ async fn p_tp2_resolve_entities_reaffirm_noop_idempotent() {
     );
 
     // --- re-apply the identical call: unchanged {e2→e1}, equal result ---
-    let r2 = store.resolve_entities(&ids, &opts).await.unwrap();
+    let r2 = store
+        .resolve_entities(&ids, &opts, &a1_authorship())
+        .await
+        .unwrap();
     assert_eq!(
         r2, r1,
         "P-TP-2: re-applying the identical call must be a no-op (equal result)"
@@ -2558,7 +2639,10 @@ async fn p_tp2_resolve_entities_non_sorted_arg_order() {
         wiki_id: w.clone(),
     };
     for (i, ids) in orders.into_iter().enumerate() {
-        let r = store.resolve_entities(&ids, &opts).await.unwrap();
+        let r = store
+            .resolve_entities(&ids, &opts, &a1_authorship())
+            .await
+            .unwrap();
         assert_eq!(
             r.canonical_id, canonical,
             "P-TP-2: order #{i}: explicit canonical {canonical:?} did not dominate regardless of position"

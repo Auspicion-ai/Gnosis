@@ -40,6 +40,34 @@ use gnosis::{
 };
 
 // ---------------------------------------------------------------------------
+// A1 (authorship-provenance) — the call-site argument helper.
+//
+// Every one of the seven authorship-bearing surfaces (`declare_community`,
+// `update_community_summary`, `resolve_entities`, `merge_facts`, `create_fact`,
+// `update_fact`, `propose_candidate_fact`) takes a **required seventh positional
+// `authorship: &Authorship`** (`docs/specs/authorship-provenance-spec.md` §3).
+// The parameter is per-call and NOT an option-struct field (§2.6), so every call
+// site must supply one: this helper is that argument. It is fully qualified so
+// this landing pass adds **argument only** to each call site and touches no
+// import list.
+//
+// The value these landed targets present is the SYSTEM provenance
+// (`{System, System}`, the lowest rank). These targets assert the pre-existing
+// §4.2/§4.3 behaviour, not provenance — the provenance the engine must record is
+// asserted by the unit's own two targets
+// (`tests/a1_authorship_provenance_conformance.rs`, `tests/props_a1.rs`), which
+// present every rank and assert verbatim persistence.
+// ---------------------------------------------------------------------------
+
+#[allow(dead_code)]
+fn a1_authorship() -> gnosis::Authorship {
+    gnosis::Authorship {
+        source: gnosis::AuthorshipSource::System,
+        authority: gnosis::Authority::System,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Deterministic PRNG (SplitMix64) + fixture helpers
 // ---------------------------------------------------------------------------
 
@@ -245,6 +273,7 @@ async fn touch_member_via_update_fact(
                 value: "updated-value".to_string(),
                 citations: vec![(doc.document_id.clone(), nid("n1"))],
             },
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -288,6 +317,7 @@ async fn p_im1_context_determinism() {
                     summary: format!("manual {budget}"),
                     wiki_id: w.clone(),
                 },
+                &a1_authorship(),
             )
             .await
             .unwrap();
@@ -387,6 +417,7 @@ async fn p_im2_membership_completeness() {
                     summary: format!("manual {budget}"),
                     wiki_id: w.clone(),
                 },
+                &a1_authorship(),
             )
             .await
             .unwrap();
@@ -449,6 +480,7 @@ async fn p_sm1_read_side_effect_free() {
                     summary: format!("manual {budget}"),
                     wiki_id: w.clone(),
                 },
+                &a1_authorship(),
             )
             .await
             .unwrap();
@@ -554,6 +586,7 @@ async fn p_sm2_state_reflects_staleness() {
                     summary: format!("manual {budget}"),
                     wiki_id: w.clone(),
                 },
+                &a1_authorship(),
             )
             .await
             .unwrap();
@@ -613,6 +646,7 @@ async fn p_sm2_state_reflects_staleness() {
                     "k1",
                     "v1",
                     &[(doc2.document_id.clone(), nid("n1"))],
+                    &a1_authorship(),
                 )
                 .await
                 .unwrap();
@@ -624,6 +658,7 @@ async fn p_sm2_state_reflects_staleness() {
                         summary: format!("fact community {budget}"),
                         wiki_id: w2.clone(),
                     },
+                    &a1_authorship(),
                 )
                 .await
                 .unwrap();
@@ -661,6 +696,7 @@ async fn p_sm2_state_reflects_staleness() {
                         summary: format!("untouched {budget}"),
                         wiki_id: w.clone(),
                     },
+                    &a1_authorship(),
                 )
                 .await
                 .unwrap();
@@ -717,7 +753,7 @@ async fn p_sm2_state_reflects_staleness() {
     );
 }
 
-// ---------------------------------------------------------------------------
+//---------------------------------------------------------------------------
 // P-TP-1 — Manual-summary authority  (TP, `gen_ctx_manual_summary`, tag [RED])
 // ---------------------------------------------------------------------------
 //
@@ -750,6 +786,7 @@ async fn p_tp1_manual_summary_authority() {
                     summary: manual.clone(),
                     wiki_id: w.clone(),
                 },
+                &a1_authorship(),
             )
             .await
             .unwrap();
@@ -809,7 +846,10 @@ async fn p_tp1_manual_summary_authority() {
 
         // Only an explicit update changes it.
         let new = format!("updated summary {budget}");
-        store.update_community_summary(&cid, &new).await.unwrap();
+        store
+            .update_community_summary(&cid, &new, &a1_authorship())
+            .await
+            .unwrap();
         let after = store.get_community_context(&cid).await.unwrap();
         if after.summary != new && cex.len() < 5 {
             cex.push(format!(
@@ -857,6 +897,7 @@ async fn p_tp2_faithful_projection() {
                     summary: format!("manual {budget}"),
                     wiki_id: w.clone(),
                 },
+                &a1_authorship(),
             )
             .await
             .unwrap();
@@ -869,7 +910,7 @@ async fn p_tp2_faithful_projection() {
         // Adversarial: an updated summary.
         if budget % 4 == 0 {
             store
-                .update_community_summary(&cid, &format!("updated {budget}"))
+                .update_community_summary(&cid, &format!("updated {budget}"), &a1_authorship())
                 .await
                 .unwrap();
         }
@@ -957,6 +998,7 @@ async fn neg1_fact_incorporation_isolation() {
             "k1",
             "v1",
             &[(doc.document_id.clone(), nid("n1"))],
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -970,6 +1012,7 @@ async fn neg1_fact_incorporation_isolation() {
                 summary: "incorporates".to_string(),
                 wiki_id: w.clone(),
             },
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -980,6 +1023,7 @@ async fn neg1_fact_incorporation_isolation() {
                 summary: "not-incorporating".to_string(),
                 wiki_id: w.clone(),
             },
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -993,6 +1037,7 @@ async fn neg1_fact_incorporation_isolation() {
                 value: "v2".to_string(),
                 citations: vec![(doc.document_id.clone(), nid("n1"))],
             },
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -1037,6 +1082,7 @@ async fn neg2_member_node_removal_stays_fresh() {
                 summary: "member-removal".to_string(),
                 wiki_id: w.clone(),
             },
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -1074,6 +1120,7 @@ async fn neg3_stale_fresh_stale_cycle() {
                 summary: "cycle".to_string(),
                 wiki_id: w.clone(),
             },
+            &a1_authorship(),
         )
         .await
         .unwrap();

@@ -8,9 +8,11 @@
 //! below corresponds to a contract section and a TestWriter derives its red set
 //! from that spec.
 
+pub mod auth; // §AUTH — transport authentication (the per-boot token + the per-request layer)
 pub mod consistency; // §4.4 consistency enforcement
 pub mod facts; // §4.3 fact/citation tracking
 pub mod graph; // §4.2 knowledge graph (subject-relation model, entity resolution)
+pub mod provider; // §7.2 P2 §9.5.6 — the provider request bound + the knob's pure resolver
 pub mod retrieval; // §4.5 RAG/agent-memory retrieval (query modes + vector fields)
 pub mod server; // §7.2 P2 — pure server-side mapping fns (status / decode-outcome / routing)
 pub mod store; // §4.1 document store (persistence, RAG store interface)
@@ -25,8 +27,20 @@ pub use self::wire::decode::{DecodeError, ValidationFailure};
 pub use self::wire::envelope;
 pub use self::wire::envelope::Envelope;
 pub use self::wire::error; // crate-root `gnosis::error` (no collision exists)
-                           // §5.3 U2 — the shared `ragQuery` decode seam (LANDED; contract
-                           // `docs/specs/p2-gnosis-server.md` §5.3–§5.5).
+                           // §A2 (`docs/specs/a2-override-routes-spec.md` §8.1 row 4) — the override /
+                           // traversal-routes wire family, re-exported at the crate root beside the CRUD
+                           // family: `OverrideMethod` (4 variants), `OVERRIDE_ENDPOINTS` (4 rows), the
+                           // four request-args shapes, the request decoder and the token-carrying response
+                           // codec. The four routes' `authorship` argument is a sibling of `caller` in
+                           // `args`, so the family's decode rule (`absent`/`ill-typed`/unknown-token ⇒
+                           // `invalid_envelope` at 400) is reachable as `gnosis::decode_override_request`.
+pub use self::wire::graph::{
+    decode_override_request, encode_override_error, encode_override_response_with_token,
+    override_result_value, OverrideAuthorship, OverrideMethod, OverrideRequestArgs,
+    OVERRIDE_ENDPOINTS,
+};
+// §5.3 U2 — the shared `ragQuery` decode seam (LANDED; contract
+// `docs/specs/p2-gnosis-server.md` §5.3–§5.5).
 pub use self::wire::query::{
     decode_query_request, encode_result_checked, request_decode_code, request_decode_message,
     resolve_compression_mode, resolve_expand_mode, resolve_query_mode, QueryDecodeError, QueryPath,
@@ -122,18 +136,93 @@ pub use self::retrieval::{contextual_precision, contextual_recall, mrr_at_k, ndc
 // visible, so no accessor or test hook is added) and only its **name** is
 // re-exported here — the F11 lib-seam precedent, exactly as `boot_wiring` is,
 // so the boot's `[[bin]]`-only path stays assertable from `tests/`.
+//
+// **A1** — the three authorship-provenance types (`Authorship`, `Authority`,
+// `AuthorshipSource`) join this re-export set: they are the carriers' payload,
+// the order rule's only comparable type and the attribution dimension, and the
+// whole red set reaches them as `gnosis::Authorship` / `gnosis::Authority` /
+// `gnosis::AuthorshipSource`. The read accessor (`entity_canonical_authorship`)
+// is a `RagStore` method and needs no separate re-export.
 pub use self::store::{
-    build_boot_vector_index, Alias, BlockedBy, CandidateFact, Community, CommunityContext,
-    CommunityId, CommunityState, CompressionMode, ConsistencyReferenceReport,
-    CreateDocumentRequest, DeclareCommunityOptions, DerivedIndexes, DocState, Document, DocumentId,
-    DocumentList, DocumentSummary, Edge, EdgeKind, EmbeddingCache, EmbeddingProvider, EngineState,
+    build_boot_vector_index, vector_index_is_fresh, Alias, Authority, Authorship, AuthorshipSource,
+    BlockedBy, CandidateFact, Community, CommunityContext, CommunityId, CommunityState,
+    CompressionMode, ConsistencyReferenceReport, CreateDocumentRequest, CursorRetention,
+    DeclareCommunityOptions, DerivedIndexes, DocState, Document, DocumentId, DocumentList,
+    DocumentSummary, Edge, EdgeIdRef, EdgeKind, EmbeddingCache, EmbeddingProvider, EngineState,
     EngineStatus, EngineSubsystems, EntityPair, ExpandMode, Fact, FactList, FieldType,
-    FirstPassOptions, GetTriplesFilter, Graph, GraphTraceStep, HybridTrace, LexicalIndex,
-    ListDocumentsFilter, ListFactsFilter, MergeFactsOptions, MultiQueryOptions, Node, NodeId,
-    NodeKind, ProfileSummary, ProposalOutcome, QueryAuditEntry, QueryAuditFilters, QueryMode,
-    QueryTriplesOptions, RagChunk, RagParent, RagQueryOptions, RagResult, RagResultItem, RagStore,
-    RagStream, RagTrace, ReferenceState, Rejection, ResolutionResult, ResolveEntitiesOptions,
-    ResolveOptions, ResolvedFact, Source, Store, StoreError, SubTaskDagOptions, TraceDescriptor,
-    Triple, TripleDirection, TriplePattern, UpdateDocumentRequest, UpdateFactRequest, VectorIndex,
-    Wiki, WikiId,
+    FirstPassOptions, GetTriplesFilter, Graph, GraphTraceStep, HybridTrace, JournalEntry,
+    LexicalIndex, ListDocumentsFilter, ListFactsFilter, MergeFactsOptions, MultiQueryOptions, Node,
+    NodeId, NodeKind, ProfileSummary, ProposalOutcome, QueryAuditEntry, QueryAuditFilters,
+    QueryMode, QueryTriplesOptions, RagChunk, RagParent, RagQueryOptions, RagResult, RagResultItem,
+    RagStore, RagStream, RagTrace, ReferenceState, Rejection, ResolutionResult,
+    ResolveEntitiesOptions, ResolveOptions, ResolvedFact, Source, Store, StoreError,
+    SubTaskDagOptions, TraceDescriptor, Triple, TripleDirection, TriplePattern,
+    UpdateDocumentRequest, UpdateFactRequest, VectorIndex, Wiki, WikiId,
+};
+
+// §7.2 P2 §9.5.6 surface #6 + `(R1)`/`(R2)` — the provider request bound, the
+// knob's pure resolver and the client construction seam, re-exported at the
+// crate root so a `cargo test` target reaches them as `gnosis::provider_client`,
+// `gnosis::resolve_provider_timeout` and `gnosis::PROVIDER_REQUEST_TIMEOUT` (the
+// same F11 lib-seam precedent `boot_wiring`/`build_boot_vector_index` follow for
+// `[[bin]]`-only obligations). The engine lib takes **no** new dependency:
+// `reqwest` is already its dependency and the items are total, side-effect-free
+// constructions.
+pub use self::provider::{provider_client, resolve_provider_timeout, PROVIDER_REQUEST_TIMEOUT};
+
+// §7.2 U4 §2.1 — the pure cursor discriminator, re-exported at the crate root
+// beside the closed `CursorRetention` enum (the `boot_wiring` F11
+// lib-visible-seam precedent): `docs/specs/u4-cursor-paged-reads.md` §2.1.
+pub use self::store::classify_cursor;
+
+// §D-D1 §3.1 — the durable store's lib-visible surface, re-exported at the crate
+// root (`gnosis::open_store`, `gnosis::StoreConfig`, …): the same F11
+// lib-visible-seam precedent. `open_store` is the ONLY durable constructor and
+// `load_derived_artifacts` is the §2.12 load seam that makes every mismatch class
+// falsifiable in-process (§3.1's GAP-A row). **GATE-4 FIX PASS (findings 2/3/4):**
+// `compose_boot_indexes` is §2.5's boot step *validate-and-load-or-rebuild →
+// compose* as one callable step (the `build_boot_vector_index` F11 precedent), so
+// the boot's load path, its `Loaded` outcome and its cache-persist step are
+// assertable from a `cargo test` target — the bin remains a `[[bin]]` target no
+// test can reach.
+// **`U5-INDEX-AVAILABILITY` M3** — `rebuild_vector_index` joins the block: the
+// operator-triggered re-derivation (the runtime repair's entry point — the THIRD
+// item of the `load_derived_artifacts`/`compose_boot_indexes` step-function
+// family) is assertable from a `cargo test` target, and the bin's
+// `POST /engine/maintenance` handler is its only production caller.
+pub use self::store::durable::{
+    compose_boot_indexes, load_derived_artifacts, open_store, rebuild_vector_index, CommitFailure,
+    DerivedLoadOutcome, DerivedMismatch, OpenError, ProviderIdentity, StoreConfig, StoreDurability,
+    StoreMode,
+};
+
+// §AUTH (`docs/specs/engine-transport-auth-spec.md` §4.4 / §6.1 row 1) — the
+// transport-authentication seam, re-exported at the crate root under the same
+// F11 lib-visible-seam precedent `boot_wiring`/`build_boot_vector_index`/
+// `provider_client` follow for `[[bin]]`-only obligations:
+//
+//   * `AuthToken` — the opaque per-boot secret (no `Debug`/`Display`/`Clone`/
+//     `serde`/byte-slice surface, §7.4);
+//   * `try_from_declared_bytes` — the fallible constructor; its `Err` is
+//     trigger 1's drivable home and it is the input path that makes an unusable
+//     declaration constructible from a `cargo test` target;
+//   * `generate_declared_secret` — the OS-CSPRNG generation, `src/auth.rs`'s
+//     only generation site (its `Err` is trigger 3);
+//   * `write_secret_line` — the one-line hand-over frame's writer, whose error
+//     channel is the writer's own `std::io::Error` (trigger 2);
+//   * `wrap_with_transport_auth` — the ONE wrapper entry point: it wraps an
+//     ALREADY-BUILT `axum::Router` in the one outermost per-request layer, so no
+//     lib item needs to assemble the bin's route set (the bin's handlers are
+//     `[[bin]]`-private). Its `Err` is a retained defensive guard, unreachable
+//     by construction;
+//   * `TransportAuthError` — the seam's one error type, the signature half of
+//     the three fallible items above (one unit variant per refusal class).
+//
+// The lib's DEFAULT is auth-OFF and that default IS the default path: a router
+// assembled without calling the wrapper is not wrapped, and there is no OFF
+// entry point and no OFF switch. Nothing here reads the process environment and
+// nothing here adds a configuration read.
+pub use self::auth::{
+    generate_declared_secret, try_from_declared_bytes, wrap_with_transport_auth, write_secret_line,
+    AuthToken, TransportAuthError,
 };

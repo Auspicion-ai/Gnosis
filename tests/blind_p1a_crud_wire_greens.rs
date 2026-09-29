@@ -15,9 +15,10 @@ use gnosis::envelope::{
 };
 use gnosis::error::code_table;
 use gnosis::wire::crud::{
-    decode_crud_request, decode_crud_response, encode_crud_error, encode_crud_request,
-    encode_crud_response, validate_crud_result, CrudMethod, CrudRequestArgs, CrudResponseError,
-    CrudResult, CrudValidationFailure, ENDPOINT_ARCHIVE_DOCUMENT, ENDPOINT_CREATE_DOCUMENT,
+    decode_crud_request, decode_crud_response, decode_crud_response_versioned, encode_crud_error,
+    encode_crud_request, encode_crud_response, encode_crud_response_with_token,
+    validate_crud_result, CrudMethod, CrudRequestArgs, CrudResponseError, CrudResult,
+    CrudValidationFailure, ENDPOINT_ARCHIVE_DOCUMENT, ENDPOINT_CREATE_DOCUMENT,
     ENDPOINT_CREATE_WIKI, ENDPOINT_DELETE_DOCUMENT, ENDPOINT_GET_DOCUMENT, ENDPOINT_GET_WIKI,
     ENDPOINT_LIST_DOCUMENTS, ENDPOINT_LIST_WIKIS, ENDPOINT_PUBLISH_DOCUMENT,
     ENDPOINT_UNPUBLISH_DOCUMENT, ENDPOINT_UPDATE_DOCUMENT, ENGINE_ENDPOINTS,
@@ -454,11 +455,16 @@ fn s5_error_envelope_shape() {
 }
 
 // ---------------------------------------------------------------------------
-// S6 — §6.1 exhaustiveness: 7 CRUD-reachable StoreError variants ⊆ 21 §11 rows
+// S6 — §6.1 exhaustiveness: 8 CRUD-reachable StoreError variants ⊆ 22 §11 rows
+//
+// **D-D1 SAME-UNIT SET** (`docs/specs/durable-store-spec.md` §2.14 item (h), `:1097`):
+// the §11 catalogue golden moves **21 ⇒ 22** rows — the Q2 fold's 22nd outcome
+// (`persistence_unavailable` ⇒ 503) joins it — so this subset assertion reads 22.
+// The 8 CRUD-reachable variants (§2.14 items (e)/(f)) each keep their pre-existing row.
 // ---------------------------------------------------------------------------
 
 #[test]
-fn s6_crud_reachable_store_errors_subset_of_21_rows() {
+fn s6_crud_reachable_store_errors_subset_of_22_rows() {
     let crud_reachable = vec![
         StoreError::DocumentNotFound,
         StoreError::WikiNotFound,
@@ -469,7 +475,11 @@ fn s6_crud_reachable_store_errors_subset_of_21_rows() {
         StoreError::UnresolvedReference,
     ];
     let table = code_table();
-    assert_eq!(table.len(), 21, "the §11 map has exactly 21 rows");
+    assert_eq!(
+        table.len(),
+        22,
+        "the §11 map has exactly 22 rows (the Q2 fold's 22nd outcome)"
+    );
     for e in &crud_reachable {
         let code = e.wire_code();
         assert!(
@@ -615,7 +625,15 @@ fn s9_rbac_caller_shape() {
 
 const V10: &str = r#"{"schemaVersion":1,"idFormat":"opaque-string-v1","payload":{"method":"createDocument","args":{"caller":"user:alice","wikiId":"w1","body":{"title":"Getting Started","tags":["guide"],"author":"alice"}}}}"#;
 
-const V11: &str = r#"{"schemaVersion":1,"idFormat":"opaque-string-v1","payload":{"method":"createDocument","result":{"document_id":"d1","wiki_id":"w1","revision":0,"state":"Draft","graph":{"nodes":[],"edges":[]},"title":"Getting Started","created_at":"2026-09-09T00:00:00Z","updated_at":"2026-09-09T00:00:00Z","tags":["guide"],"author":"alice"}}}"#;
+/// **RE-DERIVED by the 2026-09-22 DECISION FOLD** (`p1a-document-crud-wire.md`
+/// §9 `:629-637`): V-11 is the **versioned mutating** shape with the fold's pinned
+/// bytes (`:634`) and the token `"1"`. The pre-fold payload is kept as **V-16**
+/// (the read-only negative golden, `:664-669`).
+const V11: &str = r#"{"schemaVersion":1,"idFormat":"opaque-string-v1","payload":{"method":"createDocument","resultVersion":2,"result":{"document_id":"d1","wiki_id":"w1","revision":0,"state":"Draft","graph":{"nodes":[],"edges":[]},"title":"Getting Started","created_at":"2026-09-09T00:00:00Z","updated_at":"2026-09-09T00:00:00Z","tags":["guide"],"author":"alice"},"commitToken":"1"}}"#;
+
+/// **V-16** (`:664-669`) — a **read-only** payload stays unversioned and
+/// byte-identical to the pre-fold shape.
+const V16: &str = r#"{"schemaVersion":1,"idFormat":"opaque-string-v1","payload":{"method":"getDocument","result":{"document_id":"d1","wiki_id":"w1","revision":0,"state":"Draft","graph":{"nodes":[],"edges":[]},"title":"Getting Started","created_at":"2026-09-09T00:00:00Z","updated_at":"2026-09-09T00:00:00Z","tags":["guide"],"author":"alice"}}}"#;
 
 const V12: &str = r#"{"schemaVersion":1,"idFormat":"opaque-string-v1","payload":{"method":"updateDocument","error":{"code":"conflict","message":"optimistic-concurrency conflict: stale base revision"}}}"#;
 
@@ -630,11 +648,60 @@ fn s10_golden_v10_create_document_request() {
 
 #[test]
 fn s11_golden_v11_create_document_response() {
-    let env = encode_crud_response(
+    // §9's fold re-derivation: the mutating shape is versioned, so the golden is
+    // asserted through the token-carrying encoder with the fold's own token `"1"`.
+    let env = encode_crud_response_with_token(
         CrudMethod::CreateDocument,
         result_for(&CrudMethod::CreateDocument),
+        Some(1),
     );
     assert_eq!(env.to_json().unwrap(), V11);
+    let payload = env.payload.as_object().expect("payload");
+    assert_eq!(
+        payload.get("resultVersion").and_then(|v| v.as_u64()),
+        Some(2),
+        "§4.3 (`:271`): the discriminator is `2`"
+    );
+    assert_eq!(
+        payload.get("commitToken").and_then(|v| v.as_str()),
+        Some("1"),
+        "§4.3 (`:283`): the token is the committed seq's decimal string"
+    );
+    assert_eq!(
+        decode_crud_response_versioned(&env).expect("the versioned shape decodes"),
+        result_for(&CrudMethod::CreateDocument),
+        "§4.3's versioned shape round-trips to the unmoved result"
+    );
+}
+
+/// **S11b (§9 V-16, `:664-669`)** — the fold's negative golden: the 4 read-only
+/// methods carry **neither** key and stay byte-identical to the pre-fold encoding.
+#[test]
+fn s11b_golden_v16_read_only_response_is_unversioned() {
+    let env = encode_crud_response_with_token(
+        CrudMethod::GetDocument,
+        result_for(&CrudMethod::GetDocument),
+        None,
+    );
+    assert_eq!(env.to_json().unwrap(), V16);
+    for m in [
+        CrudMethod::GetDocument,
+        CrudMethod::ListDocuments,
+        CrudMethod::GetWiki,
+        CrudMethod::ListWikis,
+    ] {
+        let encoded = encode_crud_response_with_token(m, result_for(&m), None);
+        let payload = encoded.payload.as_object().expect("payload");
+        assert!(
+            payload.get("resultVersion").is_none() && payload.get("commitToken").is_none(),
+            "§4.3 (`:290`): no version key on a read-only payload ({m:?})"
+        );
+        assert_eq!(
+            encoded.to_json().unwrap(),
+            encode_crud_response(m, result_for(&m)).to_json().unwrap(),
+            "§4.3 (`:291`): the read-only payload stays byte-identical ({m:?})"
+        );
+    }
 }
 
 #[test]

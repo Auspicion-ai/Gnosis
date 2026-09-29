@@ -133,10 +133,14 @@ fn seed_vectors(store: &Store, entries: Vec<((DocumentId, NodeId), Vec<f32>)>) {
     for ((d, n), v) in entries {
         vi.entries.insert((d, n, FieldType::Full), v);
     }
+    // §9.5.6's same-unit obligation: this helper's shared read-side fixture is
+    // aligned to the epoch of the store each call site consumes (every call site
+    // runs after corpus seeding, so `epoch: 1` would be STALE under U6's
+    // predicate — and `vector_search`'s refuse is ON at that site).
     store.swap_snapshot(DerivedIndexes {
         lexical: None,
         vectors: Some(vi),
-        epoch: 1,
+        epoch: store.epoch(),
     });
 }
 
@@ -404,10 +408,14 @@ async fn vector_search_binary_first_pass_narrows_pool_then_full_cosine() {
         .insert((d2.clone(), n2.clone(), FieldType::Full), vec![0.0, 1.0]);
     vi.entries
         .insert((d2.clone(), n2, FieldType::Binary), vec![0.0, 1.0]);
+    // §9.5.6's same-unit obligation (this file's three INLINE index-bearing
+    // snapshots): each label is aligned to the epoch of the store that consumes it
+    // — an epoch-`1` label on a store already past epoch `1` is STALE, and the
+    // named `vector_search`/`mode=Vector` consumers below would answer FS-14.
     store.swap_snapshot(DerivedIndexes {
         lexical: None,
         vectors: Some(vi),
-        epoch: 1,
+        epoch: store.epoch(),
     });
 
     let fp = FirstPassOptions {
@@ -513,10 +521,14 @@ async fn binary_candidate_pool_none_default_caps_pool_at_tenx_topk() {
             .insert((d.clone(), n.clone(), FieldType::Binary), vec![1.0, 1.0]);
     }
     let (best_doc, best_node) = best_hit.expect("seeded the full-cosine best");
+    // §9.5.6's same-unit obligation (this file's three INLINE index-bearing
+    // snapshots): each label is aligned to the epoch of the store that consumes it
+    // — an epoch-`1` label on a store already past epoch `1` is STALE, and the
+    // named `vector_search`/`mode=Vector` consumers below would answer FS-14.
     store.swap_snapshot(DerivedIndexes {
         lexical: None,
         vectors: Some(vi),
-        epoch: 1,
+        epoch: store.epoch(),
     });
     store.set_embedding_provider(Arc::new(MockProvider::ok()));
     store.set_engine_state(gnosis::EngineState::Ready);
@@ -880,10 +892,14 @@ async fn hyde_opt_in_routes_hypothetical_through_vector_leg() {
         .insert((o2.clone(), b1.clone(), FieldType::Full), vec![0.0, 1.0]);
     vi.entries
         .insert((o3.clone(), c1.clone(), FieldType::Full), vec![0.0, 1.0]);
+    // §9.5.6's same-unit obligation (this file's three INLINE index-bearing
+    // snapshots): each label is aligned to the epoch of the store that consumes it
+    // — an epoch-`1` label on a store already past epoch `1` is STALE, and the
+    // named `vector_search`/`mode=Vector` consumers below would answer FS-14.
     store.swap_snapshot(DerivedIndexes {
         lexical: None,
         vectors: Some(vi),
-        epoch: 1,
+        epoch: store.epoch(),
     });
 
     // Prove the provider is text-sensitive (different text → different vector);

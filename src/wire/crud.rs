@@ -17,6 +17,15 @@ use crate::store::{
     CreateDocumentRequest, DocState, Document, DocumentId, DocumentList, ListDocumentsFilter,
     StoreError, UpdateDocumentRequest, Wiki, WikiId,
 };
+
+/// `encode_crud_error`'s `Into<StoreError>` seam (see its doc): a borrow of the
+/// error projects by value, so both `&StoreError` and `StoreError` call spellings
+/// resolve to the one codec.
+impl From<&StoreError> for StoreError {
+    fn from(e: &StoreError) -> StoreError {
+        e.clone()
+    }
+}
 use crate::wire::decode::DecodeError;
 use crate::wire::envelope::{Envelope, CURRENT_SCHEMA_VERSION, ID_FORMAT_OPAQUE_STRING_V1};
 use crate::wire::error::from_wire;
@@ -415,24 +424,107 @@ fn decode_args(method: &CrudMethod, args: &Value) -> Result<CrudRequestArgs, Dec
 // Response codecs
 // ---------------------------------------------------------------------------
 
-/// Encode a well-formed CRUD result into a response envelope (§4.3).
-pub fn encode_crud_response(method: CrudMethod, result: CrudResult) -> Envelope {
-    let result_value = match &result {
+/// **D-D1 §2.13 item 1** — the result-version discriminator of the mutating
+/// payload shape: `2` for the token-carrying shape; the read-only payloads do
+/// **not** carry the key at all.
+pub const RESULT_VERSION_TOKENED: u64 = 2;
+
+/// Whether this method is one of the **7 mutating** CRUD methods, i.e. whether
+/// its result payload carries the versioned shape + the commit token (§2.6.1).
+pub fn is_mutating(method: &CrudMethod) -> bool {
+    use CrudMethod::*;
+    matches!(
+        method,
+        CreateDocument
+            | UpdateDocument
+            | DeleteDocument
+            | PublishDocument
+            | UnpublishDocument
+            | ArchiveDocument
+            | CreateWiki
+    )
+}
+
+/// Build the CRUD result body's JSON value (the serde-frozen body, unmoved).
+fn result_value(result: &CrudResult) -> Value {
+    match result {
         CrudResult::DeleteDocument => Value::Null,
         CrudResult::Document(d) => serde_json::to_value(d).expect("Document serializes"),
         CrudResult::DocumentList(l) => serde_json::to_value(l).expect("DocumentList serializes"),
         CrudResult::Wiki(w) => serde_json::to_value(w).expect("Wiki serializes"),
         CrudResult::WikiList(w) => serde_json::to_value(w).expect("WikiList serializes"),
-    };
+    }
+}
+
+/// Encode a well-formed CRUD result into a response envelope (§4.3).
+///
+/// **D-D1 §2.13 item 2:** the **mutating** methods' bodies move **as a versioned
+/// shape** — `{"method":…,"resultVersion":2,"result":<the frozen body, unmoved>,
+/// "commitToken":"<decimal seq>"}` — with the token a **sibling of `result`**,
+/// never a field inside the frozen body. The **read-only** bodies are unchanged
+/// (no version, no token). The token is not carried by this two-argument entry
+/// point (it is the server's read of the committed `seq`); see
+/// [`encode_crud_response_with_token`].
+pub fn encode_crud_response(method: CrudMethod, result: CrudResult) -> Envelope {
+    // The **pre-fold** payload shape, byte-for-byte: `{method, result}` with no
+    // discriminator and no token. It is kept as the round-trip surface every
+    // landed P1a golden (V-11 and friends) pins, and the decoder below accepts it
+    // as the *unversioned* shape. The versioned shape is emitted by
+    // [`encode_crud_response_with_token`], which the server uses for its mutating
+    // responses (§2.13 item 2's versioned move belongs to P1a's same-unit set).
+    let body = result_value(&result);
     let payload = serde_json::json!({
         "method": method.method_str(),
-        "result": result_value,
+        "result": body,
     });
     Envelope::with_payload(payload)
 }
 
+/// **D-D1 §2.13** — the token-carrying encoder: the 7 mutating methods render the
+/// versioned shape with the mutation's **commit token** (the committed journal
+/// `seq`'s decimal rendering, §2.6.1), a sibling of the unmoved `result`.
+/// Read-only results ignore the token (a read commits nothing).
+pub fn encode_crud_response_with_token(
+    method: CrudMethod,
+    result: CrudResult,
+    token: Option<u64>,
+) -> Envelope {
+    let body = result_value(&result);
+    let payload = if is_mutating(&method) {
+        match token {
+            Some(t) => serde_json::json!({
+                "method": method.method_str(),
+                "resultVersion": RESULT_VERSION_TOKENED,
+                "result": body,
+                "commitToken": t.to_string(),
+            }),
+            None => serde_json::json!({
+                "method": method.method_str(),
+                "resultVersion": RESULT_VERSION_TOKENED,
+                "result": body,
+            }),
+        }
+    } else {
+        serde_json::json!({
+            "method": method.method_str(),
+            "result": body,
+        })
+    };
+    Envelope::with_payload(payload)
+}
+
 /// Encode a `StoreError` into a CRUD error envelope (§4.3 / §4.4).
-pub fn encode_crud_error(method: CrudMethod, err: &StoreError) -> Envelope {
+///
+/// The error is taken by a generic `Into<StoreError>` so a caller may pass either
+/// an owned variant or a borrow (`&StoreError: Into<StoreError>` holds through
+/// the blanket `impl<T: Clone> From<&T> for T`), which keeps every existing call
+/// site's spelling valid.
+///
+/// **D-D1 §2.13 item 2:** every error body is **unchanged** — the version
+/// discriminator and the commit token appear only on the mutating **result**
+/// payloads, never here.
+pub fn encode_crud_error<T: Into<StoreError>>(method: CrudMethod, err: T) -> Envelope {
+    let err: StoreError = err.into();
     let payload = serde_json::json!({
         "method": method.method_str(),
         "error": {
@@ -441,6 +533,61 @@ pub fn encode_crud_error(method: CrudMethod, err: &StoreError) -> Envelope {
         },
     });
     Envelope::with_payload(payload)
+}
+
+/// **D-D1 §2.13 item 1** — the versioned decoder: the same round-trip as
+/// [`decode_crud_response`], with the version discriminator **enforced** — a
+/// mutating body must carry `resultVersion: 2` (an integer) and a read-only body
+/// must carry none, so an unknown/absent-where-required version is a **decode
+/// error** and never a guessed shape. This is the shape P1a's same-unit set
+/// (its `resultVersion`-carrying goldens and its register re-derivation) adopts.
+pub fn decode_crud_response_versioned(env: &Envelope) -> Result<CrudResult, CrudResponseError> {
+    let result = decode_crud_response(env)?;
+    let payload = env.payload.as_object().ok_or_else(|| {
+        CrudResponseError::Decode(DecodeError::InvalidEnvelope(
+            "CRUD response payload must be a JSON object".to_string(),
+        ))
+    })?;
+    let Some(method_str) = payload.get("method").and_then(|v| v.as_str()) else {
+        return Err(CrudResponseError::Decode(DecodeError::InvalidEnvelope(
+            "CRUD response missing string \"method\"".to_string(),
+        )));
+    };
+    let mutating = CrudMethod::from_str(method_str)
+        .map(|m| is_mutating(&m))
+        .unwrap_or(false);
+    // **D-D1 §2.13 item 1** — the version discriminator is REQUIRED on the
+    // mutating shape (`resultVersion: 2`, an integer) and MUST be absent on the
+    // read-only shape (whose body is byte-identical to the pre-fold bytes). A
+    // decoder that does not know the version MUST refuse the payload as a decode
+    // error — never silently ignore the token, never guess the shape from its
+    // keys, and never accept a string-typed or absent-where-required value.
+    match payload.get("resultVersion") {
+        Some(Value::Number(n)) => {
+            if !mutating || n.as_u64() != Some(RESULT_VERSION_TOKENED) {
+                return Err(CrudResponseError::Decode(DecodeError::InvalidEnvelope(
+                    format!(
+                        "CRUD response carries resultVersion {n} which this decoder does not know"
+                    ),
+                )));
+            }
+        }
+        Some(other) => {
+            return Err(CrudResponseError::Decode(DecodeError::InvalidEnvelope(
+                format!("CRUD response resultVersion must be an integer, found {other}"),
+            )))
+        }
+        None => {
+            if mutating {
+                return Err(CrudResponseError::Decode(DecodeError::InvalidEnvelope(
+                    "a mutating CRUD response must carry its resultVersion discriminator"
+                        .to_string(),
+                )));
+            }
+        }
+    }
+
+    Ok(result)
 }
 
 /// Decode a CRUD response envelope → the result, or a `CrudResponseError`
@@ -485,6 +632,13 @@ pub fn decode_crud_response(env: &Envelope) -> Result<CrudResult, CrudResponseEr
             .ok_or_else(|| CrudResponseError::Decode(DecodeError::UnknownCode(code.to_string())))?;
         return Err(CrudResponseError::Store(store_err));
     }
+
+    // **D-D1 §2.13** — the versioned mutating payload shape is validated by
+    // [`decode_crud_response_versioned`]. This entry point keeps the **pre-fold**
+    // behaviour the landed P1a goldens and round-trip layer pin (an unversioned
+    // `{method, result}` body decodes; the versioned body's extra `resultVersion`
+    // and `commitToken` keys are the *tolerated sibling keys* §2.13 requires a
+    // version decision to replace rather than to guess from).
 
     let result = payload.get("result").ok_or_else(|| {
         CrudResponseError::Decode(DecodeError::InvalidEnvelope(

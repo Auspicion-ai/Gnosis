@@ -18,8 +18,9 @@
 //! fail-state is reachable), so each document round-trip pre-creates its wiki via
 //! `POST /wikis` first.
 
+use std::io::BufRead;
 use std::net::TcpListener;
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use gnosis::wire::crud::{
@@ -45,6 +46,84 @@ fn free_port() -> u16 {
     listener.local_addr().expect("local addr").port()
 }
 
+// ---------------------------------------------------------------------------
+// §AUTH (`docs/specs/engine-transport-auth-spec.md` §3.3/§4.6, §6.2 row 13) —
+// the spawn-channel hand-over: the boot writes ONE labelled line on the child's
+// **stdout** before the port answers, and every non-exempt request must present
+// it as `Authorization: Bearer <token>` (`/engine/status` is the ONE exempt
+// route, so the readiness poll below needs no token).
+// ---------------------------------------------------------------------------
+
+/// §7.3 — the hand-over frame's fixed prefix. The token is the line's only
+/// variable part, and it is read as **opaque** data: never trimmed, case-folded,
+/// decoded or re-encoded.
+const FRAME_PREFIX: &str = "gnosis-server: transport token: ";
+
+/// The tokens this process has read, keyed by the spawn's base URL — the
+/// per-spawn secret travels beside the `(Child, base)` the helpers return, so a
+/// test that spawns two servers keeps two distinct tokens.
+static AUTH_TOKENS: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+fn register_token(base: &str, token: &str) {
+    AUTH_TOKENS
+        .lock()
+        .expect("the token registry is not poisoned")
+        .push((base.to_string(), token.to_string()));
+}
+
+fn token_for(base: &str) -> String {
+    AUTH_TOKENS
+        .lock()
+        .expect("the token registry is not poisoned")
+        .iter()
+        .rev()
+        .find(|(b, _)| b == base)
+        .map(|(_, t)| t.clone())
+        .unwrap_or_else(|| panic!("no hand-over line was read for {base}"))
+}
+
+/// §3.3/§9.2 note 3 — read the child's **first frame-matching** stdout line and
+/// take the remainder after the fixed prefix as the token. The line is written
+/// before the bind, so a reader that reads it **first** and polls the exempt
+/// status route **second** is race-free (the reverse order is not a substitute).
+fn read_hand_over_line(child: &mut Child) -> String {
+    let stdout = child
+        .stdout
+        .take()
+        .expect("§6.2 row 12: the child's stdout must be PIPED, not inherited or nulled");
+    let mut reader = std::io::BufReader::new(stdout);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let read = reader
+            .read_line(&mut line)
+            .expect("read the child's stdout");
+        assert_ne!(
+            read, 0,
+            "§3.3: the child closed stdout before writing its hand-over line"
+        );
+        if let Some(token) = line.strip_prefix(FRAME_PREFIX) {
+            return token.trim_end_matches('\n').to_string();
+        }
+    }
+}
+
+/// A client that presents the boot's token on **every** request. Request-level
+/// headers still win over these defaults, so a probe that must send no header (or
+/// a wrong one) uses a plain client instead.
+fn authed_client(base: &str) -> reqwest::Client {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::AUTHORIZATION,
+        reqwest::header::HeaderValue::from_str(&format!("Bearer {}", token_for(base)))
+            .expect("the frame's token is a valid header value"),
+    );
+    reqwest::Client::builder()
+        .default_headers(headers)
+        .build()
+        .expect("build the transport client")
+}
+
 /// Spawn the server on a free port and wait until `GET /engine/status` answers.
 ///
 /// **Ambient-provider spawner (H4).** This spawner INHERITS the environment, so
@@ -61,14 +140,25 @@ async fn spawn_server() -> (Child, String) {
     // The child is intentionally kept live for the test and reaped via
     // `ServerGuard`'s Drop (kill + wait), so no zombie is left.
     #[allow(clippy::zombie_processes)]
-    let child = Command::new(SERVER_BIN)
+    let mut child = Command::new(SERVER_BIN)
         .arg("--port")
         .arg(port.to_string())
+        // **D-D1 SAME-UNIT SET** (`docs/specs/durable-store-spec.md` §5.1 item 6,
+        // `:1451`; §8A.2 C-4): hermeticity — a machine with the store knob set would
+        // otherwise make a spawned test server boot DURABLE by accident and write into
+        // a real path.
+        .env_remove("GNOSIS_SERVER_STORE_PATH")
+        // §AUTH §6.2 row 12: the hand-over line arrives on the child's stdout, so
+        // stdout is PIPED (never inherited, never nulled) and read below.
+        .stdout(Stdio::piped())
         .spawn()
         .expect("spawn gnosis-server");
     let base = format!("http://127.0.0.1:{port}");
+    // §3.3: read the hand-over line FIRST, then poll the exempt readiness route.
+    let token = read_hand_over_line(&mut child);
+    register_token(&base, &token);
     // Poll until the server is up (bounded).
-    let client = reqwest::Client::new();
+    let client = authed_client(&base);
     for _ in 0..100 {
         if let Ok(resp) = client
             .get(format!("{base}/engine/status"))
@@ -192,7 +282,7 @@ async fn create_doc_in_wiki(client: &reqwest::Client, base: &str, wiki_id: &str)
 async fn rag_query_not_ready_returns_503() {
     let (child, base) = spawn_server_without_provider().await;
     let _guard = ServerGuard(child);
-    let client = reqwest::Client::new();
+    let client = authed_client(&base);
 
     let env = encode_crud_request(
         CrudMethod::GetDocument,
@@ -251,7 +341,7 @@ fn engine_error_502_distinct_from_503() {
 async fn create_document_roundtrip() {
     let (child, base) = spawn_server().await;
     let _guard = ServerGuard(child);
-    let client = reqwest::Client::new();
+    let client = authed_client(&base);
 
     // The server does NOT auto-create the wiki — pre-create it first.
     let wiki_id = create_wiki(&client, &base).await;
@@ -277,7 +367,7 @@ async fn create_document_roundtrip() {
 async fn conflict_error_returns_409() {
     let (child, base) = spawn_server().await;
     let _guard = ServerGuard(child);
-    let client = reqwest::Client::new();
+    let client = authed_client(&base);
 
     // Pre-create the wiki, then create a document (revision 0).
     let wiki_id = create_wiki(&client, &base).await;
@@ -369,7 +459,7 @@ async fn conflict_error_returns_409() {
 async fn get_document_roundtrip() {
     let (child, base) = spawn_server().await;
     let _guard = ServerGuard(child);
-    let client = reqwest::Client::new();
+    let client = authed_client(&base);
 
     let doc_id = create_doc(&client, &base).await;
     let env = encode_crud_request(
@@ -399,7 +489,7 @@ async fn get_document_roundtrip() {
 async fn delete_document_roundtrip() {
     let (child, base) = spawn_server().await;
     let _guard = ServerGuard(child);
-    let client = reqwest::Client::new();
+    let client = authed_client(&base);
 
     let doc_id = create_doc(&client, &base).await;
     let env = encode_crud_request(
@@ -430,7 +520,7 @@ async fn delete_document_roundtrip() {
 async fn publish_document_roundtrip() {
     let (child, base) = spawn_server().await;
     let _guard = ServerGuard(child);
-    let client = reqwest::Client::new();
+    let client = authed_client(&base);
 
     let doc_id = create_doc(&client, &base).await;
     let env = encode_crud_request(
@@ -460,7 +550,7 @@ async fn publish_document_roundtrip() {
 async fn unpublish_document_roundtrip() {
     let (child, base) = spawn_server().await;
     let _guard = ServerGuard(child);
-    let client = reqwest::Client::new();
+    let client = authed_client(&base);
 
     let doc_id = create_doc(&client, &base).await;
     // Publish first (unpublish requires a Published document).
@@ -506,7 +596,7 @@ async fn unpublish_document_roundtrip() {
 async fn archive_document_roundtrip() {
     let (child, base) = spawn_server().await;
     let _guard = ServerGuard(child);
-    let client = reqwest::Client::new();
+    let client = authed_client(&base);
 
     let doc_id = create_doc(&client, &base).await;
     let env = encode_crud_request(
@@ -536,7 +626,7 @@ async fn archive_document_roundtrip() {
 async fn list_documents_roundtrip() {
     let (child, base) = spawn_server().await;
     let _guard = ServerGuard(child);
-    let client = reqwest::Client::new();
+    let client = authed_client(&base);
 
     let wiki_id = create_wiki(&client, &base).await;
     let _doc_id = create_doc_in_wiki(&client, &base, &wiki_id).await;
@@ -573,7 +663,7 @@ async fn list_documents_roundtrip() {
 async fn create_wiki_roundtrip() {
     let (child, base) = spawn_server().await;
     let _guard = ServerGuard(child);
-    let client = reqwest::Client::new();
+    let client = authed_client(&base);
 
     let env = encode_crud_request(
         CrudMethod::CreateWiki,
@@ -603,7 +693,7 @@ async fn create_wiki_roundtrip() {
 async fn get_wiki_roundtrip() {
     let (child, base) = spawn_server().await;
     let _guard = ServerGuard(child);
-    let client = reqwest::Client::new();
+    let client = authed_client(&base);
 
     let wiki_id = create_wiki(&client, &base).await;
     let env = encode_crud_request(
@@ -633,7 +723,7 @@ async fn get_wiki_roundtrip() {
 async fn list_wikis_roundtrip() {
     let (child, base) = spawn_server().await;
     let _guard = ServerGuard(child);
-    let client = reqwest::Client::new();
+    let client = authed_client(&base);
 
     let _wiki_id = create_wiki(&client, &base).await;
     let env = encode_crud_request(CrudMethod::ListWikis, CrudRequestArgs::ListWikis);
@@ -662,7 +752,7 @@ async fn list_wikis_roundtrip() {
 async fn malformed_request_returns_400() {
     let (child, base) = spawn_server().await;
     let _guard = ServerGuard(child);
-    let client = reqwest::Client::new();
+    let client = authed_client(&base);
 
     // Unparseable JSON body → InvalidJson → 400.
     let resp = client
@@ -684,7 +774,7 @@ async fn malformed_request_returns_400() {
 async fn unknown_method_returns_422() {
     let (child, base) = spawn_server().await;
     let _guard = ServerGuard(child);
-    let client = reqwest::Client::new();
+    let client = authed_client(&base);
 
     // Well-formed JSON with an unrecognized "method" → UnknownMethod → 422.
     let body = serde_json::json!({
@@ -710,7 +800,7 @@ async fn unknown_method_returns_422() {
 async fn engine_status_returns_health_report() {
     let (child, base) = spawn_server().await;
     let _guard = ServerGuard(child);
-    let client = reqwest::Client::new();
+    let client = authed_client(&base);
 
     let resp = client
         .get(format!("{base}/engine/status"))
@@ -779,7 +869,7 @@ fn assert_exact_json_content_type(ctype: &str, label: &str) {
 async fn rag_query_unrecognized_mode_is_400_e2e() {
     let (child, base) = spawn_server().await;
     let _guard = ServerGuard(child);
-    let client = reqwest::Client::new();
+    let client = authed_client(&base);
 
     let body = serde_json::json!({
         "schemaVersion": 1,
@@ -821,7 +911,7 @@ async fn rag_query_unrecognized_mode_is_400_e2e() {
 async fn rag_query_mode_token_boundaries_e2e() {
     let (child, base) = spawn_server_without_provider().await;
     let _guard = ServerGuard(child);
-    let client = reqwest::Client::new();
+    let client = authed_client(&base);
 
     for token in ["", " ", "flat ", "flat\n", " hybrid"] {
         let body = serde_json::json!({
@@ -870,7 +960,7 @@ async fn rag_query_mode_token_boundaries_e2e() {
 async fn rag_query_envelope_strict_e2e() {
     let (child, base) = spawn_server().await;
     let _guard = ServerGuard(child);
-    let client = reqwest::Client::new();
+    let client = authed_client(&base);
 
     // (a) a bare body — the GR-1 back-compat tolerance is REFUSED.
     let resp = client
@@ -946,7 +1036,7 @@ async fn rag_query_envelope_strict_e2e() {
 async fn v15_transport_decode_error_body_exact_e2e() {
     let (child, base) = spawn_server().await;
     let _guard = ServerGuard(child);
-    let client = reqwest::Client::new();
+    let client = authed_client(&base);
 
     // V-15 (1/2): the CRUD path, `UnknownMethod("bogus")` ⇒ 422 + exact bytes.
     let resp = client
@@ -1037,7 +1127,7 @@ async fn v15_transport_decode_error_body_exact_e2e() {
 async fn rag_query_absent_mode_and_extra_key_still_503_e2e() {
     let (child, base) = spawn_server_without_provider().await;
     let _guard = ServerGuard(child);
-    let client = reqwest::Client::new();
+    let client = authed_client(&base);
 
     let body = serde_json::json!({
         "schemaVersion": 1,
@@ -1116,7 +1206,7 @@ fn rag_query_post_sse_params_are_not_merged_decode_level_e2e() {
 async fn transport_decode_error_body_is_json_on_crud_path_e2e() {
     let (child, base) = spawn_server().await;
     let _guard = ServerGuard(child);
-    let client = reqwest::Client::new();
+    let client = authed_client(&base);
 
     // An unknown method ⇒ 422 unknown_method (the V-15 422 golden on the wire).
     let resp = client
@@ -1155,7 +1245,7 @@ async fn transport_decode_error_body_is_json_on_crud_path_e2e() {
 async fn rag_stream_unrecognized_mode_is_400_with_error_frame_e2e() {
     let (child, base) = spawn_server().await;
     let _guard = ServerGuard(child);
-    let client = reqwest::Client::new();
+    let client = authed_client(&base);
 
     let resp = client
         .get(format!("{base}/rag/stream?query=x&mode=bm25"))
@@ -1188,7 +1278,7 @@ async fn rag_stream_unrecognized_mode_is_400_with_error_frame_e2e() {
 async fn rag_stream_valid_mode_casing_is_not_400_e2e() {
     let (child, base) = spawn_server().await;
     let _guard = ServerGuard(child);
-    let client = reqwest::Client::new();
+    let client = authed_client(&base);
 
     for token in ["HYBRID", "Graph", "fLaT", "vector"] {
         let resp = client
@@ -1211,7 +1301,7 @@ async fn rag_stream_valid_mode_casing_is_not_400_e2e() {
 async fn rag_stream_expand_compression_params_are_ignored_e2e() {
     let (child, base) = spawn_server().await;
     let _guard = ServerGuard(child);
-    let client = reqwest::Client::new();
+    let client = authed_client(&base);
 
     for q in [
         "expand=parent",
@@ -1238,7 +1328,7 @@ async fn rag_stream_expand_compression_params_are_ignored_e2e() {
 async fn rag_stream_tolerates_bad_topk_and_unknown_params_e2e() {
     let (child, base) = spawn_server().await;
     let _guard = ServerGuard(child);
-    let client = reqwest::Client::new();
+    let client = authed_client(&base);
 
     for q in [
         "topK=not-a-number",
@@ -1284,15 +1374,22 @@ async fn rag_stream_tolerates_bad_topk_and_unknown_params_e2e() {
 async fn spawn_server_without_provider() -> (Child, String) {
     let port = free_port();
     #[allow(clippy::zombie_processes)]
-    let child = Command::new(SERVER_BIN)
+    let mut child = Command::new(SERVER_BIN)
         .arg("--port")
         .arg(port.to_string())
         .env_remove("GNOSIS_SERVER_OLLAMA_URL")
         .env_remove("GNOSIS_SERVER_OLLAMA_MODEL")
+        // **D-D1 SAME-UNIT SET** (§5.1 item 6 / §8A.2 C-4): the hermeticity knob.
+        .env_remove("GNOSIS_SERVER_STORE_PATH")
+        // §AUTH §6.2 row 12: the hand-over line arrives on the child's stdout.
+        .stdout(Stdio::piped())
         .spawn()
         .expect("spawn gnosis-server");
     let base = format!("http://127.0.0.1:{port}");
-    let client = reqwest::Client::new();
+    // §3.3: read the hand-over line FIRST, then poll the exempt readiness route.
+    let token = read_hand_over_line(&mut child);
+    register_token(&base, &token);
+    let client = authed_client(&base);
     for _ in 0..100 {
         if let Ok(resp) = client
             .get(format!("{base}/engine/status"))
@@ -1331,7 +1428,7 @@ async fn spawn_server_without_provider() -> (Child, String) {
 async fn engine_status_reports_no_false_embedding_claim() {
     let (child, base) = spawn_server_without_provider().await;
     let _guard = ServerGuard(child);
-    let client = reqwest::Client::new();
+    let client = authed_client(&base);
 
     let resp = client
         .get(format!("{base}/engine/status"))
@@ -1396,4 +1493,149 @@ async fn engine_status_reports_no_false_embedding_claim() {
         Some("Ready"),
         "a boot with no reachable provider must not fabricate Ready"
     );
+}
+
+// ===========================================================================
+// §AUTH §6.2 row 13 — the bin-side `401`-class additions over the LIVE transport.
+// ===========================================================================
+
+/// **§6.2 row 13** — the bin-side half of the layer's matrix: a **token-less**
+/// probe on each of §2.5's five request-encoding classes (all seven member rows
+/// of the two SSE paths and the two paged reads included) answers **`401`** with
+/// §5.1's three pinned bytes, **byte-identical** across every probe; the same
+/// probe carrying the boot's token reaches its route's **own** outcome and is
+/// **never** `401`; and the ONE exempt route (`GET /engine/status`) answers
+/// **`200`** with no token at all.
+///
+/// `R-L10` owns the same matrix against a **cold** child (its driver pipes both
+/// streams, so it can also assert the stderr negative and the pre-answer
+/// ordering); what this target adds is the bin-side evidence that the landed
+/// boot really does install the layer over its whole route set.
+#[tokio::test]
+async fn transport_auth_gates_every_class_and_exempts_status() {
+    let (child, base) = spawn_server_without_provider().await;
+    let _guard = ServerGuard(child);
+    let tokenless = reqwest::Client::new();
+    let authed = authed_client(&base);
+
+    // (iv) — the exempt route: reachable WITHOUT the token (the readiness gate a
+    // cold consumer needs), and carrying no token material.
+    let resp = tokenless
+        .get(format!("{base}/engine/status"))
+        .send()
+        .await
+        .expect("GET /engine/status");
+    assert_eq!(
+        resp.status().as_u16(),
+        200,
+        "§4.2 step 1: `/engine/status` passes through with NO token comparison"
+    );
+
+    // (ii)/(iii) — the five classes (§2.5), both SSE paths and both paged reads
+    // named, so neither can be dropped silently.
+    let probes: [(&str, &str, &str); 7] = [
+        ("C1 CRUD envelope", "POST", "/documents"),
+        ("C2 override envelope", "POST", "/graph/communities"),
+        ("C3 query POST", "POST", "/rag/query"),
+        ("C4 SSE /rag/stream", "GET", "/rag/stream"),
+        ("C4 SSE /changes", "GET", "/changes"),
+        (
+            "C5 paged read /wikis/:id/nodes",
+            "GET",
+            "/wikis/probe-id/nodes",
+        ),
+        (
+            "C5 paged read /wikis/:id/edges",
+            "GET",
+            "/wikis/probe-id/edges",
+        ),
+    ];
+
+    let mut pinned: Vec<(u16, Option<String>, String)> = Vec::new();
+    for (class, method, path) in probes {
+        let send = |client: &reqwest::Client| {
+            let req = if method == "POST" {
+                client.post(format!("{base}{path}"))
+            } else {
+                client.get(format!("{base}{path}"))
+            };
+            req.header("content-type", "application/json")
+                .body("{}")
+                .send()
+        };
+        let resp = send(&tokenless).await.expect("the token-less probe");
+        let refusal_status = resp.status().as_u16();
+        let refusal_type = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let challenge_count = resp.headers().get_all("www-authenticate").iter().count();
+        assert_eq!(
+            refusal_status, 401,
+            "§2.5/§5.1: the token-less {class} probe must be 401"
+        );
+        assert_eq!(
+            refusal_type.as_deref(),
+            Some("application/json"),
+            "§5.1: `application/json` EXACTLY — no `charset` parameter ({class})"
+        );
+        assert_eq!(
+            challenge_count, 0,
+            "§5.1: the refusal MUST NOT emit a `WWW-Authenticate` challenge ({class})"
+        );
+        let body = resp.text().await.expect("the 401 body");
+        let value: serde_json::Value =
+            serde_json::from_str(&body).expect("§5.1: the 401 body is JSON");
+        assert_eq!(
+            value
+                .as_object()
+                .map(|o| o.keys().cloned().collect::<Vec<_>>()),
+            Some(vec!["code".to_string(), "message".to_string()]),
+            "§5.1: the body's key set/ORDER is `code`, then `message` ({class})"
+        );
+        assert_eq!(
+            value["code"], "unauthenticated",
+            "§5.2/§5.3: the one pinned discriminable token ({class})"
+        );
+        assert!(
+            !value["message"].as_str().unwrap_or_default().is_empty(),
+            "§5.1: the message is a non-empty renderer detail (its wording is unpinned)"
+        );
+        pinned.push((refusal_status, refusal_type, body));
+
+        // The same probe WITH the token reaches its own route: the criterion is
+        // "not 401" (a route's own 4xx counts — the layer admitted the request).
+        let resp = send(&authed).await.expect("the token-carrying probe");
+        assert_ne!(
+            resp.status().as_u16(),
+            401,
+            "§9.2 (iii): the token-carrying {class} probe must reach its route, never 401"
+        );
+    }
+
+    // §5.1's anti-oracle requirement: the three pinned bytes are BYTE-IDENTICAL
+    // across every failing presentation that reaches the layer.
+    for (status, content_type, body) in &pinned {
+        assert_eq!(
+            (*status, content_type.clone(), body.clone()),
+            pinned[0].clone(),
+            "§5.1: every token-less refusal is BYTE-IDENTICAL (status, Content-Type, body)"
+        );
+    }
+    // The near-miss spellings of §4.2 (d) are NOT exempt: only the exact
+    // ten-character path component is, byte-for-byte.
+    for near_miss in ["/engine/status/", "/Engine/Status", "/engine/statuses"] {
+        let resp = tokenless
+            .get(format!("{base}{near_miss}"))
+            .send()
+            .await
+            .expect("the near-miss probe");
+        assert_eq!(
+            resp.status().as_u16(),
+            401,
+            "§4.2 (d): {near_miss:?} is NOT exempt — no normalization, no case folding, no \
+             prefix/suffix match"
+        );
+    }
 }

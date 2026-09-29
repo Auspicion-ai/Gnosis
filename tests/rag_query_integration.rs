@@ -274,10 +274,14 @@ fn seed_vector_index(store: &Store, entries: Vec<((DocumentId, NodeId), Vec<f32>
     for ((d, n), v) in entries {
         vi.entries.insert((d, n, FieldType::Full), v);
     }
+    // §9.5.6's same-unit obligation: the helper's label is aligned to the epoch of
+    // the store that CONSUMES it (all three call sites run on a store that has
+    // seeded a wiki and documents, epoch `>= 3`), so a hard-coded `1` would be a
+    // STALE label under U6's predicate.
     store.swap_snapshot(DerivedIndexes {
         lexical: None,
         vectors: Some(vi),
-        epoch: 1,
+        epoch: store.epoch(),
     });
 }
 
@@ -748,13 +752,20 @@ async fn rag_query_hybrid_mode_merges_three_distinct_legs() {
         wellformed_graph(vec![content_node(&vdoc.document_id, "n-vx", "zzz")], vec![]),
     )
     .await;
+    // GRAPH leg hit — a reference node resolving to a fact (a §4.5.2 walk root).
+    let (_fdoc, _fnid, rdoc, rnid) = seed_ref_to_fact(&store, &w).await;
+
+    // The vector index is seeded LAST (the graph leg's own seeds append journal
+    // entries), so the label `seed_vector_index` stamps (`epoch: store.epoch()`) is
+    // still aligned at the moment of the query below — §9.5.6's reconciliation cell
+    // ("align the fixture's epoch (`epoch: store.epoch()` …)"). Seeded earlier it
+    // would be STALE, and the vector leg would degrade to EMPTY (the fusion site
+    // suppresses the refuse), which is exactly the non-degeneracy assertion this
+    // test makes.
     seed_vector_index(
         &store,
         vec![((vdoc.document_id.clone(), nid("n-vx")), vec![1.0, 0.0])],
     );
-
-    // GRAPH leg hit — a reference node resolving to a fact (a §4.5.2 walk root).
-    let (_fdoc, _fnid, rdoc, rnid) = seed_ref_to_fact(&store, &w).await;
 
     store.set_embedding_provider(Arc::new(StubProvider::hit(vec![1.0, 0.0])));
     ready(&store);
@@ -1780,10 +1791,15 @@ async fn concurrent_rag_query_reads_race_a_concurrent_index_rebuild() {
         (doc.document_id.clone(), nid("v1"), FieldType::Full),
         vec![1.0, 0.0],
     );
+    // §9.5.6's same-unit obligation (the concurrent-swap site): every snapshot this
+    // test installs must carry the store's epoch — under the amended predicate an
+    // epoch-`1` label on this (epoch `>= 3`) store is STALE, so all 8 vector-mode
+    // readers would answer FS-14 and their `.expect(… Ok(RagResult))` would panic.
+    // `swap_snapshot` appends no journal entry, so the epoch does not move here.
     store.swap_snapshot(DerivedIndexes {
         lexical: None,
         vectors: Some(v0),
-        epoch: 1,
+        epoch: store.epoch(),
     });
     let vkey = (doc.document_id.clone(), nid("v1"), FieldType::Full);
 
@@ -1823,13 +1839,17 @@ async fn concurrent_rag_query_reads_race_a_concurrent_index_rebuild() {
     let wb = barrier.clone();
     let rebuild = tokio::spawn(async move {
         wb.wait().await;
-        for epoch in 1..=10u64 {
+        // §9.5.6's same-unit obligation: the writer re-installs the SAME aligned
+        // epoch (`swap_snapshot` moves no epoch), so the rebuild stays visible to the
+        // vector-mode readers without ever labelling a stale snapshot. The loop
+        // count (ten swaps) is the test's own pressure, not an epoch ladder.
+        for _swap in 1..=10u64 {
             let mut v1 = VectorIndex::default();
             v1.entries.insert(vkey.clone(), vec![1.0, 0.0]);
             wstore.swap_snapshot(DerivedIndexes {
                 lexical: None,
                 vectors: Some(v1),
-                epoch,
+                epoch: wstore.epoch(),
             });
         }
     });

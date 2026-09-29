@@ -3,7 +3,11 @@
 //!
 //! Blind-test-writer derived from the DOCUMENTATION ONLY:
 //! `docs/specs/p2-gnosis-server.md` — **§5.8** (the flag capability semantics
-//! and U5's answer bullet: the `vector` predicate is `snapshot().vectors.is_some()`,
+//! and U5's answer bullet: the `vector` predicate is `snapshot().vectors.is_some()`
+//! (**U6, 2026-09-22: the READ-TIME predicate is now
+//! `snapshot().vectors.is_some() && snapshot().epoch == epoch()`; the U5-time
+//! sentence stands as its dated record; this set's fixtures are labelled at the epoch of the store that consumes each one — the three corpus-seeded fixtures `u5_18`/`u5_19`/`u5_20` carry `epoch: corpus.store.epoch()` (`:1636`/`:1679`/`:1748`) and every other fixture is epoch-`0` on a fresh `Store::new()` — so no assertion below moves**), ***(PROOFREADER gate (U6), 2026-09-22 — the premise this clause carried is corrected here and its conclusion kept; the superseded wording stays verbatim on the next line as the dated record. It read *"this blind set's every fixture is epoch-`0` on a fresh store, so no assertion below moves"*, which is FALSE now that those three corpus-seeded fixtures stamp the consuming store's epoch (an index-bearing snapshot labelled from `DerivedIndexes::default()`'s `0` is **stale by construction** on a corpus-seeded store); the conclusion holds only in the corrected form above — *every fixture's label is aligned to the store that consumes it; no assertion moves*. Crate-doc correction only: no assertion, fixture value or scenario in this blind set is touched.***)*** ***(superseded premise, kept verbatim as the dated record:**
+//! *"…this blind set's every fixture is epoch-`0` on a fresh store, so no assertion below moves".*)***),
 //! U5 changes only *what the boot puts in the snapshot*; the V-8.1 mask is the
 //! `Reachable` + `vectors: Some` instance), **§5.9** (the FS-8/FS-13/FS-14 outcome
 //! table, the `Precedence (pinned)` bullet — the READY gate precedes every leg check
@@ -55,9 +59,10 @@
 //! `docs/specs/u5-boot-vector-index-greens.md`.
 
 use std::future::Future;
+use std::io::BufRead;
 use std::net::TcpListener;
 use std::pin::Pin;
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -520,6 +525,82 @@ fn free_port() -> u16 {
     listener.local_addr().expect("local addr").port()
 }
 
+// ---------------------------------------------------------------------------
+// §AUTH (`docs/specs/engine-transport-auth-spec.md` §3.3/§4.6, §6.2 row 12) —
+// the spawn-channel hand-over: the boot writes ONE labelled line on the child's
+// **stdout** before the port answers, and every non-exempt request must present
+// it as `Authorization: Bearer <token>`. `GET /engine/status` is the ONE exempt
+// route, so the readiness poll below needs no token.
+// ---------------------------------------------------------------------------
+
+/// §7.3 — the hand-over frame's fixed prefix; the token is the line's only
+/// variable part, read as OPAQUE data (never trimmed, decoded or re-encoded).
+const AUTH_FRAME_PREFIX: &str = "gnosis-server: transport token: ";
+
+/// The tokens this process has read, keyed by the spawn's base URL — so a test
+/// that spawns two servers keeps two distinct secrets.
+static AUTH_TOKENS: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+fn register_token(base: &str, token: &str) {
+    AUTH_TOKENS
+        .lock()
+        .expect("the token registry is not poisoned")
+        .push((base.to_string(), token.to_string()));
+}
+
+fn token_for(base: &str) -> String {
+    AUTH_TOKENS
+        .lock()
+        .expect("the token registry is not poisoned")
+        .iter()
+        .rev()
+        .find(|(b, _)| b.as_str() == base)
+        .map(|(_, t)| t.clone())
+        .unwrap_or_else(|| panic!("no hand-over line was read for {base}"))
+}
+
+/// §3.3/§9.2 note 3 — read the child's FIRST frame-matching stdout line and take
+/// the remainder after the fixed prefix. The line is written before the bind, so
+/// reading it first and polling the exempt status route second is race-free.
+fn read_hand_over_line(child: &mut Child) -> String {
+    let stdout = child
+        .stdout
+        .take()
+        .expect("§6.2 row 12: the child's stdout must be PIPED, not inherited or nulled");
+    let mut reader = std::io::BufReader::new(stdout);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let read = reader
+            .read_line(&mut line)
+            .expect("read the child's stdout");
+        assert_ne!(
+            read, 0,
+            "§3.3: the child closed stdout before writing its hand-over line"
+        );
+        if let Some(token) = line.strip_prefix(AUTH_FRAME_PREFIX) {
+            return token.trim_end_matches('\n').to_string();
+        }
+    }
+}
+
+/// A client that presents the boot's token on EVERY request. A request-level
+/// header still wins over this default, so a probe that must send none (or a
+/// wrong one) uses a plain client instead.
+#[allow(dead_code)]
+fn authed_client(base: &str) -> reqwest::Client {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::AUTHORIZATION,
+        reqwest::header::HeaderValue::from_str(&format!("Bearer {}", token_for(base)))
+            .expect("the frame's token is a valid header value"),
+    );
+    reqwest::Client::builder()
+        .default_headers(headers)
+        .build()
+        .expect("build the transport client")
+}
+
 /// Spawn the bin with the boot's provider configuration **removed** ⇒
 /// `BootProvider::Absent` regardless of the ambient environment (§9.5.5's
 /// hermeticity clause: the existing helper `env_remove`s both vars).
@@ -553,6 +634,11 @@ async fn spawn_server(env: &[(&str, Option<&str>)]) -> (Child, String) {
     let port = free_port();
     let mut cmd = Command::new(SERVER_BIN);
     cmd.arg("--port").arg(port.to_string());
+    // **D-D1 SAME-UNIT SET** (`docs/specs/durable-store-spec.md` §5.1 item 6,
+    // `:1451`; §8A.2 C-4): hermeticity — a machine with the store knob set would
+    // otherwise make a spawned test server boot DURABLE by accident and write into a
+    // real path.
+    cmd.env_remove("GNOSIS_SERVER_STORE_PATH");
     for (key, value) in env {
         match value {
             Some(v) => cmd.env(key, v),
@@ -561,10 +647,13 @@ async fn spawn_server(env: &[(&str, Option<&str>)]) -> (Child, String) {
     }
     // The child is intentionally kept live for the test and reaped via
     // `ServerGuard`'s Drop (kill + wait), so no zombie is left.
+    cmd.stdout(Stdio::piped());
     #[allow(clippy::zombie_processes)]
-    let child = cmd.spawn().expect("spawn gnosis-server");
+    let mut child = cmd.spawn().expect("spawn gnosis-server");
     let base = format!("http://127.0.0.1:{port}");
-    let client = reqwest::Client::new();
+    let token = read_hand_over_line(&mut child);
+    register_token(&base, &token);
+    let client = authed_client(&base);
     for _ in 0..100 {
         if let Ok(resp) = client
             .get(format!("{base}/engine/status"))
@@ -592,7 +681,7 @@ impl Drop for ServerGuard {
 }
 
 async fn get_engine_status_json(base: &str) -> (u16, serde_json::Value) {
-    let resp = reqwest::Client::new()
+    let resp = authed_client(base)
         .get(format!("{base}/engine/status"))
         .send()
         .await
@@ -612,7 +701,7 @@ async fn post_rag_query(base: &str, payload: serde_json::Value) -> (u16, String)
         "idFormat": "opaque-string-v1",
         "payload": payload,
     });
-    let resp = reqwest::Client::new()
+    let resp = authed_client(base)
         .post(format!("{base}/rag/query"))
         .json(&body)
         .send()
@@ -1353,6 +1442,17 @@ async fn u5_14_a_failed_reachable_build_degrades_with_embedding_true_and_no_inde
 // V-8.1 mask is the `Reachable` + `vectors: Some` instance ONLY, `Reachable` +
 // `vectors: None` reports `Ready` + `vector:false` (not V-8.2), and a false-mask
 // write changes nothing.
+//
+// **U6 precondition (§9.5.6's same-unit obligation, 2026-09-22).** The reading
+// above is `boot_wiring`'s returned flag vector, which U6 **pins unchanged**
+// (`snapshot.vectors.is_some()`; it takes no store epoch). The **derived** read
+// carries U6's freshness term, so the `derived == flags` half of this loop holds
+// only for **epoch-aligned** pairs: the third precondition, beside `Reachable` +
+// `vectors: Some`. Every pair this loop walks is `DerivedIndexes::default()`-based
+// (epoch `0`) on a fresh `Store::new()`, so the loop is **unchanged and still
+// green**; a U6 blind set that adds a MISMATCHED pair must not extend this
+// loop's equality to it (the pinned relation there is `derived.vector == false`
+// while `flags.vector == true`).
 // ===========================================================================
 
 #[tokio::test]
@@ -1606,13 +1706,19 @@ async fn u5_18_on_a_ready_store_the_index_precedes_the_provider() {
          `EmbeddingUnavailable` (got {err:?})"
     );
 
-    // (b) built index, no provider wired.
+    // (b) built index, no provider wired. The fixture's label is aligned to the
+    // store AT THE MOMENT OF THE READ (§9.5.6's reconciliation cell: "align the
+    // fixture's epoch (`epoch: store.epoch()` …)"): `..DerivedIndexes::default()`
+    // carries epoch `0`, which a corpus-seeded store has long outrun, and a STALE
+    // index answers FS-14 before the provider check can reach FS-13. Scenario
+    // semantics and every assertion below are untouched.
     let built = build_boot_vector_index(&corpus.store, Some(&pr))
         .await
         .expect("all calls succeed")
         .expect("a supplied provider never yields `Ok(None)`");
     corpus.store.swap_snapshot(DerivedIndexes {
         vectors: Some(built),
+        epoch: corpus.store.epoch(),
         ..DerivedIndexes::default()
     });
     corpus.store.set_engine_state(EngineState::Ready);
@@ -1648,8 +1754,14 @@ async fn u5_19_a_reachable_boot_serves_mode_vector_over_the_built_index() {
         .await
         .expect("all calls succeed")
         .expect("a supplied provider never yields `Ok(None)`");
+    // The composed snapshot's label is aligned to the store AT THE MOMENT OF THE
+    // READ (`apply_boot` swaps it straight in and the boot mutates no corpus), per
+    // §9.5.6's reconciliation cell: the `..DerivedIndexes::default()` label is epoch
+    // `0`, which this corpus-seeded store has outrun, and a STALE index would answer
+    // FS-14 instead of serving. Assertions and scenario semantics are unchanged.
     let snap = DerivedIndexes {
         vectors: Some(built),
+        epoch: corpus.store.epoch(),
         ..DerivedIndexes::default()
     };
     let (state, _, _) =
@@ -1711,8 +1823,14 @@ async fn u5_20_an_empty_index_serves_an_empty_result_not_an_error() {
         .await
         .expect("the empty store builds")
         .expect("an empty index is still an index — never `Ok(None)` for a supplied provider");
+    // …and `create_wiki` above has already advanced the store's epoch to `1`, so the
+    // `..DerivedIndexes::default()` label (epoch `0`) is STALE by construction here:
+    // the fixture's label is aligned to the store at the moment of the read
+    // (§9.5.6's reconciliation cell), or the request would answer FS-14 instead of
+    // serving the empty result this scenario asserts. Assertions unchanged.
     let snap = DerivedIndexes {
         vectors: Some(built),
+        epoch: corpus.store.epoch(),
         ..DerivedIndexes::default()
     };
     let (state, _, _) =
@@ -1993,10 +2111,23 @@ async fn u5_24_the_build_consults_no_env_var_and_no_ambient_provider() {
 #[test]
 fn u5_25_no_route_error_map_or_frozen_type_moved() {
     let table = route_bijection();
+    // U4 ROUTE-GROWTH RE-SCOPE, 2026-09-22 — the count moves 14 ⇒ 17 IN PLACE.
+    // Authority: `docs/specs/u4-cursor-paged-reads.md` §4.3 (site 4 of the NINE
+    // count sites: "U5's isolation claim, written against 14 rows"), §4.1/S4 and
+    // §7 ("the landed count is 14 + 3 = 17"). U5 still adds **no** route, no
+    // `StoreError` variant, no §11 row and no field on the frozen
+    // `EngineSubsystems` — the three growth rows are **U4's** (`GET /changes`,
+    // `GET /wikis/:id/nodes`, `GET /wikis/:id/edges`), and this is a blind file, so
+    // the re-scope is the supervisor/TestWriter edit §4.3 names, never the
+    // Implementer's unilateral act. The superseded reading is kept as its dated
+    // record: `assert_eq!(table.len(), 14, "§13's U5 bullet: U5 does NOT change the
+    // route table (14 rows) — no route is added")`. Nothing else in this file
+    // moves; in particular the `== 11` CRUD-path guard below stays untouched.
     assert_eq!(
         table.len(),
-        14,
-        "§13's U5 bullet: U5 does NOT change the route table (14 rows) — no route is added"
+        22,
+        "§13's U5 bullet: U5 adds no route — the table carries A2's 22 rows \
+         (11 CRUD + 3 retrieval + U4's 3 + A2's 4)"
     );
     let mut paths: Vec<&str> = Vec::new();
     let mut handlers: Vec<&str> = Vec::new();

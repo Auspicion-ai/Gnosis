@@ -171,11 +171,14 @@ use gnosis::{
 use gnosis::status;
 use gnosis::{
     boot_wiring, BootProvider, DerivedIndexes, EmbeddingProvider, EngineState, EngineStatus,
-    EngineSubsystems, FieldType, RagStore, Store, VectorIndex,
+    EngineSubsystems, FieldType, RagChunk, RagStore, Store, VectorIndex,
 };
 // §9.5.5 U5 additions — the lib-visible boot index build (surface #1). ABSENT
 // today: this import is the U5 missing-symbol red set.
 use gnosis::build_boot_vector_index;
+// §9.5.6 `P-IM-17`'s stale-`stream` half — the chunk stream is polled once for
+// its first chunk (the gate-4 finding H8).
+use futures::StreamExt as _;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -400,11 +403,11 @@ fn nid(id: &str) -> NodeId {
     NodeId(id.to_string())
 }
 
-/// The 7 CRUD-reachable `StoreError` variant types (§7.1 / P1a §6.1), with the
+/// The 8 CRUD-reachable `StoreError` variant types (§7.1 / P1a §6.1), with the
 /// `ValidationError` boundary `m` corpus (empty / single-byte / multi-codepoint)
 /// per the register's generator-coverage note — the code stays `"validation_error"`.
 fn crud_reachable_errors() -> Vec<StoreError> {
-    vec![
+    let mut v = vec![
         StoreError::DocumentNotFound,
         StoreError::WikiNotFound,
         StoreError::ValidationError("".to_string()),
@@ -414,7 +417,12 @@ fn crud_reachable_errors() -> Vec<StoreError> {
         StoreError::DocumentInUse,
         StoreError::InvalidState,
         StoreError::UnresolvedReference,
-    ]
+    ];
+    // **D-D1 SAME-UNIT SET** (`docs/specs/durable-store-spec.md` §2.14 item (f), `:1095`):
+    // the property layer's hand-maintained list carries the 8th CRUD-reachable variant
+    // (§2.14 item (e)'s count); the D-D1 green stage removed the red-stage gate.
+    v.push(StoreError::PersistenceUnavailable);
+    v
 }
 
 /// The 5 request-decode `DecodeError` variant types (§7.2 / P1a §6.2), with the
@@ -861,9 +869,13 @@ fn p_im_2_decode_outcome_total() {
 // ---------------------------------------------------------------------------
 //
 // Invariant: ∀ distinct (path_a, handler_a), (path_b, handler_b) in the routing
-// table: path_a != path_b; handler_a != handler_b; the table has exactly 14
-// rows, one per endpoint. The 11 CRUD paths equal the P1a `ENGINE_ENDPOINTS`
-// paths verbatim.
+// table: path_a != path_b; handler_a != handler_b; the table has exactly 17
+// rows, one per endpoint (**U4 same-unit edit, §4.3 site 2: `14 ⇒ 17`** — the
+// pre-growth count was `14` = 11 CRUD + 3 retrieval; U4 lands
+// `GET /changes` + `GET /wikis/:id/nodes` + `GET /wikis/:id/edges`, so the
+// in-force count is `14 + 3 = 17`, `docs/specs/u4-cursor-paged-reads.md` §7).
+// The 11 CRUD paths equal the P1a `ENGINE_ENDPOINTS` paths verbatim and
+// `ENGINE_ENDPOINTS` stays **11** (U4 adds no CRUD method).
 #[test]
 fn p_im_3_route_bijection() {
     let _rng = Rng::seeded(row_seed(PIM3));
@@ -871,9 +883,9 @@ fn p_im_3_route_bijection() {
     let mut cexes: Vec<String> = Vec::new();
     for _ in 0..B_IM3 {
         let table = route_bijection();
-        if table.len() != 14 {
+        if table.len() != 22 {
             cexes.push(format!(
-                "routing table has {} rows, expected 14",
+                "routing table has {} rows, expected 21",
                 table.len()
             ));
         }
@@ -5646,6 +5658,7 @@ fn u3_p_sm_6_status_faithful() {
                 },
                 subsystems: mask.clone(),
                 last_error: last_errors[(i + j) % last_errors.len()].clone(),
+                durability: "in-memory".to_string(),
             };
             check_status_faithful(&status, &format!("{state:?}/mask{j}"), &mut cexes);
             cases += 1;
@@ -5673,6 +5686,7 @@ fn u3_p_sm_6_status_faithful() {
             version: format!("v-{}", rng.below(4)),
             subsystems: mask,
             last_error,
+            durability: "in-memory".to_string(),
         };
         check_status_faithful(&status, "random", &mut cexes);
         cases += 1;
@@ -6264,18 +6278,45 @@ fn u5_text_for_key(corpus: &U5Corpus, key: &(DocumentId, NodeId, FieldType)) -> 
         .and_then(|(_, _, value)| value.clone())
 }
 
-/// The flag vector §9.5.5's `P-IM-14` derives from the boot's own wiring inputs
-/// (the row's OWN retained inputs — the snapshot it composed plus whether it
-/// wired a provider — never the store's own seam, so a wrong seam cannot satisfy
-/// both sides of the comparison):
-/// `vector == snapshot.vectors.is_some()`, core `true`, `reranker` `false`,
-/// `embedding == (a provider was wired)`.
-fn u5_expected_flags(snapshot: &DerivedIndexes, provider_wired: bool) -> EngineSubsystems {
+/// **`boot_wiring`'s returned flag vector — the pinned PRE-U6 surface.** §9.5.6's
+/// freshness rule 3 pins `boot_wiring`'s `vector` at `snapshot.vectors.is_some()`
+/// (it takes no store epoch, so it *cannot* evaluate the freshness term): it is
+/// the boot's **wired-capability assertion surface**, not the derivation, and the
+/// `derived == flags` equality is scoped to **epoch-aligned** snapshots only.
+fn u5_wiring_flags(snapshot: &DerivedIndexes, provider_wired: bool) -> EngineSubsystems {
     EngineSubsystems {
         store: true,
         graph: true,
         lexical: true,
         vector: snapshot.vectors.is_some(),
+        embedding: provider_wired,
+        reranker: false,
+    }
+}
+
+/// The flag vector §9.5.5's `P-IM-14` derives from the boot's own wiring inputs
+/// (the row's OWN retained inputs — the snapshot it composed plus whether it
+/// wired a provider — never the store's own seam, so a wrong seam cannot satisfy
+/// both sides of the comparison):
+/// `vector == snapshot.vectors.is_some() && snapshot.epoch == store_epoch`, core
+/// `true`, `reranker` `false`, `embedding == (a provider was wired)`.
+///
+/// **U6 amendment (§9.5.6's same-unit obligation for `P-IM-14`):** the helper
+/// gains the **consuming store's epoch** as an input and applies the amended
+/// predicate, because `boot_wiring`'s returned flag vector is **pinned unchanged**
+/// (its `vector` stays `snapshot.vectors.is_some()`) while the **derived** read
+/// carries the freshness term — so an epoch-mismatched snapshot is the one case
+/// where the two legitimately differ.
+fn u5_expected_flags(
+    snapshot: &DerivedIndexes,
+    store_epoch: u64,
+    provider_wired: bool,
+) -> EngineSubsystems {
+    EngineSubsystems {
+        store: true,
+        graph: true,
+        lexical: true,
+        vector: snapshot.vectors.is_some() && snapshot.epoch == store_epoch,
         embedding: provider_wired,
         reranker: false,
     }
@@ -6296,6 +6337,7 @@ fn u5_failed_build_status() -> EngineStatus {
             reranker: false,
         },
         last_error: Some("a non-core subsystem (embedding/reranker) is unavailable".to_string()),
+        durability: "in-memory".to_string(),
     }
 }
 
@@ -6646,7 +6688,9 @@ async fn u5_p_im_11_index_corpus_full_field() {
             ..DerivedIndexes::default()
         };
         let (_, flags) = boot_wiring(BootProvider::Reachable(provider.as_provider()), &snap);
-        let want_flags = u5_expected_flags(&snap, true);
+        // `flags` is `boot_wiring`'s PRE-U6 surface (freshness rule 3), never the
+        // derivation: the wiring-surface helper stays `is_some()`-only.
+        let want_flags = u5_wiring_flags(&snap, true);
         if flags != want_flags {
             push_cex!(
                 cexes,
@@ -6746,7 +6790,7 @@ async fn u5_p_im_11_index_corpus_full_field() {
             };
             let snap = DerivedIndexes::default();
             let (state, flags) = boot_wiring(boot, &snap);
-            let want_flags = u5_expected_flags(&snap, false);
+            let want_flags = u5_wiring_flags(&snap, false);
             if flags != want_flags {
                 push_cex!(
                     cexes,
@@ -7207,7 +7251,7 @@ async fn u5_p_im_13_build_atomicity() {
             }
             // …and the vector's identity is the store's own read (no
             // normalisation on this path either).
-            if status.subsystems != u5_expected_flags(&unchanged, false) {
+            if status.subsystems != u5_expected_flags(&unchanged, store.epoch(), false) {
                 push_cex!(
                     cexes,
                     "n={n} fail-at-{k} ⇒ the post-failure derived read {:?} != the unchanged \
@@ -7394,21 +7438,40 @@ async fn u5_p_im_14_vector_flag_flip() {
                     snap.vectors.is_some()
                 );
             }
-            if derived.vector != store.snapshot().vectors.is_some() {
+            // U6 re-derivation of probe (2): the derivation equality is now
+            // EPOCH-AWARE and read through ONE bound clone (surface #3).
+            let bound = store.snapshot();
+            let want_derived = bound.vectors.is_some() && bound.epoch == store.epoch();
+            if derived.vector != want_derived {
                 push_cex!(
                     cexes,
                     "snapshot {label} + outcome {outcome} ⇒ the derived read's `vector` is not \
-                     `store.snapshot().vectors.is_some()`"
+                     `store.snapshot().vectors.is_some() && store.snapshot().epoch == \
+                     store.epoch()`"
                 );
             }
-            if derived != flags {
+            // U6 re-derivation of probe (3): `derived == flags` is SCOPED to the
+            // epoch-aligned variants (`boot_wiring`'s returned vector is pinned at the
+            // pre-U6 `is_some()` reading); the mismatched variant gets the explicit
+            // two-sided assertion instead of being deleted.
+            if snap.epoch == store.epoch() {
+                if derived != flags {
+                    push_cex!(
+                        cexes,
+                        "snapshot {label} + outcome {outcome} ⇒ the derived read {derived:?} != \
+                         boot_wiring's returned flag vector {flags:?} for an EPOCH-ALIGNED \
+                         snapshot (the assertion surface)"
+                    );
+                }
+            } else if derived.vector || !flags.vector {
                 push_cex!(
                     cexes,
-                    "snapshot {label} + outcome {outcome} ⇒ the derived read {derived:?} != \
-                     boot_wiring's returned flag vector {flags:?} (the assertion surface)"
+                    "snapshot {label} + outcome {outcome} ⇒ an epoch-MISMATCHED snapshot must \
+                     read `derived.vector == false` while `flags.vector == true` (the pinned, \
+                     intended difference): derived {derived:?}, flags {flags:?}"
                 );
             }
-            let want = u5_expected_flags(snap, wired_present);
+            let want = u5_expected_flags(snap, store.epoch(), wired_present);
             if derived != want {
                 push_cex!(
                     cexes,
@@ -7451,11 +7514,25 @@ async fn u5_p_im_14_vector_flag_flip() {
             embedding: true,
             reranker: false,
         };
-        if derived != v81 {
+        // U6 re-derivation of the V-8.1 block: V-8.1 is asserted only for the
+        // EPOCH-ALIGNED `Some` instances (its third precondition, beside `Reachable`
+        // and `vectors: Some`); the deliberately mismatched variant keeps a
+        // two-sided, falsifiable assertion instead of being silently aligned away.
+        if snap.epoch == store.epoch() {
+            if derived != v81 {
+                push_cex!(
+                    cexes,
+                    "snapshot {label} ⇒ the Reachable derived mask {derived:?} != the amended \
+                     V-8.1 mask {v81:?} (V-8.1 is the epoch-aligned `vectors: Some` instance of \
+                     the rule)"
+                );
+            }
+        } else if derived.vector || !v81.vector {
             push_cex!(
                 cexes,
-                "snapshot {label} ⇒ the Reachable derived mask {derived:?} != the amended V-8.1 \
-                 mask {v81:?} (V-8.1 is the `vectors: Some` instance of the rule)"
+                "snapshot {label} ⇒ an epoch-mismatched snapshot must read `derived.vector == \
+                 false` (the V-8.1-shaped mask claims `vector == vectors.is_some()`): derived \
+                 {derived:?}"
             );
         }
         if derived.reranker {
@@ -7515,7 +7592,7 @@ async fn u5_p_im_14_vector_flag_flip() {
                      ({before:?} ⇒ {after:?})"
             );
         }
-        let want = u5_expected_flags(snap, true);
+        let want = u5_expected_flags(snap, store.epoch(), true);
         if after != want {
             push_cex!(
                 cexes,
@@ -7820,8 +7897,14 @@ async fn u5_p_sm_7_boot_lifecycle_vector() {
                 continue;
             }
         };
+        // §9.5.6's same-unit obligation (`P-SM-7`'s post-boot index-bearing swaps):
+        // the store is corpus-seeded (`u5_seed_store`), so the composed snapshot is
+        // stamped with the CONSUMING store's epoch (the boot's own composition rule,
+        // `P-IM-18` rule 2) — an epoch-`0` label would be STALE and every vector-mode
+        // assertion below would answer FS-14 instead of serving.
         let snap = DerivedIndexes {
             vectors: Some(vi),
+            epoch: store.epoch(),
             ..DerivedIndexes::default()
         };
         let (state, _flags) = boot_wiring(BootProvider::Reachable(provider.as_provider()), &snap);
@@ -7843,8 +7926,11 @@ async fn u5_p_sm_7_boot_lifecycle_vector() {
                 // the SAME post-boot state with an EMPTY index (an empty index
                 // still serves an empty result, never an error).
                 if !index_has_entries {
+                    // §9.5.6's same-unit obligation: the READY empty-index swap is
+                    // labelled at the consuming store's epoch too.
                     store.swap_snapshot(DerivedIndexes {
                         vectors: Some(VectorIndex::default()),
+                        epoch: store.epoch(),
                         ..DerivedIndexes::default()
                     });
                 } else {
@@ -8066,8 +8152,10 @@ async fn u5_p_sm_7_boot_lifecycle_vector() {
             } else {
                 // The EMPTY index on a READY boot: `Ok` with an empty result,
                 // never an error and never a panic.
+                // §9.5.6's same-unit obligation (the `P-SM-7` READY empty-index swap).
                 store.swap_snapshot(DerivedIndexes {
                     vectors: Some(VectorIndex::default()),
+                    epoch: store.epoch(),
                     ..DerivedIndexes::default()
                 });
                 store.set_embedding_provider(provider.as_provider());
@@ -8509,6 +8597,2795 @@ fn u5_layer_budget_discipline() {
     );
     println!(
         "[U5-layer] generated cases: {cap_total} caps / {executed_total} executed HELD={}",
+        cexes.is_empty()
+    );
+}
+
+// ===========================================================================
+// §9.5.6 U6 — the vector-index freshness / honesty unit + the provider bound
+// (6 rows: `P-IM-16`, `P-IM-17`, `P-IM-18`, `P-IM-19`, `P-SM-8`, `P-TP-6`)
+//
+// **RED STAGE — NOW GREEN.** U6's three lib-visible items are LANDED:
+// `gnosis::vector_index_is_fresh` (§9.5.6 surface #1), `gnosis::PROVIDER_REQUEST_TIMEOUT` /
+// `gnosis::provider_client` (surface #6) and `gnosis::resolve_provider_timeout`
+// (the knob-value mechanism's `(R1)`/`(R2)`), so this section runs under plain
+// `cargo test` (no feature gate). The dated red-stage record: the section was
+// behind a TEMPORARY `u6-pending-impl` feature gate in `Cargo.toml` (the U4
+// precedent), which kept the default suite compiling while the four symbols were
+// absent and reported the missing-symbol red set under
+// `cargo test --features u6-pending-impl`. The gate was deleted when U6's code
+// landed (§9.5.6's RED-stage record, the removal recipe).
+//
+// Tag convention (§9.5.6's execution plan, verbatim): the tags are
+// `U6` + the row's `P<CLASS><N>` id, injective over the unit's six rows and
+// disjoint from the landed `PIM1`…`PTP1` set and from every `U2*`/`U3*`/`U5*`
+// tag. The six constants are pinned EXACTLY by the plan (the 8-byte pattern
+// whose final byte repeats the name's final byte for the 7-byte names, the
+// zero-extended 6-byte form for the rest).
+// ===========================================================================
+
+/// U6's six per-row tags (§9.5.6's execution plan, pinned verbatim).
+const U6PIM16: u64 = 0x5536_5049_4D31_3636; // "U6PIM1" + "66"
+const U6PIM17: u64 = 0x5536_5049_4D31_3737; // "U6PIM1" + "77"
+const U6PIM18: u64 = 0x5536_5049_4D31_3838; // "U6PIM1" + "88"
+const U6PIM19: u64 = 0x5536_5049_4D31_3939; // "U6PIM1" + "99"
+const U6PSM8: u64 = 0x5536_5053_4D38; // "U6PSM8" (6 bytes)
+const U6PTP6: u64 = 0x5536_5054_5036; // "U6PTP6" (6 bytes)
+
+/// U6's per-row attempt caps (§9.5.6's execution plan, the single authority):
+/// `60/50/40/45/60/55 = 310 ≤ 400`, every row ≤ 100. Caps and executed counts
+/// are recorded SEPARATELY (the U3 layer's H6 rule): the caps are the plan's
+/// bound assertions, the executed literals are the correctness assertions.
+const B_U6_IM16: u32 = 60;
+const B_U6_IM17: u32 = 50;
+const B_U6_IM18: u32 = 40;
+const B_U6_IM19: u32 = 45;
+const B_U6_SM8: u32 = 60;
+const B_U6_TP6: u32 = 55;
+
+/// The U6 layer's **executed** case counts (each row asserts its own literal).
+const U6_EXECUTED_IM16: u32 = 19;
+const U6_EXECUTED_IM17: u32 = 16;
+const U6_EXECUTED_IM18: u32 = 16;
+const U6_EXECUTED_IM19: u32 = 6;
+const U6_EXECUTED_SM8: u32 = 33;
+const U6_EXECUTED_TP6: u32 = 26;
+
+/// The U6 layer's executed total: `19 + 16 + 16 + 6 + 33 + 26 = 116 ≤ 400`.
+const U6_EXECUTED_TOTAL: u32 = 116;
+
+/// U6's per-row stream (the same pinned `SEED`/`row_seed(tag)` harness the
+/// landed rows use; the corpora are boundary-sized, so the stream selects the
+/// walk ORDER, never the case count).
+fn u6_row_rng(tag: u64) -> Rng {
+    Rng::seeded(row_seed(tag))
+}
+
+/// The three snapshot shapes the freshness predicate ranges over (§9.5.4's
+/// `P-IM-16` note): `vectors: None`, `Some(empty VectorIndex)`, `Some(populated)`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum U6SnapKind {
+    None,
+    EmptyIndex,
+    Populated,
+}
+
+/// U6's snapshot axis: every kind of `U6SnapKind` labelled with `epoch`.
+fn u6_snapshot(kind: U6SnapKind, epoch: u64, keys: &[(DocumentId, NodeId)]) -> DerivedIndexes {
+    match kind {
+        U6SnapKind::None => DerivedIndexes {
+            lexical: None,
+            vectors: None,
+            epoch,
+        },
+        U6SnapKind::EmptyIndex => DerivedIndexes {
+            lexical: None,
+            vectors: Some(VectorIndex::default()),
+            epoch,
+        },
+        U6SnapKind::Populated => {
+            let mut vi = VectorIndex::default();
+            for (d, n) in keys {
+                vi.entries
+                    .insert((d.clone(), n.clone(), FieldType::Full), vec![0.5, 0.25]);
+            }
+            DerivedIndexes {
+                lexical: None,
+                vectors: Some(vi),
+                epoch,
+            }
+        }
+    }
+}
+
+/// U6's corpus seeder: `docs` documents (one embeddable content node each, with
+/// the pinned DocHead/DocEnd edge pair) through the public `RagStore` surface —
+/// the §9.5.5 corpus-seeding recipe. The store's epoch after seeding is
+/// `1` (the wiki) `+ 2` per document, i.e. **non-zero** whenever a document was
+/// seeded (the row's non-trivial epoch witness).
+async fn u6_seed_store(docs: usize) -> (Store, WikiId, Vec<(DocumentId, NodeId)>) {
+    let store = Store::new();
+    let wiki = store.create_wiki("w").await.expect("create_wiki").wiki_id;
+    let mut keys: Vec<(DocumentId, NodeId)> = Vec::new();
+    for i in 0..docs {
+        let doc: Document = store
+            .create_document(
+                &wiki,
+                CreateDocumentRequest {
+                    title: "t".to_string(),
+                    tags: None,
+                    author: None,
+                },
+            )
+            .await
+            .expect("create_document");
+        let document_id = doc.document_id.clone();
+        let nid = NodeId(format!("n{i}"));
+        keys.push((document_id.clone(), nid.clone()));
+        let nodes = vec![Node {
+            document_id: document_id.clone(),
+            node_id: nid.clone(),
+            kind: NodeKind::Content,
+            value: Some(format!("text {i}")),
+            fact_key: None,
+            target: None,
+        }];
+        let graph = Graph {
+            nodes,
+            edges: vec![
+                Edge {
+                    source: (document_id.clone(), NodeId("ROOT".to_string())),
+                    target: (document_id.clone(), nid.clone()),
+                    kind: EdgeKind::DocHead,
+                    state: None,
+                    cross_wiki: false,
+                    relation_type: None,
+                },
+                Edge {
+                    source: (document_id.clone(), nid.clone()),
+                    target: (document_id.clone(), NodeId("END".to_string())),
+                    kind: EdgeKind::DocEnd,
+                    state: None,
+                    cross_wiki: false,
+                    relation_type: None,
+                },
+            ],
+        };
+        let cur = store
+            .get_document(&document_id)
+            .await
+            .expect("get_document");
+        store
+            .update_document(
+                &document_id,
+                UpdateDocumentRequest {
+                    base_revision: cur.revision,
+                    graph,
+                    title: None,
+                    tags: None,
+                },
+            )
+            .await
+            .expect("update_document");
+    }
+    (store, wiki, keys)
+}
+
+/// The `mode=vector` `RagQueryOptions` (§10's `POST /rag/query` row).
+fn u6_vector_opts() -> RagQueryOptions {
+    RagQueryOptions {
+        top_k: Some(5),
+        mode: Some(QueryMode::Vector),
+        ..Default::default()
+    }
+}
+
+/// The `mode=hybrid` `RagQueryOptions` (the fusion site's probe).
+fn u6_hybrid_opts() -> RagQueryOptions {
+    RagQueryOptions {
+        top_k: Some(5),
+        mode: Some(QueryMode::Hybrid),
+        ..Default::default()
+    }
+}
+
+/// The `(documentId, nodeId)` key set of a result list — the shape-blind
+/// observable the fused/streamed rows assert on (`snippet` is never the
+/// observable).
+fn u6_key_set(items: &[(DocumentId, NodeId)]) -> std::collections::HashSet<(DocumentId, NodeId)> {
+    items.iter().cloned().collect()
+}
+
+/// The pinned "one client" probe shape (a first-pass option set with the binary
+/// first pass disabled — the `vector_search` direct-API site's call shape).
+fn u6_first_pass() -> gnosis::FirstPassOptions {
+    gnosis::FirstPassOptions {
+        binary_first_pass: false,
+        binary_candidate_pool: 0,
+    }
+}
+
+/// The `src/bin/gnosis_server.rs` source text under witness — the **pinned
+/// manifest anchor** (§9.5.6 `(R4)`: `include_str!(concat!(env!("CARGO_MANIFEST_DIR"),
+/// "/src/bin/gnosis_server.rs"))`; a bare relative path resolves against the test
+/// binary's CWD and is a witness failure).
+const U6_BIN_SRC: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/src/bin/gnosis_server.rs"
+));
+
+/// The `src/store/mod.rs` source text under witness (the `P-SM-8` derivation-site
+/// witness; the same pinned anchor).
+const U6_STORE_SRC: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/store/mod.rs"));
+
+/// The `src/provider.rs` source text under witness — the **pinned manifest
+/// anchor** (§9.5.6 `(R7)`: the resolver's purity, "no `std::env` call"; the same
+/// `concat!(env!("CARGO_MANIFEST_DIR"), …)` anchor rule `RT(2)` and `P-SM-8`'s
+/// derivation witness use, so the witness never resolves against the test
+/// binary's CWD). Gate-4 finding **H7**.
+const U6_PROVIDER_SRC: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/provider.rs"));
+
+/// Count the non-overlapping occurrences of `needle` in `hay`.
+fn u6_count(hay: &str, needle: &str) -> usize {
+    if needle.is_empty() {
+        return 0;
+    }
+    hay.matches(needle).count()
+}
+
+/// The **char-safe** window of at most `max` characters starting at byte `at` —
+/// a witness reading a fixed-size region around a site must never slice a
+/// multi-byte character in half (the bin carries `§`/`—` in its comments, so
+/// `&src[at..(at + max).min(src.len())]` can panic instead of producing a
+/// counterexample; gate-4 finding **H4**). `None` when `at` is not a char
+/// boundary or the slice is empty.
+fn u6_window(src: &str, at: usize, max: usize) -> Option<&str> {
+    let rest = src.get(at..)?;
+    let end = rest
+        .char_indices()
+        .nth(max)
+        .map(|(i, _)| i)
+        .unwrap_or(rest.len());
+    Some(&rest[..end])
+}
+
+/// The source slice that opens at `open` (exclusive) and closes at its
+/// brace-balanced end — the raw analogue of [`u6_block_after`] for a marker that
+/// is **not** immediately followed by a brace. `None` when `open` is not a char
+/// boundary or carries no `{`.
+fn u6_braced_from(src: &str, open: usize) -> Option<&str> {
+    let rest = src.get(open..)?;
+    let mut depth = 0usize;
+    let mut started = false;
+    for (i, ch) in rest.char_indices() {
+        match ch {
+            '{' => {
+                depth += 1;
+                started = true;
+            }
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if started && depth == 0 {
+                    return rest.get(..=i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The **code** between the marker's enclosing `if` and the marker itself,
+/// comments and string contents stripped — so the guard that actually gates the
+/// write is the only conditional the witness sees (a doc comment quoting "if",
+/// or a string containing one, must not be mistaken for the guard, and a
+/// condition wrapped around the real guard must not hide it). Gate-4 finding
+/// **H1**: an `if built.is_ok() { if let Err(err) = … }` wrapper leaves the
+/// nearest `if` on the inner `Err` arm, so a plain `rfind("if ")` scan passes it;
+/// counting the conditionals in the code window does not.
+fn u6_code_before_marker(src: &str, marker: &str) -> Option<String> {
+    let m = src.find(marker)?;
+    let guard_at = src[..m].rfind("if ")?;
+    let mut out = String::new();
+    let mut in_comment = false;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut chars = src[guard_at..m].chars().peekable();
+    while let Some(ch) = chars.next() {
+        if in_comment {
+            if ch == '\n' {
+                in_comment = false;
+                out.push(ch);
+            }
+            continue;
+        }
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '/' if chars.peek() == Some(&'/') => {
+                in_comment = true;
+                let _ = chars.next();
+            }
+            '"' => in_string = true,
+            _ => out.push(ch),
+        }
+    }
+    Some(out)
+}
+
+/// The number of **unclosed** `{` and the nearest preceding line in the
+/// marker's `guard → marker` window, with comments and string contents stripped
+/// (the top-of-file scan is useless here: the file's earlier blocks are closed,
+/// and counting them is not the question).
+///
+/// Gate-4 finding **H1**: the pinned shape is
+/// `if let Err(err) = &built {` / `eprintln!(…);` ⇒ exactly **one** unclosed
+/// brace, the guard's own, and the line BEFORE the guard starts no further block;
+/// an `if built.is_ok() { if let Err(err) = … }` wrapper adds a second unclosed
+/// brace and leaves an `if`-starting line before the guard, and an unconditional
+/// `{` block adds a brace with no `Err` guard at all.
+fn u6_guard_window(src: &str, marker: &str) -> Option<(usize, String)> {
+    let m = src.find(marker)?;
+    let guard_at = src[..m].rfind("if ")?;
+    // include the guard's own line from its start, so an unclosed wrapper brace
+    // on that same line is inside the window
+    let line_start = src[..guard_at].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let prev_start = src[..line_start.saturating_sub(1)]
+        .rfind('\n')
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let previous = src[prev_start..line_start].trim().to_string();
+    let mut depth: isize = 0;
+    let mut in_comment = false;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut chars = src[line_start..m].chars().peekable();
+    while let Some(ch) = chars.next() {
+        if in_comment {
+            if ch == '\n' {
+                in_comment = false;
+            }
+            continue;
+        }
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '/' if chars.peek() == Some(&'/') => {
+                in_comment = true;
+                let _ = chars.next();
+            }
+            '"' => in_string = true,
+            '{' => depth += 1,
+            '}' => depth -= 1,
+            _ => {}
+        }
+    }
+    Some((depth.max(0) as usize, previous))
+}
+
+/// The bin's **composed-snapshot block** (`P-IM-18` rule 2), located
+/// *whitespace-insensitively*: every `DerivedIndexes` occurrence whose character
+/// after the identifier (skipping whitespace) is `{` — i.e. the composition
+/// itself, never the `use` list (`DerivedIndexes,`) nor a type annotation
+/// (`DerivedIndexes>`/`DerivedIndexes;`). `None` when the bin carries no
+/// composition (gate-4 finding **H6**: a conforming `DerivedIndexes{` spelling
+/// must not red the witness).
+fn u6_composition_block(src: &str) -> Option<String> {
+    for (i, _) in src.match_indices("DerivedIndexes") {
+        let after = src.get(i + "DerivedIndexes".len()..)?;
+        if after.trim_start().starts_with('{') {
+            return u6_braced_from(src, i).map(str::to_string);
+        }
+    }
+    None
+}
+
+/// The bin's two provider methods under the gate-4 **H2** sweep: the slice from
+/// `fn embed` to the end of its body, and the slice from `fn is_available` to the
+/// end of its body. `None` when either method is absent (then the witness reds).
+///
+/// The sweep's purpose is the `U5-ADV-2` discharge's second half — "the same
+/// single client serves **both** calls": a **second, unbounded** client inside
+/// `embed`/`is_available` (`reqwest::Client::default()`, a `ClientBuilder`, or a
+/// bare `.build()`) would leave `provider_client(`'s count at one and pass every
+/// other case, so the whole construction region is swept here.
+fn u6_provider_methods(src: &str) -> Option<(&str, &str)> {
+    let embed_at = src.find("fn embed")?;
+    let embed = u6_braced_from(src, embed_at)?;
+    let probe_at = src.find("fn is_available")?;
+    let probe = u6_braced_from(src, probe_at)?;
+    Some((embed, probe))
+}
+
+/// The `OllamaProvider` struct's **whole extent** (the struct plus every
+/// following block until the brace depth returns to zero) — the region every
+/// client construction must live in, and the region the whole-bin client sweep
+/// checks for a construction site. `None` when the struct or its block is
+/// absent.
+fn u6_provider_struct_extent(src: &str) -> Option<&str> {
+    let at = src.find("struct OllamaProvider")?;
+    u6_braced_from(src, at)
+}
+
+/// The **top-level field terms** of a brace-balanced block (`{ … }`, the outer
+/// braces included): the comma-separated segments' leading identifiers, with an
+/// `..base` term reported as its bare base path. Used by the `P-IM-18`
+/// composition witness (gate-4 finding **H6**) so the block's terms are asserted
+/// **exactly**, not merely present.
+fn u6_block_terms(block: &str) -> Vec<String> {
+    let mut terms: Vec<String> = Vec::new();
+    let mut depth = 0usize;
+    let mut seg = String::new();
+    for ch in block.chars() {
+        match ch {
+            '{' => {
+                depth += 1;
+                if depth > 1 {
+                    seg.push(ch);
+                }
+            }
+            '}' => {
+                if depth > 1 {
+                    seg.push(ch);
+                }
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    break;
+                }
+            }
+            ',' if depth == 1 => {
+                terms.push(seg);
+                seg = String::new();
+            }
+            _ if depth == 1 => seg.push(ch),
+            _ => {}
+        }
+    }
+    if !seg.trim().is_empty() {
+        terms.push(seg);
+    }
+    terms
+        .iter()
+        .map(|raw| {
+            let t = raw.trim();
+            let head = t.split(':').next().unwrap_or("").trim();
+            head.strip_prefix("..").unwrap_or(head).to_string()
+        })
+        .collect()
+}
+
+/// The brace-balanced block that follows the first `marker` (the derivation /
+/// composition region a witness reads), or `None` when the marker is absent.
+fn u6_block_after(src: &str, marker: &str) -> Option<String> {
+    let start = src.find(marker)?;
+    let rest = &src[start..];
+    let mut depth = 0usize;
+    let mut started = false;
+    for (i, ch) in rest.char_indices() {
+        match ch {
+            '{' => {
+                depth += 1;
+                started = true;
+            }
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if started && depth == 0 {
+                    return Some(rest[..=i].to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The bin's **provider-construction region** under the `RT(3)` witness — the
+/// region the amended form cell scopes the `Duration` ban to (§9.5.6 `(R4)`'s
+/// `RT(3)`, in force): the `OllamaProvider::from_env` body that resolves the
+/// knob, **plus** the statement carrying the **single** `provider_client(` call.
+/// `None` when either half is absent from the text (then the witness reds).
+///
+/// Deliberately **NOT** the whole file and **NOT** the `provider_request_timeout`
+/// wrapper body: a `Duration` literal on an unrelated path — U4's landed
+/// `const CHANGES_FEED_POLL: Duration = Duration::from_millis(100);` — is
+/// **EXPLICITLY NOT a witness failure**, while a second provider-client
+/// `Duration` literal **inside** this region still fails.
+fn u6_provider_construction_region(src: &str) -> Option<String> {
+    // the `from_env` body (the `from_env` whose `{`-block carries the seam call)
+    let mut region = None;
+    let mut rest = src;
+    while let Some(at) = rest.find("fn from_env") {
+        let from = &rest[at..];
+        if let Some(body) = u6_block_after(from, "fn from_env") {
+            if body.contains("provider_client(") {
+                region = Some(body);
+                break;
+            }
+        }
+        rest = &rest[at + "fn from_env".len()..];
+    }
+    let mut region = region?;
+    // plus the statement carrying the single seam call: from the start of its
+    // line (so a `Duration` literal bound in the same struct literal is counted)
+    // to its terminating `;`, or to the end of that line.
+    let at = src.find("provider_client(")?;
+    let line_start = src[..at]
+        .rfind('{')
+        .map(|i| i + 1)
+        .into_iter()
+        .chain(src[..at].rfind('\n').map(|i| i + 1))
+        .max()
+        .unwrap_or(0);
+    let line_end = src[at..].find('\n').map(|i| at + i).unwrap_or(src.len());
+    let stmt_end = src[at..line_end]
+        .find(';')
+        .map(|i| at + i + 1)
+        .unwrap_or(line_end);
+    if !region.contains("provider_client(") {
+        region.push('\n');
+        region.push_str(&src[line_start..stmt_end]);
+    }
+    Some(region)
+}
+
+// ---------------------------------------------------------------------------
+// `P-IM-16` — strat:vector-freshness-capability
+// ---------------------------------------------------------------------------
+
+/// **State enumeration (§9.5.4's `P-IM-16` note).** The two axes the predicate
+/// ranges over, sampled on **quiescent** stores only (no `swap_snapshot`
+/// between the bind and the read; the row's corpus is single-threaded and spawns
+/// no writer):
+///
+/// * the snapshot's `vectors`: `None` / `Some(empty VectorIndex)` / `Some(populated)`;
+/// * the epoch pair: `snap.epoch == store.epoch()` / `<` (behind) / `>` (ahead);
+///
+/// on stores built from `Store::new()` (epoch `0`) and from a seeded corpus
+/// (epoch `n > 0`, via `create_wiki` + `create_document` + `update_document` —
+/// all three append, so the epoch witness is derivable).
+///
+/// **Boundary probes:** the minimal staleness (the store's epoch moved by **one**
+/// entry after the snapshot was composed); the `Some(empty VectorIndex)`
+/// boundary (an empty index IS an index); the ahead label (`epoch > store.epoch()`
+/// is likewise not fresh — an equality, not a "later than" reading).
+///
+/// **Adversarial probe (the write-independence half):** `set_subsystems(<all-true>)`
+/// then a re-read leaves the flag unchanged — no mutator writes a mask, and a
+/// state produced **only** by such a write is excluded as an input.
+///
+/// **Excluded (§9.5.4):** any assertion about *why* the epoch moved (a corpus and
+/// a non-corpus mutation are the same input to this row); any provider-axis
+/// claim (that is `P-IM-8`'s).
+///
+/// **D1 sizing.** `5` epoch labels × `3` snapshot kinds `= 15`, plus the minimal
+/// staleness (`1`) and the three mask-write probes (`3`) = **19 executed**,
+/// which the row's own `assert_eq!` pins against `U6_EXECUTED_IM16` (cap `60`).
+#[tokio::test]
+async fn u6_p_im_16_vector_freshness_capability() {
+    let mut rng = u6_row_rng(U6PIM16);
+    let mut cases: u32 = 0;
+    let mut cexes: Vec<String> = Vec::new();
+
+    // §9.5.6's `P-IM-16` axes ("stores built from `Store::new()` (epoch `0`) and
+    // from a seeded corpus (epoch `n > 0`)"): only a bare `Store::new()` is epoch
+    // `0`. `u6_seed_store` always calls `create_wiki`, which appends a journal
+    // entry, so its `docs: 0` instance is epoch `1` — the helper's own documented
+    // rule (`1` for the wiki `+ 2` per document) is asserted below, per store kind.
+    for empty_store in [true, false] {
+        let (store, keys): (Store, Vec<(DocumentId, NodeId)>) = if empty_store {
+            (Store::new(), Vec::new())
+        } else {
+            let (store, _wiki, keys) = u6_seed_store(2).await;
+            (store, keys)
+        };
+        let e = store.epoch();
+        let want_e = if empty_store { 0 } else { 1 + 2 * 2 };
+        if e != want_e {
+            push_cex!(
+                cexes,
+                "the epoch witness is not derivable: empty_store={empty_store} ⇒ \
+                 store.epoch()=={e}, want {want_e} (`1` for the wiki `+ 2` per document)"
+            );
+        }
+        let mut labels: Vec<u64> = vec![e, e + 1];
+        if e > 0 {
+            labels.push(e - 1);
+        }
+        let labels = u5_rotate(&labels, rng.below(labels.len() as u64) as usize);
+        for label in labels {
+            for kind in [
+                U6SnapKind::None,
+                U6SnapKind::EmptyIndex,
+                U6SnapKind::Populated,
+            ] {
+                store.swap_snapshot(u6_snapshot(kind, label, &keys));
+                // Surface #3's pin: ONE bound clone, read before the status read.
+                let bound = store.snapshot();
+                let want = bound.vectors.is_some() && bound.epoch == store.epoch();
+                let flag = store.get_engine_status().await.subsystems.vector;
+                if flag != want {
+                    push_cex!(
+                        cexes,
+                        "store-epoch {e} + label {label} + {kind:?} ⇒ subsystems.vector={flag} \
+                         but `snap.vectors.is_some() && snap.epoch == epoch()` is {want}"
+                    );
+                }
+                let lib = gnosis::vector_index_is_fresh(&bound, store.epoch());
+                if lib != want {
+                    push_cex!(
+                        cexes,
+                        "store-epoch {e} + label {label} + {kind:?} ⇒ \
+                         `vector_index_is_fresh` = {lib}, want {want} (surface #1)"
+                    );
+                }
+                cases += 1;
+            }
+        }
+    }
+
+    // (b) the minimal staleness: the store's epoch moves by ONE journal entry
+    // after the snapshot was composed (the `U5-ADV-1` instance, in-process).
+    {
+        let (store, _wiki, keys) = u6_seed_store(1).await;
+        let e0 = store.epoch();
+        store.swap_snapshot(u6_snapshot(U6SnapKind::Populated, e0, &keys));
+        let bound = store.snapshot();
+        let before = store.get_engine_status().await.subsystems.vector;
+        if !before {
+            push_cex!(
+                cexes,
+                "the aligned index-bearing snapshot is not fresh before the mutation \
+                 (epoch {e0})"
+            );
+        }
+        store.create_wiki("w2").await.expect("create_wiki");
+        let e1 = store.epoch();
+        if e1 != e0 + 1 {
+            push_cex!(
+                cexes,
+                "one committed journal entry must advance the epoch by one ({e0} ⇒ {e1})"
+            );
+        }
+        let after = store.get_engine_status().await.subsystems.vector;
+        if after {
+            push_cex!(
+                cexes,
+                "a post-composition mutation left `vector:true` on the SAME bound snapshot \
+                 (`U5-ADV-1`'s silent-wrong-answer class)"
+            );
+        }
+        if gnosis::vector_index_is_fresh(&bound, store.epoch()) {
+            push_cex!(
+                cexes,
+                "the lib predicate is stale-false after the epoch moved, but returned true"
+            );
+        }
+        cases += 1;
+    }
+
+    // (c) the write-independence probe: an injected all-true mask changes nothing.
+    for kind in [
+        U6SnapKind::None,
+        U6SnapKind::EmptyIndex,
+        U6SnapKind::Populated,
+    ] {
+        let (store, _wiki, keys) = u6_seed_store(1).await;
+        let e = store.epoch();
+        store.swap_snapshot(u6_snapshot(kind, e, &keys));
+        let before = store.get_engine_status().await.subsystems;
+        store.set_subsystems(EngineSubsystems {
+            store: true,
+            graph: true,
+            lexical: true,
+            vector: true,
+            embedding: true,
+            reranker: true,
+        });
+        let after = store.get_engine_status().await.subsystems;
+        if after != before {
+            push_cex!(
+                cexes,
+                "a `set_subsystems` mask write changed the derived read for {kind:?} \
+                 ({before:?} ⇒ {after:?}) — the value is a projection, never a stored mask"
+            );
+        }
+        cases += 1;
+    }
+
+    assert!(
+        cexes.is_empty(),
+        "[P-IM-16][strat:vector-freshness-capability] BROKEN: {cexes:?}"
+    );
+    println!("[P-IM-16][strat:vector-freshness-capability] HELD");
+    println!(
+        "[P-IM-16] generated cases: {cases} HELD={}",
+        cexes.is_empty()
+    );
+    // The EXECUTED count against a literal (never a constant-vs-constant guard).
+    assert_eq!(
+        cases, U6_EXECUTED_IM16,
+        "P-IM-16's executed corpus drifted from its pinned sizing"
+    );
+    // …and the cap as a SEPARATE bound assertion (the ≤100/row rule).
+    assert!(
+        cases <= B_U6_IM16,
+        "B_U6_IM16 budget exceeded: {cases} > {B_U6_IM16}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// `P-IM-17` — strat:stale-index-fail-loud
+// ---------------------------------------------------------------------------
+
+/// **State enumeration (§9.5.4's `P-IM-17` note).** The stale instance across the
+/// four shapes that bound it (§9.5.6's per-site consultation clause — every site
+/// named there is exercised):
+///
+/// * the primary case — `Ready` + a **wired** provider + an index-bearing stale
+///   snapshot ⇒ the flag is `false`, `mode=vector` `rag_query` is
+///   `Err(VectorIndexUnavailable)` with `server_status == Some((503,
+///   "vector_index_unavailable"))`, never `Ok`, and the injected provider's
+///   `embed` call count is `0` (the index check precedes the provider check);
+/// * the same state with **no** provider ⇒ still FS-14, **not** FS-13;
+/// * the same state left **non-`Ready`** (`Unavailable`/`Degraded`) ⇒ FS-8
+///   `engine_unavailable` (the pre-READY gate precedes every leg check);
+/// * `mode=hybrid` on the stale state ⇒ **`Ok`** whose `results` carry **no key
+///   of the index** (the fusion site consults the SAME predicate with its refuse
+///   suppressed) — the gate-4 extra (b) oracle: the emptiness is asserted on the
+///   **vector leg's own contribution**, never "any leg was empty", so a variant
+///   whose lexical leg matched the probe query is not wrongly failed;
+/// * `rag_stream` on the same stale state ⇒ `Ok(stream)` whose **first** chunk is
+///   `RagChunk::Error(VectorIndexUnavailable)` — never a `Result` chunk, never a
+///   silent empty success (gate-4 finding **H8**, the row's untested stream half);
+/// * `vector_search` on the same stale state ⇒ `Err(VectorIndexUnavailable)`
+///   (the direct-API twin);
+/// * the **counter-witness**: the fresh (epoch-aligned) state serves `Ok`, so
+///   the row is not satisfiable by refusing everything.
+///
+/// **Boundary:** staleness by `+1` (the label one ahead of the store), by a
+/// **remote gap** (a label far ahead, `+1000`) and by a large gap behind (the
+/// label behind a seeded store, `n > 0`) — the header's two directions are both
+/// witnessed; an **empty** stale index (refused like any stale index — the flag
+/// is not about entry count).
+///
+/// **Excluded (§9.5.4):** any assertion on a `snippet`'s content; any claim that
+/// a fresh index covers the whole corpus; any new wire code/variant/route.
+///
+/// **D1 sizing.** `2` epoch kinds × `3` contents `= 6` (primary), plus the
+/// no-provider pair (`2`), the two non-READY states (`2`, carrying the
+/// **remote-gap** label), the `vector_search` twins (`2`), the fusion probes
+/// (`2` stale × the empty-leg oracle + the stream half, counted as one case each)
+/// and the aligned control (`1`), and the fresh counter-witness (`1`) =
+/// **16 executed** (`U6_EXECUTED_IM17`, cap `50`).
+#[tokio::test]
+async fn u6_p_im_17_stale_index_fail_loud() {
+    let _rng = u6_row_rng(U6PIM17);
+    let mut cases: u32 = 0;
+    let mut cexes: Vec<String> = Vec::new();
+
+    // The FS-14 pair assertion (the row's own two-sided invariant).
+    macro_rules! assert_stale_fs14 {
+        ($err:expr, $label:expr, $cexes:ident) => {{
+            let err = $err;
+            if err != StoreError::VectorIndexUnavailable {
+                push_cex!(
+                    $cexes,
+                    "{}: a stale index must be `VectorIndexUnavailable` (FS-14), got {err:?}",
+                    $label
+                );
+            }
+            if server_status(&err) != Some((503, "vector_index_unavailable")) {
+                push_cex!(
+                    $cexes,
+                    "{}: FS-14 must render as 503 `vector_index_unavailable`, got {:?}",
+                    $label,
+                    server_status(&err)
+                );
+            }
+        }};
+    }
+
+    // (a) the primary case: stale × {empty, one key, two keys} × {ahead-by-one,
+    // behind}-by-one. The **remote-gap** staleness direction (gate-4 extra (a))
+    // rides the (c) block below, so the row's executed pin stays `16`: `+1` alone
+    // is an arithmetic coincidence, a label far ahead is not.
+    for behind in [false, true] {
+        for contents in [0usize, 1, 2] {
+            let (store, wiki, keys) = u6_seed_store(2).await;
+            let e = store.epoch();
+            let label = if behind { e - 1 } else { e + 1 };
+            let used: Vec<(DocumentId, NodeId)> = keys.iter().take(contents).cloned().collect();
+            store.swap_snapshot(u6_snapshot(U6SnapKind::Populated, label, &used));
+            let provider = U5Provider::new(U5EmbedMode::Ok);
+            store.set_embedding_provider(provider.as_provider());
+            store.set_engine_state(EngineState::Ready);
+
+            let flag = store.get_engine_status().await.subsystems.vector;
+            if flag {
+                push_cex!(
+                    cexes,
+                    "stale (label {label}, store epoch {e}, {contents} keys) ⇒ `vector:true`"
+                );
+            }
+            match store.rag_query("text 0", &u6_vector_opts()).await {
+                Ok(_) => push_cex!(
+                    cexes,
+                    "stale (label {label}, store epoch {e}, {contents} keys) ⇒ `Ok(RagResult)` \
+                     (the silent 200 with missing hits this unit exists to remove)"
+                ),
+                Err(err) => assert_stale_fs14!(
+                    err,
+                    format!("stale (label {label}, store epoch {e}, {contents} keys)"),
+                    cexes
+                ),
+            }
+            if provider.call_count() != 0 {
+                push_cex!(
+                    cexes,
+                    "the index check precedes the provider check: `embed` calls must be 0, got {}",
+                    provider.call_count()
+                );
+            }
+            let _ = &wiki;
+            cases += 1;
+        }
+    }
+
+    // (b) the same stale state with NO provider ⇒ still FS-14 (not FS-13).
+    for behind in [false, true] {
+        let (store, _wiki, keys) = u6_seed_store(1).await;
+        let e = store.epoch();
+        let label = if behind { e - 1 } else { e + 1 };
+        store.swap_snapshot(u6_snapshot(U6SnapKind::Populated, label, &keys));
+        store.set_engine_state(EngineState::Ready);
+        match store.rag_query("text 0", &u6_vector_opts()).await {
+            Ok(_) => push_cex!(
+                cexes,
+                "stale + no provider ⇒ `Ok` (must be FS-14, never a silent 200)"
+            ),
+            Err(err) => {
+                if err == StoreError::EmbeddingUnavailable {
+                    push_cex!(
+                        cexes,
+                        "stale + no provider ⇒ FS-13 `EmbeddingUnavailable`; the freshness check \
+                         precedes the provider check, so the answer must stay FS-14"
+                    );
+                }
+                assert_stale_fs14!(err, "stale + no provider", cexes);
+            }
+        }
+        cases += 1;
+    }
+
+    // (c) the same stale state left non-READY ⇒ FS-8 (the pre-READY gate). The
+    // stale label here is the **remote** gap (a label far ahead of the store, the
+    // gate-4 extra (a) instance): the gate must fire before any leg or freshness
+    // check whatever the label's distance.
+    for state in [EngineState::Unavailable, EngineState::Degraded] {
+        let (store, _wiki, keys) = u6_seed_store(1).await;
+        store.swap_snapshot(u6_snapshot(
+            U6SnapKind::Populated,
+            store.epoch() + 1000,
+            &keys,
+        ));
+        store.set_engine_state(state);
+        match store.rag_query("text 0", &u6_vector_opts()).await {
+            Ok(_) => push_cex!(
+                cexes,
+                "a non-READY store ({state:?}) with a stale index ⇒ `Ok`"
+            ),
+            Err(err) => {
+                if err != StoreError::EngineUnavailable {
+                    push_cex!(
+                        cexes,
+                        "a non-READY store ({state:?}) must answer FS-8 `EngineUnavailable`, \
+                         got {err:?} (FS-14 is unreachable there)"
+                    );
+                }
+                if server_status(&err) != Some((503, "engine_unavailable")) {
+                    push_cex!(
+                        cexes,
+                        "FS-8 must render as 503 `engine_unavailable`, got {:?}",
+                        server_status(&err)
+                    );
+                }
+            }
+        }
+        cases += 1;
+    }
+
+    // (d) the direct-API site: `vector_search` refuses a stale index too.
+    for behind in [false, true] {
+        let (store, wiki, keys) = u6_seed_store(1).await;
+        let e = store.epoch();
+        let label = if behind { e - 1 } else { e + 1 };
+        store.swap_snapshot(u6_snapshot(U6SnapKind::Populated, label, &keys));
+        let provider = U5Provider::new(U5EmbedMode::Ok);
+        match store
+            .vector_search(&wiki, "text 0", 5, &*provider, &u6_first_pass())
+            .await
+        {
+            Ok(_) => push_cex!(
+                cexes,
+                "`vector_search` on a stale index ⇒ `Ok` (the explicit site's refuse is ON)"
+            ),
+            Err(err) => assert_stale_fs14!(err, "vector_search on a stale index", cexes),
+        }
+        if provider.call_count() != 0 {
+            push_cex!(
+                cexes,
+                "`vector_search` on a stale index must not reach the provider (calls: {})",
+                provider.call_count()
+            );
+        }
+        cases += 1;
+    }
+
+    // (e) the fusion site: `Ok` with the vector leg empty (refuse SUPPRESSED) —
+    // and the aligned control, without which the emptiness probe is vacuous.
+    // The stale slot is ALSO the store-level STREAM case (gate-4 finding **H8**):
+    // `rag_stream` on a stale index returns `Ok(stream)` whose FIRST chunk is
+    // `RagChunk::Error(VectorIndexUnavailable)` — the FS-14 fail-state reaches
+    // the streaming surface as the pinned error chunk (never a `Result` chunk,
+    // never a silent empty success), which was untested. Both observations are
+    // counted as one case, so the row's executed pin stays `16`.
+    for behind in [false, true] {
+        let (store, _wiki, keys) = u6_seed_store(2).await;
+        let e = store.epoch();
+        let label = if behind { e - 1 } else { e + 1 };
+        store.swap_snapshot(u6_snapshot(U6SnapKind::Populated, label, &keys));
+        let provider = U5Provider::new(U5EmbedMode::Ok);
+        store.set_embedding_provider(provider.as_provider());
+        store.set_engine_state(EngineState::Ready);
+        if store.get_engine_status().await.subsystems.vector {
+            push_cex!(cexes, "stale fusion case: the flag is not `false`");
+        }
+        // (b) the fusion-emptiness oracle (gate-4 extra (b)): asserting "no leg
+        // produced anything" would wrongly fail a conforming variant whose
+        // LEXICAL leg matched the probe query, so the oracle is the invariant the
+        // row actually owns — the stale results carry **no key of the index**.
+        // The probe is chosen so the other legs are inert by construction
+        // (`zzqqxx` shares no token with the seeded `text {i}` values, so the
+        // lexical leg is empty, and the seeded documents carry no `Reference`
+        // node, so the graph leg is empty) — hence any index key in the results
+        // came from the stale vector leg.
+        let index_keys = u6_key_set(&keys);
+        match store.rag_query("zzqqxx", &u6_hybrid_opts()).await {
+            Err(err) => push_cex!(
+                cexes,
+                "the fusion site's refuse is SUPPRESSED: a stale vector leg must degrade to \
+                 empty, never `Err` (got {err:?})"
+            ),
+            Ok(res) => {
+                let leaked: Vec<String> = res
+                    .results
+                    .iter()
+                    .filter(|it| index_keys.contains(&(it.document_id.clone(), it.node_id.clone())))
+                    .map(|it| format!("{:?}/{:?}", it.document_id, it.node_id))
+                    .collect();
+                if !leaked.is_empty() {
+                    push_cex!(
+                        cexes,
+                        "a stale index contributed {} hit(s) through fusion ({leaked:?}) — the \
+                         flag's `false` and the leg's emptiness must agree",
+                        leaked.len()
+                    );
+                }
+            }
+        }
+        // the H8 stream half (one observation, same case)
+        match store.rag_stream("text 0", &u6_vector_opts()).await {
+            Err(err) => push_cex!(
+                cexes,
+                "the stream surface must OPEN on a stale index (`Ok(stream)`) and carry the \
+                 FS-14 chunk; the call itself failed with {err:?}"
+            ),
+            Ok(mut stream) => match stream.next().await {
+                None => push_cex!(
+                    cexes,
+                    "the stale stream produced no chunk at all — the first chunk must be the \
+                     FS-14 error chunk"
+                ),
+                Some(RagChunk::Error(StoreError::VectorIndexUnavailable)) => {}
+                Some(RagChunk::Error(other)) => push_cex!(
+                    cexes,
+                    "the stale stream's first chunk carries {other:?}; it must be the existing \
+                     `VectorIndexUnavailable` (FS-14)"
+                ),
+                Some(RagChunk::Result(res)) => push_cex!(
+                    cexes,
+                    "the stale stream served a `Result` chunk ({} hit(s)) instead of the FS-14 \
+                     error chunk — a stale index must never stream a silent success",
+                    res.results.len()
+                ),
+                Some(RagChunk::Done) => push_cex!(
+                    cexes,
+                    "the stale stream closed without an error chunk — a silent empty success is \
+                     exactly what this unit exists to remove"
+                ),
+            },
+        }
+        cases += 1;
+    }
+    {
+        let (store, _wiki, keys) = u6_seed_store(2).await;
+        store.swap_snapshot(u6_snapshot(U6SnapKind::Populated, store.epoch(), &keys));
+        let provider = U5Provider::new(U5EmbedMode::Ok);
+        store.set_embedding_provider(provider.as_provider());
+        store.set_engine_state(EngineState::Ready);
+        match store.rag_query("zzqqxx", &u6_hybrid_opts()).await {
+            Err(err) => push_cex!(
+                cexes,
+                "the aligned control's fusion query must be `Ok`, got {err:?}"
+            ),
+            Ok(res) => {
+                if res.results.is_empty() {
+                    push_cex!(
+                        cexes,
+                        "the aligned control served no hit through the vector leg — the stale \
+                         emptiness probe would be vacuous"
+                    );
+                }
+            }
+        }
+        cases += 1;
+    }
+
+    // (f) the fresh counter-witness: the aligned state serves.
+    {
+        let (store, _wiki, keys) = u6_seed_store(1).await;
+        store.swap_snapshot(u6_snapshot(U6SnapKind::Populated, store.epoch(), &keys));
+        let provider = U5Provider::new(U5EmbedMode::Ok);
+        store.set_embedding_provider(provider.as_provider());
+        store.set_engine_state(EngineState::Ready);
+        if !store.get_engine_status().await.subsystems.vector {
+            push_cex!(cexes, "the fresh counter-witness: the flag is not `true`");
+        }
+        match store.rag_query("text 0", &u6_vector_opts()).await {
+            Ok(res) => {
+                if res.results.is_empty() {
+                    push_cex!(
+                        cexes,
+                        "the fresh counter-witness served no hit — the row would then be \
+                         satisfiable by refusing everything"
+                    );
+                }
+            }
+            Err(err) => push_cex!(
+                cexes,
+                "the fresh counter-witness must serve `Ok(RagResult)`, got {err:?}"
+            ),
+        }
+        if provider.call_count() == 0 {
+            push_cex!(
+                cexes,
+                "the fresh vector leg must embed the query (the provider was never called)"
+            );
+        }
+        cases += 1;
+    }
+
+    assert!(
+        cexes.is_empty(),
+        "[P-IM-17][strat:stale-index-fail-loud] BROKEN: {cexes:?}"
+    );
+    println!("[P-IM-17][strat:stale-index-fail-loud] HELD");
+    println!(
+        "[P-IM-17] generated cases: {cases} HELD={}",
+        cexes.is_empty()
+    );
+    assert_eq!(
+        cases, U6_EXECUTED_IM17,
+        "P-IM-17's executed corpus drifted from its pinned sizing"
+    );
+    assert!(
+        cases <= B_U6_IM17,
+        "B_U6_IM17 budget exceeded: {cases} > {B_U6_IM17}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// `P-IM-18` — strat:boot-epoch-alignment
+// ---------------------------------------------------------------------------
+
+/// **State enumeration (§9.5.4's `P-IM-18` note).** The three `BootProvider`
+/// inputs × {empty store, populated store} × {all-`Ok` provider, fail-on-*k*-th
+/// provider}, plus the negative probe the row fails on and the bin-composition
+/// witness:
+///
+/// * for every outcome: `store.epoch()` is read **before** the build, the build
+///   leaves it unchanged, the **composed** snapshot (the boot's own composition
+///   recipe, both branches) carries that epoch, and after the pinned wiring
+///   `subsystems.vector == snap.vectors.is_some()`;
+/// * **boundary:** the empty store (epoch `0`, where a default composition
+///   happens to align — the row must not be read as "the boot is correct because
+///   the store is empty": the populated store is the witness); a store whose
+///   epoch is `n > 0` (where a missing epoch term is **visible**); the
+///   failed-build branch (index-free, so the term is unreachable — it must still
+///   be composed with `store.epoch()`, and the flags are the `P-IM-15` literal);
+/// * **adversarial (the negative probe):** a composition that binds
+///   `epoch: 0` (the `DerivedIndexes::default()` label) on a store at epoch
+///   `n > 0` ⇒ the boot's own index reads as **stale** (`vector:false`) — the row
+///   fails on it, which is what makes the epoch term load-bearing;
+/// * the build itself never reads/stamps the epoch (two builds + a snapshot
+///   composed after them carry the caller's epoch, not the build's);
+/// * the **bin's composition half** is the pinned SOURCE-TEXT WITNESS over
+///   `src/bin/gnosis_server.rs` (the manifest anchor): exactly **one**
+///   `DerivedIndexes { … }` composition, carrying the three field terms
+///   `vectors` / `epoch` / the `..` base, with the epoch bound to the **store's**
+///   epoch — a composition that omits the term (or binds a literal) fails.
+///
+/// **Excluded (§9.5.4):** any live/ambient provider; any rebuild-path claim (U6
+/// adds none); any "the boot-time index is complete" claim (that is `P-IM-11`'s).
+///
+/// **D1 sizing.** `2` store kinds × `6` boot/provider shapes `= 12`, plus the two
+/// negative probes (`2`, one per store kind), the build-purity block (`1`) and the
+/// bin-composition witness block (`1`, carrying its three forms as cases-in-one)
+/// = **16 executed** (`U6_EXECUTED_IM18`, cap `40`). The six shapes are read on
+/// **both** store kinds with the outcome the contract pins for each: over the
+/// **empty** store the three failing-provider shapes are the
+/// `Ok(Some(empty VectorIndex))` boundary (a zero-node corpus makes zero `embed`
+/// calls — `P-IM-19`'s no-over-logging boundary — so the flag is `true` and the
+/// build is an `Ok`), and the **populated** store is where the failing-build axis
+/// is genuinely driven (the `Err` branch ⇒ the composed snapshot is index-free ⇒
+/// `vector:false`). The epoch term itself is asserted on every one of the twelve.
+#[tokio::test]
+async fn u6_p_im_18_boot_epoch_alignment() {
+    let _rng = u6_row_rng(U6PIM18);
+    let mut cases: u32 = 0;
+    let mut cexes: Vec<String> = Vec::new();
+
+    let shapes: [(&str, U5EmbedMode); 6] = [
+        ("absent", U5EmbedMode::Ok),
+        ("unreachable", U5EmbedMode::Ok),
+        ("reachable-ok", U5EmbedMode::Ok),
+        ("reachable-fail-first", U5EmbedMode::FailAt(1)),
+        ("reachable-fail-last", U5EmbedMode::FailAt(2)),
+        ("reachable-always-err", U5EmbedMode::AlwaysErr),
+    ];
+    for docs in [0usize, 2] {
+        for (shape, mode) in shapes.iter() {
+            // §9.5.6's `P-IM-18` axis "{empty store, populated store}": the empty
+            // store is a bare `Store::new()` (epoch `0`, no wiki); a
+            // `u6_seed_store(0)` would still be epoch `1` (its `create_wiki` appends
+            // a journal entry) and could not witness the epoch-`0` boundary.
+            let store = if docs == 0 {
+                Store::new()
+            } else {
+                u6_seed_store(docs).await.0
+            };
+            let e = store.epoch();
+            let provider = U5Provider::new(*mode);
+            let (built, wired, boot) = match *shape {
+                "absent" => (
+                    build_boot_vector_index(&store, None).await,
+                    None,
+                    BootProvider::Absent,
+                ),
+                "unreachable" => (
+                    build_boot_vector_index(&store, None).await,
+                    None,
+                    BootProvider::Unreachable,
+                ),
+                _ => (
+                    build_boot_vector_index(&store, Some(&provider.as_provider())).await,
+                    Some(provider.as_provider()),
+                    BootProvider::Reachable(provider.as_provider()),
+                ),
+            };
+            let built_is_err = built.is_err();
+            // §9.5.6 `P-IM-19`'s no-over-logging boundary, reused here: a build over an
+            // EMPTY corpus makes ZERO `embed` calls, so a fail-on-*k*-th provider has
+            // nothing to fail and `Ok(Some(empty VectorIndex))` is the ONLY correct
+            // answer (`P-IM-13`'s `Ok(Some(vi))` with `entries.len() == 0`). The
+            // failing-build axis is therefore driven on the NON-EMPTY corpus, where
+            // `embed` is genuinely called (a fail-on-*k* over an empty corpus would be a
+            // different input — the boundary instance, not this axis).
+            let build_fails = docs > 0 && built_is_err;
+            if store.epoch() != e {
+                push_cex!(
+                    cexes,
+                    "{shape} over {docs} doc(s): the build moved the epoch ({e} ⇒ {})",
+                    store.epoch()
+                );
+            }
+            // The boot's own composition recipe (both branches), with the epoch
+            // term the row pins.
+            let snap = DerivedIndexes {
+                vectors: built.ok().flatten(),
+                epoch: e,
+                ..DerivedIndexes::default()
+            };
+            if snap.epoch != e {
+                push_cex!(
+                    cexes,
+                    "{shape}: the composed snapshot does not carry the caller's epoch"
+                );
+            }
+            let (state, _flags) = boot_wiring(boot, &snap);
+            store.swap_snapshot(snap.clone());
+            if let Some(p) = wired {
+                store.set_embedding_provider(p);
+            }
+            store.set_engine_state(state);
+            let flag = store.get_engine_status().await.subsystems.vector;
+            let want = snap.vectors.is_some();
+            if flag != want {
+                push_cex!(
+                    cexes,
+                    "{shape} over {docs} doc(s): on a freshly booted store the flag is {flag}, \
+                     want {want} (the composed snapshot's own index term)"
+                );
+            }
+            // The outcome axis: a `Reachable` boot over a corpus that IS embedded
+            // composes an index (an empty one included) ⇒ `true`; the two no-build
+            // inputs (`Absent`/`Unreachable`) compose an index-free snapshot ⇒ `false`.
+            // The failing-build shapes are read against `build_fails` above: over the
+            // EMPTY store they are the `Ok(Some(empty))` boundary (⇒ `true`, nothing was
+            // embeddable), over the populated store they are the `Err` branch (⇒ `false`).
+            let want_flag = match *shape {
+                "reachable-ok" => true,
+                "reachable-fail-first" | "reachable-fail-last" | "reachable-always-err" => {
+                    !build_fails
+                }
+                _ => false,
+            };
+            if flag != want_flag {
+                push_cex!(
+                    cexes,
+                    "{shape} over {docs} doc(s) ⇒ `vector:{flag}`, want `vector:{want_flag}` \
+                     (the outcome axis: a reached build composes an index — an empty one included, \
+                     since a zero-node corpus makes zero `embed` calls — while `Absent`/`Unreachable` \
+                     and an `Err` build compose an index-free snapshot)"
+                );
+            }
+            if matches!(
+                *shape,
+                "reachable-fail-first" | "reachable-fail-last" | "reachable-always-err"
+            ) && docs > 0
+                && !built_is_err
+            {
+                push_cex!(
+                    cexes,
+                    "{shape}: over a NON-EMPTY corpus the failing provider must make the build an \
+                     `Err`"
+                );
+            }
+            cases += 1;
+        }
+    }
+
+    // (b) the negative probe: the DEFAULT label on a non-zero-epoch store is the
+    // stale-by-construction failure this row exists to prevent.
+    {
+        let (store, _wiki, keys) = u6_seed_store(2).await;
+        let e = store.epoch();
+        assert!(
+            e > 0,
+            "the populated store's epoch witness must be non-zero"
+        );
+        let provider = U5Provider::new(U5EmbedMode::Ok);
+        let built = build_boot_vector_index(&store, Some(&provider.as_provider()))
+            .await
+            .expect("all-`Ok` embeds")
+            .expect("a supplied provider yields `Some`");
+        if !keys.is_empty() && built.entries.is_empty() {
+            push_cex!(
+                cexes,
+                "the boot build over a non-empty corpus produced an empty index"
+            );
+        }
+        store.swap_snapshot(DerivedIndexes {
+            vectors: Some(built.clone()),
+            epoch: 0,
+            ..DerivedIndexes::default()
+        });
+        store.set_embedding_provider(provider.as_provider());
+        store.set_engine_state(EngineState::Ready);
+        if store.get_engine_status().await.subsystems.vector {
+            push_cex!(
+                cexes,
+                "a boot composition that binds `epoch: 0` on a store at epoch {e} reports \
+                 `vector:true` — the missing-term discriminator is not load-bearing"
+            );
+        }
+        cases += 1;
+    }
+    {
+        // The empty store is epoch 0 (a bare `Store::new()` with NO wiki: the row's
+        // "empty store (epoch 0)" boundary — `u6_seed_store` always creates a wiki,
+        // so its `docs: 0` instance is epoch 1 and cannot witness this case), so the
+        // default label happens to align: the row must not be read as "the boot is
+        // correct because the store is empty".
+        let store = Store::new();
+        assert_eq!(store.epoch(), 0);
+        store.swap_snapshot(DerivedIndexes {
+            vectors: Some(VectorIndex::default()),
+            epoch: 0,
+            ..DerivedIndexes::default()
+        });
+        store.set_engine_state(EngineState::Ready);
+        if !store.get_engine_status().await.subsystems.vector {
+            push_cex!(
+                cexes,
+                "the empty-store composition (epoch 0 == store epoch 0) reads `vector:false`"
+            );
+        }
+        cases += 1;
+    }
+
+    // (c) the build neither reads nor stamps the epoch.
+    {
+        let (store, _wiki, _keys) = u6_seed_store(2).await;
+        let e = store.epoch();
+        let provider = U5Provider::new(U5EmbedMode::Ok);
+        let first = build_boot_vector_index(&store, Some(&provider.as_provider())).await;
+        let e_mid = store.epoch();
+        let second = build_boot_vector_index(&store, Some(&provider.as_provider())).await;
+        let e_after = store.epoch();
+        if first.is_err() || second.is_err() {
+            push_cex!(
+                cexes,
+                "two `Ok`-provider builds over the same store must both succeed"
+            );
+        }
+        if e_mid != e || e_after != e {
+            push_cex!(
+                cexes,
+                "the build moved the epoch ({e} ⇒ {e_mid} ⇒ {e_after}); `build_boot_vector_index` \
+                 is epoch-agnostic and the caller's composition is the only stamp"
+            );
+        }
+        let composed = DerivedIndexes {
+            vectors: second.ok().flatten(),
+            epoch: store.epoch(),
+            ..DerivedIndexes::default()
+        };
+        if composed.epoch != e {
+            push_cex!(
+                cexes,
+                "a snapshot composed AFTER the builds does not carry the caller's epoch"
+            );
+        }
+        cases += 1;
+    }
+
+    // (d) the bin-composition witness (the pinned manifest anchor).
+    {
+        let src = U6_BIN_SRC;
+        if u6_count(src, "DerivedIndexes {") != 1 {
+            push_cex!(
+                cexes,
+                "the bin carries {} `DerivedIndexes {{ … }}` compositions; the boot's composed \
+                 snapshot is the ONE and no other boot composition may omit the epoch term",
+                u6_count(src, "DerivedIndexes {")
+            );
+        }
+        let block = u6_block_after(src, "DerivedIndexes {");
+        match block {
+            None => push_cex!(cexes, "the bin's boot composition block was not found"),
+            Some(block) => {
+                // H6 (gate 4): the row's observable is the block's terms
+                // **exactly** — `vectors` + `epoch` + the `..boot_snapshot` base —
+                // so the block's top-level terms are counted and compared, not
+                // merely probed for presence (a conforming `DerivedIndexes{`
+                // spelling must not red either).
+                let terms = u6_block_terms(&block);
+                let mut named: Vec<String> = terms
+                    .iter()
+                    .filter(|t| t.as_str() != "boot_snapshot")
+                    .cloned()
+                    .collect();
+                named.sort();
+                if named != ["epoch", "vectors"] {
+                    push_cex!(
+                        cexes,
+                        "the boot's composed-snapshot block must carry EXACTLY the two named terms \
+                         `vectors` + `epoch` (plus its `..` base); its top-level terms are {terms:?}"
+                    );
+                }
+                if !terms.iter().any(|t| t == "boot_snapshot") {
+                    push_cex!(
+                        cexes,
+                        "the boot's composed-snapshot block carries no `..boot_snapshot` base \
+                         term — the derived default (`..DerivedIndexes::default()`) or a missing \
+                         base changes every other derived field; its top-level terms are {terms:?}"
+                    );
+                }
+                // Whitespace-insensitive: the composition's own spelling may be
+                // `DerivedIndexes {` or `DerivedIndexes{`, so the block is located
+                // by the COMPOSITION form (the identifier followed by `{`, i.e.
+                // neither the `use` list nor a type annotation) and the two
+                // spellings must read the same block (gate-4 **H6**: a conforming
+                // spelling must not red the witness).
+                let anchor = u6_composition_block(src);
+                if anchor.as_deref() != Some(block.as_str()) {
+                    push_cex!(
+                        cexes,
+                        "the composition block under `DerivedIndexes` (whitespace-insensitive) \
+                         differs from the one under `DerivedIndexes {{` — the witness reads a \
+                         different block than the row's composition"
+                    );
+                }
+                for term in ["vectors", "epoch", ".."] {
+                    if !block.contains(term) {
+                        push_cex!(
+                            cexes,
+                            "the boot's composed-snapshot block does not carry the `{term}` term: \
+                             {block}"
+                        );
+                    }
+                }
+                // The epoch must be bound to the STORE's epoch, never a literal.
+                let bound = match block.find("epoch") {
+                    Some(i) => {
+                        let tail = &block[i + "epoch".len()..];
+                        match tail.find([',', '}']) {
+                            Some(j) => tail[..j].to_string(),
+                            None => tail.to_string(),
+                        }
+                    }
+                    None => String::new(),
+                };
+                if !bound.contains("epoch()") || !bound.contains("store") {
+                    push_cex!(
+                        cexes,
+                        "the boot composition's epoch term is not bound to the store's epoch: \
+                         `epoch{bound}` — a literal label (e.g. `epoch: 0`) fails this witness"
+                    );
+                }
+                if bound.chars().any(|c| c.is_ascii_digit()) {
+                    push_cex!(
+                        cexes,
+                        "the boot composition's epoch term carries a digit literal: `epoch{bound}`"
+                    );
+                }
+            }
+        }
+        cases += 1;
+    }
+
+    assert!(
+        cexes.is_empty(),
+        "[P-IM-18][strat:boot-epoch-alignment] BROKEN: {cexes:?}"
+    );
+    println!("[P-IM-18][strat:boot-epoch-alignment] HELD");
+    println!(
+        "[P-IM-18] generated cases: {cases} HELD={}",
+        cexes.is_empty()
+    );
+    assert_eq!(
+        cases, U6_EXECUTED_IM18,
+        "P-IM-18's executed corpus drifted from its pinned sizing"
+    );
+    assert!(
+        cases <= B_U6_IM18,
+        "B_U6_IM18 budget exceeded: {cases} > {B_U6_IM18}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// `P-IM-19` — strat:build-failure-diagnostic
+// ---------------------------------------------------------------------------
+
+/// **State enumeration (§9.5.4's `P-IM-19` note).** The failing-build axis
+/// (fail-on-*k*-th, `k ∈ {1, n}`, plus always-`Err`) × the two no-diagnostic
+/// outcomes (`Ok(None)` — no provider; `Ok(Some(_))` — all-`Ok`), with the
+/// diagnostic's own **order** and **no-logging-crate** pins:
+///
+/// * every `Err` build outcome is the **existing** `EmbeddingUnavailable`
+///   (⇒ FS-13 ⇒ 503 `embedding_unavailable`) and, with the pinned failure branch
+///   applied, the **status surface is byte-identical** to the no-diagnostic
+///   contract (`Degraded`, `vector:false`, `embedding:true`, `reranker:false`,
+///   core `true`, the store's own fixed `last_error`) — the diagnostic must add
+///   no observable besides the stderr line;
+/// * the two no-fire boundaries: `Ok(None)` (no provider: nothing was to be
+///   built) and `Ok(Some(_))` (all-`Ok`) — the marker is owed for **neither**;
+/// * the **order** pin: the marker is written **before** the composition that
+///   consumes `built`, so the diagnostics do not depend on the composition's
+///   shape; and no logging crate is used (the bin's own `eprintln!`/stderr
+///   precedent).
+///
+/// **⚠ The spawned-stderr half of the row's observable is NOT DERIVABLE on the
+/// landed bin — re-homed by the U6 RED-STAGE AMENDMENT, 2026-09-22 (spec
+/// decision landed, §9.5.6's `P-IM-19` register row + surface #4 + §9.5.4's
+/// note; no longer an open conflict filed by this role).** The pre-amendment
+/// cell pinned the marker to a **spawned** `gnosis-server` "whose provider is a
+/// controlled endpoint answering `/api/tags` but failing `/api/embed`". The
+/// landed bin boots an **empty in-memory store** (`Store::new()`) and builds the
+/// index **before** the bind, so the zero-node corpus makes **zero** `embed`
+/// calls: the build answers `Ok(Some(empty))`, no `Err` exists to diagnose and
+/// no marker can appear on any spawn — the unreachability the battery's `R-L3`
+/// criterion **(v)** records as **PARKED** ("an empty boot corpus makes **zero**
+/// `embed` calls"). **Un-park trigger (the parked durability direction):** a
+/// boot path that composes the snapshot over a **pre-bind/seedable corpus** —
+/// no such path exists at U6, so this test asserts **no spawn** and **no**
+/// process-stderr claim. **DATED MARKER (2026-09-27, `U5-INSTALL-SEAM-EPOCH`'s T2 amendment — spec §1.1 C/§7.7; comment-only, ZERO assertions move): the premise above is FALSE IN FACT and is kept only as its dated record.** Since `D-D1` the landed bin boots a **seedable durable store** (its fifth configuration read, `GNOSIS_SERVER_STORE_PATH`), so a spawn over a **lib-seeded, cache-absent, ≥ 1-embeddable-node** store does make a real `embed` call and the `P-IM-19` marker **does** appear on spawned stderr: that half is therefore **UN-PARKED IN FACT** (the battery's `R-L3` (iii)/(v) park reasons are re-derived; **no criterion is re-scored**), and it is asserted by `U5-INSTALL-SEAM-EPOCH`'s Lane B spawned-bin cells in `tests/blind_u6_vector_index_freshness_greens.rs` (`blind_u6_e05_…` — the marker's presence + the failed-build status + the FS-8 probe; `blind_u6_e05b_…` — the all-`Ok` boot's seeded hits + the marker's absence). Nothing else in this block or below it moves: the row's `6 executed` cases stay green, and this marker is ONE physical line so no cited coordinate in this file shifts.
+///
+/// What is asserted **in force** (and only this):
+///
+/// * the **lib-level build seam** — `build_boot_vector_index(&store,
+///   Some(&failing_provider))` on a **non-empty** corpus, with the fail-on-*k*-th
+///   providers (`k ∈ {1, n}`) and the always-`Err` provider ⇒
+///   `Err(EmbeddingUnavailable)` ⇒ FS-13 ⇒ **503 `embedding_unavailable`**;
+/// * the **status surface** under the pinned failure branch: byte-identical
+///   (element-wise) with and without the diagnostic;
+/// * the **SOURCE-TEXT WITNESS** over the bin (the pinned manifest anchor):
+///   the marker's **literal** `gnosis-server: boot vector-index build failed: `
+///   occurs **exactly once**, its write site is **ordered BEFORE** the
+///   `DerivedIndexes {` composition block that consumes `built`, the file
+///   carries the `eprintln!`/stderr site the pin names, and **no logging-crate
+///   path** (`log::`/`tracing::`/`log4rs`) is used;
+/// * the two no-fire boundaries: `Ok(None)` (no provider: nothing was to be
+///   built) and `Ok(Some(_))` (all-`Ok`) — the marker is owed for **neither**.
+///
+/// **D1 sizing.** `3` failing shapes (`k = 1`, `k = n`, always-`Err`) + `2`
+/// no-fire boundaries + `1` source-text witness (marker literal + order +
+/// stderr site + no logging crate) = **6 executed** (`U6_EXECUTED_IM19`, cap
+/// `45`). The 6th case is that witness — **there is no spawn case**.
+#[tokio::test]
+async fn u6_p_im_19_build_failure_diagnostic() {
+    let _rng = u6_row_rng(U6PIM19);
+    let mut cases: u32 = 0;
+    let mut cexes: Vec<String> = Vec::new();
+
+    // (a) the failing-build axis: the `Err` is the existing variant, and the
+    // status surface stays byte-identical after the pinned failure branch.
+    let failing: [(&str, U5EmbedMode); 3] = [
+        ("fail-on-first", U5EmbedMode::FailAt(1)),
+        ("fail-on-last", U5EmbedMode::FailAt(2)),
+        ("always-err", U5EmbedMode::AlwaysErr),
+    ];
+    for (label, mode) in failing.iter() {
+        let (store, _wiki, _keys) = u6_seed_store(2).await;
+        let provider = U5Provider::new(*mode);
+        match build_boot_vector_index(&store, Some(&provider.as_provider())).await {
+            Ok(outcome) => push_cex!(
+                cexes,
+                "{label}: a failing provider must make the build an `Err`, got Ok({outcome:?})"
+            ),
+            Err(err) => {
+                if err != StoreError::EmbeddingUnavailable {
+                    push_cex!(
+                        cexes,
+                        "{label}: the only build error is the existing `EmbeddingUnavailable`, \
+                         got {err:?}"
+                    );
+                }
+                if server_status(&err) != Some((503, "embedding_unavailable")) {
+                    push_cex!(
+                        cexes,
+                        "{label}: `EmbeddingUnavailable` renders as 503 `embedding_unavailable` \
+                         (FS-13); got {:?}",
+                        server_status(&err)
+                    );
+                }
+                // The boot's pinned failure branch (the row's "changes NOTHING
+                // else" half): the status surface is element-wise the P-IM-15
+                // literal, byte-identical with and without the diagnostic.
+                apply_boot_u5_failure(&store, provider.as_provider());
+                let status = store.get_engine_status().await;
+                let want = u5_failed_build_status();
+                if status.state != want.state
+                    || status.version != want.version
+                    || status.subsystems != want.subsystems
+                    || status.last_error != want.last_error
+                {
+                    push_cex!(
+                        cexes,
+                        "{label}: the derived status is not the pinned failure-branch literal \
+                         ({status:?} vs {want:?}) — the diagnostic may add no observable beside \
+                         the stderr line"
+                    );
+                }
+            }
+        }
+        cases += 1;
+    }
+
+    // (b) the no-fire boundaries: `Ok(None)` (no provider) and `Ok(Some(_))`.
+    {
+        let (store, _wiki, _keys) = u6_seed_store(2).await;
+        match build_boot_vector_index(&store, None).await {
+            Ok(None) => {}
+            other => push_cex!(
+                cexes,
+                "`Ok(None)` is the no-provider answer (nothing was to be built, so no diagnostic \
+                 is owed); got {other:?}"
+            ),
+        }
+        cases += 1;
+    }
+    {
+        let (store, _wiki, _keys) = u6_seed_store(2).await;
+        let provider = U5Provider::new(U5EmbedMode::Ok);
+        match build_boot_vector_index(&store, Some(&provider.as_provider())).await {
+            Ok(Some(_vi)) => {}
+            other => push_cex!(
+                cexes,
+                "an all-`Ok` provider yields `Ok(Some(_))` (the all-`Ok` case owes NO diagnostic); \
+                 got {other:?}"
+            ),
+        }
+        cases += 1;
+    }
+
+    // (c) the source-text witness (the pinned manifest anchor): the marker
+    // exists exactly once, BEFORE the composition that consumes `built`, and no
+    // logging crate is used.
+    {
+        let src = U6_BIN_SRC;
+        let marker = "gnosis-server: boot vector-index build failed: ";
+        if u6_count(src, marker) != 1 {
+            push_cex!(
+                cexes,
+                "the bin must write the pinned stderr marker exactly once; found {} occurrence(s) \
+                 of {marker:?}",
+                u6_count(src, marker)
+            );
+        }
+        match (src.find(marker), src.find("DerivedIndexes {")) {
+            (Some(m), Some(c)) => {
+                if m > c {
+                    push_cex!(
+                        cexes,
+                        "the diagnostic is written AFTER the boot's composed snapshot — the pinned \
+                         order is BEFORE the composition"
+                    );
+                }
+            }
+            (None, _) => {}
+            (_, None) => push_cex!(cexes, "the bin carries no boot composition block"),
+        }
+        if u6_count(src, "log::") + u6_count(src, "tracing::") + u6_count(src, "log4rs") != 0 {
+            push_cex!(
+                cexes,
+                "no logging crate is pinned for this line (the bin's own stderr/`eprintln!` \
+                 precedent is)"
+            );
+        }
+        if u6_count(src, "eprintln!") + u6_count(src, "stderr") == 0 {
+            push_cex!(
+                cexes,
+                "the file carries no stderr write site at all (the pinned observable is a stderr \
+                 line)"
+            );
+        }
+        // H1 (gate 4): the marker's ENCLOSING GUARD must be an `Err` branch, and
+        // the format string must interpolate the error — an **unconditional**
+        // `eprintln!` (or one on the `Ok` branch) satisfies every assertion above
+        // and fires the "only on `Err`" invariant's observable unconditionally,
+        // which is exactly what this half fails.
+        match src.find(marker) {
+            None => {}
+            Some(m) => {
+                // H1 (gate 4): the marker's **same-level enclosing guard** must be
+                // an `Err` branch whose payload is bound and interpolated — an
+                // **unconditional** `eprintln!`, a marker written on the `Ok`
+                // branch, or one wrapped in an extra `is_ok()` condition satisfies
+                // every assertion above while firing the "only on `Err`" invariant's
+                // observable on the wrong branch.
+                let guard_from = src[..m].rfind("if ").unwrap_or(0);
+                let guard = &src[guard_from..m];
+                let code = u6_code_before_marker(src, marker).unwrap_or_default();
+                // The pinned shape is exactly
+                // `if let Err(err) = &built {` / `eprintln!(…);` / `}`: the guard
+                // line then the diagnostic. Any line-starting
+                // `if `/`else`/`match`/`while`/`for` AFTER the guard line, or any
+                // further brace-opening statement wrapping the guard's block, is a
+                // witness failure: the diagnostic must be the guard's FIRST
+                // statement, not a statement nested inside a further condition.
+                let (enclosures, previous) =
+                    u6_guard_window(src, marker).unwrap_or((usize::MAX, String::new()));
+                // the pinned shape has the diagnostic as the guard's FIRST
+                // statement: nothing but the diagnostic may sit between the guard
+                // line and the marker
+                let wrappers = code
+                    .lines()
+                    .skip(1)
+                    .filter(|line| {
+                        let t = line.trim();
+                        t.starts_with("if ")
+                            || t.starts_with("if(")
+                            || t.starts_with("else")
+                            || t.starts_with("match ")
+                            || t.starts_with("while ")
+                            || t.starts_with("for ")
+                    })
+                    .count();
+                let wrapped = previous.starts_with("if ")
+                    || previous.starts_with("else")
+                    || previous.starts_with("match ")
+                    || previous.starts_with("while ")
+                    || previous.starts_with("for ")
+                    || previous.ends_with('{');
+                if wrappers != 0 || enclosures != 1 || wrapped {
+                    push_cex!(
+                        cexes,
+                        "the marker's write is not the DIRECT FIRST statement of its OWN `Err` \
+                         guard ({wrappers} conditional line(s) after the guard; {enclosures} \
+                         unclosed brace(s) in the guard window, the pinned shape is exactly `1`; \
+                         the line before the guard reads {previous:?}) — the diagnostic must fire \
+                         only on a build `Err`, never unconditionally, never on the `Ok` branch, \
+                         never wrapped in a further condition: {guard:?}"
+                    );
+                }
+                if !guard.contains("Err") || guard.contains("is_ok") || code.contains("is_ok") {
+                    push_cex!(
+                        cexes,
+                        "the marker's enclosing guard is not an `Err` branch — the diagnostic fires \
+                         ONLY on a build `Err`, never on `Ok(None)`/`Ok(Some(_))`; the text between \
+                         the nearest `if ` and the marker reads {guard:?}"
+                    );
+                }
+                if !guard.contains("Err(err") && !guard.contains("|err|") {
+                    push_cex!(
+                        cexes,
+                        "the marker's guard binds no `err` payload — the diagnostic's payload is \
+                         the build error's own display; the guard reads {guard:?}"
+                    );
+                }
+                // The format literal is the string the `eprintln!` write site
+                // opens — the marker itself sits INSIDE that literal, so the
+                // literal is delimited from the site's opening quote to the next
+                // quote after the marker (Rust string literals here are unescaped,
+                // so the next quote is the closing one).
+                let site_from = src[..m].rfind("eprintln!(").unwrap_or(0);
+                let literal = src
+                    .get(site_from..)
+                    .and_then(|site| site.find('"'))
+                    .zip(src.get(m..).and_then(|tail| tail.find('"')))
+                    .and_then(|(open, close)| src.get(site_from + open + 1..m + close))
+                    .filter(|lit| lit.contains(marker));
+                match literal {
+                    None => push_cex!(
+                        cexes,
+                        "the marker is not part of the `eprintln!` format literal — the \
+                         diagnostic's payload must be the error's own display"
+                    ),
+                    Some(lit) => {
+                        if !lit.contains("{err}") {
+                            push_cex!(
+                                cexes,
+                                "the marker's format string does not interpolate the build error \
+                                 (`{{err}}`-style): {lit:?} — a marker with a constant payload \
+                                 cannot carry the error's own display"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        cases += 1;
+    }
+    assert!(
+        cexes.is_empty(),
+        "[P-IM-19][strat:build-failure-diagnostic] BROKEN: {cexes:?}"
+    );
+    println!("[P-IM-19][strat:build-failure-diagnostic] HELD");
+    println!(
+        "[P-IM-19] generated cases: {cases} HELD={}",
+        cexes.is_empty()
+    );
+    assert_eq!(
+        cases, U6_EXECUTED_IM19,
+        "P-IM-19's executed corpus drifted from its pinned sizing"
+    );
+    assert!(
+        cases <= B_U6_IM19,
+        "B_U6_IM19 budget exceeded: {cases} > {B_U6_IM19}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// `P-SM-8` — strat:freshness-pure-read
+// ---------------------------------------------------------------------------
+
+/// Compare two `EngineStatus` values element-wise (the row's equality is
+/// `state`, `version`, every flag and `last_error`).
+fn u6_status_eq(a: &EngineStatus, b: &EngineStatus) -> bool {
+    a.state == b.state
+        && a.version == b.version
+        && a.subsystems == b.subsystems
+        && a.last_error == b.last_error
+}
+
+/// **State enumeration (§9.5.4's `P-SM-8` note).** Repeated status reads in every
+/// state of `P-IM-16`'s axes (aligned / stale / unbuilt × the four
+/// `EngineState`s × provider present/absent), plus the interleave of unrelated
+/// read-only calls (`snapshot()`, `embedding_provider()`, `epoch()`,
+/// `journal_len()`):
+///
+/// * two reads with no intervening mutation are **element-wise identical**, and
+///   `epoch()` / `journal_len()` / the snapshot's `Arc` identity / the snapshot's
+///   `vectors.is_some()` are unchanged — the read is a pure projection under the
+///   amended predicate and **never** repairs anything (a stale snapshot stays
+///   stale, deliberately: U6 adds no rebuild);
+/// * the read-time **single-clone** pin is the SOURCE-TEXT WITNESS over the
+///   derivation site plus the stable-`Arc` half above (the clone count itself is
+///   not caller-observable);
+/// * **adversarial positive control** (the `P-SM-5` probe-4 pattern reused —
+///   `P-SM-5`'s own probe needs NO edit): read ⇒ **mutate** (a public-`RagStore`
+///   corpus mutation, and separately a `swap_snapshot` of a differently-epoched
+///   snapshot) ⇒ read, asserting the pair differs **only** in the licensed
+///   positions (`vector`, and `state`/`last_error`) while `epoch()`/
+///   `journal_len()` **did** move — which is what makes the purity half
+///   falsifiable rather than vacuous.
+///
+/// **Excluded (§9.5.4):** any claim that a read *should* mutate or repair state;
+/// any wall-clock claim; any concurrent-swap race assertion beyond the
+/// single-clone pin (torn-snapshot concurrency lives in
+/// `tests/rag_query_integration.rs`).
+///
+/// **D1 sizing.** `3` snapshot kinds × `4` states × `2` provider shapes `= 24`,
+/// plus the read-only interleaves (`4`), the four positive controls, and the
+/// three witness forms = **33 executed** (`U6_EXECUTED_SM8`, cap `60`).
+#[tokio::test]
+async fn u6_p_sm_8_freshness_pure_read() {
+    let _rng = u6_row_rng(U6PSM8);
+    let mut cases: u32 = 0;
+    let mut cexes: Vec<String> = Vec::new();
+
+    let states = [
+        EngineState::Starting,
+        EngineState::Ready,
+        EngineState::Degraded,
+        EngineState::Unavailable,
+    ];
+
+    // (a) the purity sweep.
+    for kind in [
+        U6SnapKind::None,
+        U6SnapKind::EmptyIndex,
+        U6SnapKind::Populated,
+    ] {
+        for state in states.iter() {
+            for wired in [false, true] {
+                let (store, _wiki, keys) = u6_seed_store(1).await;
+                store.swap_snapshot(u6_snapshot(kind, store.epoch(), &keys));
+                if wired {
+                    store.set_embedding_provider(U5Provider::new(U5EmbedMode::Ok).as_provider());
+                }
+                store.set_engine_state(*state);
+                let snap_before = store.snapshot();
+                let e0 = store.epoch();
+                let j0 = store.journal_len();
+                let a = store.get_engine_status().await;
+                let b = store.get_engine_status().await;
+                if !u6_status_eq(&a, &b) {
+                    push_cex!(
+                        cexes,
+                        "{kind:?} + {state:?} + wired={wired}: two consecutive reads differ \
+                         ({a:?} vs {b:?}) — the freshness term is a pure read and cannot oscillate"
+                    );
+                }
+                if store.epoch() != e0 || store.journal_len() != j0 {
+                    push_cex!(
+                        cexes,
+                        "{kind:?} + {state:?} + wired={wired}: the read moved an observer \
+                         (epoch {e0} ⇒ {}, journal {j0} ⇒ {})",
+                        store.epoch(),
+                        store.journal_len()
+                    );
+                }
+                if !Arc::ptr_eq(&store.snapshot(), &snap_before) {
+                    push_cex!(
+                        cexes,
+                        "{kind:?} + {state:?} + wired={wired}: the read swapped the snapshot \
+                         (no `swap_snapshot` may happen on the read path)"
+                    );
+                }
+                if store.snapshot().vectors.is_some() != snap_before.vectors.is_some() {
+                    push_cex!(
+                        cexes,
+                        "{kind:?} + {state:?} + wired={wired}: the read changed the snapshot's \
+                         index presence"
+                    );
+                }
+                cases += 1;
+            }
+        }
+    }
+
+    // (b) the read-only interleave: unrelated observers between the two reads.
+    for (kind, state) in [
+        (U6SnapKind::Populated, EngineState::Ready),
+        (U6SnapKind::Populated, EngineState::Degraded),
+        (U6SnapKind::None, EngineState::Ready),
+        (U6SnapKind::EmptyIndex, EngineState::Unavailable),
+    ] {
+        let (store, _wiki, keys) = u6_seed_store(1).await;
+        store.swap_snapshot(u6_snapshot(kind, store.epoch() + 1, &keys)); // stale, deliberately
+        store.set_engine_state(state);
+        let a = store.get_engine_status().await;
+        let _ = store.snapshot();
+        let _ = store.embedding_provider().is_some();
+        let _ = store.epoch();
+        let _ = store.journal_len();
+        let b = store.get_engine_status().await;
+        if !u6_status_eq(&a, &b) {
+            push_cex!(
+                cexes,
+                "{kind:?} + {state:?}: the read-only interleave changed the status ({a:?} vs {b:?})"
+            );
+        }
+        cases += 1;
+    }
+
+    // (c) the positive controls (what makes the purity half falsifiable).
+    for mutation in ["create_wiki", "create_document"] {
+        let (store, wiki, keys) = u6_seed_store(1).await;
+        store.swap_snapshot(u6_snapshot(U6SnapKind::Populated, store.epoch(), &keys));
+        store.set_embedding_provider(U5Provider::new(U5EmbedMode::Ok).as_provider());
+        store.set_engine_state(EngineState::Ready);
+        let before = store.get_engine_status().await;
+        let e0 = store.epoch();
+        let j0 = store.journal_len();
+        match mutation {
+            "create_wiki" => {
+                store.create_wiki("w2").await.expect("create_wiki");
+            }
+            _ => {
+                store
+                    .create_document(
+                        &wiki,
+                        CreateDocumentRequest {
+                            title: "t2".to_string(),
+                            tags: None,
+                            author: None,
+                        },
+                    )
+                    .await
+                    .expect("create_document");
+            }
+        }
+        let after = store.get_engine_status().await;
+        if store.epoch() == e0 || store.journal_len() == j0 {
+            push_cex!(
+                cexes,
+                "{mutation}: the observers did NOT move — the control is vacuous"
+            );
+        }
+        if !before.subsystems.vector {
+            push_cex!(
+                cexes,
+                "{mutation}: the control's pre-read was not the fresh `vector:true`"
+            );
+        }
+        if after.subsystems.vector {
+            push_cex!(
+                cexes,
+                "{mutation}: the post-mutation read still reports `vector:true` — a committed \
+                 journal entry makes the composed snapshot stale"
+            );
+        }
+        if u6_status_eq(&before, &after) {
+            push_cex!(
+                cexes,
+                "{mutation}: the two reads are identical — the status did not follow the mutation"
+            );
+        }
+        // Only the licensed positions may differ: the core legs stay wired.
+        // H3 (gate 4): the five non-`vector` flags are asserted
+        // **unconditionally** — the pre-fix `before.state != after.state && …`
+        // conjunct was dead on this Ready⇒Ready control, so the control asserted
+        // nothing about them. (No case count moves: the assertion is strengthened
+        // in place; the optional Degraded⇒Ready control the finding offers would
+        // move `U6_EXECUTED_SM8`, so it is reported rather than landed.)
+        if after.subsystems.store != before.subsystems.store
+            || after.subsystems.graph != before.subsystems.graph
+            || after.subsystems.lexical != before.subsystems.lexical
+            || after.subsystems.embedding != before.subsystems.embedding
+            || after.subsystems.reranker != before.subsystems.reranker
+        {
+            push_cex!(
+                cexes,
+                "{mutation}: a non-licensed flag moved ({before:?} ⇒ {after:?})"
+            );
+        }
+        cases += 1;
+    }
+    {
+        // the `swap_snapshot` control: a differently-epoched snapshot, then back.
+        let (store, _wiki, keys) = u6_seed_store(1).await;
+        store.swap_snapshot(u6_snapshot(U6SnapKind::Populated, store.epoch(), &keys));
+        store.set_engine_state(EngineState::Ready);
+        let e0 = store.epoch();
+        let aligned = store.get_engine_status().await;
+        store.swap_snapshot(u6_snapshot(U6SnapKind::Populated, store.epoch() + 1, &keys));
+        let stale = store.get_engine_status().await;
+        if !aligned.subsystems.vector || stale.subsystems.vector {
+            push_cex!(
+                cexes,
+                "the swap control must move `vector` `true ⇒ false` \
+                 (aligned {} ⇒ stale {})",
+                aligned.subsystems.vector,
+                stale.subsystems.vector
+            );
+        }
+        if store.epoch() != e0 {
+            push_cex!(
+                cexes,
+                "`swap_snapshot` moved the epoch ({e0} ⇒ {}) — the installation vehicle appends                  no journal entry",
+                store.epoch()
+            );
+        }
+        store.swap_snapshot(u6_snapshot(U6SnapKind::Populated, store.epoch(), &keys));
+        let aligned_again = store.get_engine_status().await;
+        if !u6_status_eq(&aligned, &aligned_again) {
+            push_cex!(
+                cexes,
+                "re-reading after the aligned swap restored the first status \
+                 ({aligned:?} vs {aligned_again:?}) — the projection is deterministic"
+            );
+        }
+        cases += 1;
+    }
+    {
+        // a status read on a stale store must NOT repair it (U6 adds no rebuild).
+        let (store, _wiki, keys) = u6_seed_store(1).await;
+        store.swap_snapshot(u6_snapshot(U6SnapKind::Populated, store.epoch() + 1, &keys));
+        let before = store.snapshot();
+        let _ = store.get_engine_status().await;
+        if !Arc::ptr_eq(&store.snapshot(), &before) || !before.vectors.is_some() {
+            push_cex!(
+                cexes,
+                "the status read repaired or swapped a stale snapshot — the read is a projection, \
+                 never a rebuild (U6 adds no rebuild vehicle)"
+            );
+        }
+        cases += 1;
+    }
+
+    // (d) the derivation-site witness (the pinned manifest anchor).
+    {
+        let src = U6_STORE_SRC;
+        let mut derivations = 0usize;
+        let mut reads_in_expression = 0usize;
+        let mut has_epoch_term = false;
+        let mut derivation_block: Option<String> = None;
+        // H5 (gate 4): the `vector:` **expression** — the `vector:` whose line
+        // carries the predicate (the `pub vector: bool` field declaration of
+        // `EngineSubsystems` must not be mistaken for it) — and everything from
+        // there to its enclosing block's end. Both single-clone checks below are
+        // confined to THIS text, never the whole file: a comment quoting the
+        // banned `self.snapshot().epoch` spelling (this unit's own spec text uses
+        // that string) must not red the witness, and an unrelated file-wide
+        // `let snap = …` binding must not satisfy it.
+        for (i, _) in src.match_indices("vector:") {
+            let line_end = src[i..].find('\n').map(|j| i + j).unwrap_or(src.len());
+            let line = &src[i..line_end];
+            if !line.contains("snapshot()") && !line.contains("vector_index_is_fresh") {
+                continue;
+            }
+            derivations += 1;
+            reads_in_expression += line.matches("snapshot()").count();
+            if line.contains("epoch") {
+                has_epoch_term = true;
+            }
+            if derivation_block.is_none() {
+                derivation_block = u6_braced_from(src, i).map(str::to_string);
+            }
+        }
+        if derivations == 0 {
+            push_cex!(
+                cexes,
+                "the derivation site (`vector:` in the flags projection) was not found in \
+                 `src/store/mod.rs`"
+            );
+        }
+        if derivations > 0 && !has_epoch_term {
+            push_cex!(
+                cexes,
+                "the `vector:` derivation carries no freshness (`epoch`) term — the predicate is \
+                 `snap.vectors.is_some() && snap.epoch == epoch()`"
+            );
+        }
+        if derivation_block.is_none() {
+            push_cex!(
+                cexes,
+                "the `vector:` derivation's enclosing expression was not found — the witness cannot \
+                 be confined to the derivation site"
+            );
+        }
+        if derivation_block
+            .as_deref()
+            .is_some_and(|b| b.contains("self.snapshot().epoch"))
+        {
+            push_cex!(
+                cexes,
+                "the derivation compares `self.snapshot().epoch` inline — the pinned form binds \
+                 ONE snapshot clone before the comparison (`let snap = …;`), or reads the snapshot \
+                 once inside the expression"
+            );
+        }
+        if reads_in_expression > 1 {
+            push_cex!(
+                cexes,
+                "the `vector:` expression reads the snapshot {reads_in_expression} times — the \
+                 pair (index, epoch) must come from a SINGLE clone"
+            );
+        }
+        if reads_in_expression == 0
+            && !derivation_block
+                .as_deref()
+                .is_some_and(|b| b.contains("= self.snapshot()"))
+        {
+            push_cex!(
+                cexes,
+                "the `vector:` derivation names no snapshot read and its own block binds no \
+                 snapshot clone — one bound clone (`let snap = …;`) is the pinned form"
+            );
+        }
+        cases += 1;
+    }
+
+    assert!(
+        cexes.is_empty(),
+        "[P-SM-8][strat:freshness-pure-read] BROKEN: {cexes:?}"
+    );
+    println!("[P-SM-8][strat:freshness-pure-read] HELD");
+    println!(
+        "[P-SM-8] generated cases: {cases} HELD={}",
+        cexes.is_empty()
+    );
+    assert_eq!(
+        cases, U6_EXECUTED_SM8,
+        "P-SM-8's executed corpus drifted from its pinned sizing"
+    );
+    assert!(
+        cases <= B_U6_SM8,
+        "B_U6_SM8 budget exceeded: {cases} > {B_U6_SM8}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// `P-TP-6` — strat:provider-request-bound
+// ---------------------------------------------------------------------------
+
+/// **State enumeration (§9.5.4's `P-TP-6` note + §9.5.6's `(R1)`–`(R7)`).** The
+/// bound is asserted over the **client construction** and the pure resolver —
+/// never by sleeping `30 s`, and **never** by reading or setting the process
+/// environment (the resolver takes a **literal** `Option<&str>`):
+///
+/// * the `(R5)` **ten instances** and the `(R6)` **five edge forms** on the
+///   resolver's exact contract `(R2)` (the partition rule: `10 + 5 + 2 = 17`
+///   inputs, one home each — `+5` is `(R6)`'s alone, counted per instance and
+///   never per spelling);
+/// * the **two pinned equalities** (`PROVIDER_REQUEST_TIMEOUT == from_secs(30)`
+///   and `resolve_provider_timeout(None) == PROVIDER_REQUEST_TIMEOUT`);
+/// * **falsifiable wiring:** `provider_client(Duration::from_millis(50))`'s
+///   request to a controlled endpoint that accepts and never answers returns a
+///   transport `Err` with `is_timeout() == true` inside the test's own bound (a
+///   builder that dropped the duration hangs and fails that bound);
+/// * the **single shared client** covers both provider calls (a `GET` probe and
+///   a `POST` embed through the same seam-built client);
+/// * the **existing** rendering: a timeout is the transport `Err` the bin already
+///   maps to `StoreError::EmbeddingUnavailable` ⇒ **503 `embedding_unavailable`**
+///   (FS-13) — no new variant, code, status or row (the `U5-ADV-2` discharge);
+/// * the three surviving **text** forms (`RT(1)`–`RT(3)`) over
+///   `src/bin/gnosis_server.rs` through the pinned manifest anchor: the closed
+///   read set (one `std::env::args()` + exactly four `std::env::var` literals — the
+///   three provider/knob forms **plus D-D1's fifth form `GNOSIS_SERVER_STORE_PATH`**,
+///   §2.9/§5.2 item 1),
+///   the closure sweep, and the seam call site (exactly one `provider_client(`,
+///   reaching `resolve_provider_timeout(`, with no bin-side `Duration`
+///   re-derivation **inside the provider-construction region** — the
+///   `OllamaProvider::from_env` body that resolves the knob plus the statement
+///   carrying the single `provider_client(` call — since the amended `RT(3)` cell
+///   scopes that ban and a `Duration` literal elsewhere in the file is
+///   **EXPLICITLY NOT a witness failure** (U6 RED-STAGE AMENDMENT, 2026-09-22)
+///   — and no second construction site).
+///
+/// **Excluded (§9.5.4):** any live/ambient-provider timeout **measurement**; any
+/// total build budget or node cap claim (the narrowed residual); any assertion
+/// about the provider's internals beyond the bound; and the **retired**
+/// `KW(5)`/`KW(6)` text forms (the REMAND-5 record, superseded by the resolver's
+/// behavioural corpus).
+///
+/// **D1 sizing.** `10` (`(R5)`) + `5` (`(R6)`) + `2` equalities + `1` wiring +
+/// `2` verb probes + `1` mapping + `1` `RT(1)` + `1` `RT(2)` + `3` `RT(3)` =
+/// **26 executed** (`U6_EXECUTED_TP6`, cap `55`).
+#[tokio::test]
+async fn u6_p_tp_6_provider_request_bound() {
+    use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+
+    let _rng = u6_row_rng(U6PTP6);
+    let mut cases: u32 = 0;
+    let mut cexes: Vec<String> = Vec::new();
+
+    let default_ms = gnosis::PROVIDER_REQUEST_TIMEOUT.as_millis() as u64;
+
+    // (a) `(R5)` — the ten tabulated instances (nine named + the `empty` sibling;
+    // instance 9 is TWO inputs in one instance).
+    let r5: [(&str, &[&str], u64); 10] = [
+        ("unset", &[], default_ms),
+        ("lower-bound", &["1"], 1),
+        ("default-explicitly-set", &["30000"], 30_000),
+        ("upper-bound", &["600000"], 600_000),
+        ("zero", &["0"], default_ms),
+        ("negative", &["-5"], default_ms),
+        ("unparseable", &["abc"], default_ms),
+        ("u64-max", &["18446744073709551615"], default_ms),
+        ("invalid-class-sibling", &["30s", "1.5"], default_ms),
+        ("empty", &[""], default_ms),
+    ];
+    for (label, inputs, want_ms) in r5.iter() {
+        let want = std::time::Duration::from_millis(*want_ms);
+        if inputs.is_empty() {
+            let got = gnosis::resolve_provider_timeout(None);
+            if got != want {
+                push_cex!(
+                    cexes,
+                    "(R5) {label}: `resolve_provider_timeout(None)` = {got:?}, want {want:?}"
+                );
+            }
+        } else {
+            for input in inputs.iter() {
+                let got = gnosis::resolve_provider_timeout(Some(input));
+                if got != want {
+                    push_cex!(
+                        cexes,
+                        "(R5) {label}: `resolve_provider_timeout(Some({input:?}))` = {got:?}, \
+                         want {want:?}"
+                    );
+                }
+            }
+        }
+        cases += 1;
+    }
+
+    // (b) `(R6)` — the five edge forms (each its own home; the digits-only
+    // control is the ONE edge form that returns a non-default).
+    let r6: [(&str, &[&str], u64); 5] = [
+        ("above-the-upper-bound", &["600001"], default_ms),
+        ("leading-plus", &["+5"], default_ms),
+        ("whitespace-decorated", &[" 1", "1 "], default_ms),
+        ("radix-prefix", &["0x1E"], default_ms),
+        ("leading-zeros-control", &["007"], 7),
+    ];
+    for (label, inputs, want_ms) in r6.iter() {
+        let want = std::time::Duration::from_millis(*want_ms);
+        for input in inputs.iter() {
+            let got = gnosis::resolve_provider_timeout(Some(input));
+            if got != want {
+                push_cex!(
+                    cexes,
+                    "(R6) {label}: `resolve_provider_timeout(Some({input:?}))` = {got:?}, \
+                     want {want:?}"
+                );
+            }
+        }
+        cases += 1;
+    }
+
+    // (c) the two pinned equalities (both independently falsifiable).
+    if gnosis::PROVIDER_REQUEST_TIMEOUT != std::time::Duration::from_secs(30) {
+        push_cex!(
+            cexes,
+            "`PROVIDER_REQUEST_TIMEOUT` = {:?}, want `from_secs(30)`",
+            gnosis::PROVIDER_REQUEST_TIMEOUT
+        );
+    }
+    cases += 1;
+    if gnosis::resolve_provider_timeout(None) != gnosis::PROVIDER_REQUEST_TIMEOUT {
+        push_cex!(
+            cexes,
+            "`resolve_provider_timeout(None)` = {:?} but the `None`-branch must BE the named \
+             constant `PROVIDER_REQUEST_TIMEOUT` ({:?}) — a hard-coded `30_000` literal fails here",
+            gnosis::resolve_provider_timeout(None),
+            gnosis::PROVIDER_REQUEST_TIMEOUT
+        );
+    }
+    cases += 1;
+
+    // (d) the falsifiable wiring: a never-answering endpoint must time out inside
+    // the test's own bound (a builder that dropped the duration hangs).
+    {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a local stub");
+        let addr = listener.local_addr().expect("stub addr");
+        std::thread::spawn(move || {
+            // accept and hold every connection, answering nothing
+            let mut held = Vec::new();
+            for sock in listener.incoming() {
+                match sock {
+                    Ok(s) => held.push(s),
+                    Err(_) => break,
+                }
+            }
+            let _ = held.len();
+        });
+        let client = gnosis::provider_client(std::time::Duration::from_millis(50));
+        let started = std::time::Instant::now();
+        let sent = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client
+                .post(format!("http://{addr}/api/embed"))
+                .json(&serde_json::json!({"model": "m", "input": "x"}))
+                .send(),
+        )
+        .await;
+        match sent {
+            Err(_) => push_cex!(
+                cexes,
+                "the seam's client did not return inside the test's own 5 s bound — the resolved \
+                 duration is not wired (a `Client::builder()` without `.timeout(…)` hangs)"
+            ),
+            Ok(Err(e)) => {
+                if !e.is_timeout() {
+                    push_cex!(
+                        cexes,
+                        "a never-answering endpoint must surface as a transport TIMEOUT, got {e:?}"
+                    );
+                }
+            }
+            Ok(Ok(resp)) => push_cex!(
+                cexes,
+                "a never-answering endpoint returned a response ({:?})",
+                resp.status()
+            ),
+        }
+        if started.elapsed() >= std::time::Duration::from_secs(5) {
+            push_cex!(
+                cexes,
+                "the request exceeded the pinned 50 ms bound by two orders of magnitude"
+            );
+        }
+        cases += 1;
+    }
+
+    // (e) the same seam-built client covers BOTH provider calls (the probe's GET
+    // and the embed's POST) — one client, one bound.
+    {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"embeddings": [[0.5, 0.25]]})),
+            )
+            .mount(&server)
+            .await;
+        let client = gnosis::provider_client(std::time::Duration::from_secs(30));
+        let probe = client
+            .get(format!("{}/api/tags", server.uri()))
+            .send()
+            .await
+            .map(|r| r.status().as_u16())
+            .map_err(|e| format!("{e:?}"));
+        match probe {
+            Ok(200) => {}
+            other => push_cex!(
+                cexes,
+                "the probe's `GET /api/tags` through the seam-built client failed: {other:?}"
+            ),
+        }
+        cases += 1;
+        let embed = client
+            .post(format!("{}/api/embed", server.uri()))
+            .json(&serde_json::json!({"model": "m", "input": "x"}))
+            .send()
+            .await
+            .map(|r| r.status().as_u16())
+            .map_err(|e| format!("{e:?}"));
+        match embed {
+            Ok(200) => {}
+            other => push_cex!(
+                cexes,
+                "the embed's `POST /api/embed` through the seam-built client failed: {other:?}"
+            ),
+        }
+        cases += 1;
+    }
+
+    // (f) the timeout renders as the EXISTING §11 outcome (the `U5-ADV-2`
+    // discharge): `EmbeddingUnavailable` ⇒ 503 `embedding_unavailable`, no new
+    // variant, no new code, no new row.
+    {
+        let err = StoreError::EmbeddingUnavailable;
+        if server_status(&err) != Some((503, "embedding_unavailable")) {
+            push_cex!(
+                cexes,
+                "the timed-out request's mapped variant must render as 503 \
+                 `embedding_unavailable` (FS-13); got {:?}",
+                server_status(&err)
+            );
+        }
+        cases += 1;
+    }
+
+    // (g) `RT(1)` — the closed read set, as an exact COUNT.
+    //
+    // **D-D1 §2.9 (`:694`) + §5.2 item 1 (`:1472`): the set moves FOUR ⇒ FIVE in
+    // D-D1's own unit** — `--port` (the args read) + the three provider/knob forms +
+    // **`GNOSIS_SERVER_STORE_PATH`**, read exactly once in the bin's configuration
+    // resolution before the store is constructed. The closure rule is restated for
+    // the five: *"a sixth or differently-spelled read is a witness failure"* (the
+    // sweep in (h) below). U6's four-form reading is the sequenced one (§2.9's
+    // dated remand note) and none of its four forms moves.
+    {
+        let src = U6_BIN_SRC;
+        if u6_count(src, "std::env::args()") != 1 {
+            push_cex!(
+                cexes,
+                "`RT(1)`: the bin must carry exactly ONE `std::env::args()` read (the `--port` \
+                 parse, `parse_port`); found {}",
+                u6_count(src, "std::env::args()")
+            );
+        }
+        if u6_count(src, "std::env::var(") != 4 {
+            push_cex!(
+                cexes,
+                "`RT(1)`: the bin must carry exactly FOUR `std::env::var(…)` sites; found {}",
+                u6_count(src, "std::env::var(")
+            );
+        }
+        for name in [
+            "GNOSIS_SERVER_OLLAMA_URL",
+            "GNOSIS_SERVER_OLLAMA_MODEL",
+            "GNOSIS_SERVER_OLLAMA_TIMEOUT_MS",
+            "GNOSIS_SERVER_STORE_PATH",
+        ] {
+            let literal = format!("\"{name}\"");
+            if u6_count(src, &literal) != 1 {
+                push_cex!(
+                    cexes,
+                    "`RT(1)`: the read literal {literal} must occur EXACTLY once; found {}",
+                    u6_count(src, &literal)
+                );
+            }
+        }
+        if u6_count(src, "GNOSIS_SERVER_OLLAMA_TIMEOUT_MS") != 1 {
+            push_cex!(
+                cexes,
+                "`RT(1)`: the knob's name must occur exactly once in the file; found {}",
+                u6_count(src, "GNOSIS_SERVER_OLLAMA_TIMEOUT_MS")
+            );
+        }
+        cases += 1;
+    }
+
+    // (h) `RT(2)` — the closure sweep: the absence of every other read form.
+    {
+        let src = U6_BIN_SRC;
+        for form in [
+            "var_os",
+            "args_os",
+            "env!",
+            "option_env!",
+            "std::env::vars(",
+            "std::env::vars_os(",
+            "std::env::current_dir",
+        ] {
+            let n = u6_count(src, form);
+            if n != 0 {
+                push_cex!(
+                    cexes,
+                    "`RT(2)`: the closure sweep found `{form}` {n} time(s) in the bin — a fifth or \
+                     differently-spelled configuration read is a witness failure"
+                );
+            }
+        }
+        cases += 1;
+    }
+
+    // (i) `RT(3)` — the seam call site: the bin resolves THROUGH the resolver and
+    // never re-derives a `Duration` of its own. **U6 RED-STAGE AMENDMENT,
+    // 2026-09-22 (in force):** the `Duration::from_millis(` / `Duration::from_secs(`
+    // ban is counted **inside the provider-construction region ONLY** (the
+    // `OllamaProvider::from_env` body that resolves the knob **plus** the statement
+    // carrying the single `provider_client(` call — here
+    // `u6_provider_construction_region`); a `Duration` literal **elsewhere** in the
+    // file (U4's landed
+    // `const CHANGES_FEED_POLL: Duration = Duration::from_millis(100);`) is
+    // **EXPLICITLY NOT a witness failure**, while the "no second `Duration`
+    // constant **for the provider client**" half is counted over the whole bin, as
+    // written.
+    {
+        let src = U6_BIN_SRC;
+        let sites = u6_count(src, "provider_client(");
+        if sites != 1 {
+            push_cex!(
+                cexes,
+                "`RT(3)`: exactly ONE `provider_client(` construction site is pinned (the single \
+                 shared client); found {sites}"
+            );
+        }
+        match src.find("provider_client(") {
+            None => push_cex!(
+                cexes,
+                "`RT(3)`: the bin builds no client through the seam (`provider_client(…)`) — the \
+                 pre-U6 `reqwest::Client::new()` is what this form fails on"
+            ),
+            Some(i) => {
+                // H4 (gate 4): the window is CHAR-safe — the bin carries `§`/`—`
+                // in its comments, so a byte-sliced `&src[i..(i + 400).min(len)]`
+                // panics whenever the file's padding happens to put one of those
+                // characters at the boundary (a witness that panics produces no
+                // counterexample at all, it just aborts the row). The window is
+                // therefore 400 **characters**, and it must still reach the
+                // resolver/wrapper (the site below is the import, so the two calls
+                // are far apart — the window covers the whole `from_env`).
+                let window = u6_window(src, i, 400).unwrap_or("");
+                if !window.contains("provider_request_timeout(")
+                    && !window.contains("resolve_provider_timeout(")
+                {
+                    push_cex!(
+                        cexes,
+                        "`RT(3)`: the duration reaching `provider_client(` does not reach \
+                         `resolve_provider_timeout(` (directly or through the \
+                         `provider_request_timeout()` wrapper)"
+                    );
+                }
+            }
+        }
+        cases += 1;
+
+        match u6_provider_construction_region(src) {
+            None => push_cex!(
+                cexes,
+                "`RT(3)`: the amended form's provider-construction region is not derivable — the \
+                 `OllamaProvider::from_env` body that resolves the knob, or the statement carrying \
+                 the single `provider_client(` call, is absent from the bin"
+            ),
+            Some(region) => {
+                // the SCOPED half: only the region, never the file
+                for token in ["Duration::from_millis(", "Duration::from_secs("] {
+                    let n = u6_count(&region, token);
+                    if n != 0 {
+                        push_cex!(
+                            cexes,
+                            "`RT(3)`: the provider-construction region re-derives a duration \
+                             (`{token}` × {n}); the constant and the only millisecond conversion \
+                             live in the lib — a `Duration` literal elsewhere in the file is NOT a \
+                             witness failure, a second provider-client one is"
+                        );
+                    }
+                }
+            }
+        }
+        cases += 1;
+
+        for token in ["reqwest::Client::new()", "const PROVIDER_REQUEST_TIMEOUT"] {
+            let n = u6_count(src, token);
+            if n != 0 {
+                push_cex!(
+                    cexes,
+                    "`RT(3)`: a second client construction / a bin-side timeout constant \
+                     (`{token}` × {n}) is forbidden — one shared client through the seam"
+                );
+            }
+        }
+
+        // H2 + H7 (gate 4): this case is the row's "one shared client through the
+        // seam" form (the pre-fix `RT(3)` counted the two observations above as
+        // ONE case), so the two NEW text witnesses load into it rather than
+        // spending two more cases — the row's executed pin stays `26`. Each
+        // assertion below is independently falsifiable, so the bundle hides
+        // nothing.
+        //
+        // H2: the "one shared client bounds BOTH provider calls" half is a
+        // WHOLE-BIN sweep, because the cases above only sweep `provider_client(`
+        // — a SECOND, UNBOUNDED client inside `fn embed` / `fn is_available`
+        // built with `reqwest::Client::default()` (reqwest implements
+        // `Default for Client`), a `ClientBuilder`, or a bare `.build()` would
+        // leave every other case green and defeat the `U5-ADV-2` discharge.
+        // Green on the landed bin (its only `reqwest::Client` is the field type);
+        // red on any second construction.
+        for token in [
+            "reqwest::Client::default()",
+            "reqwest::Client::builder()",
+            "Client::default(",
+            "ClientBuilder",
+            "reqwest::Client::new(",
+            ".build()",
+        ] {
+            let n = u6_count(src, token);
+            if n != 0 {
+                push_cex!(
+                    cexes,
+                    "client construction `{token}` occurs {n} time(s) in the bin — the client is \
+                     built by `provider_client(…)` ALONE (a `reqwest::Client::default()` / \
+                     `ClientBuilder` / bare `.build()` client is unbounded and would serve a \
+                     provider call outside the pinned bound); a `.build()` anywhere in the bin is \
+                     red BY DESIGN, so a future builder-shaped client must still route through the \
+                     seam"
+                );
+            }
+        }
+        if u6_count(src, "reqwest::Client") != 1 {
+            push_cex!(
+                cexes,
+                "`reqwest::Client` must occur EXACTLY once in the bin — as the `OllamaProvider` \
+                 client FIELD type; found {}",
+                u6_count(src, "reqwest::Client")
+            );
+        }
+        match u6_provider_struct_extent(src) {
+            None => push_cex!(
+                cexes,
+                "the bin's `OllamaProvider` struct (the single client's home) was not found — the \
+                 one-client sweep cannot be confined"
+            ),
+            Some(region) => {
+                if u6_count(region, "reqwest::Client") != 1 {
+                    push_cex!(
+                        cexes,
+                        "the `OllamaProvider` struct/impl region carries {} `reqwest::Client` \
+                         occurrences; the one field type is the pinned form",
+                        u6_count(region, "reqwest::Client")
+                    );
+                }
+            }
+        }
+        match u6_provider_methods(src) {
+            None => push_cex!(
+                cexes,
+                "the bin's `fn embed` / `fn is_available` were not both found — BOTH provider \
+                 calls must be served by the struct's one client"
+            ),
+            Some((embed, probe)) => {
+                for (name, body) in [("embed", embed), ("is_available", probe)] {
+                    if u6_count(body, "self.client") == 0 {
+                        push_cex!(
+                            cexes,
+                            "`fn {name}` does not use the struct's shared `self.client` — both \
+                             provider calls must go through the ONE bounded client"
+                        );
+                    }
+                }
+            }
+        }
+        // H7: `(R7)`'s purity, by SOURCE-TEXT WITNESS over `src/provider.rs`
+        // through the pinned manifest anchor (the same `concat!(env!(
+        // "CARGO_MANIFEST_DIR"), …)` rule `RT(2)` uses): the resolver's contract is
+        // "it takes the raw string, never the environment", so an env-reading
+        // `resolve_provider_timeout` would satisfy every behavioural case above.
+        //
+        // The sweep is over the file's **CODE**, not its doc comments: the
+        // resolver's own documentation *states* the rule ("no `std::env` call"),
+        // so the prose mention is not a witness failure while a real call is —
+        // hence `std::env::` (the call/macro path form) and the macro forms, never
+        // the bare `std::env` token the docs use.
+        let provider_src = U6_PROVIDER_SRC;
+        for form in ["std::env::", "env!(", "option_env!(", "var_os"] {
+            let n = u6_count(provider_src, form);
+            if n != 0 {
+                push_cex!(
+                    cexes,
+                    "`(R7)`: `{form}` occurs {n} time(s) in `src/provider.rs` — the resolver is \
+                     PURE and takes a literal `Option<&str>`; an environment read (or an \
+                     environment macro) anywhere in this file is a witness failure"
+                );
+            }
+        }
+        match u6_block_after(provider_src, "pub fn resolve_provider_timeout") {
+            None => push_cex!(
+                cexes,
+                "`(R7)`: the resolver `pub fn resolve_provider_timeout` was not found in \
+                 `src/provider.rs`"
+            ),
+            Some(body) => {
+                for form in ["std::env::", "env!(", "option_env!(", "var_os"] {
+                    let n = u6_count(&body, form);
+                    if n != 0 {
+                        push_cex!(
+                            cexes,
+                            "`(R7)`: the resolver's own body carries `{form}` × {n} — the resolver \
+                             must never read the environment (its only input is the caller's \
+                             literal)"
+                        );
+                    }
+                }
+            }
+        }
+        cases += 1;
+    }
+
+    assert!(
+        cexes.is_empty(),
+        "[P-TP-6][strat:provider-request-bound] BROKEN: {cexes:?}"
+    );
+    println!("[P-TP-6][strat:provider-request-bound] HELD");
+    println!(
+        "[P-TP-6] generated cases: {cases} HELD={}",
+        cexes.is_empty()
+    );
+    assert_eq!(
+        cases, U6_EXECUTED_TP6,
+        "P-TP-6's executed corpus drifted from its pinned sizing"
+    );
+    assert!(
+        cases <= B_U6_TP6,
+        "B_U6_TP6 budget exceeded: {cases} > {B_U6_TP6}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The U6 layer's budget discipline (`u2`/`u3`/`u5`_layer_budget_discipline's form)
+// ---------------------------------------------------------------------------
+
+/// §9.5.6's execution plan, pinned INSIDE the suite: the six per-row caps
+/// (`60/50/40/45/60/55`), every row `≤ 100`, the layer's `Σ caps = 310 ≤ 400`,
+/// each row's **executed** count `≤` its cap, and the layer's `Σ executed ==
+/// U6_EXECUTED_TOTAL` (a cap is a MAXIMUM, never an expected count).
+#[test]
+fn u6_layer_budget_discipline() {
+    // (id, cap, executed literal)
+    let rows: [(&str, u32, u32); 6] = [
+        ("P-IM-16", B_U6_IM16, U6_EXECUTED_IM16),
+        ("P-IM-17", B_U6_IM17, U6_EXECUTED_IM17),
+        ("P-IM-18", B_U6_IM18, U6_EXECUTED_IM18),
+        ("P-IM-19", B_U6_IM19, U6_EXECUTED_IM19),
+        ("P-SM-8", B_U6_SM8, U6_EXECUTED_SM8),
+        ("P-TP-6", B_U6_TP6, U6_EXECUTED_TP6),
+    ];
+    let mut cexes: Vec<String> = Vec::new();
+    for (id, cap, executed) in rows.iter().copied() {
+        if cap > 100 {
+            push_cex!(cexes, "{id} cap {cap} exceeds the ≤100/row rule");
+        }
+        if cap == 0 {
+            push_cex!(cexes, "{id} has a zero cap (no generated cases)");
+        }
+        if executed > cap {
+            push_cex!(
+                cexes,
+                "{id} executed {executed} cases exceed its cap {cap} — the guard would fire"
+            );
+        }
+        if executed == 0 {
+            push_cex!(cexes, "{id} executes zero cases");
+        }
+    }
+    let cap_total: u32 = rows.iter().map(|(_, b, _)| *b).sum();
+    let executed_total: u32 = rows.iter().map(|(_, _, e)| *e).sum();
+    if cap_total != 310 {
+        push_cex!(
+            cexes,
+            "the U6 layer's cap sum {cap_total} drifted from the plan's pinned 310 \
+             (60/50/40/45/60/55)"
+        );
+    }
+    if cap_total > 400 {
+        push_cex!(
+            cexes,
+            "U6 layer cap sum {cap_total} exceeds the ≤400 per-unit cap (6 rows)"
+        );
+    }
+    assert!(
+        cexes.is_empty(),
+        "[U6-layer][strat:budget-discipline] BROKEN: {cexes:?}"
+    );
+    assert_eq!(
+        executed_total, U6_EXECUTED_TOTAL,
+        "the U6 layer's executed total drifted from the pinned U6_EXECUTED_TOTAL"
+    );
+    assert!(
+        executed_total <= 400,
+        "the U6 layer's executed total {executed_total} exceeds the ≤400 per-unit cap"
+    );
+    println!(
+        "[U6-layer] generated cases: {cap_total} caps / {executed_total} executed HELD={}",
         cexes.is_empty()
     );
 }

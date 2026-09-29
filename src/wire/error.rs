@@ -1,5 +1,6 @@
 //! §7.2 F2 — `StoreError` → stable wire-code string + reverse lookup.
-//! Contract: `docs/specs/engine-wire-contract.md` §5 (the 21-variant table).
+//! Contract: `docs/specs/engine-wire-contract.md` §5 (the **22**-variant table
+//! after D-D1's §2.14 fold).
 
 use crate::store::StoreError;
 
@@ -13,8 +14,9 @@ pub struct WireCodeRow {
 
 impl StoreError {
     /// The stable, unique, non-empty wire-code string for this variant (§5).
-    /// Pure, total, never panics, never empty, pairwise-unique over the 21
-    /// variants. `ValidationError(m)` always yields the fixed `"validation_error"`.
+    /// Pure, total, never panics, never empty, pairwise-unique over the **22**
+    /// variants (the §2.14 fold's new outcome is the 22nd). `ValidationError(m)`
+    /// always yields the fixed `"validation_error"`.
     pub fn wire_code(&self) -> &'static str {
         use StoreError::*;
         match self {
@@ -39,13 +41,16 @@ impl StoreError {
             MultiQueryExpansionFailed => "multi_query_expansion_failed",
             CommunityNotFound => "community_not_found",
             SubTaskDagFailed => "sub_task_dag_failed",
+            // §2.14 clause 2 (D-D1): the map's 22nd row — the durable persistence
+            // path is unavailable for this commit (503, safe-to-retry).
+            PersistenceUnavailable => "persistence_unavailable",
         }
     }
 }
 
 /// Maps a canonical wire code → the unit variant; for `"validation_error"`
 /// requires/uses `message`; `None` for any unknown/foreign code (§5 reverse
-/// lookup). Bijective for the 20 unit variants and for `validation_error` paired
+/// lookup). Bijective for the 21 unit variants and for `validation_error` paired
 /// with a message.
 pub fn from_wire(code: &str, message: Option<&str>) -> Option<StoreError> {
     use StoreError::*;
@@ -75,11 +80,14 @@ pub fn from_wire(code: &str, message: Option<&str>) -> Option<StoreError> {
         "multi_query_expansion_failed" => MultiQueryExpansionFailed,
         "community_not_found" => CommunityNotFound,
         "sub_task_dag_failed" => SubTaskDagFailed,
+        // §2.14 item (c) (D-D1): the reverse lookup stays total over the 22 rows,
+        // so a consumer can decode the new outcome.
+        "persistence_unavailable" => PersistenceUnavailable,
         _ => return None,
     })
 }
 
-/// The §5 table — the 21 (code, variant_name, display) rows. `display` mirrors
+/// The §5 table — the **22** (code, variant_name, display) rows. `display` mirrors
 /// the store enum's `Display` text (the `message` the wire carries for a
 /// `ValidationError` is dynamic, so its row uses the fixed `"validation failed"`
 /// label).
@@ -193,6 +201,14 @@ pub fn code_table() -> &'static [WireCodeRow] {
             code: "sub_task_dag_failed",
             variant_name: "SubTaskDagFailed",
             display: "sub-task DAG decomposition failed",
+        },
+        // §2.14 clause 2 (D-D1): the catalogue's **22nd** row — the durable
+        // persistence path is unavailable for this commit (503, safe-to-retry).
+        // The `display` mirrors the enum's own `Display` arm verbatim.
+        WireCodeRow {
+            code: "persistence_unavailable",
+            variant_name: "PersistenceUnavailable",
+            display: "the durable write failed and the commit did not land (safe to retry)",
         },
     ]
 }

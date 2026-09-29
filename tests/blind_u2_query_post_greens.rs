@@ -28,8 +28,9 @@
 //! outcome (layer 2's effective result). No scenario asserts a decoder-supplied
 //! default value.
 
+use std::io::BufRead;
 use std::net::TcpListener;
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use gnosis::wire::decode::DecodeError;
@@ -91,18 +92,97 @@ fn free_port() -> u16 {
     listener.local_addr().expect("local addr").port()
 }
 
+// ---------------------------------------------------------------------------
+// §AUTH (`docs/specs/engine-transport-auth-spec.md` §3.3/§4.6, §6.2 row 12) —
+// the spawn-channel hand-over: the boot writes ONE labelled line on the child's
+// **stdout** before the port answers, and every non-exempt request must present
+// it as `Authorization: Bearer <token>`. `GET /engine/status` is the ONE exempt
+// route, so the readiness poll below needs no token.
+// ---------------------------------------------------------------------------
+
+/// §7.3 — the hand-over frame's fixed prefix; the token is the line's only
+/// variable part, read as OPAQUE data (never trimmed, decoded or re-encoded).
+const AUTH_FRAME_PREFIX: &str = "gnosis-server: transport token: ";
+
+/// The tokens this process has read, keyed by the spawn's base URL — so a test
+/// that spawns two servers keeps two distinct secrets.
+static AUTH_TOKENS: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+fn register_token(base: &str, token: &str) {
+    AUTH_TOKENS
+        .lock()
+        .expect("the token registry is not poisoned")
+        .push((base.to_string(), token.to_string()));
+}
+
+fn token_for(base: &str) -> String {
+    AUTH_TOKENS
+        .lock()
+        .expect("the token registry is not poisoned")
+        .iter()
+        .rev()
+        .find(|(b, _)| b.as_str() == base)
+        .map(|(_, t)| t.clone())
+        .unwrap_or_else(|| panic!("no hand-over line was read for {base}"))
+}
+
+/// §3.3/§9.2 note 3 — read the child's FIRST frame-matching stdout line and take
+/// the remainder after the fixed prefix. The line is written before the bind, so
+/// reading it first and polling the exempt status route second is race-free.
+fn read_hand_over_line(child: &mut Child) -> String {
+    let stdout = child
+        .stdout
+        .take()
+        .expect("§6.2 row 12: the child's stdout must be PIPED, not inherited or nulled");
+    let mut reader = std::io::BufReader::new(stdout);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let read = reader
+            .read_line(&mut line)
+            .expect("read the child's stdout");
+        assert_ne!(
+            read, 0,
+            "§3.3: the child closed stdout before writing its hand-over line"
+        );
+        if let Some(token) = line.strip_prefix(AUTH_FRAME_PREFIX) {
+            return token.trim_end_matches('\n').to_string();
+        }
+    }
+}
+
+/// A client that presents the boot's token on EVERY request. A request-level
+/// header still wins over this default, so a probe that must send none (or a
+/// wrong one) uses a plain client instead.
+#[allow(dead_code)]
+fn authed_client(base: &str) -> reqwest::Client {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::AUTHORIZATION,
+        reqwest::header::HeaderValue::from_str(&format!("Bearer {}", token_for(base)))
+            .expect("the frame's token is a valid header value"),
+    );
+    reqwest::Client::builder()
+        .default_headers(headers)
+        .build()
+        .expect("build the transport client")
+}
+
 async fn spawn_server() -> (Child, String) {
     let port = free_port();
     // The child is intentionally kept live for the test and reaped via
     // `ServerGuard`'s Drop (kill + wait), so no zombie is left.
     #[allow(clippy::zombie_processes)]
-    let child = Command::new(SERVER_BIN)
+    let mut child = Command::new(SERVER_BIN)
         .arg("--port")
         .arg(port.to_string())
+        .stdout(Stdio::piped())
         .spawn()
         .expect("spawn gnosis-server");
+    let token = read_hand_over_line(&mut child);
     let base = format!("http://127.0.0.1:{port}");
-    let client = reqwest::Client::new();
+    register_token(&base, &token);
+    let client = authed_client(&base);
     for _ in 0..100 {
         if let Ok(resp) = client
             .get(format!("{base}/engine/status"))
@@ -147,7 +227,7 @@ async fn engine_is_ready(base: &str) -> bool {
 }
 
 async fn post_query(base: &str, body: serde_json::Value) -> (u16, String) {
-    let resp = reqwest::Client::new()
+    let resp = authed_client(base)
         .post(format!("{base}/rag/query"))
         .json(&body)
         .send()
@@ -159,7 +239,7 @@ async fn post_query(base: &str, body: serde_json::Value) -> (u16, String) {
 }
 
 async fn get_stream(base: &str, query: &str) -> (u16, String) {
-    let resp = reqwest::Client::new()
+    let resp = authed_client(base)
         .get(format!("{base}/rag/stream?{query}"))
         .send()
         .await
@@ -169,15 +249,19 @@ async fn get_stream(base: &str, query: &str) -> (u16, String) {
     (status, text)
 }
 
-/// The five transport codes of §5.5 — a client must never read one of these as
-/// a §11/`StoreError` failure.
-fn transport_codes() -> [&'static str; 5] {
+/// The transport codes of §5.5 — a client must never read one of these as
+/// a §11/`StoreError` failure. **SIX** in force: the five `DecodeError`-sourced
+/// codes plus the transport-authentication layer's `unauthenticated` (401) — the
+/// §5.5 family's sixth row, which is produced by the layer and is **not** a
+/// `DecodeError` (§AUTH, `docs/specs/engine-transport-auth-spec.md` §5.3).
+fn transport_codes() -> [&'static str; 6] {
     [
         "invalid_json",
         "invalid_envelope",
         "unsupported_schema_version",
         "unknown_id_format",
         "unknown_method",
+        "unauthenticated",
     ]
 }
 
@@ -234,7 +318,7 @@ async fn assert_transport_body(
     want_code: &str,
     label: &str,
 ) {
-    let resp = reqwest::Client::new()
+    let resp = authed_client(base)
         .post(format!("{base}/rag/query"))
         .json(&body)
         .send()
@@ -745,7 +829,7 @@ async fn u2_post_transport_decode_bodies_are_exact() {
     // Unparseable JSON ⇒ 400 with a transport code whose `message` is the
     // carried string (§5.5: TestWriters MUST NOT assert serde's own text).
     {
-        let resp = reqwest::Client::new()
+        let resp = authed_client(&base)
             .post(format!("{base}/rag/query"))
             .header(reqwest::header::CONTENT_TYPE, CT_JSON)
             .body("{\"schemaVersion\":1,")
@@ -1548,6 +1632,22 @@ fn u2_transport_codes_are_total_disjoint_and_never_502() {
         server_status(&StoreError::EngineError),
         Some((502, "engine_error")),
         "§5.3/§9.5.1 P-TP-4: a validator-rejected body renders 502 `engine_error`"
+    );
+
+    // §AUTH (`docs/specs/engine-transport-auth-spec.md` §6.2 row 5) — the SIXTH
+    // family code joins the STRING-space corpus, and its disjointness from the §11
+    // map is asserted here (the typed `DecodeError` corpus above stays at five,
+    // because a plain-string code is not a `DecodeError` value). The layer's
+    // `unauthenticated` (401) is a transport spelling with no §11 row: a client
+    // must never read it as a `StoreError` failure.
+    assert!(
+        transport_codes().contains(&"unauthenticated"),
+        "§5.5 (AUTH): the family's sixth code is the transport-auth layer's \
+         `unauthenticated`"
+    );
+    assert!(
+        from_wire("unauthenticated", Some("m")).is_none(),
+        "§5.5: `unauthenticated` must be absent from the 22-row §11 map"
     );
 }
 

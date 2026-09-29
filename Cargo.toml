@@ -20,6 +20,13 @@ futures = "0.3"
 # §7.2 P2 — the axum server framework for the `gnosis-server` transport host
 # (scoped to the bin; the engine lib stays at zero new runtime deps).
 axum = "0.7"
+# §AUTH §7.1 — the OS CSPRNG for the per-boot transport secret: `32` bytes drawn
+# once per boot process, `src/auth.rs`'s ONLY generation site. The DISCLOSURE the
+# gate record asked for (`:20`): the crate was already in the graph transitively
+# (`ring 0.17.14` → the `reqwest`/`rustls` TLS path locks `0.2.17`), so this line
+# makes a transitive-only crate ADDRESSABLE and adds no new source and no version
+# move (the locked `0.2.17` is what the direct line resolves to).
+getrandom = "0.2"
 
 [dev-dependencies]
 # tokio test support
@@ -46,3 +53,185 @@ path = "src/bin/gnosis_server.rs"
 [lib]
 name = "gnosis"
 path = "src/lib.rs"
+
+# §7.2 U4 — the RED-stage feature gate is **REMOVED** (U4 GREEN STAGE, the
+# same-unit obligation of `docs/specs/u4-cursor-paged-reads.md` §2.1's seam block
+# and §4.1 S11): the two test targets
+# (`tests/u4_cursor_paged_reads_conformance.rs`, `tests/props_u4.rs`) now run in
+# the default `cargo test`. The dated record of the pre-landing gate:
+#
+#   [features]
+#   u4-pending-impl = []
+#
+# — it was the opt-in default-off gate that kept `cargo build` / `cargo clippy
+# --all-targets` / `cargo fmt --check` clean while U4's owed code did not exist,
+# WITHOUT a `src/` stub (a stub would fake the surface the red set falsifies).
+# The floor seam's two `#[doc(hidden)] pub` items were never gated behind it
+# (§2.1: gating the seam with it would delete the seam's only consumer).
+#
+# §7.2 U6 — the RED-stage feature gate is **REMOVED** (U6 GREEN STAGE, the
+# same-unit obligation of `docs/specs/p2-gnosis-server.md` §9.5.6's green-stage
+# recipe): U6's three lib-visible items are LANDED —
+# `gnosis::vector_index_is_fresh` (§9.5.6 surface #1),
+# `gnosis::PROVIDER_REQUEST_TIMEOUT` / `gnosis::provider_client` (surface #6) and
+# `gnosis::resolve_provider_timeout` (§9.5.6 `(R1)`/`(R2)`) — so the six register
+# rows, the budget test and the four conformance tests run under plain
+# `cargo test`. The dated record of the pre-landing gate:
+#
+#   [features]
+#   u6-pending-impl = []
+#
+# — it was the opt-in default-off gate that kept `cargo build` / `cargo clippy
+# --all-targets` / `cargo fmt --check` clean while U6's owed code did not exist,
+# WITHOUT a `src/` stub (a stub would fake the surface the red set falsifies).
+
+# `A1` — the authorship-provenance unit — **THE RED-STAGE FEATURE GATE IS REMOVED**
+# (A1 GREEN STAGE, the same-unit obligation of the removal recipe below):
+# `docs/specs/authorship-provenance-spec.md` §8.1/§6.2 note 2 pin the honest red
+# shape as **a compile-error set** — the three new types
+# (`Authorship`/`Authority`/`AuthorshipSource`), the new accessor
+# (`entity_canonical_authorship`), the two new record fields and the SEVENTH
+# POSITIONAL ARGUMENT on all seven surfaces did not exist, so the two new targets
+# could not compile. **Landed this pass:** both `src/` halves and the **223**
+# call-site arguments of §6.2's eleven landed targets, so the two targets now run
+# in the default `cargo test`. The dated record of the pre-landing gate:
+#
+#   [features]
+#   a1-pending-impl = []
+#
+# — it existed for the U4/U6/D-D1/D-D2 precedent's reason: it kept `cargo build`,
+# `cargo clippy --all-targets`, `cargo fmt --check` and the whole default
+# `cargo test` suite clean and green while A1 was red, WITHOUT a `src/` stub
+# (a stub would fake the very surface the red set falsifies).
+#
+# **WHAT WAS GATED:** exactly the two new targets, through the single
+# `#![cfg(feature = "a1-pending-impl")]` head each carried —
+# `tests/a1_authorship_provenance_conformance.rs:107` and `tests/props_a1.rs:77`.
+# **WHAT WAS NOT GATED:** the eleven landed
+# targets of §6.2 (the **223** call sites) — the red stage edited none of them; the
+# compiler enumerated them in the landing pass, which owns those arguments.
+#
+# **REMOVAL RECIPE (the Implementer's landing pass, one mechanical edit):** delete
+# the two `#![cfg(feature = "a1-pending-impl")]` heads and then delete this block.
+
+# §D-D1 — the durability design unit — the RED-stage feature gate is **REMOVED**
+# (D-D1 GREEN STAGE, the same-unit obligation of `docs/specs/durable-store-spec.md`
+# §5.1 item 5 / §6.4 and the Cargo-side half of §6.4's red-stage amendment): the two
+# test targets (`tests/dd1_durable_store_conformance.rs`, `tests/props_dd1.rs`) now
+# run in the default `cargo test`, and every same-unit test-side move the contract
+# obliged — the 7 ⇒ 8 CRUD-reachable enumerators (`tests/gnosis_server_conformance.rs`,
+# `tests/props_gnosis_server.rs`, `tests/blind_p2_gnosis_server_greens.rs`), the §11
+# catalogue golden's 21 ⇒ 22 rows (`tests/wire_conformance.rs`), and the `7-2`
+# register's `P-IM-1`/`P-IM-3` executed 22-variant corpus (`tests/props_wire.rs`) —
+# is unconditional. The dated record of the pre-landing gate:
+#
+#   [features]
+#   dd1-pending-impl = []
+#
+# — it existed for the U4/U6 precedent's reason: it kept `cargo build`,
+# `cargo clippy --all-targets`, `cargo fmt --check` and the whole default
+# `cargo test` suite clean and green while D-D1 was red, WITHOUT a `src/` stub
+# (a stub would fake the very surface the red set falsifies).
+
+# §D-D2 — the retention trim and the numeric bound (`docs/specs/durable-store-spec.md`
+# §2.15.A, closing §8A.4's gap `G-2`) — **THE RED-STAGE FEATURE GATE IS REMOVED**
+# (D-D2 GREEN STAGE, the same-unit obligation of §5.1 item 17 / §5.4.A and the
+# Cargo-side half of the gate's own removal recipe): the two test targets
+# (`tests/dd2_retention_trim_conformance.rs` — its `#![cfg(…)]` head deleted — and the
+# three D-D2 generator shapes in `tests/props_dd1.rs`, each `#[cfg(feature = …)]`
+# statement deleted) now run in the default `cargo test`, and the two cap constants
+# this unit owed (`D1_B_IM20` `40 ⇒ 35`, `D1_B_IM21` `55 ⇒ 60`, sum still
+# `35/60/55/45/40/65/65/35 = 400 ≤ 400`) are unconditional. The dated record of the
+# pre-landing gate (the U4/U6/D-D1 precedent, four times over):
+#
+#   [features]
+#   dd2-pending-impl = []
+#
+# — it existed for the U4/U6/D-D1 precedent's reason: it kept `cargo build`,
+# `cargo clippy --all-targets`, `cargo fmt --check` and the whole default
+# `cargo test` suite clean and green while D-D2 was red, WITHOUT a `src/` stub
+# (a stub would fake the very surface the red set falsifies: the commit-path trim
+# and its two test-only seams). It gated exactly the two things named above and
+# nothing else; the test-side repairs that the gate-removal pass owed (the O-2
+# fall's pre-trim term, the O-7 no-op budget, the `u32`/`u64` comparison and the
+# two driver guards in `tests/props_dd1.rs`) are landed with it, so the removal is
+# the one mechanical edit the recipe describes and no `src/` change accompanies it.
+
+# §A2 — the override / traversal-routes unit (`docs/specs/a2-override-routes-spec.md`)
+# — **THE RED-STAGE FEATURE GATE IS REMOVED** (A2 GREEN STAGE, 2026-09-22, the
+# same-unit obligation of the removal recipe below — the U4/U6/D-D1/D-D2/A1
+# precedent, six times over). `A2`'s owed code is LANDED: the four
+# `*_checked` store operations (`src/store/mod.rs`), the override wire family
+# (`src/wire/graph.rs`), the four appended rows in `route_bijection()` and the
+# live `router()` + the four handlers (`src/bin/gnosis_server.rs`), so the two
+# targets (`tests/a2_override_routes_conformance.rs`, `tests/props_a2.rs`) now run
+# in the **default** `cargo test` — and the **14** count-target edits of §8.2 rows
+# 1/2 (the 13 row-count assertions ⇒ `21` / `17 + 4`, and the
+# `probes: [(&str, &str); 17]` array type ⇒ `[...; 21]`) are landed with it.
+# The dated record of the pre-landing gate:
+#
+#   [features]
+#   a2-pending-impl = []
+#
+# — it existed for the U4/U6/D-D1/D-D2/A1 precedent's reason: it kept `cargo
+# build`, `cargo clippy --all-targets`, `cargo fmt --check` and the whole default
+# `cargo test` suite clean and green while `A2` was red, WITHOUT a `src/` stub
+# (a stub would fake the very surface the red set falsifies). **WHAT WAS GATED:**
+# exactly the two targets that carried the single
+# `#![cfg(feature = "a2-pending-impl")]` head each —
+# `tests/a2_override_routes_conformance.rs:1` and `tests/props_a2.rs:1`. **WHAT
+# WAS NOT GATED:** the landed targets `A2`'s census obliges — §4.2's **13** count
+# sites, §4.3's **9** green `ENGINE_ENDPOINTS` count assertions and §8.2 row 7's
+# **10** blind-file count sites; the red stage edited none of them, and those
+# edits belong to this landing pass (§8.2 notes 1/2, §14 item 3).
+#
+# **REMOVAL RECIPE (executed this pass, the one mechanical edit it describes):**
+# the two `#![cfg(feature = "a2-pending-impl")]` heads are deleted and the
+# `[features]` entry is deleted. No other feature was declared, no dependency's
+# feature set is touched, and `A2` adds no dependency and no configuration read
+# (the spec's §1 rule).
+
+
+# §AUTH — the engine transport-authentication unit
+# (`docs/specs/engine-transport-auth-spec.md`) — **THE RED-STAGE FEATURE GATE IS
+# REMOVED** (AUTH GREEN STAGE, the same-unit obligation of the removal recipe
+# below — the U4/U6/D-D1/D-D2/A1/A2 precedent, seven times over). `AUTH`'s owed
+# code is LANDED: the new lib module `src/auth.rs` (the six-item seam —
+# `AuthToken`, `try_from_declared_bytes`, `generate_declared_secret`,
+# `write_secret_line`, the module-private comparator and
+# `wrap_with_transport_auth`, plus the `TransportAuthError` error type that is
+# the signature half of three of them — with the `401` renderer), the
+# `src/lib.rs` crate-root re-export, the bin's **step-14b** block (§4.4/§8.3's
+# five moves: `generate` → `construct/validate` → `wrap` → `hand-over` → `bind`)
+# and the one `getrandom = "0.2"` manifest line (§7.1), so the two targets
+# (`tests/auth_transport_conformance.rs`, `tests/props_auth.rs`) now run in the
+# **default** `cargo test`. The dated record of the pre-landing gate:
+#
+#   [features]
+#   auth-pending-impl = []
+#
+# — it existed for the U4/U6/D-D1/D-D2/A1/A2 precedent's reason: it kept
+# `cargo build`, `cargo clippy --all-targets`, `cargo fmt --check` and the whole
+# **default** `cargo test` suite clean and green while `AUTH`'s owed code did not
+# exist, WITHOUT a `src/` stub (a stub would fake the very surface the red set
+# falsifies — and §13.1 `P-IM-48`'s seam is exactly that surface).
+#
+# **WHAT WAS GATED:** exactly the two targets that carried the single
+# `#![cfg(feature = "auth-pending-impl")]` head each —
+# `tests/auth_transport_conformance.rs:1` and `tests/props_auth.rs:1`.
+#
+# **WHAT WAS NOT GATED:** `AUTH`'s **7 count/corpus edit-targets** (§6.2 rows
+# 4–10: `blind_u2_query_post_greens.rs:174`'s `[&'static str; 5]` array TYPE plus
+# its :1467-1541 corpus leg; `dd1_durable_store_conformance.rs:1453-1482`'s
+# re-derived leg; `props_a2.rs:1365-1394`; `props_dd1.rs:1857`/`:1953-1977`;
+# `blind_u4_cursor_paged_reads_greens.rs:1796-1808`; `wire_conformance.rs:1857-1870`)
+# and the **16 spawn sites over 10 test files** (§2.7, §6.2 row 12) — the red
+# stage edited **none** of them, and the landing pass owns them.
+#
+# **REMOVAL RECIPE (executed this pass, the one mechanical edit it describes):**
+# the two `#![cfg(feature = "auth-pending-impl")]` heads are deleted and the
+# `[features]` entry is deleted. No other feature was declared and no dependency's
+# feature set is touched. `AUTH` adds no configuration read (§2.3: the bin's
+# closed set stays FIVE; `P-TP-6`'s witness needs no edit) and its one dependency
+# line resolves to the already-locked `0.2.17` (§2.8/§7.1), so no new source and
+# no version move joins the graph.

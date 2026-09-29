@@ -114,6 +114,11 @@ const PTP1: u64 = 0x50545031; // "PTP1"
 /// Per-row budget caps (sum = 350 ≤ 400). P-IM-3 is 60 because its deterministic
 /// case count is 51 (21 enumeration + 10 random + 20 from-wire inverse), which
 /// exceeds a 40 budget; the count is fixed and legitimate, so the budget tracks it.
+///
+/// **D-D1 SAME-UNIT SET** (`docs/defects.md`'s
+/// `7-2-REGISTER-NON-EXECUTABLE-ON-21-VARIANTS`): with the fold's 22nd variant the
+/// `P-IM-3` count becomes **53** (22 enumeration + 10 random + 21 from-wire inverse)
+/// — still **≤ 60**, so no cap moves; the ledger's `≤ 400` total is unchanged.
 const B_IM1: u32 = 60;
 const B_IM2: u32 = 40;
 const B_IM3: u32 = 60;
@@ -170,6 +175,11 @@ fn error_corpus() -> Vec<StoreError> {
         StoreError::MultiQueryExpansionFailed,
         StoreError::SubTaskDagFailed,
     ];
+    // **D-D1 SAME-UNIT SET** (`docs/specs/durable-store-spec.md` §2.14 item (h) +
+    // `docs/defects.md`'s `7-2-REGISTER-NON-EXECUTABLE-ON-21-VARIANTS`): the fold's
+    // 22nd variant is IN the `P-IM-1`/`P-IM-3` executed corpus (the unit's landed
+    // green stage removed the red-stage gate, so this is now unconditional).
+    v.push(StoreError::PersistenceUnavailable);
     // ValidationError with boundary + structured + multi-codepoint messages.
     let msgs: Vec<String> = vec![
         "".to_string(),
@@ -391,8 +401,13 @@ fn p_im_2_result_bijective() {
 // P-IM-3 (IM) — strat:code-unique — wire_code uniqueness/stability/non-empty.
 // ---------------------------------------------------------------------------
 //
-// Invariant: 21 distinct variants → 21 pairwise-distinct non-empty ASCII codes;
+// Invariant: 22 distinct variants → 22 pairwise-distinct non-empty ASCII codes;
 // equal variants (incl. any two ValidationError messages) yield equal codes.
+// **D-D1 SAME-UNIT SET** (`docs/defects.md`'s
+// `7-2-REGISTER-NON-EXECUTABLE-ON-21-VARIANTS`; the register's `P-IM-3` row already
+// reads **22**): the executed enumeration is now the **22 distinct variants → 22
+// pairwise-distinct codes** totality (the D-D1 green stage removed the red-stage
+// gate, so this is unconditional).
 #[test]
 fn p_im_3_code_unique() {
     let errors = error_corpus();
@@ -400,7 +415,7 @@ fn p_im_3_code_unique() {
     let mut cases: u32 = 0;
     let mut cexes: Vec<String> = Vec::new();
 
-    // Enumeration: all 21 variants exactly once (dedupe by variant).
+    // Enumeration: all 22 variants exactly once (dedupe by variant).
     let all = all_store_errors();
     let codes: Vec<&str> = all.iter().map(|e| e.wire_code()).collect();
     let mut seen = std::collections::HashSet::new();
@@ -462,12 +477,20 @@ fn p_im_3_code_unique() {
     );
 }
 
-/// The 20 unit (non-ValidationError) `StoreError` variants + a ValidationError.
+/// The 21 unit (non-ValidationError) `StoreError` variants + a ValidationError.
+///
+/// **D-D1 SAME-UNIT SET** (`docs/defects.md`'s
+/// **`7-2-REGISTER-NON-EXECUTABLE-ON-21-VARIANTS`** + `docs/specs/durable-store-spec.md`
+/// §2.14 item (h), `:1097`): the `7-2` register's `P-IM-1`/`P-IM-3` rows already read
+/// the **22**-variant totality, so the **executed corpus** moves with them — the 21st
+/// unit variant (`PersistenceUnavailable`) joins the enumeration and the `take(20)`
+/// cap is now `take(21)` (the D-D1 green stage removed the red-stage gate).
 fn all_store_errors() -> Vec<StoreError> {
+    let unit_cap = 21usize;
     error_corpus()
         .into_iter()
         .filter(|e| !matches!(e, StoreError::ValidationError(_)))
-        .take(20)
+        .take(unit_cap)
         .chain(std::iter::once(StoreError::ValidationError(
             "m".to_string(),
         )))
@@ -733,6 +756,7 @@ fn p_sm_3_health_determinism() {
             } else {
                 None
             },
+            durability: "in-memory".to_string(),
         };
         let h1 = gnosis::status::health(&status);
         let h2 = gnosis::status::health(&status);

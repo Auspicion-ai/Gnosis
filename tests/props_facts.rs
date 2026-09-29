@@ -46,6 +46,34 @@ use gnosis::{
 };
 
 // ---------------------------------------------------------------------------
+// A1 (authorship-provenance) — the call-site argument helper.
+//
+// Every one of the seven authorship-bearing surfaces (`declare_community`,
+// `update_community_summary`, `resolve_entities`, `merge_facts`, `create_fact`,
+// `update_fact`, `propose_candidate_fact`) takes a **required seventh positional
+// `authorship: &Authorship`** (`docs/specs/authorship-provenance-spec.md` §3).
+// The parameter is per-call and NOT an option-struct field (§2.6), so every call
+// site must supply one: this helper is that argument. It is fully qualified so
+// this landing pass adds **argument only** to each call site and touches no
+// import list.
+//
+// The value these landed targets present is the SYSTEM provenance
+// (`{System, System}`, the lowest rank). These targets assert the pre-existing
+// §4.2/§4.3 behaviour, not provenance — the provenance the engine must record is
+// asserted by the unit's own two targets
+// (`tests/a1_authorship_provenance_conformance.rs`, `tests/props_a1.rs`), which
+// present every rank and assert verbatim persistence.
+// ---------------------------------------------------------------------------
+
+#[allow(dead_code)]
+fn a1_authorship() -> gnosis::Authorship {
+    gnosis::Authorship {
+        source: gnosis::AuthorshipSource::System,
+        authority: gnosis::Authority::System,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Deterministic PRNG (SplitMix64) + fixture helpers
 // ---------------------------------------------------------------------------
 
@@ -316,6 +344,7 @@ async fn p_sm1_wiki_cross() {
                 &key,
                 value,
                 &[(d.document_id.clone(), nid(node))],
+                &a1_authorship(),
             )
             .await
         {
@@ -383,6 +412,7 @@ async fn p_sm1_wiki_cross() {
                 shared,
                 "fromA",
                 &[(doca.document_id.clone(), nid("n1"))],
+                &a1_authorship(),
             )
             .await
             .unwrap();
@@ -393,6 +423,7 @@ async fn p_sm1_wiki_cross() {
                 shared,
                 "fromB",
                 &[(docb.document_id.clone(), nid("m1"))],
+                &a1_authorship(),
             )
             .await
             .unwrap();
@@ -459,6 +490,7 @@ async fn p_sm2_dedup_keys() {
                 &key,
                 &initial,
                 &[(doc.document_id.clone(), nid("n1"))],
+                &a1_authorship(),
             )
             .await
         {
@@ -477,6 +509,7 @@ async fn p_sm2_dedup_keys() {
                 &key,
                 &other,
                 &[(doc.document_id.clone(), nid("n2"))],
+                &a1_authorship(),
             )
             .await
         {
@@ -530,6 +563,7 @@ async fn p_sm2_dedup_keys() {
                     value: "candidate-value".to_string(),
                     citations: vec![(doc.document_id.clone(), nid("n1"))],
                 },
+                &a1_authorship(),
             )
             .await
         {
@@ -569,6 +603,7 @@ async fn p_sm2_dedup_keys() {
                 k1,
                 "a",
                 &[(doc.document_id.clone(), nid("n1"))],
+                &a1_authorship(),
             )
             .await
             .unwrap();
@@ -579,6 +614,7 @@ async fn p_sm2_dedup_keys() {
                 k2,
                 "b",
                 &[(doc.document_id.clone(), nid("n2"))],
+                &a1_authorship(),
             )
             .await
             .unwrap();
@@ -628,7 +664,7 @@ async fn p_sm3_ground_cites() {
         let mut cites: Vec<(DocumentId, NodeId)> = Vec::new();
         let key = format!("g-{}-{}", budget, rng.below(1 << 20));
         if mode == 3 {
-            // adversarial: empty citation set
+            // adversarial: emptycitation set
         } else {
             let size = 1 + rng.below(5) as usize;
             let mut seen_appearance = Vec::new();
@@ -648,7 +684,7 @@ async fn p_sm3_ground_cites() {
             // empty citations → create_fact ValidationError; propose → rejection
             // field "citations".
             match store
-                .create_fact(&w, &doc.document_id, &key, "v", &[])
+                .create_fact(&w, &doc.document_id, &key, "v", &[], &a1_authorship())
                 .await
             {
                 Err(StoreError::ValidationError(_)) => {}
@@ -670,6 +706,7 @@ async fn p_sm3_ground_cites() {
                         value: "v".to_string(),
                         citations: vec![],
                     },
+                    &a1_authorship(),
                 )
                 .await
             {
@@ -701,7 +738,7 @@ async fn p_sm3_ground_cites() {
 
         // Valid create_fact → Ok, result citations.len() >= 1.
         let f = match store
-            .create_fact(&w, &doc.document_id, &key, "val", &cites)
+            .create_fact(&w, &doc.document_id, &key, "val", &cites, &a1_authorship())
             .await
         {
             Ok(f) => f,
@@ -734,6 +771,7 @@ async fn p_sm3_ground_cites() {
                     value: "cv".to_string(),
                     citations: cites.clone(),
                 },
+                &a1_authorship(),
             )
             .await
         {
@@ -788,6 +826,7 @@ async fn p_sm3_ground_cites() {
                     &format!("ghostnode-{key}"),
                     "v",
                     &[(doc.document_id.clone(), nid("no-such-node"))],
+                    &a1_authorship(),
                 )
                 .await;
             if !matches!(ghost, Err(StoreError::ValidationError(_)))
@@ -815,6 +854,7 @@ async fn p_sm3_ground_cites() {
                     value: "v".to_string(),
                     citations: vec![(doc2.document_id.clone(), nid("x1"))],
                 },
+                &a1_authorship(),
             )
             .await;
         if !matches!(res, Err(StoreError::ValidationError(ref m)) if m.contains("citation does not resolve"))
@@ -872,6 +912,7 @@ async fn p_sm4_del_cited() {
                 &key,
                 "v",
                 &[(cited.document_id.clone(), nid("n1"))],
+                &a1_authorship(),
             )
             .await
             .unwrap();
@@ -940,6 +981,7 @@ async fn p_sm4_del_cited() {
                 "fa",
                 "v",
                 &[(dbl.document_id.clone(), nid("x1"))],
+                &a1_authorship(),
             )
             .await
             .unwrap();
@@ -950,6 +992,7 @@ async fn p_sm4_del_cited() {
                 "fb",
                 "v2",
                 &[(dbl.document_id.clone(), nid("x1"))],
+                &a1_authorship(),
             )
             .await
             .unwrap();
@@ -977,6 +1020,7 @@ async fn p_sm4_del_cited() {
                 "only-cited",
                 "v",
                 &[(cited2.document_id.clone(), nid("y1"))],
+                &a1_authorship(),
             )
             .await
             .unwrap();
@@ -1064,6 +1108,7 @@ async fn p_sm5_ghost_wiki() {
                 &key,
                 "v",
                 &[(doc.document_id.clone(), nid("n1"))],
+                &a1_authorship(),
             )
             .await
         {
@@ -1086,6 +1131,7 @@ async fn p_sm5_ghost_wiki() {
                     value: "v".to_string(),
                     citations: vec![(doc.document_id.clone(), nid("n1"))],
                 },
+                &a1_authorship(),
             )
             .await
         {
@@ -1108,6 +1154,7 @@ async fn p_sm5_ghost_wiki() {
                     value: "v".to_string(),
                     citations: vec![(doc.document_id.clone(), nid("n1"))],
                 },
+                &a1_authorship(),
             )
             .await
         {
@@ -1134,6 +1181,7 @@ async fn p_sm5_ghost_wiki() {
                 "leak",
                 "v",
                 &[(doc.document_id.clone(), nid("n1"))],
+                &a1_authorship(),
             )
             .await
             .unwrap_err();
@@ -1197,7 +1245,7 @@ async fn p_im1_blank_inputs() {
 
         // create_fact blank fact_key + non-blank value.
         match store
-            .create_fact(&w, &doc.document_id, b, "v", &good_cite())
+            .create_fact(&w, &doc.document_id, b, "v", &good_cite(), &a1_authorship())
             .await
         {
             Err(StoreError::ValidationError(_)) => {}
@@ -1212,7 +1260,7 @@ async fn p_im1_blank_inputs() {
         }
         // create_fact blank value + valid citations.
         match store
-            .create_fact(&w, &doc.document_id, &k, b, &good_cite())
+            .create_fact(&w, &doc.document_id, &k, b, &good_cite(), &a1_authorship())
             .await
         {
             Err(StoreError::ValidationError(_)) => {}
@@ -1229,7 +1277,14 @@ async fn p_im1_blank_inputs() {
         // (Only when a fact with key `k` is not present) seed one for update.
         if store.get_fact(&w, &k).await.is_err() {
             store
-                .create_fact(&w, &doc.document_id, &k, "original", &good_cite())
+                .create_fact(
+                    &w,
+                    &doc.document_id,
+                    &k,
+                    "original",
+                    &good_cite(),
+                    &a1_authorship(),
+                )
                 .await
                 .unwrap();
         }
@@ -1244,6 +1299,7 @@ async fn p_im1_blank_inputs() {
                     value: b.to_string(),
                     citations: good_cite(),
                 },
+                &a1_authorship(),
             )
             .await
         {
@@ -1279,6 +1335,7 @@ async fn p_im1_blank_inputs() {
                     value: "v".to_string(),
                     citations: good_cite(),
                 },
+                &a1_authorship(),
             )
             .await
         {
@@ -1328,6 +1385,7 @@ async fn p_im1_blank_inputs() {
                     value: b.to_string(),
                     citations: good_cite(),
                 },
+                &a1_authorship(),
             )
             .await
         {
@@ -1399,6 +1457,7 @@ async fn p_tp1_upd_idem() {
                 &key,
                 "seed",
                 &[(doc.document_id.clone(), nid("n1"))],
+                &a1_authorship(),
             )
             .await
             .unwrap();
@@ -1435,7 +1494,7 @@ async fn p_tp1_upd_idem() {
             value: value.clone(),
             citations: req_cites.clone(),
         };
-        let upd = match store.update_fact(&w, &key, &req).await {
+        let upd = match store.update_fact(&w, &key, &req, &a1_authorship()).await {
             Ok(u) => u,
             Err(e) => {
                 if record(&mut cex, format!("update_fact({key:?}) -> Err {e:?}")) {
@@ -1513,6 +1572,7 @@ async fn p_tp1_upd_idem() {
                     value: "v".to_string(),
                     citations: vec![(doc.document_id.clone(), nid("n1"))],
                 },
+                &a1_authorship(),
             )
             .await;
         if !matches!(res, Err(StoreError::DocumentNotFound)) {
@@ -1581,6 +1641,7 @@ async fn p_tp2_page_walk() {
                     &format!("fact-{budget}-{i}"),
                     "v",
                     &[(dk.document_id.clone(), nid(node))],
+                    &a1_authorship(),
                 )
                 .await
                 .unwrap();
@@ -1737,6 +1798,7 @@ async fn audit_update_dangling_citation() {
             key,
             "original",
             &[(doc.document_id.clone(), nid("n1"))],
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -1751,6 +1813,7 @@ async fn audit_update_dangling_citation() {
                 value: "new".into(),
                 citations: vec![(doc.document_id.clone(), nid("gone"))],
             },
+            &a1_authorship(),
         )
         .await;
     assert!(
@@ -1791,6 +1854,7 @@ async fn audit_update_empty_citations() {
             key,
             "original",
             &[(doc.document_id.clone(), nid("n1"))],
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -1804,6 +1868,7 @@ async fn audit_update_empty_citations() {
                 value: "v".into(),
                 citations: vec![],
             },
+            &a1_authorship(),
         )
         .await;
     assert!(
@@ -1840,6 +1905,7 @@ async fn audit_propose_dangling_negative_leg() {
                 value: "v".into(),
                 citations: vec![(doc.document_id.clone(), nid("does-not-exist"))],
             },
+            &a1_authorship(),
         )
         .await;
     assert!(
@@ -1866,7 +1932,14 @@ async fn audit_non_blank_lossless_round_trip() {
     let k = "  a  ";
     let n1 = (doc.document_id.clone(), nid("n1"));
     store
-        .create_fact(&w, &doc.document_id, k, "  b  ", std::slice::from_ref(&n1))
+        .create_fact(
+            &w,
+            &doc.document_id,
+            k,
+            "  b  ",
+            std::slice::from_ref(&n1),
+            &a1_authorship(),
+        )
         .await
         .expect("non-blank create must succeed (trim is only the emptiness gate)");
     let f1 = store
@@ -1887,6 +1960,7 @@ async fn audit_non_blank_lossless_round_trip() {
                 value: "  c  ".into(),
                 citations: vec![n1.clone()],
             },
+            &a1_authorship(),
         )
         .await
         .expect("non-blank update must succeed");
@@ -1914,11 +1988,25 @@ async fn audit_unicode_distinctness_pin() {
 
     let n1 = (doc.document_id.clone(), nid("n1"));
     store
-        .create_fact(&w, &doc.document_id, k1, "v1", std::slice::from_ref(&n1))
+        .create_fact(
+            &w,
+            &doc.document_id,
+            k1,
+            "v1",
+            std::slice::from_ref(&n1),
+            &a1_authorship(),
+        )
         .await
         .expect("caf\u{e9} commits");
     store
-        .create_fact(&w, &doc.document_id, k2, "v2", std::slice::from_ref(&n1))
+        .create_fact(
+            &w,
+            &doc.document_id,
+            k2,
+            "v2",
+            std::slice::from_ref(&n1),
+            &a1_authorship(),
+        )
         .await
         .expect("cafe+e-accommunes commits: fact_key uniqueness is exact-bytes");
     let f1 = store
@@ -1962,6 +2050,7 @@ async fn audit_state_filter_determinism() {
             "fd0",
             "v",
             &[(draft.document_id.clone(), nid("n1"))],
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -1972,6 +2061,7 @@ async fn audit_state_filter_determinism() {
             "fd1",
             "v",
             &[(draft.document_id.clone(), nid("n2"))],
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -1989,6 +2079,7 @@ async fn audit_state_filter_determinism() {
             "fb",
             "v",
             &[(published.document_id.clone(), nid("m1"))],
+            &a1_authorship(),
         )
         .await
         .unwrap();

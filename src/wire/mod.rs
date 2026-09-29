@@ -9,6 +9,13 @@ pub mod crud;
 pub mod decode;
 pub mod envelope;
 pub mod error;
+// §A2 (`docs/specs/a2-override-routes-spec.md` §8.1 row 4) — the override /
+// traversal-routes family: a NEW module beside `crud.rs` carrying the four
+// `OverrideMethod` variants, `OVERRIDE_ENDPOINTS` (4 rows), the four
+// request-args shapes and the token-carrying response codec. It is a
+// **separate family** from `CrudMethod` (§3.1): `ENGINE_ENDPOINTS` stays 11 and
+// no `CrudMethod` variant is added.
+pub mod graph;
 // §7.2 P2 U2 — the shared `ragQuery` decode seam (RED-stage stub).
 pub mod query;
 pub mod sse;
@@ -17,6 +24,11 @@ pub mod status;
 pub use self::crud::{CrudMethod, CrudResponseError, CrudResult, CrudValidationFailure};
 pub use self::decode::{DecodeError, ValidationFailure};
 pub use self::envelope::Envelope;
+pub use self::graph::{
+    decode_override_request, encode_override_error, encode_override_response_with_token,
+    override_result_value, OverrideAuthorship, OverrideMethod, OverrideRequestArgs,
+    OVERRIDE_ENDPOINTS,
+};
 pub use self::query::{
     decode_query_request, encode_result_checked, request_decode_code, request_decode_message,
     resolve_compression_mode, resolve_expand_mode, resolve_query_mode, QueryDecodeError, QueryPath,

@@ -8,6 +8,7 @@
   Emerald) that hosts a **harnessed LLM** (a text-generation provider with a
   controlled prompt/response contract). Gnosis itself has **no text-generation
   provider** (`EmbeddingProvider` is embed-only) and does **not** own this pass.
+- ***(DOC AUDIT, 2026-09-27 — the `Status` bullet's SPECULATIVE / FUTURE-INTEGRATION reading STANDS (nothing here is a Gnosis code unit and nothing is un-parked). This dated marker records, in force, the four sentences this file carried that the engine's later landings made stale; each is superseded **in fact** and kept as the dated record: (i) *"once the shell-integration unit lands, over the wire"* (§"The integration contract") — **the wire LANDED** (`A2`, 2026-09-22: `POST /graph/communities`, `POST /graph/communities/:id/summary`, `POST /graph/entities/resolve`, `POST /graph/facts/merge`; `src/server.rs:115-121`, the bin's router `:1066-1072` on the 22-row table), so a host needs no further Gnosis unit for wire access — only the boot's transport token (`AUTH`); (ii) *"The revisit condition"'s third clause — *"If the host needs a wire surface, the shell-integration unit … must land first"* — is **obsolete for the same reason** (the shell-integration unit was itself RE-SCOPED on 2026-09-10 and its remaining items are shell-side); (iii) the authorship section's *"forward-looking"* framing — the property **LANDED** as unit **`A1`** (`Community.authorship`, the `entity_authorship` map, `Fact.authorship`, the required positional `&Authorship` on all seven surfaces; `docs/specs/authorship-provenance-spec.md`), with `InsufficientAuthority` still **RESERVED** exactly as written here; (iv) §"Authorship presentation"'s cross-reference to `docs/specs/authorship-source-review.md` — that design record is superseded in fact by `A1` and carries its own proofreader marker, so a reader should take this file's authority ordering from `docs/specs/authorship-provenance-spec.md` (the landed contract) and treat the review as the pre-landing design record. **Everything else in this file was re-verified this pass and is TRUE of the tree:** the three phases' surfaces all exist as named (`list_communities`/`get_community_context`/`get_community`, `declare_community`/`update_community_summary`, `resolve_entities`/`entity_alias_canonical`, `merge_facts`/`get_fact`, `get_query_audit_log`); `EmbeddingProvider` remains embed-only; and the reserved variants stay **RESERVED** (`EnrichmentBudgetExceeded`/FS-24 and `InsufficientAuthority` are **absent from `src/`**, grep-verified).***)***
 - **Revisit condition:** a suite tool with a harnessed LLM (Familiar's light-LLM
   candidate extraction, Astrographer's shell, or Emerald) lands a text-generation
   seam and wants to drive Gnosis's enrichment surfaces automatically.
@@ -49,7 +50,7 @@ a human or an LLM host; both are "manual" in the §4.2.8.4 sense (neither is an
 automatic computation *inside* the engine). This preserves the invariant by
 construction: the LLM host is a *caller*, not an engine-internal automatic pass.
 
-## Authorship presentation (forward-looking, decision AUTHORSHIP-SOURCE-PROPERTY)
+## Authorship presentation (**LANDED** as unit `A1`; decision `AUTHORSHIP-SOURCE-PROPERTY`)
 
 Each enrichment call the host makes (`declareCommunity`/`updateCommunitySummary`/
 `resolveEntities`/`mergeFacts`) presents an **authorship provenance**
@@ -62,13 +63,18 @@ LLM-host override of a human's higher-authority declaration with
 changes** — the §4.2.8.4 invariant: the LLM host is still a manual caller, but a
 lower-authority one. The authority ordering is `System < Agent < LlmHost <
 HumanJunior < HumanSenior`; `source` is the attribution dimension
-(`Human|Agent|LlmHost|System`). See `docs/specs/authorship-source-review.md`.
+(`Human|Agent|LlmHost|System`). **The landed authority is
+`docs/specs/authorship-provenance-spec.md`** (unit `A1`, 2026-09-22 — the seven
+carriers and the required positional `&Authorship`); `docs/specs/authorship-source-review.md`
+is the pre-landing design record and carries its own supersession marker. See both.
 
 ## The integration contract (what the harnessed-LLM host does)
 
 A suite tool with a harnessed LLM drives Gnosis's surfaces over the existing
-`RagStore` API (and, once the shell-integration unit lands, over the wire). The
-pass has three phases:
+`RagStore` API **or over the wire — which has LANDED** (`A2`'s four enrichment
+routes, `src/server.rs:115-121`; the `RagStore`-shaped API remains the lib path
+and the two are D4-parity siblings, not alternatives-in-waiting). The pass has
+three phases:
 
 ### Phase 1 — Community enrichment (the F4 forward path)
 
@@ -136,6 +142,27 @@ free-form call. The spec pins the minimum:
   have been run (for enrichment targeting), though the F6 harness re-runs
   `rag_query` for quality measurement.
 
+## The deterministic STUB proposer — the in-repo e2e vehicle (this contract is NOT it)
+
+For **testing** Gnosis's corpus-input → graph → enrichment path without an LLM, the
+proposal step can be a **deterministic stub caller**: a test-side (or tooling-side)
+driver that emits a `Graph` for `POST /documents` and then the four enrichment calls
+with pinned, non-LLM inputs, asserting the engine's own invariants (community state
+transitions, resolution overwrite, fact merge/conflict, per-action authorship, and a
+retrieval read that reflects the ingested corpus).
+
+- **It needs no engine change, no text-generation provider and no new Gnosis unit** —
+  it is the same caller-shaped path this contract describes, with a stub in the
+  proposer's seat, which is precisely why the manual-override invariant tolerates it
+  (the engine cannot tell a stub from an LLM host, and must not need to).
+- **It does NOT satisfy this contract.** This file's contract is about a *harnessed
+  LLM*: its prompt templates, its schema-checked structured proposals, its validation
+  gate and its budget. A stub asserts the **engine half** (proposal → apply →
+  invariants → retrieval), never the host half.
+- **Consequence for planning:** a corpus-enrichment e2e is **not blocked on F4-LLM.**
+  Blocking on this file would be a category error — the engine path is landed and
+  stub-drivable today; only the *real proposer* waits on a suite tool.
+
 ## What is explicitly OUT of scope (belted)
 
 - **Not a Gnosis-repo code unit.** Gnosis does not add a text-generation provider,
@@ -160,10 +187,16 @@ free-form call. The spec pins the minimum:
   suite — Zodiac enriches its pre-graphs, Astrographer/Familiar consume enriched
   graphs. This is a clean D3 crossover.
 - **D4 (MCP-GUI parity):** any enrichment feature must be reachable through both
-  the GUI and the MCP surface. For Astrographer this means new MCP tools (e.g.
-  `resolve_entities`, `enrich_graph`) alongside the existing set; for Zodiac, new
-  tools alongside its §4.5 set. Enrichment is **not** a security-configuration
-  feature, so it is **not** a D4 carve-out — it must be exposed on both surfaces.
+  the GUI and the MCP surface. **The engine half of that obligation is already
+  exercised:** the shell consumes the four enrichment routes (`A2`'s D4 panes +
+  `POST /graph/…`; `docs/specs/engine-wire-contract.md`'s consumer appendices), so
+  this is a *landed precedent* rather than a forward projection. For Astrographer
+  the remaining MCP-side work is the propose-and-apply tooling (e.g. a
+  `resolve_entities` / `enrich_graph` tool) over the routes that exist; for Zodiac,
+  whatever its §4.5 set gains. *(The two sentences that named Zodiac's and the
+  shell's future tool sets as if unbuilt are this paragraph's dated record.)*
+  Enrichment is **not** a security-configuration feature, so it is **not** a D4
+  carve-out — it must be exposed on both surfaces.
 
 ## Revisit condition / how this unparks
 
@@ -175,8 +208,13 @@ enrichment surfaces. When that happens:
    validation gate, its budget) referencing this contract.
 2. Gnosis's surfaces are already in place (the manual-override paths + the F4
    `getCommunityContext` retrieval accessor); no engine change is required.
-3. If the host needs a wire surface, the shell-integration unit (the HTTP/native-IPC
-   server + SSE client) must land first so the host can drive Gnosis over the wire.
+3. **Wire access is already available and needs no further Gnosis unit** (this
+   clause read *"the shell-integration unit … must land first so the host can drive
+   Gnosis over the wire"*; the four enrichment routes landed with `A2` on
+   2026-09-22 — `src/server.rs:115-121` — and the boot's transport token is the
+   only prerequisite, per `AUTH`). The **shell-side** remainder is the consumer
+   half (a fetch-based SSE client and the TLS/bind policy), which is the shell's
+   own work and no longer gates this contract.
 
 ## Cross-references
 
@@ -191,4 +229,9 @@ enrichment surfaces. When that happens:
   §4.2.9 (entity resolution / dedup / graph enrichment), §4.4.3 (staleness),
   §7.5 (F4), §7.6 (F5).
 - `docs/decisions.md` `RESOLVE-ENTITIES-AUTHORITATIVE-OVERWRITE`,
-  `RESERVED-ERRVARIANTS-DISCIPLINE`.
+  `RESERVED-ERRVARIANTS-DISCIPLINE`, `AUTHORSHIP-SOURCE-PROPERTY`.
+- `docs/specs/authorship-provenance-spec.md` (unit `A1`, LANDED) — the authorship
+  carriers this contract presents per call; `docs/specs/a2-override-routes-spec.md`
+  (unit `A2`, LANDED) — the four enrichment routes this contract's phases drive.
+- `docs/specs/engine-wire-contract.md` §14 (the consumer appendices the shell uses
+  to drive those routes).

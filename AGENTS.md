@@ -81,6 +81,39 @@ Gnosis is subject to all four:
 6. **Trio gate** — `cargo test` (and any lint/build) must be green before
    reporting complete.
 
+### Autonomy after the spec gate (2026-09-22 — the user's standing instruction)
+
+**Once a unit's spec is approved, run the rest of the pipeline to completion
+without asking the user for permission to advance.** "Spec approved" means the
+spec gate's reviewer loop has returned EMPTY **and** — for a unit whose code was
+not already authorized — the user's go-ahead for that unit's code has been given.
+From that point the supervisor MUST proceed autonomously through:
+
+TDD red → green → adversarial gate (+ host-fix and regression passes) →
+blind-greens → live-scenario → proofreader → **documentation review (gate 8,
+post-greens)** → trio → tracker/DONE-row/archival close-out → the PBT gate.
+
+This explicitly includes **rework loops**: extra red/green cycles, adversarial
+fix passes, test-side remediations, spec remands, and the **post-greens
+documentation review** are routine gate traffic, **not** user checkpoints. Do not
+ask *"shall I proceed to greens / to the doc review / to the next gate?"*.
+
+**Return to the user ONLY:**
+1. **At final unit close-out** — one completion report (gates passed, red/green
+   counts, adversarial findings, blind-greens result, doc-review pass, trio,
+   regressions flagged), after which the next unit may be queued.
+2. **When a blocker genuinely requires a user decision** — i.e. authorizing a
+   unit's code that is not yet authorized; a scope/priority choice; a design
+   choice only the user can make; a recorded precondition only the user can
+   waive or amend; an unsatisfiable contract obligation whose fix changes intent;
+   or any destructive/irreversible action.
+3. **When a safety or policy rule requires approval** (sandbox escalation,
+   destructive file operations).
+
+Everything else — gate advances, remands, fix passes, doc reconciliations,
+tracker edits, archival — is the supervisor's to do silently and to report only
+in the tracker and the final close-out.
+
 ## Roles
 
 The Auspicion Suite role set applies (SpecWriter, TestWriter, Implementer,

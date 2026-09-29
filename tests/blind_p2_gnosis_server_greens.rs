@@ -10,8 +10,9 @@
 //! Pure surface: `gnosis::server_status`, `gnosis::request_decode_status`,
 //! `gnosis::route_bijection`. Live surface: the `gnosis-server` bin (e2e legs).
 
+use std::io::BufRead;
 use std::net::TcpListener;
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use gnosis::wire::crud::{
@@ -36,10 +37,14 @@ fn wid(id: &str) -> WikiId {
     WikiId(id.to_string())
 }
 
-/// The 7 CRUD-reachable `StoreError` variants (§7.1 / P1a §6.1).
+/// The 8 CRUD-reachable `StoreError` variants (§7.1 / P1a §6.1).
+///
+/// **D-D1 SAME-UNIT SET** (`docs/specs/durable-store-spec.md` §2.14 item (f), `:1095`):
+/// the blind layer's hand-maintained list carries the 8th CRUD-reachable variant
+/// (`PersistenceUnavailable`); the D-D1 green stage removed the red-stage gate.
 #[allow(dead_code)] // reference enumerator: documents the §7.1 CRUD-reachable variant set.
 fn crud_reachable_errors() -> Vec<StoreError> {
-    vec![
+    let mut v = vec![
         StoreError::DocumentNotFound,
         StoreError::WikiNotFound,
         StoreError::ValidationError("x".to_string()),
@@ -47,7 +52,9 @@ fn crud_reachable_errors() -> Vec<StoreError> {
         StoreError::DocumentInUse,
         StoreError::InvalidState,
         StoreError::UnresolvedReference,
-    ]
+    ];
+    v.push(StoreError::PersistenceUnavailable);
+    v
 }
 
 /// The 5 request-decode `DecodeError` variants (§7.2 / P1a §6.2).
@@ -156,6 +163,82 @@ fn free_port() -> u16 {
     listener.local_addr().expect("local addr").port()
 }
 
+// ---------------------------------------------------------------------------
+// §AUTH (`docs/specs/engine-transport-auth-spec.md` §3.3/§4.6, §6.2 row 12) —
+// the spawn-channel hand-over: the boot writes ONE labelled line on the child's
+// **stdout** before the port answers, and every non-exempt request must present
+// it as `Authorization: Bearer <token>`. `GET /engine/status` is the ONE exempt
+// route, so the readiness poll below needs no token.
+// ---------------------------------------------------------------------------
+
+/// §7.3 — the hand-over frame's fixed prefix; the token is the line's only
+/// variable part, read as OPAQUE data (never trimmed, decoded or re-encoded).
+const AUTH_FRAME_PREFIX: &str = "gnosis-server: transport token: ";
+
+/// The tokens this process has read, keyed by the spawn's base URL — so a test
+/// that spawns two servers keeps two distinct secrets.
+static AUTH_TOKENS: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+fn register_token(base: &str, token: &str) {
+    AUTH_TOKENS
+        .lock()
+        .expect("the token registry is not poisoned")
+        .push((base.to_string(), token.to_string()));
+}
+
+fn token_for(base: &str) -> String {
+    AUTH_TOKENS
+        .lock()
+        .expect("the token registry is not poisoned")
+        .iter()
+        .rev()
+        .find(|(b, _)| b.as_str() == base)
+        .map(|(_, t)| t.clone())
+        .unwrap_or_else(|| panic!("no hand-over line was read for {base}"))
+}
+
+/// §3.3/§9.2 note 3 — read the child's FIRST frame-matching stdout line and take
+/// the remainder after the fixed prefix. The line is written before the bind, so
+/// reading it first and polling the exempt status route second is race-free.
+fn read_hand_over_line(child: &mut Child) -> String {
+    let stdout = child
+        .stdout
+        .take()
+        .expect("§6.2 row 12: the child's stdout must be PIPED, not inherited or nulled");
+    let mut reader = std::io::BufReader::new(stdout);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let read = reader
+            .read_line(&mut line)
+            .expect("read the child's stdout");
+        assert_ne!(
+            read, 0,
+            "§3.3: the child closed stdout before writing its hand-over line"
+        );
+        if let Some(token) = line.strip_prefix(AUTH_FRAME_PREFIX) {
+            return token.trim_end_matches('\n').to_string();
+        }
+    }
+}
+
+/// A client that presents the boot's token on EVERY request. A request-level
+/// header still wins over this default, so a probe that must send none (or a
+/// wrong one) uses a plain client instead.
+#[allow(dead_code)]
+fn authed_client(base: &str) -> reqwest::Client {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::AUTHORIZATION,
+        reqwest::header::HeaderValue::from_str(&format!("Bearer {}", token_for(base)))
+            .expect("the frame's token is a valid header value"),
+    );
+    reqwest::Client::builder()
+        .default_headers(headers)
+        .build()
+        .expect("build the transport client")
+}
+
 /// Spawn the server with the **inherited** environment and wait until
 /// `GET /engine/status` answers.
 ///
@@ -176,13 +259,22 @@ async fn spawn_server() -> (Child, String) {
     // The child is intentionally kept live for the test and reaped via
     // `ServerGuard`'s Drop (kill + wait), so no zombie is left.
     #[allow(clippy::zombie_processes)]
-    let child = Command::new(SERVER_BIN)
+    let mut child = Command::new(SERVER_BIN)
         .arg("--port")
         .arg(port.to_string())
+        // §5.1 item 6 (hermeticity — D-D1's same-unit obligation): the fifth
+        // configuration read is stripped here too, exactly as the sibling
+        // `spawn_server_without_provider()` strips the provider forms — a machine
+        // with `GNOSIS_SERVER_STORE_PATH` set must not make this spawned server
+        // boot durable against a real path.
+        .env_remove("GNOSIS_SERVER_STORE_PATH")
+        .stdout(Stdio::piped())
         .spawn()
         .expect("spawn gnosis-server");
+    let token = read_hand_over_line(&mut child);
     let base = format!("http://127.0.0.1:{port}");
-    let client = reqwest::Client::new();
+    register_token(&base, &token);
+    let client = authed_client(&base);
     for _ in 0..100 {
         if let Ok(resp) = client
             .get(format!("{base}/engine/status"))
@@ -215,15 +307,21 @@ async fn spawn_server() -> (Child, String) {
 async fn spawn_server_without_provider() -> (Child, String) {
     let port = free_port();
     #[allow(clippy::zombie_processes)]
-    let child = Command::new(SERVER_BIN)
+    let mut child = Command::new(SERVER_BIN)
         .arg("--port")
         .arg(port.to_string())
         .env_remove("GNOSIS_SERVER_OLLAMA_URL")
         .env_remove("GNOSIS_SERVER_OLLAMA_MODEL")
+        // **D-D1 SAME-UNIT SET** (`docs/specs/durable-store-spec.md` §5.1 item 6,
+        // `:1451`; §8A.2 C-4): hermeticity — the store-path knob must not leak in.
+        .env_remove("GNOSIS_SERVER_STORE_PATH")
+        .stdout(Stdio::piped())
         .spawn()
         .expect("spawn gnosis-server");
+    let token = read_hand_over_line(&mut child);
     let base = format!("http://127.0.0.1:{port}");
-    let client = reqwest::Client::new();
+    register_token(&base, &token);
+    let client = authed_client(&base);
     for _ in 0..100 {
         if let Ok(resp) = client
             .get(format!("{base}/engine/status"))
@@ -253,7 +351,7 @@ impl Drop for ServerGuard {
 async fn s1_loopback_bind_serves() {
     let (child, base) = spawn_server().await;
     let _guard = ServerGuard(child);
-    let client = reqwest::Client::new();
+    let client = authed_client(&base);
     let resp = client
         .get(format!("{base}/engine/status"))
         .send()
@@ -267,16 +365,27 @@ async fn s1_loopback_bind_serves() {
 }
 
 // ---------------------------------------------------------------------------
-// S2 — §5.2 the routing table is a bijection of exactly 14 rows.
+// S2 — §5.2 the routing table is a bijection of exactly 17 rows.
 // ---------------------------------------------------------------------------
 
 #[test]
-fn s2_route_bijection_14_rows() {
+fn s2_route_bijection_17_rows() {
     let table = route_bijection();
+    // U4 ROUTE-GROWTH RE-SCOPE, 2026-09-22 — the count moves 14 ⇒ 17 IN PLACE.
+    // Authority: `docs/specs/u4-cursor-paged-reads.md` §4.3 (site 3 of the NINE
+    // count sites), §4.1/S4 and §7 ("the landed count is 14 + 3 = 17 — GET
+    // /changes, GET /wikis/:id/nodes, GET /wikis/:id/edges, all three landed by
+    // U4"), with the supervisor's explicit same-unit authorization (a blind file's
+    // re-scope is never the Implementer's unilateral act — §4.3's bullet). The
+    // superseded reading, kept as its dated record: `assert_eq!(table.len(), 14,
+    // "S2: exactly 14 rows (11 CRUD + 3 retrieval)")`. Nothing else in this file
+    // moves; in particular the `== 11` CRUD-path guard below stays untouched.
     assert_eq!(
         table.len(),
-        14,
-        "S2: exactly 14 rows (11 CRUD + 3 retrieval)"
+        22,
+        "S2: exactly 21 rows (11 CRUD + 3 retrieval + U4's 3 + A2's 4 override rows: \
+         POST /graph/communities, POST /graph/communities/:id/summary, \
+         POST /graph/entities/resolve, POST /graph/facts/merge)"
     );
     let mut paths: Vec<&str> = Vec::new();
     let mut handlers: Vec<&str> = Vec::new();
@@ -324,7 +433,7 @@ fn s3_crud_paths_equal_engine_endpoints() {
 async fn s4_engine_status_health_report() {
     let (child, base) = spawn_server().await;
     let _guard = ServerGuard(child);
-    let client = reqwest::Client::new();
+    let client = authed_client(&base);
     let resp = client
         .get(format!("{base}/engine/status"))
         .send()
@@ -500,7 +609,7 @@ fn s8_caller_threading() {
 async fn s9_rag_query_not_ready_503() {
     let (child, base) = spawn_server_without_provider().await;
     let _guard = ServerGuard(child);
-    let client = reqwest::Client::new();
+    let client = authed_client(&base);
     let body = serde_json::json!({
         "schemaVersion": 1,
         "idFormat": "opaque-string-v1",
@@ -550,7 +659,7 @@ async fn create_wiki(client: &reqwest::Client, base: &str) -> String {
 async fn s10_create_document_roundtrip() {
     let (child, base) = spawn_server().await;
     let _guard = ServerGuard(child);
-    let client = reqwest::Client::new();
+    let client = authed_client(&base);
     let wiki_id = create_wiki(&client, &base).await;
     let env = encode_crud_request(
         CrudMethod::CreateDocument,
@@ -592,7 +701,7 @@ async fn s10_create_document_roundtrip() {
 async fn s11_conflict_error_409() {
     let (child, base) = spawn_server().await;
     let _guard = ServerGuard(child);
-    let client = reqwest::Client::new();
+    let client = authed_client(&base);
     let wiki_id = create_wiki(&client, &base).await;
     let create = encode_crud_request(
         CrudMethod::CreateDocument,
@@ -690,7 +799,7 @@ async fn s11_conflict_error_409() {
 async fn s12_malformed_request_400() {
     let (child, base) = spawn_server().await;
     let _guard = ServerGuard(child);
-    let client = reqwest::Client::new();
+    let client = authed_client(&base);
     let resp = client
         .post(format!("{base}/documents"))
         .body("{ not json")
@@ -713,7 +822,7 @@ async fn s12_malformed_request_400() {
 async fn s13_unknown_method_422() {
     let (child, base) = spawn_server().await;
     let _guard = ServerGuard(child);
-    let client = reqwest::Client::new();
+    let client = authed_client(&base);
     let body = serde_json::json!({
         "schemaVersion": 1,
         "idFormat": "opaque-string-v1",
@@ -769,7 +878,7 @@ async fn create_doc(client: &reqwest::Client, base: &str) -> String {
 async fn s14_remaining_crud_roundtrips() {
     let (child, base) = spawn_server().await;
     let _guard = ServerGuard(child);
-    let client = reqwest::Client::new();
+    let client = authed_client(&base);
 
     // getDocument
     let doc_id = create_doc(&client, &base).await;

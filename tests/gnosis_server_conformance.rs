@@ -7,7 +7,7 @@
 //!     `StoreError` variants → status + wire code; the retrieval-trio variants);
 //!   - §7.2 the NEW-2 request-decode outcome (the 5 `DecodeError` variants →
 //!     400/422, never 502);
-//!   - §5.2 the endpoint routing (the 14 paths, bijective; the 11 CRUD paths
+//!   - §5.2 the endpoint routing (the 17 paths, bijective; the 11 CRUD paths
 //!     equal the P1a `ENGINE_ENDPOINTS` verbatim);
 //!   - §8 the RBAC `caller` threading (present on the 7 mutating, absent on the
 //!     4 read-only);
@@ -19,7 +19,7 @@
 //! `gnosis::route_bijection` are ABSENT, so this suite FAILS TO COMPILE (the
 //! missing-symbol red set). The Implementer lands the least server code to
 //! green, exposing these three pure fns (over the §11 map / the request-decode
-//! outcome / the 14-row routing table) plus the `caller` threading.
+//! outcome / the 17-row routing table) plus the `caller` threading.
 
 use gnosis::wire::crud::{encode_crud_request, CrudMethod, CrudRequestArgs, ENGINE_ENDPOINTS};
 use gnosis::wire::decode::DecodeError;
@@ -38,7 +38,7 @@ use gnosis::{
 // §11 row (there is none among the 21; the fn is total over the §11 map).
 // `request_decode_status(e) -> Option<status>` — the NEW-2 transport-level
 // request-decode outcome (400/422, never 502) for a `DecodeError`.
-// `route_bijection() -> &'static [(&'static str, &'static str)]` — the 14-row
+// `route_bijection() -> &'static [(&'static str, &'static str)]` — the 17-row
 // (path, handler) routing table (11 CRUD + 3 retrieval), a bijection.
 use gnosis::{request_decode_status, route_bijection, server_status};
 
@@ -53,9 +53,14 @@ fn wid(id: &str) -> WikiId {
     WikiId(id.to_string())
 }
 
-/// The 7 CRUD-reachable `StoreError` variants (§7.1 / P1a §6.1).
+/// The 8 CRUD-reachable `StoreError` variants (§7.1 / P1a §6.1).
+///
+/// **D-D1 SAME-UNIT SET** (`docs/specs/durable-store-spec.md` §2.14 item (e), `:1094`):
+/// the list **gained** `PersistenceUnavailable` — it is reachable on every mutating CRUD
+/// route — so the CRUD-reachable set moved **7 ⇒ 8**. The D-D1 green stage removed the
+/// red-stage gate, so the 8th variant is unconditional here.
 fn crud_reachable_errors() -> Vec<StoreError> {
-    vec![
+    let mut v = vec![
         StoreError::DocumentNotFound,
         StoreError::WikiNotFound,
         StoreError::ValidationError("x".to_string()),
@@ -63,7 +68,9 @@ fn crud_reachable_errors() -> Vec<StoreError> {
         StoreError::DocumentInUse,
         StoreError::InvalidState,
         StoreError::UnresolvedReference,
-    ]
+    ];
+    v.push(StoreError::PersistenceUnavailable);
+    v
 }
 
 /// The retrieval-trio reachable `StoreError` variants (§7.1).
@@ -186,10 +193,10 @@ fn empty_graph() -> Graph {
 // §7.1 — the server-side §11 status mapping (the 7 CRUD-reachable variants).
 // ---------------------------------------------------------------------------
 
-/// §7.1 — each of the 7 CRUD-reachable `StoreError` variants maps to its pinned
+/// §7.1 — each of the 8 CRUD-reachable `StoreError` variants maps to its pinned
 /// §11 HTTP status + wire code.
 #[test]
-fn server_status_maps_all_7_crud_reachable_variants() {
+fn server_status_maps_all_8_crud_reachable_variants() {
     let expected: Vec<(StoreError, u16, &str)> = vec![
         (StoreError::DocumentNotFound, 404, "not_found"),
         (StoreError::WikiNotFound, 404, "wiki_not_found"),
@@ -202,6 +209,14 @@ fn server_status_maps_all_7_crud_reachable_variants() {
         (StoreError::DocumentInUse, 409, "doc_in_use"),
         (StoreError::InvalidState, 409, "invalid_state"),
         (StoreError::UnresolvedReference, 422, "unresolved_reference"),
+        // **D-D1 SAME-UNIT SET** (§2.14 items (e)/(k), `:1094`/`:1100`): the 8th
+        // CRUD-reachable variant and its §11 row (503 `persistence_unavailable`).
+        // The D-D1 green stage removed the red-stage gate.
+        (
+            StoreError::PersistenceUnavailable,
+            503,
+            "persistence_unavailable",
+        ),
     ];
     for (e, status, code) in expected {
         let got = server_status(&e).unwrap_or_else(|| panic!("server_status({e:?}) must be Some"));
@@ -296,18 +311,23 @@ fn request_decode_status_is_total_and_never_502() {
 }
 
 // ---------------------------------------------------------------------------
-// §5.2 — the endpoint routing (the 14 paths, bijective).
+// §5.2 — the endpoint routing (the 17 paths, bijective).
 // ---------------------------------------------------------------------------
 
-/// §5.2 — the routing table has exactly 14 rows (11 CRUD + 3 retrieval), one
-/// per endpoint.
+/// §5.2 — the routing table has exactly 17 rows (11 CRUD + 3 retrieval + U4's
+/// 3), one per endpoint.
+///
+/// **U4 same-unit edit (§4.3 site 1; `docs/specs/u4-cursor-paged-reads.md` §7):**
+/// the pre-growth reading was **`14`** (11 CRUD + 3 retrieval) and is kept here
+/// as the dated record. U4 lands `GET /changes`, `GET /wikis/:id/nodes` and
+/// `GET /wikis/:id/edges`, so the in-force count is **`14 + 3 = 17`**.
 #[test]
-fn route_bijection_has_14_rows() {
+fn route_bijection_has_17_rows() {
     let table = route_bijection();
-    assert_eq!(table.len(), 14, "the routing table has exactly 14 rows");
+    assert_eq!(table.len(), 22, "the routing table has exactly 21 rows");
 }
 
-/// §5.2 — the 14 paths are pairwise distinct (a bijection: each path maps to
+/// §5.2 — the 17 paths are pairwise distinct (a bijection: each path maps to
 /// exactly one handler).
 #[test]
 fn route_bijection_paths_pairwise_distinct() {
@@ -323,7 +343,7 @@ fn route_bijection_paths_pairwise_distinct() {
     }
 }
 
-/// §5.2 — the 14 handlers are pairwise distinct (each handler reachable by
+/// §5.2 — the 17 handlers are pairwise distinct (each handler reachable by
 /// exactly one path).
 #[test]
 fn route_bijection_handlers_pairwise_distinct() {

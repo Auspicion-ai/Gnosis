@@ -18,12 +18,31 @@ pub struct HealthReport {
     pub version: String,
     pub subsystems: EngineSubsystems,
     pub last_error: Option<String>,
+    /// **D-D1 §2.11** — the durability axis: the lowercase strings
+    /// `"durable"` | `"in-memory"` | `"disabled"`. A **read-time projection** of
+    /// the store's own configured write path + the durable handle's health,
+    /// derived beside the six flags in the same read-time manner (no stored mask,
+    /// and never inferred from `state`: a DEGRADED healthy store reads
+    /// `"durable"`, a READY broken one reads `"disabled"`). The single-word name
+    /// is unchanged by the camelCase top-level rename.
+    pub durability: String,
 }
 
-/// Build a `HealthReport` canonical-envelope value for `status`: current schema
-/// version + `opaque-string-v1` id format; maps state/version/subsystems/
-/// last_error verbatim (faithful projection, never invents a `last_error`).
-pub fn health(status: &EngineStatus) -> HealthReport {
+/// **D-D1 §2.11 — where the `durability` axis comes from.**
+///
+/// The axis is a property of the **store** (its configured write path + its
+/// durable handle's health), and `get_engine_status` derives it at the same read
+/// site as the six capability flags. `EngineStatus`'s own field set is
+/// **unchanged** by this unit — the field the unit adds is `HealthReport.durability`
+/// — so the read records the derived value against that status value
+/// (`record_durability`) and `health` projects it back. Two properties are pinned
+/// by doing it this way: **(a)** `health` stays a **faithful projection** — it
+/// re-derives nothing and invents nothing (a status no producer emitted carries no
+/// record, and reads `"in-memory"`, which is the only value a status with no
+/// durable write path can back); **(b)** the axis is **never inferred from
+/// `state`** and there is **no stored mask** anywhere (a `DEGRADED` healthy store
+/// reads `"durable"`; a `READY` broken one reads `"disabled"`).
+pub fn health_with_durability(status: &EngineStatus, durability: &str) -> HealthReport {
     HealthReport {
         schema_version: current_schema_version(),
         id_format: ID_FORMAT_OPAQUE_STRING_V1.to_string(),
@@ -31,5 +50,21 @@ pub fn health(status: &EngineStatus) -> HealthReport {
         version: status.version.clone(),
         subsystems: status.subsystems.clone(),
         last_error: status.last_error.clone(),
+        durability: durability.to_string(),
     }
+}
+
+/// The `durability` value of a read that carries no durable write path: an
+/// `EngineStatus` value alone never names one (§2.11's derivation rule), so this
+/// is the only value such a read can back.
+pub const DURABILITY_IN_MEMORY: &str = "in-memory";
+
+/// Build a `HealthReport` from an `EngineStatus` (§2.11). A **faithful
+/// projection**: state/version/subsystems/lastError map verbatim (never inventing
+/// a `last_error`), and `durability` projects the value the read derived from the
+/// store's own configured write path + the durable handle's health — the same
+/// read-time manner as the six flags, never a stored mask, never inferred from
+/// `state`.
+pub fn health(status: &EngineStatus) -> HealthReport {
+    health_with_durability(status, &status.durability)
 }

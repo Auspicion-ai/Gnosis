@@ -68,6 +68,34 @@ use gnosis::{
 };
 
 // ---------------------------------------------------------------------------
+// A1 (authorship-provenance) — the call-site argument helper.
+//
+// Every one of the seven authorship-bearing surfaces (`declare_community`,
+// `update_community_summary`, `resolve_entities`, `merge_facts`, `create_fact`,
+// `update_fact`, `propose_candidate_fact`) takes a **required seventh positional
+// `authorship: &Authorship`** (`docs/specs/authorship-provenance-spec.md` §3).
+// The parameter is per-call and NOT an option-struct field (§2.6), so every call
+// site must supply one: this helper is that argument. It is fully qualified so
+// this landing pass adds **argument only** to each call site and touches no
+// import list.
+//
+// The value these landed targets present is the SYSTEM provenance
+// (`{System, System}`, the lowest rank). These targets assert the pre-existing
+// §4.2/§4.3 behaviour, not provenance — the provenance the engine must record is
+// asserted by the unit's own two targets
+// (`tests/a1_authorship_provenance_conformance.rs`, `tests/props_a1.rs`), which
+// present every rank and assert verbatim persistence.
+// ---------------------------------------------------------------------------
+
+#[allow(dead_code)]
+fn a1_authorship() -> gnosis::Authorship {
+    gnosis::Authorship {
+        source: gnosis::AuthorshipSource::System,
+        authority: gnosis::Authority::System,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Helpers (mirroring the §4.2 suite)
 // ---------------------------------------------------------------------------
 
@@ -231,6 +259,7 @@ async fn create_fact_stores_fact_with_citations_unique_per_wiki() {
             "license",
             "MIT",
             &[(doc1.document_id.clone(), nid("n1"))],
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -246,6 +275,7 @@ async fn create_fact_stores_fact_with_citations_unique_per_wiki() {
             "license",
             "MIT",
             &[(doc2.document_id.clone(), nid("m1"))],
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -266,7 +296,14 @@ async fn create_fact_empty_citations_is_validation_error() {
     let doc = new_doc(&store, &w, "f").await;
     seed_nodes(&store, &doc, &["n1"]).await;
     let err = store
-        .create_fact(&w, &doc.document_id, "license", "MIT", &[])
+        .create_fact(
+            &w,
+            &doc.document_id,
+            "license",
+            "MIT",
+            &[],
+            &a1_authorship(),
+        )
         .await
         .unwrap_err();
     assert!(
@@ -290,6 +327,7 @@ async fn create_fact_duplicate_fact_key_in_wiki_is_conflict_error() {
             "license",
             "MIT",
             &[(doc.document_id.clone(), nid("n1"))],
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -300,6 +338,7 @@ async fn create_fact_duplicate_fact_key_in_wiki_is_conflict_error() {
             "license",
             "Apache",
             &[(doc.document_id.clone(), nid("n1"))],
+            &a1_authorship(),
         )
         .await
         .unwrap_err();
@@ -324,6 +363,7 @@ async fn create_fact_dedups_citations_by_first_appearance() {
                 (doc.document_id.clone(), nid("n2")),
                 (doc.document_id.clone(), nid("n1")), // duplicate → removed
             ],
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -351,6 +391,7 @@ async fn get_fact_returns_stored_fact() {
             "license",
             "MIT",
             &[(doc.document_id.clone(), nid("n1"))],
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -399,6 +440,7 @@ async fn list_facts_paginates() {
                 k,
                 "v",
                 &[(doc.document_id.clone(), nid(format!("n{}", i + 1).as_str()))],
+                &a1_authorship(),
             )
             .await
             .unwrap();
@@ -435,6 +477,7 @@ async fn list_facts_filters_by_document_state() {
             "fa",
             "v1",
             &[(draft_doc.document_id.clone(), nid("n1"))],
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -450,6 +493,7 @@ async fn list_facts_filters_by_document_state() {
             "fb",
             "v2",
             &[(pub_doc.document_id.clone(), nid("m1"))],
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -544,6 +588,7 @@ async fn update_fact_changes_value_and_citations() {
             "license",
             "MIT",
             &[(doc.document_id.clone(), nid("n1"))],
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -560,6 +605,7 @@ async fn update_fact_changes_value_and_citations() {
                     (doc.document_id.clone(), nid("n2")),
                 ],
             },
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -582,7 +628,7 @@ async fn update_fact_changes_value_and_citations() {
 }
 
 /// Fail-state: `updateFact` with empty `citations` → `ValidationError`
-/// ("fact requires at least one citation", §4.3.2 minimum-citation invariant).
+/// ("fact requires at least onecitation", §4.3.2 minimum-citation invariant).
 #[tokio::test]
 async fn update_fact_empty_citations_is_validation_error() {
     let store = Arc::new(Store::new());
@@ -596,6 +642,7 @@ async fn update_fact_empty_citations_is_validation_error() {
             "license",
             "MIT",
             &[(doc.document_id.clone(), nid("n1"))],
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -607,6 +654,7 @@ async fn update_fact_empty_citations_is_validation_error() {
                 value: "Apache-2.0".to_string(),
                 citations: vec![],
             },
+            &a1_authorship(),
         )
         .await
         .unwrap_err();
@@ -631,6 +679,7 @@ async fn update_fact_unknown_fact_is_document_not_found() {
                 value: "v".to_string(),
                 citations: vec![(doc.document_id.clone(), nid("n1"))],
             },
+            &a1_authorship(),
         )
         .await
         .unwrap_err();
@@ -658,6 +707,7 @@ async fn valid_candidate_passes_gate_and_commits() {
                 value: "MIT".to_string(),
                 citations: vec![(doc.document_id.clone(), nid("n1"))],
             },
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -694,6 +744,7 @@ async fn candidate_empty_value_rejected_with_structured_reason_and_not_committed
                 value: "".to_string(), // schema: empty value
                 citations: vec![(doc.document_id.clone(), nid("n1"))],
             },
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -735,6 +786,7 @@ async fn candidate_missing_fact_key_rejected_with_structured_reason_and_not_comm
                 value: "MIT".to_string(),
                 citations: vec![(doc.document_id.clone(), nid("n1"))],
             },
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -768,6 +820,7 @@ async fn candidate_empty_citations_rejected_with_structured_reason_and_not_commi
                 value: "MIT".to_string(),
                 citations: vec![], // schema: empty citations (minimum-citation)
             },
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -805,6 +858,7 @@ async fn candidate_dangling_citation_is_validation_error_and_not_committed() {
                 value: "MIT".to_string(),
                 citations: vec![(did("ghost-doc"), nid("ghost-node"))],
             },
+            &a1_authorship(),
         )
         .await
         .unwrap_err();
@@ -833,6 +887,7 @@ async fn candidate_duplicate_fact_key_is_conflict_error_and_not_committed() {
             "license",
             "MIT",
             &[(doc.document_id.clone(), nid("n1"))],
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -845,6 +900,7 @@ async fn candidate_duplicate_fact_key_is_conflict_error_and_not_committed() {
                 value: "Apache-2.0".to_string(),
                 citations: vec![(doc.document_id.clone(), nid("n1"))],
             },
+            &a1_authorship(),
         )
         .await
         .unwrap_err();
@@ -885,6 +941,7 @@ async fn manual_fact_is_authoritative_and_not_overwritten_by_conflicting_candida
             "license",
             "MIT (manual)",
             &[(doc.document_id.clone(), nid("n1"))],
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -900,6 +957,7 @@ async fn manual_fact_is_authoritative_and_not_overwritten_by_conflicting_candida
                 value: "Auto-Extracted Value".to_string(),
                 citations: vec![(doc.document_id.clone(), nid("n2"))],
             },
+            &a1_authorship(),
         )
         .await;
     assert!(
@@ -979,8 +1037,15 @@ async fn concurrent_create_fact_unique_key_exactly_one_wins() {
             let b = Arc::clone(&barrier);
             tokio::spawn(async move {
                 b.wait().await;
-                s.create_fact(&w, &id, "license", "MIT", &[(id.clone(), nid("n1"))])
-                    .await
+                s.create_fact(
+                    &w,
+                    &id,
+                    "license",
+                    "MIT",
+                    &[(id.clone(), nid("n1"))],
+                    &a1_authorship(),
+                )
+                .await
             })
         })
         .collect();
@@ -1030,6 +1095,7 @@ async fn concurrent_candidate_same_key_commits_atomically_exactly_one() {
                         value: "MIT".to_string(),
                         citations: vec![(id.clone(), nid("n1"))],
                     },
+                    &a1_authorship(),
                 )
                 .await
             })
@@ -1091,6 +1157,7 @@ async fn delete_document_is_document_in_use_when_committed_fact_cites_it() {
             "license",
             "MIT",
             &[(doc.document_id.clone(), nid("n1"))],
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -1126,6 +1193,7 @@ async fn update_fact_empty_value_is_validation_error() {
             "license",
             "MIT",
             &[(doc.document_id.clone(), nid("n1"))],
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -1138,6 +1206,7 @@ async fn update_fact_empty_value_is_validation_error() {
                 value: "".to_string(), // schema: empty value
                 citations: vec![(doc.document_id.clone(), nid("n1"))],
             },
+            &a1_authorship(),
         )
         .await
         .unwrap_err();
@@ -1161,6 +1230,7 @@ async fn update_fact_whitespace_value_is_validation_error() {
             "license",
             "MIT",
             &[(doc.document_id.clone(), nid("n1"))],
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -1173,6 +1243,7 @@ async fn update_fact_whitespace_value_is_validation_error() {
                 value: "   ".to_string(), // schema: whitespace-only value
                 citations: vec![(doc.document_id.clone(), nid("n1"))],
             },
+            &a1_authorship(),
         )
         .await
         .unwrap_err();
@@ -1189,7 +1260,7 @@ async fn update_fact_whitespace_value_is_validation_error() {
 // §4.3.2a.1 requires a **valid** (well-formed) `factKey` and non-empty `value`;
 // `.is_empty()` accepts whitespace-only strings as if they were meaningful.
 // `create_fact` and `propose_candidate_fact` both use `.is_empty()`, so a
-// `"   "` key/value is treated as valid and committed. RED today: these commits
+// `"   "` key/value is treated as valid and committed. RED today:these commits
 // succeed (create → `Ok(..)`, candidate → `accepted:true`).
 
 /// Fail-state (H4): `createFact` with a whitespace-only `value` →
@@ -1208,12 +1279,13 @@ async fn create_fact_whitespace_value_is_validation_error() {
             "license",
             "   ", // schema: whitespace-only value
             &[(doc.document_id.clone(), nid("n1"))],
+            &a1_authorship(),
         )
         .await
         .unwrap_err();
     assert!(
         matches!(err, StoreError::ValidationError(_)),
-        "whitespace-only createFact value is a ValidationError: {err:?}"
+        "whitespace-only createFact value is a ValidationError:{err:?}"
     );
 }
 
@@ -1233,6 +1305,7 @@ async fn create_fact_whitespace_fact_key_is_validation_error() {
             "   ", // schema: whitespace-only factKey
             "MIT",
             &[(doc.document_id.clone(), nid("n1"))],
+            &a1_authorship(),
         )
         .await
         .unwrap_err();
@@ -1259,6 +1332,7 @@ async fn candidate_whitespace_fact_key_rejected_and_not_committed() {
                 value: "MIT".to_string(),
                 citations: vec![(doc.document_id.clone(), nid("n1"))],
             },
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -1293,6 +1367,7 @@ async fn candidate_whitespace_value_rejected_and_not_committed() {
                 value: "   ".to_string(), // schema: whitespace-only value
                 citations: vec![(doc.document_id.clone(), nid("n1"))],
             },
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -1336,6 +1411,7 @@ async fn create_fact_unknown_wiki_is_wiki_not_found() {
             "license",
             "MIT",
             &[(doc.document_id.clone(), nid("n1"))],
+            &a1_authorship(),
         )
         .await
         .unwrap_err();
@@ -1374,6 +1450,7 @@ async fn update_fact_unknown_wiki_is_wiki_not_found() {
                 value: "MIT".to_string(),
                 citations: vec![(doc.document_id.clone(), nid("n1"))],
             },
+            &a1_authorship(),
         )
         .await
         .unwrap_err();
@@ -1400,6 +1477,7 @@ async fn propose_candidate_fact_unknown_wiki_is_wiki_not_found() {
                 value: "MIT".to_string(),
                 citations: vec![(doc.document_id.clone(), nid("n1"))],
             },
+            &a1_authorship(),
         )
         .await
         .unwrap_err();
@@ -1442,6 +1520,7 @@ async fn candidate_citing_a_deleted_document_is_not_committed() {
                 value: "MIT".to_string(),
                 citations: vec![(doc.document_id.clone(), nid("n1"))],
             },
+            &a1_authorship(),
         )
         .await
         .unwrap_err();

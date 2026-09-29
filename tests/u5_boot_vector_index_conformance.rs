@@ -43,6 +43,15 @@
 //! | contract table (4) | cost / failure / wire consequence | `u5_state_4_…`, `u5_failure_branch_call_order_is_the_pinned_order`, `u5_state_5_…` |
 //! | contract table (5) | no new knob, hermetic in-memory provider | every test injects a deterministic in-memory provider (never a live one) |
 //! | contract table (6) | U4/journal/durability untouched | `u5_contract_6_build_appends_no_journal_entry_and_moves_no_epoch` |
+//! | **§9.5.6 state 3** | fail — the index is **STALE** on a `Ready` store (U6's **new** documented fail-state) | `u6_state_3_stale_index_on_a_ready_store_is_fs14_not_a_silent_200` |
+//!
+//! **§9.5.6 U6 addition (2026-09-22).** This file is the **pinned home** of U6's
+//! new stale-index conformance case (§9.5.6's same-unit table, `REMAND-2 NOTE 10`:
+//! the U5 conformance file is the pin because every named state of §9.5.5 lives
+//! here and the case is state 3's conformance twin). The case asserts the amended
+//! predicate's refuse (FS-14 `vector_index_unavailable` ⇒ 503) beside the aligned
+//! control, and the two U5-time labels this unit re-derives (`state 2`'s split,
+//! `state 7`'s alignment) are marked in place.
 //!
 //! ## RED-stage (U5 — code OWED, §9.5.5's verification status)
 //!
@@ -514,13 +523,24 @@ async fn u5_state_2_reachable_empty_store_builds_an_empty_index() {
     );
     assert_eq!(corpus.embeddable_count(), 0);
 
-    let snap = DerivedIndexes {
-        vectors: Some(vi),
+    // §9.5.6's same-unit obligation (state 2 — **the ONE U5 conformance fixture
+    // that moves, SPLIT**): a label is ALIGNED iff it equals the epoch of the very
+    // store that consumes it, and this ONE value reaches **two** stores — the
+    // fresh-store `wired_status` helper (its own `Store::new()`, epoch `0`) and
+    // the corpus-seeded store below (`seed_store(&[])` = one `create_wiki` ⇒ epoch
+    // `1`). One value cannot be aligned to both, so the fixture is **split**
+    // rather than declared aligned: the epoch-`0` label feeds the helper, the
+    // `store.epoch()` label is swapped into this store (applying
+    // `epoch: store.epoch()` at the helper's call would turn a passing assertion
+    // red; leaving the label at `0` for the swap would make the empty index read
+    // `vector:false`/FS-14 under §9.5.6's predicate).
+    let snap_fresh = DerivedIndexes {
+        vectors: Some(vi.clone()),
         ..DerivedIndexes::default()
     };
     let status = wired_status(
         &BootProvider::Reachable(provider.as_provider()),
-        snap.clone(),
+        snap_fresh.clone(),
     )
     .await;
     assert!(
@@ -531,7 +551,14 @@ async fn u5_state_2_reachable_empty_store_builds_an_empty_index() {
 
     // The same pinned wiring APPLIED to this store (the returned `EngineState`
     // set, the built snapshot swapped, the provider wired — never a mask write),
-    // so the query below runs against the post-boot state.
+    // so the query below runs against the post-boot state. The label carries the
+    // CONSUMING store's epoch (§9.5.6's `P-IM-18` rule 2: the boot's composition
+    // stamps the snapshot with `store.epoch()`).
+    let snap = DerivedIndexes {
+        vectors: Some(vi),
+        epoch: store.epoch(),
+        ..DerivedIndexes::default()
+    };
     let (state, _flags) = boot_wiring(BootProvider::Reachable(provider.as_provider()), &snap);
     store.swap_snapshot(snap);
     store.set_embedding_provider(provider.as_provider());
@@ -847,8 +874,13 @@ async fn u5_state_7_built_index_with_no_provider_is_fs13_embedding_unavailable()
         .expect("all-`Ok` embeds")
         .expect("a supplied provider yields `Some`");
     assert_eq!(vi.entries.len(), corpus.embeddable_count());
+    // §9.5.6's same-unit obligation (state 7 — single-label, `epoch: store.epoch()`):
+    // this store is corpus-seeded (`seed_store(&mixed_corpus())`, epoch `3`), so an
+    // epoch-`0` label would be STALE and the case would answer FS-14 instead of the
+    // FS-13 it names — the freshness/index check precedes the provider check.
     store.swap_snapshot(DerivedIndexes {
         vectors: Some(vi),
+        epoch: store.epoch(),
         ..DerivedIndexes::default()
     });
     // No provider is wired (the query-time provider is gone/unreachable).
@@ -1187,4 +1219,119 @@ async fn u5_three_valued_outcome_is_closed_for_adversarial_providers() {
             ),
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// §9.5.6 state 3 (U6) — the index is STALE: FS-14, never a silent 200
+// ---------------------------------------------------------------------------
+
+/// **U6's new documented fail-state** (`docs/specs/p2-gnosis-server.md` §9.5.6's
+/// valid/fail table, state 3; its register rows `P-IM-16`/`P-IM-17`; the case's
+/// home is pinned HERE by §9.5.6's same-unit table).
+///
+/// A `Ready` store with a **wired** provider and an **index-bearing** snapshot
+/// whose `epoch != store.epoch()`:
+///
+/// * `subsystems.vector == false` (the flag is honest about the stale index);
+/// * `mode=vector` ⇒ `Err(StoreError::VectorIndexUnavailable)` ⇒ **503
+///   `vector_index_unavailable`** (FS-14 — the **existing** variant and the
+///   **existing** §11 row: no new variant, code, route or row);
+/// * **never** a 200 with missing hits (`U5-ADV-1`'s class — the defect this unit
+///   closes), and **no** `embed` call (the freshness/index check precedes the
+///   provider check);
+/// * the **aligned control** on the same store with the same index labelled at
+///   `store.epoch()` ⇒ `vector:true` and an `Ok(RagResult)` — so the refusing
+///   behaviour is not satisfiable by refusing everything (the flag and the leg
+///   agree on the same inputs).
+///
+/// Fail-states covered: the stale index (this test). Adjacent, unchanged, in this
+/// file: the unbuilt index (state 6) and a non-`Ready` store (states 4/5, FS-8).
+#[tokio::test]
+async fn u6_state_3_stale_index_on_a_ready_store_is_fs14_not_a_silent_200() {
+    let (store, corpus) = seed_store(&mixed_corpus()).await;
+    let provider = U5Provider::new(EmbedMode::Ok);
+    let vi = build_boot_vector_index(&store, Some(&provider.as_provider()))
+        .await
+        .expect("all-`Ok` embeds")
+        .expect("a supplied provider yields `Some`");
+    assert_eq!(
+        vi.entries.len(),
+        corpus.embeddable_count(),
+        "the stale case's index covers the corpus as the boot built it"
+    );
+
+    // (1) the aligned control: the boot's own composition stamps `store.epoch()`.
+    store.swap_snapshot(DerivedIndexes {
+        vectors: Some(vi.clone()),
+        epoch: store.epoch(),
+        ..DerivedIndexes::default()
+    });
+    store.set_embedding_provider(provider.as_provider());
+    store.set_engine_state(EngineState::Ready);
+    assert!(
+        store.get_engine_status().await.subsystems.vector,
+        "the aligned control is fresh ⇒ `vector:true`"
+    );
+    let aligned = store
+        .rag_query(
+            "alpha",
+            &RagQueryOptions {
+                top_k: Some(5),
+                mode: Some(gnosis::QueryMode::Vector),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("a fresh index serves");
+    assert!(
+        !aligned.results.is_empty(),
+        "the aligned control must serve, or the stale refusal below proves nothing"
+    );
+    let calls_after_aligned = provider.call_count();
+    assert!(calls_after_aligned > 0, "the fresh leg embeds the query");
+
+    // (2) the stale case: the SAME index, one epoch label ahead of the store — the
+    // post-boot-write shape in-process (`create_document`/`update_document`/
+    // `delete_document` each `append_journal`, so the store's epoch moves past the
+    // snapshot's label; here the label is one ahead, which the predicate treats
+    // identically: it is an EQUALITY, not a "later than" reading).
+    store.swap_snapshot(DerivedIndexes {
+        vectors: Some(vi),
+        epoch: store.epoch() + 1,
+        ..DerivedIndexes::default()
+    });
+    let status = store.get_engine_status().await;
+    assert!(
+        !status.subsystems.vector,
+        "a stale index-bearing snapshot is `vector:false` (§9.5.6 state 3)"
+    );
+
+    let err = store
+        .rag_query(
+            "alpha",
+            &RagQueryOptions {
+                top_k: Some(5),
+                mode: Some(gnosis::QueryMode::Vector),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err(
+            "a STALE index on a READY store must be refused — not a 200 with missing hits \
+             (`U5-ADV-1`)",
+        );
+    assert_eq!(
+        err,
+        StoreError::VectorIndexUnavailable,
+        "the refuse is the EXISTING FS-14 variant (no new variant, code, route or row)"
+    );
+    assert_eq!(
+        server_status(&err).expect("FS-14 is in the §11 map"),
+        (503, "vector_index_unavailable")
+    );
+    assert_eq!(
+        provider.call_count(),
+        calls_after_aligned,
+        "the freshness/index check precedes the provider check ⇒ no `embed` call on the stale path"
+    );
 }

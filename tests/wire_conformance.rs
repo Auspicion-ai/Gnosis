@@ -45,7 +45,7 @@ use std::sync::Arc;
 
 /// Enumerate every `StoreError` variant (`ValidationError` with a fixed message).
 fn all_store_errors() -> Vec<StoreError> {
-    vec![
+    let mut v = vec![
         StoreError::DocumentNotFound,
         StoreError::WikiNotFound,
         StoreError::ValidationError("empty query".to_string()),
@@ -67,7 +67,11 @@ fn all_store_errors() -> Vec<StoreError> {
         StoreError::HyDEGenerationFailed,
         StoreError::MultiQueryExpansionFailed,
         StoreError::SubTaskDagFailed,
-    ]
+    ];
+    // **D-D1 SAME-UNIT SET** (§2.14 item (h)): the fold's 22nd variant is IN the
+    // error-set enumerator (unconditional after the green stage removed the gate).
+    v.push(StoreError::PersistenceUnavailable);
+    v
 }
 
 /// The 20 unit variants (all except `ValidationError`).
@@ -102,6 +106,11 @@ const WIRE_CODES: &[(&str, &str)] = &[
     ("CommunityNotFound", "community_not_found"),
     ("SubTaskDagFailed", "sub_task_dag_failed"),
 ];
+
+/// **D-D1 SAME-UNIT SET** (`docs/specs/durable-store-spec.md` §2.14 item (h), `:1097`):
+/// the fold's one new §11 row, appended to the §5 table by the pass that landed the
+/// variant (the D-D1 green stage removed the red-stage gate, so this is unconditional).
+const DD1_EXTRA_CODES: &[(&str, &str)] = &[("PersistenceUnavailable", "persistence_unavailable")];
 
 fn did(id: &str) -> DocumentId {
     DocumentId(id.to_string())
@@ -261,17 +270,25 @@ fn store_error_variant_name(e: &StoreError) -> &'static str {
         StoreError::HyDEGenerationFailed => "HyDEGenerationFailed",
         StoreError::MultiQueryExpansionFailed => "MultiQueryExpansionFailed",
         StoreError::SubTaskDagFailed => "SubTaskDagFailed",
+        // **D-D1 SAME-UNIT SET** (§2.14 item (h)): the fold's 22nd variant.
+        StoreError::PersistenceUnavailable => "PersistenceUnavailable",
     }
 }
 
-/// Every one of the 21 variants maps to the exact §5 wire-code string (looked up
+/// Every one of the 22 variants maps to the exact §5 wire-code string (looked up
 /// by variant name, so §5-table order vs enum declaration order cannot mismatch).
+///
+/// **D-D1 SAME-UNIT SET** (`docs/specs/durable-store-spec.md` §2.14 item (h), `:1097`):
+/// the error-set enumerator carries the fold's 22nd variant, and the §5 row it maps to
+/// (`persistence_unavailable`) is in the contract table's own extension (§5-table order
+/// vs enum declaration order cannot mismatch: the lookup is by variant NAME).
 #[test]
 fn wire_code_matches_contract_table_exhaustive() {
     for e in all_store_errors() {
         let name = store_error_variant_name(&e);
         let expected = WIRE_CODES
             .iter()
+            .chain(DD1_EXTRA_CODES.iter())
             .find(|(n, _)| *n == name)
             .unwrap_or_else(|| panic!("§5 table has no row for variant {name}"))
             .1;
@@ -283,11 +300,11 @@ fn wire_code_matches_contract_table_exhaustive() {
     }
 }
 
-/// All 21 codes are non-empty, pairwise-unique, and ASCII.
+/// All 22 codes are non-empty, pairwise-unique, and ASCII.
 #[test]
 fn wire_code_all_nonempty_unique_ascii() {
     let codes: Vec<&str> = all_store_errors().iter().map(|e| e.wire_code()).collect();
-    assert_eq!(codes.len(), 21, "exactly 21 variants");
+    assert_eq!(codes.len(), 22, "exactly 22 variants (the Q2 fold)");
     let mut seen = std::collections::HashSet::new();
     for c in &codes {
         assert!(!c.is_empty(), "code must be non-empty");
@@ -316,12 +333,25 @@ fn wire_code_is_stable_and_validation_error_fixed() {
     );
 }
 
-/// `code_table()` returns all 21 rows matching the §5 (code, display) mapping,
+/// `code_table()` returns all 22 rows matching the §5 (code, display) mapping,
 /// with the codes unique / non-empty.
+///
+/// **D-D1 SAME-UNIT SET** (`docs/specs/durable-store-spec.md` §2.14 item (h), `:1097`):
+/// the §11 catalogue golden moved **21 ⇒ 22** rows with the Q2 fold's one outcome
+/// (`persistence_unavailable` ⇒ 503); the green stage removed the red-stage gate, so
+/// the 22-row assertion is unconditional.
 #[test]
 fn code_table_exhaustive_and_matches_contract_codes() {
     let table = code_table();
-    assert_eq!(table.len(), 21, "exactly 21 rows");
+    assert_eq!(
+        table.len(),
+        22,
+        "exactly 22 rows (the Q2 fold's 22nd outcome)"
+    );
+    assert!(
+        table.iter().any(|r| r.code == "persistence_unavailable"),
+        "the folded row appears in the catalogue"
+    );
     let mut seen = std::collections::HashSet::new();
     for row in table {
         assert!(!row.code.is_empty());
@@ -392,7 +422,7 @@ fn decode_chunk_roundtrips_done() {
 
 /// `decode_error(&encode_error(&e)) == Ok(e)` for every `StoreError` variant.
 #[test]
-fn decode_error_roundtrips_all_21_variants() {
+fn decode_error_roundtrips_all_22_variants() {
     for e in all_store_errors() {
         assert_eq!(
             codecs::decode_error(&codecs::encode_error(&e)),
@@ -402,7 +432,7 @@ fn decode_error_roundtrips_all_21_variants() {
     }
 }
 
-/// `decode_chunk(&encode_chunk(&RagChunk::Error(e))) == Ok(Error(e))` for all 21.
+/// `decode_chunk(&encode_chunk(&RagChunk::Error(e))) == Ok(Error(e))` for all 22.
 #[test]
 fn decode_chunk_roundtrips_error_all_variants() {
     for e in all_store_errors() {
@@ -712,9 +742,21 @@ fn all_true_subsystems() -> EngineSubsystems {
 /// now BUILDS the boot vector index and swaps an index-bearing snapshot
 /// (`docs/specs/p2-gnosis-server.md` §9.5.5's contract table (1), an EMPTY index
 /// included). The scope is the boot-build contract's `Reachable` + a snapshot
-/// whose `vectors` is `Some`: the rule that always holds is
-/// `subsystems.vector == snapshot().vectors.is_some()` (U5's `P-IM-14`), and
-/// V-8.1 is that rule's `Some` instance.
+/// whose `vectors` is `Some` + **epoch-aligned** (`snapshot.epoch ==
+/// store.epoch()`, the **third** precondition, added by U6's §9.5.6 and required
+/// at this producer site too): the rule that always holds is
+/// `subsystems.vector == snapshot().vectors.is_some() && snapshot().epoch ==
+/// store.epoch()`, and V-8.1 is that rule's epoch-aligned `Some` instance.
+///
+/// **U6 record (`docs/specs/p2-gnosis-server.md` §9.5.6, 2026-09-22).** The
+/// sentence this comment carried — *"the rule that always holds is
+/// `subsystems.vector == snapshot().vectors.is_some()` (U5's `P-IM-14`)"* — is
+/// the **pre-U6 predicate**, superseded in place by U6's freshness term: the
+/// read-time derivation is `snapshot().vectors.is_some() ∧ snapshot().epoch ==
+/// epoch()` (the value does not move for this fixture: `boot_snapshot` is
+/// `DerivedIndexes::default()`-based, epoch `0`, swapped into a `Store::new()`,
+/// so `0 == 0` and V-8.1's `vector:true` stays true — **no value, literal byte,
+/// assertion or message moves**).
 fn honest_ready_subsystems() -> EngineSubsystems {
     EngineSubsystems {
         store: true,
@@ -754,6 +796,7 @@ fn ready_status() -> EngineStatus {
         version: "0.1.0".to_string(),
         subsystems: all_true_subsystems(),
         last_error: None,
+        durability: "in-memory".to_string(),
     }
 }
 
@@ -790,6 +833,7 @@ fn health_degaded_last_error_present_and_mirrors_input() {
             reranker: true,
         },
         last_error: Some("a non-core subsystem (embedding/reranker) is unavailable".to_string()),
+        durability: "in-memory".to_string(),
     };
     let h = status::health(&s);
     assert_eq!(h.state, EngineState::Degraded);
@@ -823,6 +867,7 @@ fn health_never_invents_last_error() {
             version: "0.1.0".to_string(),
             subsystems: all_true_subsystems(),
             last_error: None,
+            durability: "in-memory".to_string(),
         };
         assert_eq!(
             status::health(&s).last_error,
@@ -1090,10 +1135,16 @@ fn v7_wire_code_samples_exact() {
 ///   with the store's fixed `lastError` string unchanged (rewording it is not
 ///   authorized).
 ///
-/// V-8 is a **codec** vector: `health` is a faithful projection of whatever mask
+/// V-8.1 is a **codec** vector: `health` is a faithful projection of whatever mask
 /// the fixture supplies — so the literals are exact projections of the fixtures
 /// below, and this test also pins that the DEGRADED `lastError` string is
 /// byte-identical to the store's (§12).
+///
+/// **D-D1 §2.11 (`:769`) + §5.1 item 1 (`:1451`):** both literals gain the unit's
+/// **one** additive key, `durability`, with the values that cell pins —
+/// **V-8.1's `"durable"`, V-8.2's `"in-memory"`** (derivation-independent: the
+/// codec vector projects whatever value it is handed). The six `subsystems` flags
+/// and every other byte are unmoved, and `EngineSubsystems` gains **no** key.
 #[test]
 fn v8_health_reports_exact() {
     let ready = EngineStatus {
@@ -1101,14 +1152,15 @@ fn v8_health_reports_exact() {
         version: "…".to_string(),
         subsystems: honest_ready_subsystems(),
         last_error: None,
+        durability: "durable".to_string(),
     };
     let ready_json =
         serde_json::to_string(&status::health(&ready)).expect("HealthReport is Serialize");
     assert_eq!(
         ready_json,
-        r#"{"schemaVersion":1,"idFormat":"opaque-string-v1","state":"Ready","version":"…","subsystems":{"store":true,"graph":true,"lexical":true,"vector":true,"embedding":true,"reranker":false},"lastError":null}"#,
+        r#"{"schemaVersion":1,"idFormat":"opaque-string-v1","state":"Ready","version":"…","subsystems":{"store":true,"graph":true,"lexical":true,"vector":true,"embedding":true,"reranker":false},"lastError":null,"durability":"durable"}"#,
         "V-8.1 ready report (U5 mask: a Reachable boot over a snapshot with an index ⇒ \
-         vector true, reranker false)"
+         vector true, reranker false; D-D1 §2.11: durability is the one added key)"
     );
 
     let degraded = EngineStatus {
@@ -1116,13 +1168,15 @@ fn v8_health_reports_exact() {
         version: "…".to_string(),
         subsystems: honest_degraded_subsystems(),
         last_error: Some("a non-core subsystem (embedding/reranker) is unavailable".to_string()),
+        durability: "in-memory".to_string(),
     };
     let degraded_json =
         serde_json::to_string(&status::health(&degraded)).expect("HealthReport is Serialize");
     assert_eq!(
         degraded_json,
-        r#"{"schemaVersion":1,"idFormat":"opaque-string-v1","state":"Degraded","version":"…","subsystems":{"store":true,"graph":true,"lexical":true,"vector":false,"embedding":false,"reranker":false},"lastError":"a non-core subsystem (embedding/reranker) is unavailable"}"#,
-        "V-8.2 degraded report (amended U3 mask: no embedding claim, no index, no reranker)"
+        r#"{"schemaVersion":1,"idFormat":"opaque-string-v1","state":"Degraded","version":"…","subsystems":{"store":true,"graph":true,"lexical":true,"vector":false,"embedding":false,"reranker":false},"lastError":"a non-core subsystem (embedding/reranker) is unavailable","durability":"in-memory"}"#,
+        "V-8.2 degraded report (amended U3 mask: no embedding claim, no index, no reranker; \
+         D-D1 §2.11: the same one key, its value moved)"
     );
 }
 
@@ -1322,13 +1376,16 @@ fn health_report_shape_frozen() {
         );
     }
 
-    // (3) the HealthReport top-level key set is frozen too (U3 adds no additive
-    // field: the F2 §9.1 permission stays unused — F12).
+    // (3) the HealthReport top-level key set: the six keys U3 froze **plus D-D1's
+    // one pinned additive field** (`durability`, `durable-store-spec.md` §2.11
+    // `:769`; §5.1 items 1/2 move this trip-wire in D-D1's own unit and name the
+    // allowed growth as **one** key). The nested six-flag set below is UNMOVED.
     let status_in = EngineStatus {
         state: EngineState::Degraded,
         version: "0.1.0".to_string(),
         subsystems: honest_degraded_subsystems(),
         last_error: None,
+        durability: "in-memory".to_string(),
     };
     let report = serde_json::to_value(status::health(&status_in)).expect("HealthReport Serialize");
     let report_obj = report.as_object().expect("HealthReport is a JSON object");
@@ -1337,6 +1394,7 @@ fn health_report_shape_frozen() {
     assert_eq!(
         report_keys,
         vec![
+            "durability",
             "idFormat",
             "lastError",
             "schemaVersion",
@@ -1344,7 +1402,8 @@ fn health_report_shape_frozen() {
             "subsystems",
             "version"
         ],
-        "HealthReport carries exactly its pinned camelCase top-level keys — U3 adds no field"
+        "HealthReport carries exactly its pinned camelCase top-level keys — the six U3 keys \
+         plus D-D1 §2.11's ONE additive field (`durability`), and no other growth"
     );
     // The nested flags keep their single-word names (unchanged by the top-level
     // camelCase rename) and the frozen six-key shape.
@@ -1535,6 +1594,7 @@ fn probe_health_faithful_on_contradictory_input() {
         version: "v".to_string(),
         subsystems: all_true_subsystems(), // contradictory: Degraded but every subsystem up
         last_error: Some("contradictory: degraded but every subsystem is up".to_string()),
+        durability: "in-memory".to_string(),
     };
     let h = status::health(&degraded_all_true);
     assert_eq!(h.state, EngineState::Degraded);
@@ -1552,6 +1612,7 @@ fn probe_health_faithful_on_contradictory_input() {
         version: "v".to_string(),
         subsystems: all_true_subsystems(),
         last_error: Some("carried across states".to_string()),
+        durability: "in-memory".to_string(),
     };
     let h2 = status::health(&ready_with_error);
     assert_eq!(h2.state, EngineState::Ready);
@@ -1793,13 +1854,18 @@ fn v15_request_decode_error_body_exact() {
         "body must close with the (verbatim, possibly empty) message: {body}"
     );
 
-    // §5.5's disjointness: no transport code is a §11 code.
+    // §5.5's disjointness: no transport code is a §11 code. The family carries
+    // SIX members in force — the five decode-sourced codes plus the
+    // transport-authentication layer's `unauthenticated` (401), which is rendered
+    // by the layer and is not a `DecodeError` (§AUTH,
+    // `docs/specs/engine-transport-auth-spec.md` §5.3/§6.2 row 10).
     for code in [
         "invalid_json",
         "invalid_envelope",
         "unsupported_schema_version",
         "unknown_id_format",
         "unknown_method",
+        "unauthenticated",
     ] {
         assert_eq!(
             from_wire(code, Some("m")),

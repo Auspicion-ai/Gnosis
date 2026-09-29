@@ -37,6 +37,34 @@ use gnosis::{
 };
 
 // ---------------------------------------------------------------------------
+// A1 (authorship-provenance) — the call-site argument helper.
+//
+// Every one of the seven authorship-bearing surfaces (`declare_community`,
+// `update_community_summary`, `resolve_entities`, `merge_facts`, `create_fact`,
+// `update_fact`, `propose_candidate_fact`) takes a **required seventh positional
+// `authorship: &Authorship`** (`docs/specs/authorship-provenance-spec.md` §3).
+// The parameter is per-call and NOT an option-struct field (§2.6), so every call
+// site must supply one: this helper is that argument. It is fully qualified so
+// this landing pass adds **argument only** to each call site and touches no
+// import list.
+//
+// The value these landed targets present is the SYSTEM provenance
+// (`{System, System}`, the lowest rank). These targets assert the pre-existing
+// §4.2/§4.3 behaviour, not provenance — the provenance the engine must record is
+// asserted by the unit's own two targets
+// (`tests/a1_authorship_provenance_conformance.rs`, `tests/props_a1.rs`), which
+// present every rank and assert verbatim persistence.
+// ---------------------------------------------------------------------------
+
+#[allow(dead_code)]
+fn a1_authorship() -> gnosis::Authorship {
+    gnosis::Authorship {
+        source: gnosis::AuthorshipSource::System,
+        authority: gnosis::Authority::System,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Helpers (replicated from `tests/graph_integration.rs` — the community seeding
 // pattern: `declare_community`, `fresh_doc`, `content_only_graph`, etc.)
 // ---------------------------------------------------------------------------
@@ -198,7 +226,11 @@ async fn h1_declared_community_returns_matching_context_fresh() {
         (doc.document_id.clone(), nid("n2")),
     ];
     let declared = store
-        .declare_community(&members, &declare_opts(&w, "manual summary"))
+        .declare_community(
+            &members,
+            &declare_opts(&w, "manual summary"),
+            &a1_authorship(),
+        )
         .await
         .unwrap();
 
@@ -224,7 +256,11 @@ async fn h2_update_document_rewriting_member_marks_stale() {
         (doc.document_id.clone(), nid("n2")),
     ];
     let declared = store
-        .declare_community(&members, &declare_opts(&w, "manual summary"))
+        .declare_community(
+            &members,
+            &declare_opts(&w, "manual summary"),
+            &a1_authorship(),
+        )
         .await
         .unwrap();
 
@@ -260,7 +296,11 @@ async fn h3_re_derive_clears_stale_keeps_summary_members() {
         (doc.document_id.clone(), nid("n2")),
     ];
     let declared = store
-        .declare_community(&members, &declare_opts(&w, "manual summary"))
+        .declare_community(
+            &members,
+            &declare_opts(&w, "manual summary"),
+            &a1_authorship(),
+        )
         .await
         .unwrap();
 
@@ -305,7 +345,7 @@ async fn h4_update_community_summary_reflects_new_manual_summary() {
     let (store, w, doc) = fresh_doc(&["n1"]).await;
     let members = vec![(doc.document_id.clone(), nid("n1"))];
     let declared = store
-        .declare_community(&members, &declare_opts(&w, "old summary"))
+        .declare_community(&members, &declare_opts(&w, "old summary"), &a1_authorship())
         .await
         .unwrap();
 
@@ -320,7 +360,11 @@ async fn h4_update_community_summary_reflects_new_manual_summary() {
     );
 
     store
-        .update_community_summary(&declared.community_id, "new manual summary")
+        .update_community_summary(
+            &declared.community_id,
+            "new manual summary",
+            &a1_authorship(),
+        )
         .await
         .unwrap();
     let ctx = store
@@ -354,7 +398,7 @@ async fn h5_members_spanning_two_documents() {
         (doc_b.document_id.clone(), nid("m1")),
     ];
     let declared = store
-        .declare_community(&members, &declare_opts(&w, "cross-doc"))
+        .declare_community(&members, &declare_opts(&w, "cross-doc"), &a1_authorship())
         .await
         .unwrap();
 
@@ -374,7 +418,7 @@ async fn h6_single_member_community() {
     let (store, w, doc) = fresh_doc(&["n1"]).await;
     let members = vec![(doc.document_id.clone(), nid("n1"))];
     let declared = store
-        .declare_community(&members, &declare_opts(&w, "solo"))
+        .declare_community(&members, &declare_opts(&w, "solo"), &a1_authorship())
         .await
         .unwrap();
 
@@ -400,7 +444,11 @@ async fn h7_member_that_is_a_fact_location() {
     // declared id, not node kind.
     let members = vec![(doc.document_id.clone(), nid("f1"))];
     let declared = store
-        .declare_community(&members, &declare_opts(&w, "fact community"))
+        .declare_community(
+            &members,
+            &declare_opts(&w, "fact community"),
+            &a1_authorship(),
+        )
         .await
         .unwrap();
 
@@ -419,7 +467,7 @@ async fn h8_never_triggered_reports_fresh() {
     let (store, w, doc) = fresh_doc(&["n1"]).await;
     let members = vec![(doc.document_id.clone(), nid("n1"))];
     let declared = store
-        .declare_community(&members, &declare_opts(&w, "fresh"))
+        .declare_community(&members, &declare_opts(&w, "fresh"), &a1_authorship())
         .await
         .unwrap();
 
@@ -446,7 +494,11 @@ async fn h9_two_consecutive_reads_are_equal() {
         (doc.document_id.clone(), nid("n2")),
     ];
     let declared = store
-        .declare_community(&members, &declare_opts(&w, "deterministic"))
+        .declare_community(
+            &members,
+            &declare_opts(&w, "deterministic"),
+            &a1_authorship(),
+        )
         .await
         .unwrap();
 
@@ -473,7 +525,7 @@ async fn h10_membership_completeness() {
         (doc.document_id.clone(), nid("n3")),
     ];
     let declared = store
-        .declare_community(&members, &declare_opts(&w, "complete"))
+        .declare_community(&members, &declare_opts(&w, "complete"), &a1_authorship())
         .await
         .unwrap();
 
@@ -503,7 +555,11 @@ async fn h11_manual_summary_survives_member_change_and_re_derive() {
         (doc.document_id.clone(), nid("n2")),
     ];
     let declared = store
-        .declare_community(&members, &declare_opts(&w, "manual summary"))
+        .declare_community(
+            &members,
+            &declare_opts(&w, "manual summary"),
+            &a1_authorship(),
+        )
         .await
         .unwrap();
 
@@ -565,6 +621,7 @@ async fn f2_wiki_not_found_cannot_fire() {
         .declare_community(
             &[(did("d"), nid("n1"))],
             &declare_opts(&wiki("ghost-wiki"), "ghost community"),
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -594,6 +651,7 @@ async fn neg4_unknown_community_not_found_with_others_present() {
         .declare_community(
             &[(doc.document_id.clone(), nid("n1"))],
             &declare_opts(&w, "real community"),
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -627,6 +685,7 @@ async fn neg5_ghost_wiki_never_wiki_not_found() {
         .declare_community(
             &[(did("d"), nid("n1"))],
             &declare_opts(&wiki("ghost-wiki"), "ghost community"),
+            &a1_authorship(),
         )
         .await
         .unwrap();

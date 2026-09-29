@@ -39,9 +39,10 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::io::BufRead;
 use std::net::TcpListener;
 use std::pin::Pin;
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -70,15 +71,22 @@ const FLAG_KEYS: [&str; 6] = [
     "reranker",
 ];
 
-/// The frozen top-level `HealthReport` key set (F2 §9; §9.1's F12: "U3 lands
-/// **NO** additive `HealthReport` field").
-const REPORT_KEYS: [&str; 6] = [
+/// The frozen `HealthReport` top-level key set **after D-D1's one pinned growth**
+/// (F2 §9; `docs/specs/durable-store-spec.md` §2.11 `:769` pins the **one** additive
+/// field — `durability` — and §5.1 items 1/2 oblige this key set to move **in that
+/// same unit**). The six keys U3 froze are unmoved and the six `subsystems` flags
+/// are untouched; the growth is exactly one key.
+const REPORT_KEYS: [&str; 7] = [
     "schemaVersion",
     "idFormat",
     "state",
     "version",
     "subsystems",
     "lastError",
+    // D-D1 §2.11 (`:769-779`): `"durable" | "in-memory" | "disabled"`, derived at
+    // read time from the store's own configured write path + the durable handle's
+    // health. `EngineSubsystems` is NOT the surface (§2.11's own pin).
+    "durability",
 ];
 
 // ---------------------------------------------------------------------------
@@ -141,6 +149,13 @@ fn snapshot_with_empty_vector_index() -> DerivedIndexes {
 
 /// The same index with one entry, so the "entry count is irrelevant" half is
 /// asserted against a non-empty index too.
+///
+/// **U6 (§9.5.6, 2026-09-22):** the label is the epoch of the **consuming** store
+/// — every store in this file is a fresh `Store::new()` (epoch `0`) — so the
+/// previous `epoch: 1` label would make this fixture read as STALE under U6's
+/// freshness term (`snapshot().epoch == epoch()`), turning
+/// `assert_flags_match_predicates` red on a fresh store. The fixture is aligned,
+/// not re-derived.
 fn snapshot_with_populated_vector_index() -> DerivedIndexes {
     let mut entries: HashMap<(DocumentId, NodeId, FieldType), Vec<f32>> = HashMap::new();
     entries.insert(
@@ -154,7 +169,7 @@ fn snapshot_with_populated_vector_index() -> DerivedIndexes {
     DerivedIndexes {
         lexical: None,
         vectors: Some(VectorIndex { entries }),
-        epoch: 1,
+        epoch: 0,
     }
 }
 
@@ -182,9 +197,17 @@ fn provider_absent_expected() -> EngineSubsystems {
 /// §9.5.2's capability predicates, applied to a store's own observable state —
 /// the right-hand side the derivation must equal, built **from the store**, never
 /// from a written mask.
+///
+/// **U6 amendment (§9.5.6, 2026-09-22):** the `vector` term is the read-time
+/// **freshness** predicate, `snapshot().vectors.is_some() && snapshot().epoch ==
+/// epoch()` — the pre-U6 `is_some()`-only sentence this comment used to state is
+/// superseded in place. The `snapshot()` read is bound ONCE (U6 surface #3: the
+/// pair (index, epoch) is a single clone), and every fixture in this file is
+/// epoch-`0` on a fresh `Store::new()`, so the added term is satisfied by them.
 async fn expected_from_store(s: &Store) -> EngineSubsystems {
+    let snap = s.snapshot();
     core_true_with(
-        s.snapshot().vectors.is_some(),
+        snap.vectors.is_some() && snap.epoch == s.epoch(),
         s.embedding_provider().is_some(),
     )
 }
@@ -195,7 +218,8 @@ async fn assert_flags_match_predicates(s: &Store, label: &str) -> EngineSubsyste
         got,
         expected_from_store(s).await,
         "U3: {label}: flags must equal the capability predicates \
-         (store/graph/lexical true, reranker false, vector == snapshot().vectors.is_some(), \
+         (store/graph/lexical true, reranker false, vector == snapshot().vectors.is_some() \
+         && snapshot().epoch == epoch() (U6's freshness term), \
          embedding == embedding_provider().is_some())"
     );
     got
@@ -210,6 +234,82 @@ fn free_port() -> u16 {
     listener.local_addr().expect("local addr").port()
 }
 
+// ---------------------------------------------------------------------------
+// §AUTH (`docs/specs/engine-transport-auth-spec.md` §3.3/§4.6, §6.2 row 12) —
+// the spawn-channel hand-over: the boot writes ONE labelled line on the child's
+// **stdout** before the port answers, and every non-exempt request must present
+// it as `Authorization: Bearer <token>`. `GET /engine/status` is the ONE exempt
+// route, so the readiness poll below needs no token.
+// ---------------------------------------------------------------------------
+
+/// §7.3 — the hand-over frame's fixed prefix; the token is the line's only
+/// variable part, read as OPAQUE data (never trimmed, decoded or re-encoded).
+const AUTH_FRAME_PREFIX: &str = "gnosis-server: transport token: ";
+
+/// The tokens this process has read, keyed by the spawn's base URL — so a test
+/// that spawns two servers keeps two distinct secrets.
+static AUTH_TOKENS: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+fn register_token(base: &str, token: &str) {
+    AUTH_TOKENS
+        .lock()
+        .expect("the token registry is not poisoned")
+        .push((base.to_string(), token.to_string()));
+}
+
+fn token_for(base: &str) -> String {
+    AUTH_TOKENS
+        .lock()
+        .expect("the token registry is not poisoned")
+        .iter()
+        .rev()
+        .find(|(b, _)| b.as_str() == base)
+        .map(|(_, t)| t.clone())
+        .unwrap_or_else(|| panic!("no hand-over line was read for {base}"))
+}
+
+/// §3.3/§9.2 note 3 — read the child's FIRST frame-matching stdout line and take
+/// the remainder after the fixed prefix. The line is written before the bind, so
+/// reading it first and polling the exempt status route second is race-free.
+fn read_hand_over_line(child: &mut Child) -> String {
+    let stdout = child
+        .stdout
+        .take()
+        .expect("§6.2 row 12: the child's stdout must be PIPED, not inherited or nulled");
+    let mut reader = std::io::BufReader::new(stdout);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let read = reader
+            .read_line(&mut line)
+            .expect("read the child's stdout");
+        assert_ne!(
+            read, 0,
+            "§3.3: the child closed stdout before writing its hand-over line"
+        );
+        if let Some(token) = line.strip_prefix(AUTH_FRAME_PREFIX) {
+            return token.trim_end_matches('\n').to_string();
+        }
+    }
+}
+
+/// A client that presents the boot's token on EVERY request. A request-level
+/// header still wins over this default, so a probe that must send none (or a
+/// wrong one) uses a plain client instead.
+#[allow(dead_code)]
+fn authed_client(base: &str) -> reqwest::Client {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::AUTHORIZATION,
+        reqwest::header::HeaderValue::from_str(&format!("Bearer {}", token_for(base)))
+            .expect("the frame's token is a valid header value"),
+    );
+    reqwest::Client::builder()
+        .default_headers(headers)
+        .build()
+        .expect("build the transport client")
+}
+
 /// Spawn the bin with the boot's provider configuration **removed**, so the boot
 /// takes the provider-ABSENT branch regardless of the ambient environment and the
 /// not-`Ready` precondition is deterministic (§9.5.2's boot-outcome table: the
@@ -220,15 +320,21 @@ async fn spawn_server_without_provider() -> (Child, String) {
     // The child is intentionally kept live for the test and reaped via
     // `ServerGuard`'s Drop (kill + wait), so no zombie is left.
     #[allow(clippy::zombie_processes)]
-    let child = Command::new(SERVER_BIN)
+    let mut child = Command::new(SERVER_BIN)
         .arg("--port")
         .arg(port.to_string())
         .env_remove("GNOSIS_SERVER_OLLAMA_URL")
         .env_remove("GNOSIS_SERVER_OLLAMA_MODEL")
+        // **D-D1 SAME-UNIT SET** (`docs/specs/durable-store-spec.md` §5.1 item 6,
+        // `:1451`; §8A.2 C-4): hermeticity — the store-path knob must not leak in.
+        .env_remove("GNOSIS_SERVER_STORE_PATH")
+        .stdout(Stdio::piped())
         .spawn()
         .expect("spawn gnosis-server");
+    let token = read_hand_over_line(&mut child);
     let base = format!("http://127.0.0.1:{port}");
-    let client = reqwest::Client::new();
+    register_token(&base, &token);
+    let client = authed_client(&base);
     for _ in 0..100 {
         if let Ok(resp) = client
             .get(format!("{base}/engine/status"))
@@ -264,7 +370,7 @@ async fn live_server_without_provider() -> (ServerGuard, String) {
 /// `GET /engine/status` → `(status_code, parsed_body)`. §5.8: the endpoint is the
 /// single status surface and is **always 200**.
 async fn get_engine_status_json(base: &str) -> (u16, serde_json::Value) {
-    let resp = reqwest::Client::new()
+    let resp = authed_client(base)
         .get(format!("{base}/engine/status"))
         .send()
         .await
@@ -305,8 +411,10 @@ fn assert_six_bool_flags(body: &serde_json::Value) -> HashMap<String, bool> {
     flags
 }
 
-/// The top level of a wire report, asserted to be **exactly** the frozen six keys
-/// (F2 §9's `HealthReport` shape; §9.1's F12: U3 adds no field).
+/// The top level of a wire report, asserted to be **exactly** the frozen key set —
+/// the six keys U3 froze **plus D-D1's one pinned additive field** (`durability`,
+/// §2.11; §5.1 items 1/2 move this trip-wire in D-D1's unit, and no other field
+/// lands). The `subsystems` object stays exactly the six frozen flags.
 fn assert_frozen_report_keys(body: &serde_json::Value) {
     let obj = body
         .as_object()
@@ -317,8 +425,9 @@ fn assert_frozen_report_keys(body: &serde_json::Value) {
     want.sort_unstable();
     assert_eq!(
         keys, want,
-        "U3: the HealthReport top level is exactly \
-         {{schemaVersion,idFormat,state,version,subsystems,lastError}} — U3 adds NO field"
+        "U3 + D-D1 §2.11: the HealthReport top level is exactly \
+         {{schemaVersion,idFormat,state,version,subsystems,lastError,durability}} — \
+         the six U3 keys are unmoved and D-D1's ONE pinned field is the only growth"
     );
 }
 
@@ -679,6 +788,7 @@ async fn u3_6_reranker_is_false_in_every_reachable_state() {
         version: "v".to_string(),
         subsystems: core_true_with(true, true),
         last_error: None,
+        durability: "in-memory".to_string(),
     };
     assert!(
         !health(&status).subsystems.reranker,
@@ -955,6 +1065,7 @@ fn u3_10_health_report_is_frozen_shape_and_verbatim_projection() {
                 version: "v-test".to_string(),
                 subsystems: subsystems.clone(),
                 last_error: last_error.clone(),
+                durability: "in-memory".to_string(),
             };
             let report = health(&status);
 
@@ -1003,8 +1114,9 @@ fn u3_10_health_report_is_frozen_shape_and_verbatim_projection() {
             want.sort_unstable();
             assert_eq!(
                 keys, want,
-                "U3-10 (F2 §9/§9.1 F12): the wire report's top level is EXACTLY the six \
-                 frozen keys — U3 lands NO additive HealthReport field ({label})"
+                "U3-10 (F2 §9) + D-D1 §2.11 (`:769`): the wire report's top level is EXACTLY \
+                 the frozen key set — U3's six keys unmoved, plus D-D1's ONE pinned additive \
+                 field (`durability`), and no other field ({label})"
             );
             let subs = json
                 .get("subsystems")
@@ -1035,6 +1147,7 @@ fn u3_10_health_report_is_frozen_shape_and_verbatim_projection() {
         version: "v".to_string(),
         subsystems: provider_absent_expected(),
         last_error: None,
+        durability: "in-memory".to_string(),
     };
     assert_eq!(
         health(&contradictory).last_error,
@@ -1140,6 +1253,7 @@ fn u3_13_honest_u3_time_vectors_match_v8_1_stage_and_v8_2() {
         version: "v".to_string(),
         subsystems: core_true_with(false, true),
         last_error: None,
+        durability: "in-memory".to_string(),
     };
     let report = health(&ready_u3_stage);
     assert_eq!(
@@ -1179,6 +1293,7 @@ fn u3_13_honest_u3_time_vectors_match_v8_1_stage_and_v8_2() {
         version: "v".to_string(),
         subsystems: provider_absent_expected(),
         last_error: Some(V8_2_LAST_ERROR.to_string()),
+        durability: "in-memory".to_string(),
     };
     let report = health(&degraded);
     assert_eq!(

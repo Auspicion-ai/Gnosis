@@ -35,6 +35,34 @@ use gnosis::{
 };
 
 // ---------------------------------------------------------------------------
+// A1 (authorship-provenance) — the call-site argument helper.
+//
+// Every one of the seven authorship-bearing surfaces (`declare_community`,
+// `update_community_summary`, `resolve_entities`, `merge_facts`, `create_fact`,
+// `update_fact`, `propose_candidate_fact`) takes a **required seventh positional
+// `authorship: &Authorship`** (`docs/specs/authorship-provenance-spec.md` §3).
+// The parameter is per-call and NOT an option-struct field (§2.6), so every call
+// site must supply one: this helper is that argument. It is fully qualified so
+// this landing pass adds **argument only** to each call site and touches no
+// import list.
+//
+// The value these landed targets present is the SYSTEM provenance
+// (`{System, System}`, the lowest rank). These targets assert the pre-existing
+// §4.2/§4.3 behaviour, not provenance — the provenance the engine must record is
+// asserted by the unit's own two targets
+// (`tests/a1_authorship_provenance_conformance.rs`, `tests/props_a1.rs`), which
+// present every rank and assert verbatim persistence.
+// ---------------------------------------------------------------------------
+
+#[allow(dead_code)]
+fn a1_authorship() -> gnosis::Authorship {
+    gnosis::Authorship {
+        source: gnosis::AuthorshipSource::System,
+        authority: gnosis::Authority::System,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Helpers (mirroring the §4.2/§4.3/§4.4 suites)
 // ---------------------------------------------------------------------------
 
@@ -152,6 +180,7 @@ async fn get_profile_summary_returns_derived_doc_with_fact_count() {
             "license",
             "MIT",
             &[(doc.document_id.clone(), nid("n1"))],
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -162,6 +191,7 @@ async fn get_profile_summary_returns_derived_doc_with_fact_count() {
             "owner",
             "Auspicion",
             &[(doc.document_id.clone(), nid("n1"))],
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -213,6 +243,7 @@ async fn get_profile_summary_regenerates_when_facts_change() {
             "k1",
             "v1",
             &[(doc.document_id.clone(), nid("n1"))],
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -241,6 +272,7 @@ async fn profile_surfaces_a_fact_value_change_into_the_summary() {
             "license",
             "MIT",
             &[(doc.document_id.clone(), nid("n1"))],
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -254,6 +286,7 @@ async fn profile_surfaces_a_fact_value_change_into_the_summary() {
                 value: "AGPL-3.0".into(),
                 citations: vec![(doc.document_id.clone(), nid("n1"))],
             },
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -292,6 +325,7 @@ async fn get_fact_returns_exact_fact_key_matches_only() {
             "license",
             "MIT",
             &[(doc.document_id.clone(), nid("n1"))],
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -324,6 +358,7 @@ async fn list_facts_returns_paginated_shape() {
                 k,
                 v,
                 &[(doc.document_id.clone(), nid("n1"))],
+                &a1_authorship(),
             )
             .await
             .unwrap();

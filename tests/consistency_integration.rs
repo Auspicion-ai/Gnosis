@@ -72,6 +72,34 @@ use gnosis::{
 };
 
 // ---------------------------------------------------------------------------
+// A1 (authorship-provenance) — the call-site argument helper.
+//
+// Every one of the seven authorship-bearing surfaces (`declare_community`,
+// `update_community_summary`, `resolve_entities`, `merge_facts`, `create_fact`,
+// `update_fact`, `propose_candidate_fact`) takes a **required seventh positional
+// `authorship: &Authorship`** (`docs/specs/authorship-provenance-spec.md` §3).
+// The parameter is per-call and NOT an option-struct field (§2.6), so every call
+// site must supply one: this helper is that argument. It is fully qualified so
+// this landing pass adds **argument only** to each call site and touches no
+// import list.
+//
+// The value these landed targets present is the SYSTEM provenance
+// (`{System, System}`, the lowest rank). These targets assert the pre-existing
+// §4.2/§4.3 behaviour, not provenance — the provenance the engine must record is
+// asserted by the unit's own two targets
+// (`tests/a1_authorship_provenance_conformance.rs`, `tests/props_a1.rs`), which
+// present every rank and assert verbatim persistence.
+// ---------------------------------------------------------------------------
+
+#[allow(dead_code)]
+fn a1_authorship() -> gnosis::Authorship {
+    gnosis::Authorship {
+        source: gnosis::AuthorshipSource::System,
+        authority: gnosis::Authority::System,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Helpers (mirroring the §4.2 / §4.3 suites)
 // ---------------------------------------------------------------------------
 
@@ -209,6 +237,7 @@ async fn seed_fact(
             fact_key,
             value,
             &[(src_doc.document_id.clone(), nid("cite"))],
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -338,6 +367,7 @@ async fn fact_update_marks_embeds_stale_links_resolved_and_community_stale() {
                 summary: "facts of wiki w".to_string(),
                 wiki_id: w.clone(),
             },
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -351,6 +381,7 @@ async fn fact_update_marks_embeds_stale_links_resolved_and_community_stale() {
                 value: "Apache-2.0".to_string(),
                 citations: vec![(src.document_id.clone(), nid("cite"))],
             },
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -543,6 +574,7 @@ async fn member_node_change_marks_community_stale() {
                 summary: "a community of one".to_string(),
                 wiki_id: w.clone(),
             },
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -872,6 +904,7 @@ async fn rederive_community_clears_stale_flag() {
                 summary: "s".to_string(),
                 wiki_id: w.clone(),
             },
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -1052,6 +1085,7 @@ async fn stale_community_blocks_publish_until_rederived() {
                 summary: "s".to_string(),
                 wiki_id: w.clone(),
             },
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -1328,6 +1362,7 @@ async fn resync_embed_after_fact_change_carries_new_canonical() {
                 value: "B".to_string(),
                 citations: vec![(src.document_id.clone(), nid("cite"))],
             },
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -1650,7 +1685,7 @@ async fn propagation_covers_embeds_created_after_fact_update() {
     let src = new_doc(&store, &w, "source").await;
     let fact_loc = seed_fact(&store, &w, &src, "f", "A").await;
 
-    // (b) doc A embeds the fact with a FRESH snapshot "A".
+    // (b) doc A embeds the fact with aFRESH snapshot "A".
     let a = new_doc(&store, &w, "doc-a").await;
     let ea = ref_node(&a.document_id, "em", fact_loc.clone(), Some("A"));
     apply_graph(
@@ -1694,6 +1729,7 @@ async fn propagation_covers_embeds_created_after_fact_update() {
                 value: "B".to_string(),
                 citations: vec![(src.document_id.clone(), nid("cite"))],
             },
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -1816,6 +1852,7 @@ async fn fact_propagation_bumps_referencing_document_revision() {
                 value: "B".to_string(),
                 citations: vec![(src.document_id.clone(), nid("cite"))],
             },
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -1920,6 +1957,7 @@ async fn publish_fact_commit_resync_stress_completes() {
                                 value: val,
                                 citations: vec![(src_id, nid("cite"))],
                             },
+                            &a1_authorship(),
                         )
                         .await
                         .map(|_| ())
@@ -2019,6 +2057,7 @@ async fn concurrent_fact_update_with_report_reads_are_coherent() {
                         value: "Apache-2.0".to_string(),
                         citations: vec![(id.as_ref().clone(), nid("cite"))],
                     },
+                    &a1_authorship(),
                 )
                 .await?;
             } else {

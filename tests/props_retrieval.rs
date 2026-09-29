@@ -248,10 +248,13 @@ fn seed_vectors(store: &Store, entries: Vec<((DocumentId, NodeId), Vec<f32>)>) {
     for ((d, n), v) in entries {
         vi.entries.insert((d, n, FieldType::Full), v);
     }
+    // §9.5.6's same-unit obligation: the label is aligned to the epoch of the store
+    // each call site consumes (all five call sites follow corpus seeding, i.e.
+    // epoch `>= 3`; an epoch-`1` label is STALE under U6's predicate).
     store.swap_snapshot(DerivedIndexes {
         lexical: None,
         vectors: Some(vi),
-        epoch: 1,
+        epoch: store.epoch(),
     });
 }
 
@@ -690,10 +693,14 @@ async fn p_sm_1_no_cross_wiki_leak_across_all_modes() {
         // Identical-content docs in BOTH wikis (a leak would be invisible by content).
         let da = new_content_doc(&store, &wa, &format!("a-doc-{idx}"), "na", query).await;
         let _db = new_content_doc(&store, &wb, &format!("b-doc-{idx}"), "nb", query).await;
-        // A vector index hosted only under A docs.
-        seed_vectors(&store, vec![(da.clone(), vec![1.0, 0.0])]);
-        // A resolvable reference→fact chain in A so the graph leg is non-empty.
+        // A vector index hosted only under A docs — seeded LAST, so the label
+        // `seed_vectors` stamps (`epoch: store.epoch()`) is still aligned at the
+        // moment of the reads below (§9.5.6's reconciliation cell: "align the
+        // fixture's epoch (`epoch: store.epoch()` …)"): `seed_ref_to_fact` appends
+        // journal entries (docs + graph updates), so a snapshot seeded before it
+        // would be STALE and the `Vector` leg would answer FS-14 instead of serving.
         let (_fdoc, _fnid, _rdoc, _rnid) = seed_ref_to_fact(&store, &wa).await;
+        seed_vectors(&store, vec![(da.clone(), vec![1.0, 0.0])]);
 
         let modes = [
             QueryMode::Flat,
@@ -1002,9 +1009,15 @@ async fn p_sm_3_repeat_query_and_stream_are_element_wise_stable() {
     store.set_embedding_provider(Arc::new(MockProvider::hit(vec![1.0, 0.0])));
     let w = new_wiki(&store, "W").await;
     let vdoc = new_content_doc(&store, &w, "vec-doc", "n-vx", "unrelated zzz").await;
-    seed_vectors(&store, vec![(vdoc.clone(), vec![1.0, 0.0])]);
     let _on = new_content_doc(&store, &w, "lex-doc", "n-lx", "alpha term").await;
     let (_fdoc, _fnid, _rdoc, _rnid) = seed_ref_to_fact(&store, &w).await;
+    // The vector index is seeded LAST: it is the only remaining mutation before the
+    // reads, so the label `seed_vectors` stamps (`epoch: store.epoch()`) is aligned
+    // at the moment of every read below (§9.5.6's reconciliation cell) — seeded
+    // earlier it would be STALE (the two doc seeds above and `seed_ref_to_fact`
+    // append journal entries) and the `Vector` leg would answer FS-14 instead of
+    // serving, which is not what this row's stability claim is about.
+    seed_vectors(&store, vec![(vdoc.clone(), vec![1.0, 0.0])]);
 
     async fn assert_stable(
         store: &Arc<Store>,

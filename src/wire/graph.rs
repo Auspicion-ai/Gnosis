@@ -1,0 +1,460 @@
+//! §`A2` — the **override / traversal routes** wire contract (`src/wire/graph.rs`).
+//!
+//! The four manual-override surfaces of `gnosis.md` §4.2.8.1/§4.2.9.2
+//! (`declareCommunity`, `updateCommunitySummary`, `resolveEntities`,
+//! `mergeFacts`) reach the wire here, as a **NEW family** — never a
+//! `CrudMethod` variant and never an `ENGINE_ENDPOINTS` row (§3.1): the typed
+//! discriminator is [`OverrideMethod`] (`4` variants, camelCase `"method"`
+//! tokens) and the endpoint constant is [`OVERRIDE_ENDPOINTS`] (`4` rows,
+//! `(path, method)`-shaped to mirror P1a's table).
+//!
+//! Contract: `docs/specs/a2-override-routes-spec.md` §2.2/§3.
+//!
+//! ## The three rules this module exists to carry
+//!
+//! 1. **`authorship` is REQUIRED and positional** (§3.2): every request's `args`
+//!    carry `caller` **and** an `authorship` `{source, authority}` object, and
+//!    each is decoded by `serde_json::from_value::<…Args>` — so an absent,
+//!    wrongly-typed or unknown-token `authorship` (or a missing `caller`) fails
+//!    **inside** `from_value` and renders `DecodeError::InvalidEnvelope` ⇒
+//!    transport **400 `invalid_envelope`** through the landed
+//!    `request_decode_code` path. `invalid_json` is reserved for a body that is
+//!    not parseable JSON at all. The engine therefore never sees a defaulted
+//!    provenance: there is no `Option`-typed and no `#[serde(default)]` field.
+//! 2. **The response is the token-carrying envelope** (§3.4 note 1a): all four
+//!    routes are mutating, so each renders
+//!    `{"method", "resultVersion": 2, "result", "commitToken"}` — the landed
+//!    `encode_crud_response_with_token` payload shape
+//!    (`src/wire/crud.rs:487-514`, `RESULT_VERSION_TOKENED = 2`), with the
+//!    override family's own `method` token. The token is the decimal rendering
+//!    of the `seq` the route's **checked operation returned**; this module never
+//!    reads the store (§3.4 note 1a(i)).
+//! 3. **`resolveEntities`' body carries a fourth `authorship` key** (§3.4
+//!    note 1): the store's `ResolutionResult` stays the byte-frozen tri-field
+//!    type, and the wire body is the tri-field body **plus** the `Authorship`
+//!    the operation recorded for the canonical.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::store::{
+    Authority, Authorship, AuthorshipSource, Community, CommunityId, DocumentId, Fact, NodeId,
+    ResolutionResult, WikiId,
+};
+use crate::wire::crud::RESULT_VERSION_TOKENED;
+use crate::wire::decode::DecodeError;
+use crate::wire::envelope::{Envelope, CURRENT_SCHEMA_VERSION, ID_FORMAT_OPAQUE_STRING_V1};
+
+// ---------------------------------------------------------------------------
+// The typed discriminator (§3.1)
+// ---------------------------------------------------------------------------
+
+/// **`A2` §3.1** — the typed override-method discriminator: the four
+/// manual-override surfaces, with the camelCase `"method"` tokens as written.
+/// A **separate family** from [`crate::wire::crud::CrudMethod`]: adding these
+/// four to the CRUD enum would redden the nine `ENGINE_ENDPOINTS == 11` sites
+/// and reclassify the four non-CRUD paths as CRUD paths inside
+/// `route_bijection_crud_paths_equal_engine_endpoints`' filter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OverrideMethod {
+    /// `declareCommunity` (§4.2.8.2) — `POST /graph/communities`.
+    DeclareCommunity,
+    /// `updateCommunitySummary` (§4.2.8.2) — `POST /graph/communities/:id/summary`.
+    UpdateCommunitySummary,
+    /// `resolveEntities` (§4.2.9.1) — `POST /graph/entities/resolve`.
+    ResolveEntities,
+    /// `mergeFacts` (§4.2.9.1) — `POST /graph/facts/merge`.
+    MergeFacts,
+}
+
+impl OverrideMethod {
+    /// The camelCase wire `"method"` value (§2.2's table, as written).
+    pub fn method_str(&self) -> &'static str {
+        use OverrideMethod::*;
+        match self {
+            DeclareCommunity => "declareCommunity",
+            UpdateCommunitySummary => "updateCommunitySummary",
+            ResolveEntities => "resolveEntities",
+            MergeFacts => "mergeFacts",
+        }
+    }
+
+    /// Reverse lookup of the camelCase wire `"method"` value → the variant.
+    /// An unrecognized token is the family's `UnknownMethod` (transport 422),
+    /// exactly as the CRUD family's reverse lookup is (§3.5 item 3).
+    pub fn from_str_token(s: &str) -> Option<OverrideMethod> {
+        use OverrideMethod::*;
+        Some(match s {
+            "declareCommunity" => DeclareCommunity,
+            "updateCommunitySummary" => UpdateCommunitySummary,
+            "resolveEntities" => ResolveEntities,
+            "mergeFacts" => MergeFacts,
+            _ => return None,
+        })
+    }
+}
+
+/// The four override endpoint `(path, method)` rows — the family's own table,
+/// `(path, method)`-shaped to mirror P1a's [`crate::wire::crud::ENGINE_ENDPOINTS`]
+/// (§3.1). Every path is **`POST`-only** (§13.1 `P-IM-38`'s per-row wrong-verb
+/// rule: an override row answers **405** on a wrong verb, never 400 and never
+/// 404), and none of them is an `ENGINE_ENDPOINTS` path (§2.2 note 1).
+pub const OVERRIDE_ENDPOINTS: &[(&str, OverrideMethod)] = &[
+    ("POST /graph/communities", OverrideMethod::DeclareCommunity),
+    (
+        "POST /graph/communities/:id/summary",
+        OverrideMethod::UpdateCommunitySummary,
+    ),
+    (
+        "POST /graph/entities/resolve",
+        OverrideMethod::ResolveEntities,
+    ),
+    ("POST /graph/facts/merge", OverrideMethod::MergeFacts),
+];
+
+/// §2.2's single parameterised override path (the `:id` segment binds the
+/// `graph/communities/:id/summary` shape only).
+pub const ENDPOINT_DECLARE_COMMUNITY: &str = "POST /graph/communities";
+pub const ENDPOINT_UPDATE_COMMUNITY_SUMMARY: &str = "POST /graph/communities/:id/summary";
+pub const ENDPOINT_RESOLVE_ENTITIES: &str = "POST /graph/entities/resolve";
+pub const ENDPOINT_MERGE_FACTS: &str = "POST /graph/facts/merge";
+
+// ---------------------------------------------------------------------------
+// The request-args shapes (§3.2)
+// ---------------------------------------------------------------------------
+
+/// The family's one wire `authorship` shape (§3.2 item 1): `A1`'s two types'
+/// **verbatim** serde spellings (§3.3's token table), no rename and no default.
+/// It is decoded **outside** the `Option`/`default` omission path: a missing or
+/// wrongly-typed `authorship` cannot mint a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+pub struct OverrideAuthorship {
+    pub source: AuthorshipSource,
+    pub authority: Authority,
+}
+
+impl From<OverrideAuthorship> for Authorship {
+    fn from(a: OverrideAuthorship) -> Authorship {
+        Authorship {
+            source: a.source,
+            authority: a.authority,
+        }
+    }
+}
+
+/// `declareCommunity`'s args (§2.2 row 1): `nodeIds`, `summary`, `wikiId` and
+/// the REQUIRED `caller` + `authorship`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct DeclareCommunityArgs {
+    /// The shell's credential-shaped identity. Required on every mutating
+    /// route (§3.6); the engine discards it after the decode layer.
+    pub caller: String,
+    /// The recorded provenance — REQUIRED, never defaulted (§3.2 item 2).
+    pub authorship: OverrideAuthorship,
+    #[serde(rename = "nodeIds")]
+    pub node_ids: Vec<(DocumentId, NodeId)>,
+    pub summary: String,
+    #[serde(rename = "wikiId")]
+    pub wiki_id: WikiId,
+}
+
+/// `updateCommunitySummary`'s args (§2.2 row 2). There is **no** `wikiId`
+/// term: the surface reads no wiki (§3.7's per-route rows).
+///
+/// **§2.2 note 4 (SF-7 (R4)) — the identity source is `communityId`.** Where a
+/// request's `args.communityId` and the path's `:id` segment disagree, the args
+/// are authoritative and the `:id` segment is never read at all (the landed
+/// `crud_handler` precedent: it takes no `Path` extractor). A mismatch is not a
+/// new fail-state; the call is answered by the identity the args name.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct UpdateCommunitySummaryArgs {
+    pub caller: String,
+    pub authorship: OverrideAuthorship,
+    #[serde(rename = "communityId")]
+    pub community_id: CommunityId,
+    pub summary: String,
+}
+
+/// `resolveEntities`' args (§2.2 row 3): `canonicalId` is the only optional
+/// term, and its presence/absence is the branch §5.2's route-3 rows decide on.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct ResolveEntitiesArgs {
+    pub caller: String,
+    pub authorship: OverrideAuthorship,
+    #[serde(rename = "entityIds")]
+    pub entity_ids: Vec<(DocumentId, NodeId)>,
+    #[serde(rename = "canonicalId")]
+    pub canonical_id: Option<(DocumentId, NodeId)>,
+    #[serde(rename = "wikiId")]
+    pub wiki_id: WikiId,
+}
+
+/// `mergeFacts`' args (§2.2 row 4).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct MergeFactsArgs {
+    pub caller: String,
+    pub authorship: OverrideAuthorship,
+    #[serde(rename = "factKeys")]
+    pub fact_keys: Vec<String>,
+    #[serde(rename = "canonicalKey")]
+    pub canonical_key: String,
+    #[serde(rename = "wikiId")]
+    pub wiki_id: WikiId,
+}
+
+/// The typed per-method request-args surface (§3.1). `caller` is decoded and
+/// **dropped** here in the same shape the CRUD family uses (the engine takes no
+/// `caller` parameter; §3.5 item 2).
+#[derive(Debug, Clone, PartialEq)]
+pub enum OverrideRequestArgs {
+    DeclareCommunity {
+        node_ids: Vec<(DocumentId, NodeId)>,
+        summary: String,
+        wiki_id: WikiId,
+        authorship: Authorship,
+    },
+    UpdateCommunitySummary {
+        community_id: CommunityId,
+        summary: String,
+        authorship: Authorship,
+    },
+    ResolveEntities {
+        entity_ids: Vec<(DocumentId, NodeId)>,
+        canonical_id: Option<(DocumentId, NodeId)>,
+        wiki_id: WikiId,
+        authorship: Authorship,
+    },
+    MergeFacts {
+        fact_keys: Vec<String>,
+        canonical_key: String,
+        wiki_id: WikiId,
+        authorship: Authorship,
+    },
+}
+
+// ---------------------------------------------------------------------------
+// Request codec (§3.1 items 2/3, §3.2)
+// ---------------------------------------------------------------------------
+
+/// Decode an override request envelope → `(method, args)`.
+///
+/// The `schemaVersion`/`idFormat` validation is the CRUD path's, in the CRUD
+/// path's order (`UnsupportedSchemaVersion` first, then `UnknownIdFormat`, both
+/// transport 400 — §3.1 item 2). The per-method `args` decode maps **every**
+/// serde failure — an absent `caller`, an absent `authorship`, a non-object
+/// `authorship`, an unknown `source`/`authority` token, a wrongly-typed field —
+/// through the same one closure the CRUD family uses, so the outcome is
+/// `DecodeError::InvalidEnvelope` ⇒ **400 `invalid_envelope`** (§3.2 item 2's
+/// MUST-FIX 5 re-pinning), and never a defaulted provenance.
+pub fn decode_override_request(
+    env: &Envelope,
+) -> Result<(OverrideMethod, OverrideRequestArgs), DecodeError> {
+    if env.schema_version != CURRENT_SCHEMA_VERSION {
+        return Err(DecodeError::UnsupportedSchemaVersion(env.schema_version));
+    }
+    if env.id_format != ID_FORMAT_OPAQUE_STRING_V1 {
+        return Err(DecodeError::UnknownIdFormat(env.id_format.clone()));
+    }
+    let payload = env.payload.as_object().ok_or_else(|| {
+        DecodeError::InvalidEnvelope("override request payload must be a JSON object".to_string())
+    })?;
+    let method_str = payload
+        .get("method")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| {
+            DecodeError::InvalidEnvelope("override request missing string \"method\"".to_string())
+        })?;
+    let method = OverrideMethod::from_str_token(method_str)
+        .ok_or_else(|| DecodeError::UnknownMethod(method_str.to_string()))?;
+    let args = payload.get("args").ok_or_else(|| {
+        DecodeError::InvalidEnvelope("override request missing \"args\"".to_string())
+    })?;
+    let args = decode_override_args(&method, args)?;
+    Ok((method, args))
+}
+
+fn decode_override_args(
+    method: &OverrideMethod,
+    args: &Value,
+) -> Result<OverrideRequestArgs, DecodeError> {
+    use OverrideMethod::*;
+    let invalid = |e: serde_json::Error| DecodeError::InvalidEnvelope(e.to_string());
+    match method {
+        DeclareCommunity => {
+            let a: DeclareCommunityArgs = serde_json::from_value(args.clone()).map_err(invalid)?;
+            Ok(OverrideRequestArgs::DeclareCommunity {
+                node_ids: a.node_ids,
+                summary: a.summary,
+                wiki_id: a.wiki_id,
+                authorship: a.authorship.into(),
+            })
+        }
+        UpdateCommunitySummary => {
+            let a: UpdateCommunitySummaryArgs =
+                serde_json::from_value(args.clone()).map_err(invalid)?;
+            Ok(OverrideRequestArgs::UpdateCommunitySummary {
+                community_id: a.community_id,
+                summary: a.summary,
+                authorship: a.authorship.into(),
+            })
+        }
+        ResolveEntities => {
+            let a: ResolveEntitiesArgs = serde_json::from_value(args.clone()).map_err(invalid)?;
+            Ok(OverrideRequestArgs::ResolveEntities {
+                entity_ids: a.entity_ids,
+                canonical_id: a.canonical_id,
+                wiki_id: a.wiki_id,
+                authorship: a.authorship.into(),
+            })
+        }
+        MergeFacts => {
+            let a: MergeFactsArgs = serde_json::from_value(args.clone()).map_err(invalid)?;
+            Ok(OverrideRequestArgs::MergeFacts {
+                fact_keys: a.fact_keys,
+                canonical_key: a.canonical_key,
+                wiki_id: a.wiki_id,
+                authorship: a.authorship.into(),
+            })
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Response bodies (§3.4)
+// ---------------------------------------------------------------------------
+
+/// The `Community` wire body: `{communityId, members, summary, wikiId,
+/// authorship}` — the `A1`-landed store shape (`src/store/mod.rs:266-273`) with
+/// the CRUD family's camelCase spelling of the two id fields.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CommunityWireBody {
+    #[serde(rename = "communityId")]
+    pub community_id: CommunityId,
+    pub members: Vec<(DocumentId, NodeId)>,
+    pub summary: String,
+    #[serde(rename = "wikiId")]
+    pub wiki_id: WikiId,
+    pub authorship: Authorship,
+}
+
+impl From<&Community> for CommunityWireBody {
+    fn from(c: &Community) -> CommunityWireBody {
+        CommunityWireBody {
+            community_id: c.community_id.clone(),
+            members: c.members.clone(),
+            summary: c.summary.clone(),
+            wiki_id: c.wiki_id.clone(),
+            authorship: c.authorship,
+        }
+    }
+}
+
+/// The `Fact` wire body: `{factKey, value, documentId, nodeId, updatedAt,
+/// citations, authorship}` (§3.4 row 4).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FactWireBody {
+    #[serde(rename = "factKey")]
+    pub fact_key: String,
+    pub value: String,
+    #[serde(rename = "documentId")]
+    pub document_id: DocumentId,
+    #[serde(rename = "nodeId")]
+    pub node_id: NodeId,
+    #[serde(rename = "updatedAt")]
+    pub updated_at: String,
+    pub citations: Vec<(DocumentId, NodeId)>,
+    pub authorship: Authorship,
+}
+
+impl From<&Fact> for FactWireBody {
+    fn from(f: &Fact) -> FactWireBody {
+        FactWireBody {
+            fact_key: f.fact_key.clone(),
+            value: f.value.clone(),
+            document_id: f.document_id.clone(),
+            node_id: f.node_id.clone(),
+            updated_at: f.updated_at.clone(),
+            citations: f.citations.clone(),
+            authorship: f.authorship,
+        }
+    }
+}
+
+/// The `ResolutionResult` **wire** body: the store's byte-frozen tri-field shape
+/// **plus** the one required `authorship` key (§3.4 note 1's named divergence).
+/// The store type itself gains nothing, and the recorded value arrives from the
+/// checked operation's return — never from a route-layer read (§3.4 note 2).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ResolutionResultWireBody {
+    pub merged: Vec<crate::store::EntityPair>,
+    pub aliases: Vec<crate::store::Alias>,
+    #[serde(rename = "canonicalId")]
+    pub canonical_id: (DocumentId, NodeId),
+    pub authorship: Authorship,
+}
+
+impl From<(&ResolutionResult, &Authorship)> for ResolutionResultWireBody {
+    fn from((r, recorded): (&ResolutionResult, &Authorship)) -> ResolutionResultWireBody {
+        ResolutionResultWireBody {
+            merged: r.merged.clone(),
+            aliases: r.aliases.clone(),
+            canonical_id: r.canonical_id.clone(),
+            authorship: *recorded,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Response codec (§3.4 note 1a)
+// ---------------------------------------------------------------------------
+
+/// **§3.4 note 1a** — the token-carrying override response: all four routes are
+/// mutating, so the payload is the landed versioned mutating shape
+/// `{"method", "resultVersion": RESULT_VERSION_TOKENED, "result",
+/// "commitToken": "<u64 as a decimal string>"}` (the
+/// `encode_crud_response_with_token` payload, `src/wire/crud.rs:487-514`) with
+/// the override family's own `method` token. `result` is the route's §3.4 body.
+///
+/// The `token` is the `seq` the route's checked operation **returned** — this
+/// entry point takes it as an argument precisely so no route layer has to read
+/// `store.committed_seq()` (§3.4 note 1a(i)).
+pub fn encode_override_response_with_token(
+    method: OverrideMethod,
+    result: Value,
+    token: u64,
+) -> Envelope {
+    let payload = serde_json::json!({
+        "method": method.method_str(),
+        "resultVersion": RESULT_VERSION_TOKENED,
+        "result": result,
+        "commitToken": token.to_string(),
+    });
+    Envelope::with_payload(payload)
+}
+
+/// Build a §3.4 body [`Value`] from a serializable wire body. Infallible for the
+/// four body types above (plain `Serialize` structs of scalars and frozen store
+/// values).
+pub fn override_result_value<T: Serialize>(body: &T) -> Value {
+    serde_json::to_value(body).expect("an override wire body serializes")
+}
+
+/// Encode a `StoreError` into the family's error envelope (§3.5 item 3/§3.7):
+/// the same `{method, error: {code, message}}` payload the CRUD family renders,
+/// with the override family's own `method` token. The equality guard's refusal
+/// therefore renders 400 `validation_error` through the **landed** §11 map — no
+/// new variant, no new row, no new code.
+pub fn encode_override_error<T: Into<crate::store::StoreError>>(
+    method: OverrideMethod,
+    err: T,
+) -> Envelope {
+    let err: crate::store::StoreError = err.into();
+    let payload = serde_json::json!({
+        "method": method.method_str(),
+        "error": {
+            "code": err.wire_code(),
+            "message": format!("{}", err),
+        },
+    });
+    Envelope::with_payload(payload)
+}

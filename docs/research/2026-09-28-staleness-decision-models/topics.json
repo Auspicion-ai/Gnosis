@@ -1,0 +1,224 @@
+[
+  {
+    "authorMarker": "\"Jev (?)\"",
+    "id": "T1",
+    "keyword": "Jev identity (TypeSafe AI System One)",
+    "markerStatus": "RESOLVED — correct spelling, no re-name owed",
+    "source": "notes bullet 'Jev (?) / Jevons (?)'; reports/T1.md header",
+    "title": "Jev (TypeSafe AI System One Model) — identity, primitives, output shape",
+    "uncertainty": false
+  },
+  {
+    "id": "T2",
+    "inferred": true,
+    "keyword": "Jev typed-decision mechanism and API contract",
+    "source": "reports/T1.md + reports/T9.md cross-references",
+    "title": "Jev mechanism and request/response contract — one endpoint (POST /v1/systemone) for all three primitives, choice (closed caller-supplied set, up to 255 options), score (ordered rubric, >=2 levels, up to 10), noul, one shared state, batched independently-evaluated named questions, caller ids returned unchanged",
+    "uncertainty": false
+  },
+  {
+    "id": "T3",
+    "inferred": true,
+    "keyword": "Jev cost, latency and local-first admissibility",
+    "source": "reports/T1.md, reports/T4.md, reports/T9.md cross-references",
+    "title": "Jev economics and admissibility — pricing ($0.42->0.25/M input tokens, output free, <1c per decision), 70-500 ms latency, rate limits, no self-host/offline tier, and the resulting SS D2 verdict that Jev-as-such is a cloud dependency inadmissible for Gnosis core function",
+    "uncertainty": false
+  },
+  {
+    "authorMarker": "\"Julia 1 (?) / 'Julia-1' (?)\"",
+    "id": "T4",
+    "keyword": "Julia 1 identity (Supersonic Labs)",
+    "markerStatus": "RESOLVED — exists as an open-weight decision model; no re-name owed",
+    "source": "notes Julia bullet; reports/T4.md header",
+    "title": "Julia 1 (Supersonic Labs) — identity, mmBERT-small encoder, Apache-2.0 weights, question interface",
+    "uncertainty": false
+  },
+  {
+    "authorMarker": "\"a Julia-language decision model (?) / 'Julia' as a named algorithm (?)\"",
+    "id": "T5",
+    "inferred": true,
+    "keyword": "Julia lineage, naming and version pinning",
+    "markerStatus": "RESOLVED as false leads; row stays uncertain because the Dumont/Julia 2 tradeoff is open (medium)",
+    "source": "notes Julia bullet; reports/T4.md cross-reference \"T5 owns the version-pinning consequence\"",
+    "title": "Julia-family lineage, naming and version pinning — 'Julia 1' is not the Julia programming language and is not written in Julia (confirmed false lead), the Dumont sibling sharing the same named-question interface, the announced Julia 2 on an in-house non-mmBERT architecture, and the version-pinning consequence for any spec written against the family",
+    "uncertainty": true
+  },
+  {
+    "id": "T6",
+    "inferred": true,
+    "keyword": "measured latency, cost and placement numbers",
+    "source": "reports/T4.md cross-reference \"measured latency and placement numbers (T6)\"; notes: local-runtime/placement confidence medium",
+    "title": "Measured latency, cost and placement numbers for the decision-model candidates — client-side P50/P95, per-decision cost, and the local runtimes (PyTorch CPU/CUDA, ONNX + WebGPU, MLX) where such a call could actually live",
+    "uncertainty": true
+  },
+  {
+    "id": "T7",
+    "inferred": true,
+    "keyword": "wider 2026 decision-model family and directories",
+    "source": "reports/T4.md cross-reference \"T7 catalogues the surrounding family\"; notes census + Decision 1.0 correction (medium)",
+    "title": "The wider 2026 decision-model family and its measurement ecosystem — open-weight wave (laya family, Mapika decider, Dumont, the Decision 1.0 open decision foundation models, Meanblock/JEV-CPU as a SemIf port), the shared 2,000-decision benchmark, third-party directories and leaderboards, and the D2-legal 'Jev-shaped' substitutes",
+    "uncertainty": true
+  },
+  {
+    "id": "T8",
+    "keyword": "terminology pinning: decision model",
+    "source": "reports/T8.md header (PROCEED, with a recorded amendment on the editorial parenthetical)",
+    "title": "Terminology pinning: \"decision model\" = bounded chooser over caller-supplied options with calibrated probabilities (not an MDP, not a change-decider)",
+    "uncertainty": false
+  },
+  {
+    "id": "T9",
+    "keyword": "typed-decision mechanism",
+    "source": "reports/T9.md header",
+    "title": "Typed-decision mechanism: state plus named typed questions, choice/score/noul, probability distributions, determinism and explainability limits",
+    "uncertainty": false
+  },
+  {
+    "id": "T10",
+    "inferred": true,
+    "keyword": "calibration, thresholds and coverage",
+    "source": "reports/T4.md + reports/T9.md cross-references \"calibration and thresholds (T10)\"; notes: calibration data thin",
+    "title": "Calibration, thresholds and the coverage/risk tradeoff — ECE/Brier/reliability measurement, threshold->coverage curves, abstention and selective-prediction semantics, and the limits of a vendor confidence readout",
+    "uncertainty": true
+  },
+  {
+    "id": "T11",
+    "keyword": "truth maintenance systems (JTMS/ATMS)",
+    "source": "reports/T11.md header; notes family list",
+    "title": "Truth maintenance systems (JTMS justification networks, dependency-directed backtracking; ATMS labels over assumption sets) as the classical propagation cut",
+    "uncertainty": false
+  },
+  {
+    "id": "T12",
+    "keyword": "belief revision (AGM)",
+    "source": "reports/T12.md header; notes: semantics to borrow, not an engine for a write path (medium)",
+    "title": "Belief revision (AGM expansion/revision/contraction, entrenchment, minimal change) as normative vocabulary without a chunk-level algorithm",
+    "uncertainty": true
+  },
+  {
+    "id": "T13",
+    "keyword": "incremental computation and early cutoff",
+    "source": "reports/T13.md header; notes family list",
+    "title": "Incremental computation and early cutoff (Salsa red-green algorithm) as the closest bounded deterministic dependency-verification pass",
+    "uncertainty": false
+  },
+  {
+    "id": "T14",
+    "keyword": "self-adjusting computation / change propagation",
+    "source": "reports/T14.md header; notes family list",
+    "title": "Self-adjusting computation and change propagation (Adapton, dynamic dependency graphs, memoisation, minimal re-execution)",
+    "uncertainty": false
+  },
+  {
+    "id": "T15",
+    "keyword": "incremental view maintenance",
+    "source": "reports/T15.md header; notes: IVM framing (high)",
+    "title": "Incremental view maintenance (DRed family, differential dataflow) — exact delta-based maintenance of derived views",
+    "uncertainty": false
+  },
+  {
+    "id": "T16",
+    "keyword": "provenance semirings / content-keyed invalidation",
+    "source": "reports/T16.md header; notes: version keying as the cheapest correct answer (high)",
+    "title": "Provenance semirings and version/content-keyed invalidation of derived values",
+    "uncertainty": false
+  },
+  {
+    "id": "T17",
+    "keyword": "software change impact analysis",
+    "source": "reports/T17.md header; notes family list (high)",
+    "title": "Software change impact analysis (Bohner and Arnold) — the field name for \"which other artefacts must change after an edit\"",
+    "uncertainty": false
+  },
+  {
+    "id": "T18",
+    "inferred": true,
+    "keyword": "decision theory: should we spend a call here?",
+    "source": "reports/T20.md cross-reference; notes family list 'Markov-decision / cost-sensitive' + 'utility-based triage' (medium: degenerates to a fixed depth cap on a monotone closure)",
+    "title": "Decision-theoretic home of \"should we spend a call here?\" — Markov-decision/POMDP sequential stopping over the expansion frontier with a latency and rewrite budget, utility-based triage, value of information, and cost-sensitive decision theory (Elkan) as the consumer of calibrated probabilities",
+    "uncertainty": true
+  },
+  {
+    "id": "T19",
+    "keyword": "cascade and influence models",
+    "source": "reports/T19.md header; notes family list 'cascade models' (medium: stochastic, not per-item explainable)",
+    "title": "Cascade and influence models (independent cascade) for budgeting fan-out and expansion depth",
+    "uncertainty": true
+  },
+  {
+    "id": "T20",
+    "keyword": "probabilistic propagation / belief propagation",
+    "source": "reports/T20.md header (INJ-040 resolved in-line as VERIFIED)",
+    "title": "Probabilistic propagation over graphs (belief propagation, factor graphs) and its approximation cost on cyclic entity graphs",
+    "uncertainty": false
+  },
+  {
+    "id": "T21",
+    "keyword": "GraphRAG community reports as derived projections",
+    "source": "reports/T21.md header; notes family list 'GraphRAG community-summarization refresh heuristics' (medium: re-partition instability)",
+    "title": "GraphRAG community reports as derived projections — incremental regeneration instead of full re-indexing",
+    "uncertainty": true
+  },
+  {
+    "id": "T22",
+    "keyword": "RAG-side incremental indexing and freshness",
+    "source": "reports/T22.md header; notes: re-embed only the affected chunks (clause-corrected, high)",
+    "title": "RAG-side incremental indexing and freshness (content-defined chunking, content hashing, index freshness testing)",
+    "uncertainty": false
+  },
+  {
+    "id": "T23",
+    "inferred": true,
+    "keyword": "entity-resolution-driven chunk invalidation",
+    "source": "notes family list (medium); reports/T16.md cross-reference",
+    "title": "Entity-resolution-driven propagation (Fellegi-Sunter lineage) as the edge-walk under-approximation case — a change to a canonical entity can merge or split nodes and rewrite chunks never joined by an explicit edge",
+    "uncertainty": true
+  },
+  {
+    "id": "T24",
+    "inferred": true,
+    "keyword": "fit to the three propagators and the two decision units",
+    "source": "notes settle-items 4-5 + injected fit block (medium); reports/T11.md, reports/T21.md cross-references",
+    "title": "Fit to the three propagators and the two decision units — facts (assumption-retraction closure: no model), references (FRESH/STALE/RESOLVED/BROKEN and never-silently-traverse stay model-free), communities (the one legitimate scoring surface), document chunks in a community, and entities related by graph edges; including the no-single-model-for-all-three rule",
+    "uncertainty": true
+  },
+  {
+    "id": "T25",
+    "inferred": true,
+    "keyword": "capped-candidate conformance decisions",
+    "source": "notes option-cap and cost-shape blocks (medium/high); reports/T19.md cross-reference",
+    "title": "Capped-candidate conformance decisions — the boundedness surface a first pass must live inside: option caps (2-20 native, hierarchical Router/shortlist above them with group-conditional probabilities that are not a global distribution), depth and fan-out caps, candidate-set overflow, latency budget and the resulting worklist",
+    "uncertainty": true
+  },
+  {
+    "id": "T26",
+    "inferred": true,
+    "keyword": "placement: write path vs re-derivation pass",
+    "source": "notes implementation-shape item 6 (medium); reports/T21.md, reports/T22.md cross-references",
+    "title": "Placement — where a bounded scorer may live (TIER 1 deterministic write path inside the existing fsync critical section vs TIER 2 background re-derivation pass or on-demand consistency report), and the local runtime choice (CPU/ONNX/WebGPU inference) that placement implies",
+    "uncertainty": true
+  },
+  {
+    "id": "T27",
+    "inferred": true,
+    "keyword": "derived-artifact discipline and decision record",
+    "source": "notes implementation-shape item 6 (high for no-authorship, medium otherwise); reports/T4.md, reports/T9.md cross-references",
+    "title": "Derived-artifact discipline — the decision record (inputs hash, model id/version, probabilities, threshold, outcome), the rebuildable worklist, mandatory cache key (state hash + option-set hash + model/version) with deterministic replay, the user-first precedence order, and the prohibition on the scorer authoring facts/embeds/links (SS 4.2.7.2)",
+    "uncertainty": true
+  },
+  {
+    "id": "T28",
+    "keyword": "UNRESOLVED scope (close-out reconciliation item)",
+    "scopeUnresolved": true,
+    "source": "notes close-out reconciliation block; absence of any describing cross-reference in reports/*.md",
+    "title": "UNRESOLVED ROW — referenced only in \"T2, T3, T5, T6, T7, T10, T18 and T23-T28 still owe a report\", with no describing cross-reference. Candidates from persisted rows no report claims: (a) spec vocabulary and fail-states for a TestWriter (old T8), (b) wrong-name / mis-expansion / provenance findings (old T9). No title invented.",
+    "uncertainty": true
+  },
+  {
+    "id": "T29",
+    "keyword": "deterministic baseline alternative",
+    "source": "reports/T29.md header; notes alternatives block (high: a decision model buys nothing for the must-set)",
+    "title": "Deterministic baseline alternative: reachability plus dirty marking, revision keys, topological order and early-cutoff check",
+    "uncertainty": false
+  }
+]

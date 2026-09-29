@@ -44,6 +44,34 @@ use gnosis::{
 };
 
 // ---------------------------------------------------------------------------
+// A1 (authorship-provenance) — the call-site argument helper.
+//
+// Every one of the seven authorship-bearing surfaces (`declare_community`,
+// `update_community_summary`, `resolve_entities`, `merge_facts`, `create_fact`,
+// `update_fact`, `propose_candidate_fact`) takes a **required seventh positional
+// `authorship: &Authorship`** (`docs/specs/authorship-provenance-spec.md` §3).
+// The parameter is per-call and NOT an option-struct field (§2.6), so every call
+// site must supply one: this helper is that argument. It is fully qualified so
+// this landing pass adds **argument only** to each call site and touches no
+// import list.
+//
+// The value these landed targets present is the SYSTEM provenance
+// (`{System, System}`, the lowest rank). These targets assert the pre-existing
+// §4.2/§4.3 behaviour, not provenance — the provenance the engine must record is
+// asserted by the unit's own two targets
+// (`tests/a1_authorship_provenance_conformance.rs`, `tests/props_a1.rs`), which
+// present every rank and assert verbatim persistence.
+// ---------------------------------------------------------------------------
+
+#[allow(dead_code)]
+fn a1_authorship() -> gnosis::Authorship {
+    gnosis::Authorship {
+        source: gnosis::AuthorshipSource::System,
+        authority: gnosis::Authority::System,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
@@ -1279,7 +1307,11 @@ async fn declare_community_create_and_get_round_trip() {
         (doc.document_id.clone(), nid("n2")),
     ];
     let declared = store
-        .declare_community(&members, &declare_opts(&w, "a community of two"))
+        .declare_community(
+            &members,
+            &declare_opts(&w, "a community of two"),
+            &a1_authorship(),
+        )
         .await
         .unwrap();
     assert!(
@@ -1313,6 +1345,7 @@ async fn list_communities_returns_declared() {
         .declare_community(
             &[(doc.document_id.clone(), nid("n1"))],
             &declare_opts(&w, "one"),
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -1320,6 +1353,7 @@ async fn list_communities_returns_declared() {
         .declare_community(
             &[(doc.document_id.clone(), nid("n2"))],
             &declare_opts(&w, "two"),
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -1342,11 +1376,12 @@ async fn update_community_summary_changes_summary() {
         .declare_community(
             &[(doc.document_id.clone(), nid("n1"))],
             &declare_opts(&w, "old"),
+            &a1_authorship(),
         )
         .await
         .unwrap();
     let updated = store
-        .update_community_summary(&declared.community_id, "new summary")
+        .update_community_summary(&declared.community_id, "new summary", &a1_authorship())
         .await
         .unwrap();
     assert_eq!(updated.summary, "new summary");
@@ -1373,6 +1408,7 @@ async fn community_manual_summary_is_authoritative_and_persists() {
         .declare_community(
             &[(doc.document_id.clone(), nid("n1"))],
             &declare_opts(&w, "manual summary"),
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -1403,7 +1439,7 @@ async fn declare_community_empty_members_is_validation_error() {
     let store = Arc::new(Store::new());
     let w = new_wiki(&store, "w").await;
     let err = store
-        .declare_community(&[], &declare_opts(&w, "summary"))
+        .declare_community(&[], &declare_opts(&w, "summary"), &a1_authorship())
         .await
         .unwrap_err();
     assert!(
@@ -1418,7 +1454,11 @@ async fn declare_community_empty_summary_is_validation_error() {
     let store = Arc::new(Store::new());
     let w = new_wiki(&store, "w").await;
     let err = store
-        .declare_community(&[(did("d"), nid("n1"))], &declare_opts(&w, ""))
+        .declare_community(
+            &[(did("d"), nid("n1"))],
+            &declare_opts(&w, ""),
+            &a1_authorship(),
+        )
         .await
         .unwrap_err();
     assert!(
@@ -1444,7 +1484,7 @@ async fn get_community_unknown_is_community_not_found() {
 async fn update_community_summary_unknown_is_community_not_found() {
     let store = Arc::new(Store::new());
     let err = store
-        .update_community_summary(&CommunityId("ghost".into()), "x")
+        .update_community_summary(&CommunityId("ghost".into()), "x", &a1_authorship())
         .await
         .unwrap_err();
     assert_eq!(err, StoreError::CommunityNotFound, "FS-25 §4.2.8.5");
@@ -1594,6 +1634,7 @@ async fn resolve_entities_merges_and_aliases_to_canonical() {
                 canonical_id: Some(canonical.clone()),
                 wiki_id: w.clone(),
             },
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -1633,6 +1674,7 @@ async fn resolve_entities_without_canonical_picks_one() {
                 canonical_id: None,
                 wiki_id: w.clone(),
             },
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -1656,6 +1698,7 @@ async fn resolve_entities_empty_entities_is_validation_error() {
                 canonical_id: None,
                 wiki_id: w.clone(),
             },
+            &a1_authorship(),
         )
         .await
         .unwrap_err();
@@ -1680,6 +1723,7 @@ async fn resolve_entities_invalid_canonical_is_validation_error() {
                 canonical_id: Some((doc.document_id.clone(), nid("e2"))),
                 wiki_id: w.clone(),
             },
+            &a1_authorship(),
         )
         .await
         .unwrap_err();
@@ -1702,6 +1746,7 @@ async fn resolve_entities_unknown_document_is_document_not_found() {
                 canonical_id: None,
                 wiki_id: w.clone(),
             },
+            &a1_authorship(),
         )
         .await
         .unwrap_err();
@@ -1731,6 +1776,7 @@ async fn merge_facts_unions_citations_and_keeps_canonical_value() {
             "licence",
             "MIT",
             &[(doc.document_id.clone(), nid("n1"))],
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -1744,6 +1790,7 @@ async fn merge_facts_unions_citations_and_keeps_canonical_value() {
                 (doc.document_id.clone(), nid("n2")),
                 (doc.document_id.clone(), nid("n3")),
             ],
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -1755,6 +1802,7 @@ async fn merge_facts_unions_citations_and_keeps_canonical_value() {
                 canonical_key: "license".to_string(),
                 wiki_id: w.clone(),
             },
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -1789,6 +1837,7 @@ async fn merge_facts_conflicting_values_is_conflict_error() {
             "a",
             "MIT",
             &[(doc.document_id.clone(), nid("n1"))],
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -1799,6 +1848,7 @@ async fn merge_facts_conflicting_values_is_conflict_error() {
             "b",
             "Apache",
             &[(doc.document_id.clone(), nid("n1"))],
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -1810,6 +1860,7 @@ async fn merge_facts_conflicting_values_is_conflict_error() {
                 canonical_key: "a".to_string(),
                 wiki_id: w.clone(),
             },
+            &a1_authorship(),
         )
         .await
         .unwrap_err();
@@ -1820,7 +1871,7 @@ async fn merge_facts_conflicting_values_is_conflict_error() {
     );
 }
 
-/// `mergeFacts` with an empty `factKeys` set → `ValidationError` (FS-3).
+/// `mergeFacts` with anempty `factKeys` set → `ValidationError` (FS-3).
 #[tokio::test]
 async fn merge_facts_empty_keys_is_validation_error() {
     let store = Arc::new(Store::new());
@@ -1832,6 +1883,7 @@ async fn merge_facts_empty_keys_is_validation_error() {
                 canonical_key: "x".to_string(),
                 wiki_id: w.clone(),
             },
+            &a1_authorship(),
         )
         .await
         .unwrap_err();
@@ -1856,6 +1908,7 @@ async fn merge_facts_invalid_canonical_key_is_validation_error() {
             "a",
             "v",
             &[(doc.document_id.clone(), nid("n1"))],
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -1866,6 +1919,7 @@ async fn merge_facts_invalid_canonical_key_is_validation_error() {
                 canonical_key: "not-a-key".to_string(),
                 wiki_id: w.clone(),
             },
+            &a1_authorship(),
         )
         .await
         .unwrap_err();
@@ -2077,6 +2131,7 @@ async fn merge_facts_persists_merged_fact_to_store() {
             "licence",
             "MIT",
             &[(doc.document_id.clone(), nid("n1"))],
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -2090,6 +2145,7 @@ async fn merge_facts_persists_merged_fact_to_store() {
                 (doc.document_id.clone(), nid("n2")),
                 (doc.document_id.clone(), nid("n3")),
             ],
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -2101,6 +2157,7 @@ async fn merge_facts_persists_merged_fact_to_store() {
                 canonical_key: "license".to_string(),
                 wiki_id: w.clone(),
             },
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -2161,6 +2218,7 @@ async fn resolve_entities_records_durable_alias_to_canonical_mapping() {
                 canonical_id: Some(canonical.clone()),
                 wiki_id: w.clone(),
             },
+            &a1_authorship(),
         )
         .await
         .unwrap();

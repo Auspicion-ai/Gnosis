@@ -1,3 +1,13 @@
+// `docs/specs/durable-store-spec.md` §5.1 item 16 names this file's six
+// `epoch() == journal_len()` assertion sites (`:1293`, `:1339`, `:1374`, `:1396`,
+// `:2624`, `:2713`) as **ALIGNED AS WRITTEN AND NO EDIT**: each runs over an
+// in-memory `Store::new()`/`Store::default()` store and §2.15 clause 1a pin 1
+// forbids trimming an in-memory journal, so `journal_len() as u64` there is a
+// no-op cast on a now-`u64` accessor. This is a LINT-ONLY allowance: it moves no
+// assertion byte, and the six sites keep their pinned spelling (deleting the cast
+// from each would be an edit the NO EDIT pin forbids).
+#![allow(clippy::unnecessary_cast)]
+
 //! §5.1 Property layer — the EXECUTED PBT artifact (#2) for the §4.4
 //! Consistency-enforcement unit.
 //!
@@ -39,6 +49,34 @@ use gnosis::{
     DocState, Document, DocumentId, Edge, EdgeKind, Graph, Node, NodeId, NodeKind, RagStore,
     ReferenceState, Store, StoreError, UpdateDocumentRequest, UpdateFactRequest, WikiId,
 };
+
+// ---------------------------------------------------------------------------
+// A1 (authorship-provenance) — the call-site argument helper.
+//
+// Every one of the seven authorship-bearing surfaces (`declare_community`,
+// `update_community_summary`, `resolve_entities`, `merge_facts`, `create_fact`,
+// `update_fact`, `propose_candidate_fact`) takes a **required seventh positional
+// `authorship: &Authorship`** (`docs/specs/authorship-provenance-spec.md` §3).
+// The parameter is per-call and NOT an option-struct field (§2.6), so every call
+// site must supply one: this helper is that argument. It is fully qualified so
+// this landing pass adds **argument only** to each call site and touches no
+// import list.
+//
+// The value these landed targets present is the SYSTEM provenance
+// (`{System, System}`, the lowest rank). These targets assert the pre-existing
+// §4.2/§4.3 behaviour, not provenance — the provenance the engine must record is
+// asserted by the unit's own two targets
+// (`tests/a1_authorship_provenance_conformance.rs`, `tests/props_a1.rs`), which
+// present every rank and assert verbatim persistence.
+// ---------------------------------------------------------------------------
+
+#[allow(dead_code)]
+fn a1_authorship() -> gnosis::Authorship {
+    gnosis::Authorship {
+        source: gnosis::AuthorshipSource::System,
+        authority: gnosis::Authority::System,
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Deterministic PRNG — SplitMix64 (fixed seed, no crate dependency).
@@ -241,6 +279,7 @@ async fn seed_fact(
             fact_key,
             value,
             &[(src_doc.document_id.clone(), nid("cite"))],
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -479,6 +518,7 @@ async fn pim1_case(rng: &mut SplitMix64, case: usize) -> Result<(), String> {
                 value: format!("B{case}"),
                 citations: vec![(src.document_id.clone(), nid("cite"))],
             },
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -1015,6 +1055,7 @@ async fn psm1_case(rng: &mut SplitMix64, case: usize) -> Result<(), String> {
                 summary: "s".into(),
                 wiki_id: w.clone(),
             },
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -1036,6 +1077,7 @@ async fn psm1_case(rng: &mut SplitMix64, case: usize) -> Result<(), String> {
                 value: "B".into(),
                 citations: vec![(src.document_id.clone(), nid("cite"))],
             },
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -1168,6 +1210,7 @@ async fn psm2_case(_rng: &mut SplitMix64, case: usize) -> Result<(), String> {
                 summary: "s".into(),
                 wiki_id: w.clone(),
             },
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -1310,6 +1353,7 @@ async fn psm3_case(rng: &mut SplitMix64, case: usize) -> Result<(), String> {
                 value: "B".into(),
                 citations: vec![(src.document_id.clone(), nid("cite"))],
             },
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -1875,6 +1919,7 @@ async fn ptp2_det_case(rng: &mut SplitMix64, case: usize) -> Result<(), String> 
                 summary: "s".into(),
                 wiki_id: w.clone(),
             },
+            &a1_authorship(),
         )
         .await
         .unwrap();
@@ -2034,6 +2079,7 @@ async fn ptp2_concurrent_round(rng: SplitMix64, round: usize) -> Result<(), Stri
                             value: val,
                             citations: vec![(src_id, nid("cite"))],
                         },
+                        &a1_authorship(),
                     )
                     .await
                     .map(|_| ())
@@ -2608,6 +2654,7 @@ async fn p_sm3_audit_exact_plus_one_propagation_impl() -> Result<(), String> {
                 value: "C".into(),
                 citations: vec![(src.document_id.clone(), nid("cite"))],
             },
+            &a1_authorship(),
         )
         .await
         .unwrap();

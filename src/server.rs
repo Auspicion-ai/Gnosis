@@ -12,9 +12,10 @@ use crate::store::StoreError;
 use crate::wire::decode::DecodeError;
 
 /// The server-side §11 mapping of a `StoreError` to its HTTP status + wire code
-/// (§7.1). Total over the §11 map (21 rows); the wire code is always
-/// `e.wire_code()` (the server never invents a code). `None` for a variant with
-/// no §11 row (there is none among the 21).
+/// (§7.1). Total over the §11 map (**22** rows after D-D1's §2.14 fold — the new
+/// arm is the map's only new arm); the wire code is always `e.wire_code()` (the
+/// server never invents a code). `None` for a variant with no §11 row (there is
+/// none among the 22).
 pub fn server_status(e: &StoreError) -> Option<(u16, &'static str)> {
     use StoreError::*;
     let status = match e {
@@ -39,6 +40,10 @@ pub fn server_status(e: &StoreError) -> Option<(u16, &'static str)> {
         MultiQueryExpansionFailed => 500,
         CommunityNotFound => 404,
         SubTaskDagFailed => 500,
+        // §2.14 clause 2 (D-D1): the map's **22nd** row — a durable write failed,
+        // so this is an **availability** condition of the durable write path (503),
+        // not 502's "an upstream produced a malformed result" over-approximation.
+        PersistenceUnavailable => 503,
     };
     Some((status, e.wire_code()))
 }
@@ -61,10 +66,27 @@ pub fn request_decode_status(e: &DecodeError) -> Option<u16> {
     Some(status)
 }
 
-/// The 14-row (path, handler) routing table — a bijection (§5.2): the 11 CRUD
+/// The 22-row (path, handler) routing table — a bijection (§5.2): the 11 CRUD
 /// paths equal the P1a `ENGINE_ENDPOINTS` paths verbatim, plus the 3 retrieval
-/// trio paths. Each path maps to exactly one handler and each handler is
-/// reachable by exactly one path.
+/// trio paths, plus U4's 3 rows (`GET /changes`, `GET /wikis/:id/nodes`,
+/// `GET /wikis/:id/edges` — `docs/specs/u4-cursor-paged-reads.md` §2.2/§2.3/§7:
+/// `14 + 3 = 17`), plus `A2`'s 4 override rows (`docs/specs/a2-override-routes-spec.md`
+/// §2.2/§2.3: the four manual-override surfaces, `17 + 4 = 21`). Each path maps
+/// to exactly one handler and each handler is reachable by exactly one path.
+/// **No pre-growth row is reordered** (§4.3's verbatim-equality guard): `A2`'s
+/// four rows are **APPENDED** after row 17, never interleaved (§2.2 note 3).
+///
+/// **Dated marker (`A2` GREEN STAGE, 2026-09-22).** This doc comment and the
+/// table below carried the **17**-row arithmetic (`14 + 3 = 17`, kept as the
+/// dated record). **`U5-INDEX-AVAILABILITY` (2026-09-27) adds a 22nd row —
+/// `POST /engine/maintenance` -> `engine_maintenance_handler`, the operator-only
+/// repair route (`docs/specs/u5-index-availability.md` §4; `engine-wire-contract.md`
+/// §14.6), so in force the table carries **22** rows (`17 + 4 + 1`; the
+/// `21`-row spelling is this unit's dated record), and `ENGINE_ENDPOINTS` stays
+/// **11** — the maintenance row is not a `CrudMethod` and not a CRUD path, so it
+/// joins `A2`'s override family's side of the table as its own operator family
+/// (`A2`'s four rows keep their own `OverrideMethod` discriminator and their own
+/// `OVERRIDE_ENDPOINTS` constant, `src/wire/graph.rs`).
 pub fn route_bijection() -> &'static [(&'static str, &'static str)] {
     &[
         // 11 CRUD paths (verbatim from P1a `ENGINE_ENDPOINTS`).
@@ -83,5 +105,27 @@ pub fn route_bijection() -> &'static [(&'static str, &'static str)] {
         ("POST /rag/query", "rag_query"),
         ("GET /rag/stream", "rag_stream"),
         ("GET /engine/status", "engine_status"),
+        // U4's 3 rows (the paged wiki-scoped reads + the change feed).
+        ("GET /changes", "changes_feed"),
+        ("GET /wikis/:id/nodes", "list_wiki_nodes"),
+        ("GET /wikis/:id/edges", "list_wiki_edges"),
+        // A2's 4 override rows (§2.2's table, APPENDED after row 17). Each is
+        // POST-only and carries its own handler (§2.2 note 2: the handler
+        // bijection holds only with four distinct names).
+        ("POST /graph/communities", "declare_community_handler"),
+        (
+            "POST /graph/communities/:id/summary",
+            "update_community_summary_handler",
+        ),
+        ("POST /graph/entities/resolve", "resolve_entities_handler"),
+        ("POST /graph/facts/merge", "merge_facts_handler"),
+        // **`U5-INDEX-AVAILABILITY` M4** (§4.2 item 3 / §8.2) — the operator-only
+        // repair route, APPENDED as the **22nd** row so no pre-growth row moves:
+        // `POST /engine/maintenance` ⇒ `engine_maintenance_handler`. It is
+        // POST-only, carries its own distinct handler name, and is registered with
+        // a **19th** `.route(` inside the bin's `fn router` (§8.3 N1/N4/N7/N10 move
+        // with it). The route reads STORE STATE (`embedding_provider()`), never
+        // configuration, and it is OPERATOR-ONLY — part of no consumer interface.
+        ("POST /engine/maintenance", "engine_maintenance_handler"),
     ]
 }
