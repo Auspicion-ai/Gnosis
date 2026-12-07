@@ -449,6 +449,36 @@ doc head matches.
    a dead target past publish.
 4. **Cross-wiki state is preserved, never derived** — the target is not local.
 
-**Next slice:** facts/citations (which give an embed's canonical value its
-`Fact.value` source) and `resolve_references`, then communities. The wire layer
-stays untouched until the domain slice is complete.
+### Slice 3 — facts/citations and reference resolution
+
+**Landed.** `:Fact` nodes (`fact_key`, `value`, `document_id`, `node_id =
+fact-{key}`, `updated_at`, `citations`, `authorship`); `create`/`get`/`list`/
+`update_fact` with the §4.3.2 gates (non-empty key/value, ≥1 citation, citations
+resolve, `factKey` unique per wiki, citations deduped by first appearance);
+`propagate_fact_staleness` on update (snapshot embeds to the fact location become
+`Stale`, each referencing document's revision bumps); and
+`resolve_references` (topological `reference`→target walk with memo reuse,
+`CycleDetected`, `HopLimitExceeded`, `maxHops` 1–5).
+
+**Parity** (`tests/parity.rs`, 10/10 with the earlier seven): fact fields and
+citation order; duplicate → `ConflictError`; no citation → `ValidationError`;
+missing fact → `DocumentNotFound`; `list_facts` paging/total; an embed that is
+`Fresh` before `update_fact` is `Stale` after, in both stores, with the same
+referencing-document revision; `resolve_references` chain order/values and the
+hop-limit fail-state match.
+
+**Findings (port decisions):**
+
+1. **Nested list properties are rejected** (`InvalidPropertyType`): relate
+   property values are lists of scalars, so a citation is encoded as
+   `"<doc>\u{1f}<node>"` in a string list. (A typed sidecar table would be the
+   phase-3 alternative if citations ever grow fields.)
+2. **A committed fact is a live target even without a graph node.** The landed
+   `target_is_live`/`target_canonical_value` consult the fact map **before** the
+   graph; the adapter mirrors that, or every embed to a fact would derive
+   `Broken`/`Stale`.
+3. **The fact location is `(document_id, "fact-{key}")`**, and update propagation
+   targets that location, not the hosting node.
+
+**Next slice:** communities (`declare`/`get`/`list`/`update summary`/`state`/
+`re_derive`/`context`) and entity resolution + `merge_facts`, then the wire layer.

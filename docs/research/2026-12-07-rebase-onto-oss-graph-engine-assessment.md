@@ -495,3 +495,12 @@ consistency report, and the parity set is now 7/7. Two design findings worth
 carrying: edges must be stored as **nodes** (a Broken link's target does not
 exist, so a relationship cannot represent it), and only reference kinds are
 state-derived (structural DocHead/DocEnd edges stay `None`).
+
+### Addendum 7 — slice 3: facts, citations, resolution (2026-12-07)
+
+Facts/citations and `resolve_references` landed; parity is 10/10 (19/19 with the
+spine). Three storage findings: relate rejects **nested list properties**
+(citations are encoded as `"doc\u{1f}node"` strings), a committed fact is a
+**live target even without a graph node** (the fact map must be consulted before
+the graph in liveness/canonical derivation), and the fact location is
+`(document_id, "fact-{key}")`, which update propagation must target.

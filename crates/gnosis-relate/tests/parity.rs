@@ -11,9 +11,9 @@ use std::sync::Arc;
 
 use gnosis::{
     CreateDocumentRequest, DerivedIndexes, DocState, DocumentId, Edge, EdgeKind, EmbeddingProvider,
-    EngineState, FieldType, FirstPassOptions, Graph, LexicalIndex, ListDocumentsFilter, Node,
-    NodeId, NodeKind, QueryMode, RagQueryOptions, RagStore, Store, StoreError,
-    UpdateDocumentRequest, VectorIndex, WikiId,
+    EngineState, FieldType, FirstPassOptions, Graph, LexicalIndex, ListDocumentsFilter,
+    ListFactsFilter, Node, NodeId, NodeKind, QueryMode, RagQueryOptions, RagStore, ReferenceState,
+    ResolveOptions, Store, StoreError, UpdateDocumentRequest, VectorIndex, WikiId,
 };
 use gnosis_relate::RelateStore;
 
@@ -752,4 +752,384 @@ async fn consistency_report_matches() {
     gb.sort();
     rb.sort();
     assert_eq!(gb, rb);
+}
+
+// ---------------------------------------------------------------------------
+// Slice 3: facts/citations and reference resolution
+// ---------------------------------------------------------------------------
+
+fn author_human() -> gnosis::Authorship {
+    gnosis::Authorship {
+        source: gnosis::AuthorshipSource::Human,
+        authority: gnosis::Authority::HumanSenior,
+    }
+}
+
+type FactBrief = (
+    String,
+    String,
+    String,
+    String,
+    Vec<(String, String)>,
+    String,
+    String,
+);
+
+fn fact_brief(f: &gnosis::Fact) -> FactBrief {
+    (
+        f.fact_key.clone(),
+        f.value.clone(),
+        f.document_id.0.clone(),
+        f.node_id.0.clone(),
+        f.citations
+            .iter()
+            .map(|(d, n)| (d.0.clone(), n.0.clone()))
+            .collect(),
+        format!("{:?}", f.authorship.source),
+        format!("{:?}", f.authorship.authority),
+    )
+}
+
+async fn seed_fact_pair() -> (Store, RelateStore, WikiId, DocumentId) {
+    let (g, gf) = seed_gnosis().await;
+    let (r, _rf) = seed_adapter();
+    (g, r, gf.wiki_a, gf.doc_a1)
+}
+
+#[tokio::test]
+async fn fact_lifecycle_matches() {
+    let (g, r, wiki, doc) = seed_fact_pair().await;
+    let citation = (doc.clone(), NodeId("a1".into()));
+
+    let gf = g
+        .create_fact(
+            &wiki,
+            &doc,
+            "capital",
+            "quartz",
+            std::slice::from_ref(&citation),
+            &author_human(),
+        )
+        .await
+        .expect("g fact");
+    let rf = r
+        .create_fact(
+            &wiki,
+            &doc,
+            "capital",
+            "quartz",
+            std::slice::from_ref(&citation),
+            &author_human(),
+        )
+        .expect("r fact");
+    assert_eq!(fact_brief(&gf), fact_brief(&rf));
+
+    // Duplicate key → ConflictError.
+    assert!(matches!(
+        g.create_fact(
+            &wiki,
+            &doc,
+            "capital",
+            "x",
+            std::slice::from_ref(&citation),
+            &author_human()
+        )
+        .await
+        .expect_err("g duplicate"),
+        StoreError::ConflictError
+    ));
+    assert!(matches!(
+        r.create_fact(
+            &wiki,
+            &doc,
+            "capital",
+            "x",
+            std::slice::from_ref(&citation),
+            &author_human()
+        )
+        .expect_err("r duplicate"),
+        gnosis_relate::SpikeError::Store(StoreError::ConflictError)
+    ));
+
+    // Minimum-citation invariant.
+    assert!(matches!(
+        g.create_fact(&wiki, &doc, "other", "x", &[], &author_human())
+            .await
+            .expect_err("g no citation"),
+        StoreError::ValidationError(_)
+    ));
+    assert!(matches!(
+        r.create_fact(&wiki, &doc, "other", "x", &[], &author_human())
+            .expect_err("r no citation"),
+        gnosis_relate::SpikeError::Store(StoreError::ValidationError(_))
+    ));
+
+    // Missing fact.
+    assert!(matches!(
+        g.get_fact(&wiki, "nope").await.expect_err("g missing"),
+        StoreError::DocumentNotFound
+    ));
+    assert!(matches!(
+        r.get_fact(&wiki, "nope").expect_err("r missing"),
+        gnosis_relate::SpikeError::Store(StoreError::DocumentNotFound)
+    ));
+
+    // List: page 1, size 1.
+    let filter = ListFactsFilter {
+        state: None,
+        page: Some(1),
+        page_size: Some(1),
+    };
+    let gl = g.list_facts(&wiki, &filter).await.expect("g list");
+    let rl = r.list_facts(&wiki, &filter).expect("r list");
+    assert_eq!(gl.total, rl.total);
+    assert_eq!(gl.page, rl.page);
+    assert_eq!(gl.page_size, rl.page_size);
+    assert_eq!(
+        gl.items.iter().map(fact_brief).collect::<Vec<_>>(),
+        rl.items.iter().map(fact_brief).collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn update_fact_propagates_stale_to_embeds() {
+    let (g, gf) = seed_gnosis().await;
+    let (r, _rf) = seed_adapter();
+    let wiki = gf.wiki_a.clone();
+    let target = gf.doc_a1.clone();
+    let citation = (target.clone(), NodeId("a1".into()));
+    g.create_fact(
+        &wiki,
+        &target,
+        "cap",
+        "v1",
+        std::slice::from_ref(&citation),
+        &author_human(),
+    )
+    .await
+    .expect("g fact");
+    r.create_fact(
+        &wiki,
+        &target,
+        "cap",
+        "v1",
+        std::slice::from_ref(&citation),
+        &author_human(),
+    )
+    .expect("r fact");
+
+    // A source document with a snapshot embed whose target is the fact location.
+    let source_g = g
+        .create_document(
+            &wiki,
+            CreateDocumentRequest {
+                title: "Embedder".into(),
+                tags: None,
+                author: None,
+            },
+        )
+        .await
+        .expect("g src");
+    let source_r = r
+        .create_document(&wiki, "Embedder", &[], None)
+        .expect("r src");
+    let fact_loc = (target.clone(), NodeId("fact-cap".into()));
+    let make = |doc: &DocumentId| Graph {
+        nodes: vec![reference_node(
+            doc,
+            "e1",
+            Some("v1"),
+            Some(fact_loc.clone()),
+        )],
+        edges: vec![
+            Edge {
+                source: (doc.clone(), NodeId("ROOT".into())),
+                target: (doc.clone(), NodeId("e1".into())),
+                kind: EdgeKind::DocHead,
+                state: None,
+                cross_wiki: false,
+                relation_type: None,
+            },
+            Edge {
+                source: (doc.clone(), NodeId("e1".into())),
+                target: fact_loc.clone(),
+                kind: EdgeKind::Embed,
+                state: None,
+                cross_wiki: false,
+                relation_type: None,
+            },
+            Edge {
+                source: (doc.clone(), NodeId("e1".into())),
+                target: (doc.clone(), NodeId("END".into())),
+                kind: EdgeKind::DocEnd,
+                state: None,
+                cross_wiki: false,
+                relation_type: None,
+            },
+        ],
+    };
+    g.update_document(
+        &source_g.document_id,
+        UpdateDocumentRequest {
+            base_revision: 0,
+            graph: make(&source_g.document_id),
+            title: None,
+            tags: None,
+        },
+    )
+    .await
+    .expect("g src update");
+    r.update_document(&source_r.document_id, &make(&source_r.document_id), &[], 0)
+        .expect("r src update");
+
+    let state_of = |d: &gnosis::Document| {
+        d.graph
+            .edges
+            .iter()
+            .find(|e| e.kind == EdgeKind::Embed)
+            .and_then(|e| e.state)
+    };
+    let gs = g.get_document(&source_g.document_id).await.expect("g src");
+    let rs = r
+        .get_document(&source_r.document_id)
+        .expect("r src")
+        .expect("present");
+    assert_eq!(state_of(&gs), Some(ReferenceState::Fresh));
+    assert_eq!(state_of(&gs), state_of(&rs));
+
+    g.update_fact(
+        &wiki,
+        "cap",
+        &gnosis::UpdateFactRequest {
+            value: "v2".into(),
+            citations: vec![citation.clone()],
+        },
+        &author_human(),
+    )
+    .await
+    .expect("g update fact");
+    r.update_fact(
+        &wiki,
+        "cap",
+        &gnosis::UpdateFactRequest {
+            value: "v2".into(),
+            citations: vec![citation],
+        },
+        &author_human(),
+    )
+    .expect("r update fact");
+
+    let gs = g
+        .get_document(&source_g.document_id)
+        .await
+        .expect("g src 2");
+    let rs = r
+        .get_document(&source_r.document_id)
+        .expect("r src 2")
+        .expect("present");
+    assert_eq!(state_of(&gs), Some(ReferenceState::Stale));
+    assert_eq!(state_of(&gs), state_of(&rs));
+    assert_eq!(gs.revision, rs.revision);
+}
+
+#[tokio::test]
+async fn resolve_references_matches() {
+    let (g, gf) = seed_gnosis().await;
+    let (r, _rf) = seed_adapter();
+    let wiki = gf.wiki_a.clone();
+
+    let dg = g
+        .create_document(
+            &wiki,
+            CreateDocumentRequest {
+                title: "Chain".into(),
+                tags: None,
+                author: None,
+            },
+        )
+        .await
+        .expect("g chain");
+    let dr = r
+        .create_document(&wiki, "Chain", &[], None)
+        .expect("r chain");
+    let make = |doc: &DocumentId| Graph {
+        nodes: vec![
+            reference_node(doc, "x1", None, Some((doc.clone(), NodeId("x2".into())))),
+            reference_node(doc, "x2", None, Some((doc.clone(), NodeId("x3".into())))),
+            reference_node(doc, "x3", Some("leaf"), None),
+        ],
+        edges: vec![
+            Edge {
+                source: (doc.clone(), NodeId("ROOT".into())),
+                target: (doc.clone(), NodeId("x1".into())),
+                kind: EdgeKind::DocHead,
+                state: None,
+                cross_wiki: false,
+                relation_type: None,
+            },
+            Edge {
+                source: (doc.clone(), NodeId("x3".into())),
+                target: (doc.clone(), NodeId("END".into())),
+                kind: EdgeKind::DocEnd,
+                state: None,
+                cross_wiki: false,
+                relation_type: None,
+            },
+        ],
+    };
+    g.update_document(
+        &dg.document_id,
+        UpdateDocumentRequest {
+            base_revision: 0,
+            graph: make(&dg.document_id),
+            title: None,
+            tags: None,
+        },
+    )
+    .await
+    .expect("g chain update");
+    r.update_document(&dr.document_id, &make(&dr.document_id), &[], 0)
+        .expect("r chain update");
+
+    let options = ResolveOptions {
+        wiki_id: wiki.clone(),
+        max_hops: 3,
+    };
+    let root = (dg.document_id.clone(), NodeId("x1".into()));
+    let gr = g
+        .resolve_references(std::slice::from_ref(&root), &options)
+        .await
+        .expect("g resolve");
+    let rr = r
+        .resolve_references(&[(dr.document_id.clone(), NodeId("x1".into()))], &options)
+        .expect("r resolve");
+    let brief = |x: &gnosis::ResolvedFact| {
+        (
+            x.node.0 .0.clone(),
+            x.node.1 .0.clone(),
+            x.value.clone(),
+            x.resolution_order,
+        )
+    };
+    assert_eq!(
+        gr.iter().map(brief).collect::<Vec<_>>(),
+        rr.iter().map(brief).collect::<Vec<_>>()
+    );
+
+    // Hop limit.
+    let tight = ResolveOptions {
+        wiki_id: wiki.clone(),
+        max_hops: 1,
+    };
+    assert!(matches!(
+        g.resolve_references(std::slice::from_ref(&root), &tight)
+            .await
+            .expect_err("g hops"),
+        StoreError::HopLimitExceeded
+    ));
+    assert!(matches!(
+        r.resolve_references(&[(dr.document_id.clone(), NodeId("x1".into()))], &tight)
+            .expect_err("r hops"),
+        gnosis_relate::SpikeError::Store(StoreError::HopLimitExceeded)
+    ));
 }

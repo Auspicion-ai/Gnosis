@@ -11,8 +11,10 @@
 use std::collections::{BTreeMap, HashMap};
 
 use gnosis::{
-    ConsistencyReferenceReport, DocState, Document, DocumentId, DocumentSummary, Edge, EdgeKind,
-    Graph, Node, NodeId, NodeKind, RagResultItem, ReferenceState, Source, StoreError, Wiki, WikiId,
+    Authority, Authorship, AuthorshipSource, ConsistencyReferenceReport, DocState, Document,
+    DocumentId, DocumentSummary, Edge, EdgeKind, Fact, FactList, Graph, ListFactsFilter, Node,
+    NodeId, NodeKind, RagResultItem, ReferenceState, ResolveOptions, ResolvedFact, Source,
+    StoreError, UpdateFactRequest, Wiki, WikiId,
 };
 use relate::Value;
 use time::format_description::well_known::Rfc3339;
@@ -658,6 +660,386 @@ impl RelateStore {
     }
 
     // ------------------------------------------------------------------
+    // Facts and citations
+    // ------------------------------------------------------------------
+
+    pub fn create_fact(
+        &self,
+        wiki_id: &WikiId,
+        document_id: &DocumentId,
+        fact_key: &str,
+        value: &str,
+        citations: &[(DocumentId, NodeId)],
+        authorship: &Authorship,
+    ) -> SpikeResult<Fact> {
+        self.require_wiki(wiki_id)?;
+        if fact_key.trim().is_empty() || value.trim().is_empty() {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "fact key and value must be non-empty".into(),
+            )));
+        }
+        if citations.is_empty() {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "fact requires at least one citation".into(),
+            )));
+        }
+        for (cdoc, cnode) in citations {
+            if !self.node_exists(cdoc, cnode)? {
+                return Err(SpikeError::Store(StoreError::ValidationError(
+                    "citation does not resolve".into(),
+                )));
+            }
+        }
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
+        p.insert(
+            "key".to_string(),
+            Value::String(fact_key.to_string().as_str().into()),
+        );
+        let existing = c.query_with_params(
+            "MATCH (f:Fact {wiki_id: $wiki, fact_key: $key}) RETURN f.fact_key AS k",
+            p,
+        )?;
+        if !existing.rows.is_empty() {
+            return Err(SpikeError::Store(StoreError::ConflictError));
+        }
+        let deduped = dedup(citations);
+        let now = now();
+        let mut p = BTreeMap::new();
+        p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
+        p.insert(
+            "key".to_string(),
+            Value::String(fact_key.to_string().as_str().into()),
+        );
+        p.insert(
+            "value".to_string(),
+            Value::String(value.to_string().as_str().into()),
+        );
+        p.insert(
+            "doc".to_string(),
+            Value::String(document_id.0.as_str().into()),
+        );
+        p.insert(
+            "node".to_string(),
+            Value::String(format!("fact-{fact_key}").as_str().into()),
+        );
+        p.insert("now".to_string(), Value::String(now.as_str().into()));
+        p.insert("cites".to_string(), citations_value(&deduped));
+        p.insert(
+            "auth_source".to_string(),
+            Value::String(authorship_source_str(authorship.source).into()),
+        );
+        p.insert(
+            "auth_authority".to_string(),
+            Value::String(authorship_authority_str(authorship.authority).into()),
+        );
+        c.query_with_params(
+            "CREATE (f:Fact {wiki_id: $wiki, fact_key: $key, value: $value, \
+                             document_id: $doc, node_id: $node, updated_at: $now, \
+                             citations: $cites, auth_source: $auth_source, \
+                             auth_authority: $auth_authority})",
+            p,
+        )?;
+        self.get_fact(wiki_id, fact_key)
+    }
+
+    pub fn get_fact(&self, wiki_id: &WikiId, fact_key: &str) -> SpikeResult<Fact> {
+        self.require_wiki(wiki_id)?;
+        if fact_key.trim().is_empty() {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "fact key must be non-empty".into(),
+            )));
+        }
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
+        p.insert(
+            "key".to_string(),
+            Value::String(fact_key.to_string().as_str().into()),
+        );
+        let r = c.query_with_params(
+            "MATCH (f:Fact {wiki_id: $wiki, fact_key: $key}) \
+             RETURN f.fact_key AS key, f.value AS value, f.document_id AS doc, \
+                    f.node_id AS node, f.updated_at AS updated, f.citations AS cites, \
+                    f.auth_source AS src, f.auth_authority AS auth",
+            p,
+        )?;
+        r.rows
+            .first()
+            .map(|row| fact_from_row(row))
+            .ok_or(SpikeError::Store(StoreError::DocumentNotFound))
+    }
+
+    pub fn list_facts(&self, wiki_id: &WikiId, filter: &ListFactsFilter) -> SpikeResult<FactList> {
+        self.require_wiki(wiki_id)?;
+        let page = filter.page.unwrap_or(1);
+        let page_size = filter.page_size.unwrap_or(20);
+        if page < 1 || !(1..=100).contains(&page_size) {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "page must be >= 1 and page_size must be in 1..=100".into(),
+            )));
+        }
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
+        let r = c.query_with_params(
+            "MATCH (f:Fact {wiki_id: $wiki}) MATCH (d:Doc {doc_id: f.document_id}) \
+             RETURN f.fact_key AS key, f.value AS value, f.document_id AS doc, \
+                    f.node_id AS node, f.updated_at AS updated, f.citations AS cites, \
+                    f.auth_source AS src, f.auth_authority AS auth, d.state AS state \
+             ORDER BY f.fact_key",
+            p,
+        )?;
+        let mut matched: Vec<(Fact, String)> = r
+            .rows
+            .iter()
+            .map(|row| (fact_from_row(row), as_str(&row[8]).unwrap_or_default()))
+            .filter(|(_, state)| {
+                filter
+                    .state
+                    .map(|wanted| parse_doc_state(state) == wanted)
+                    .unwrap_or(true)
+            })
+            .collect();
+        matched.sort_by(|a, b| a.0.fact_key.cmp(&b.0.fact_key));
+        let total = matched.len();
+        let start = (page as usize - 1).saturating_mul(page_size as usize);
+        let items = if start >= total {
+            Vec::new()
+        } else {
+            matched
+                .into_iter()
+                .skip(start)
+                .take(page_size as usize)
+                .map(|(f, _)| f)
+                .collect()
+        };
+        Ok(FactList {
+            items,
+            total: total as u64,
+            page,
+            page_size,
+        })
+    }
+
+    pub fn update_fact(
+        &self,
+        wiki_id: &WikiId,
+        fact_key: &str,
+        request: &UpdateFactRequest,
+        authorship: &Authorship,
+    ) -> SpikeResult<Fact> {
+        self.require_wiki(wiki_id)?;
+        if request.value.trim().is_empty() {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "fact value must be non-empty".into(),
+            )));
+        }
+        if request.citations.is_empty() {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "fact requires at least one citation".into(),
+            )));
+        }
+        for (cdoc, cnode) in &request.citations {
+            if !self.node_exists(cdoc, cnode)? {
+                return Err(SpikeError::Store(StoreError::ValidationError(
+                    "citation does not resolve".into(),
+                )));
+            }
+        }
+        let existing = self.get_fact(wiki_id, fact_key)?;
+        let deduped = dedup(&request.citations);
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
+        p.insert(
+            "key".to_string(),
+            Value::String(fact_key.to_string().as_str().into()),
+        );
+        p.insert(
+            "value".to_string(),
+            Value::String(request.value.as_str().into()),
+        );
+        p.insert("cites".to_string(), citations_value(&deduped));
+        p.insert("now".to_string(), Value::String(now().as_str().into()));
+        p.insert(
+            "auth_source".to_string(),
+            Value::String(authorship_source_str(authorship.source).into()),
+        );
+        p.insert(
+            "auth_authority".to_string(),
+            Value::String(authorship_authority_str(authorship.authority).into()),
+        );
+        c.query_with_params(
+            "MATCH (f:Fact {wiki_id: $wiki, fact_key: $key}) \
+             SET f.value = $value, f.citations = $cites, f.updated_at = $now, \
+                 f.auth_source = $auth_source, f.auth_authority = $auth_authority",
+            p,
+        )?;
+
+        // §4.4.3 on-fact-update: every snapshot embed to the changed fact's
+        // location is STALE; each referencing document's revision bumps.
+        self.propagate_fact_staleness(&existing.document_id, &existing.node_id)?;
+        self.get_fact(wiki_id, fact_key)
+    }
+
+    fn propagate_fact_staleness(
+        &self,
+        fact_doc: &DocumentId,
+        fact_node: &NodeId,
+    ) -> SpikeResult<()> {
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert("doc".to_string(), Value::String(fact_doc.0.as_str().into()));
+        p.insert(
+            "node".to_string(),
+            Value::String(fact_node.0.as_str().into()),
+        );
+        let r = c.query_with_params(
+            "MATCH (e:Edge {tgt_doc: $doc, tgt_node: $node}) \
+             WHERE e.kind IN ['Embed', 'Crosslink'] \
+             RETURN e.doc_id AS doc, e.src_node AS src, e.kind AS kind ORDER BY doc, src",
+            p,
+        )?;
+        let mut docs: Vec<String> = Vec::new();
+        for row in &r.rows {
+            let doc = as_str(&row[0]).unwrap_or_default();
+            let src = as_str(&row[1]).unwrap_or_default();
+            let kind = as_str(&row[2]).unwrap_or_default();
+            let snapshot = self.node_value_opt(&doc, &src)?;
+            let is_snapshot = kind == "Embed" || snapshot.is_some();
+            if !is_snapshot {
+                continue;
+            }
+            let mut pe = BTreeMap::new();
+            pe.insert("doc".to_string(), Value::String(doc.as_str().into()));
+            pe.insert("src".to_string(), Value::String(src.as_str().into()));
+            pe.insert("td".to_string(), Value::String(fact_doc.0.as_str().into()));
+            pe.insert("tn".to_string(), Value::String(fact_node.0.as_str().into()));
+            c.query_with_params(
+                "MATCH (e:Edge {doc_id: $doc, src_node: $src, tgt_doc: $td, tgt_node: $tn}) \
+                 SET e.state = 'Stale'",
+                pe,
+            )?;
+            if !docs.contains(&doc) {
+                docs.push(doc);
+            }
+        }
+        for doc in docs {
+            let mut pd = BTreeMap::new();
+            pd.insert("doc".to_string(), Value::String(doc.as_str().into()));
+            pd.insert("now".to_string(), Value::String(now().as_str().into()));
+            c.query_with_params(
+                "MATCH (d:Doc {doc_id: $doc}) SET d.revision = d.revision + 1, d.updated_at = $now",
+                pd,
+            )?;
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------
+    // Reference resolution (§4.2.6)
+    // ------------------------------------------------------------------
+
+    pub fn resolve_references(
+        &self,
+        roots: &[(DocumentId, NodeId)],
+        options: &ResolveOptions,
+    ) -> SpikeResult<Vec<ResolvedFact>> {
+        self.require_wiki(&options.wiki_id)?;
+        if !(1..=5).contains(&options.max_hops) {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "maxHops must be in 1..=5".into(),
+            )));
+        }
+        let mut result = Vec::new();
+        let mut order = 0u64;
+        let mut memo: HashMap<(DocumentId, NodeId), String> = HashMap::new();
+        for root in roots {
+            let mut path = Vec::new();
+            self.resolve_node(
+                root,
+                0,
+                options.max_hops,
+                &mut path,
+                &mut order,
+                &mut result,
+                &mut memo,
+            )?;
+        }
+        Ok(result)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_node(
+        &self,
+        node: &(DocumentId, NodeId),
+        hops: u64,
+        max_hops: u64,
+        path: &mut Vec<(DocumentId, NodeId)>,
+        order: &mut u64,
+        result: &mut Vec<ResolvedFact>,
+        memo: &mut HashMap<(DocumentId, NodeId), String>,
+    ) -> SpikeResult<String> {
+        if hops > max_hops {
+            return Err(SpikeError::Store(StoreError::HopLimitExceeded));
+        }
+        if path.contains(node) {
+            return Err(SpikeError::Store(StoreError::CycleDetected));
+        }
+        if let Some(v) = memo.get(node) {
+            return Ok(v.clone());
+        }
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert("doc".to_string(), Value::String(node.0 .0.as_str().into()));
+        p.insert("node".to_string(), Value::String(node.1 .0.as_str().into()));
+        let r = c.query_with_params(
+            "MATCH (n:N {doc_id: $doc, node_id: $node}) \
+             RETURN n.kind AS kind, n.value AS value, n.target_doc AS td, n.target_node AS tn",
+            p,
+        )?;
+        let row = r
+            .rows
+            .first()
+            .ok_or(SpikeError::Store(StoreError::DocumentNotFound))?;
+        let kind = parse_node_kind(&as_str(&row[0]).unwrap_or_default());
+        path.push(node.clone());
+        let value = if kind == NodeKind::Reference {
+            let (td, tn) = match (as_str(&row[2]), as_str(&row[3])) {
+                (Some(d), Some(n)) if !d.is_empty() && !n.is_empty() => (d, n),
+                _ => {
+                    path.pop();
+                    return Err(SpikeError::Store(StoreError::ValidationError(
+                        "reference node has no target".into(),
+                    )));
+                }
+            };
+            self.resolve_node(
+                &(DocumentId(td), NodeId(tn)),
+                hops + 1,
+                max_hops,
+                path,
+                order,
+                result,
+                memo,
+            )?
+        } else {
+            as_str(&row[1]).unwrap_or_default()
+        };
+        *order += 1;
+        result.push(ResolvedFact {
+            node: node.clone(),
+            value: value.clone(),
+            resolution_order: *order,
+        });
+        memo.insert(node.clone(), value.clone());
+        path.pop();
+        Ok(value)
+    }
+
+    // ------------------------------------------------------------------
     // Retrieval
     // ------------------------------------------------------------------
 
@@ -710,6 +1092,41 @@ impl RelateStore {
     // Internals
     // ------------------------------------------------------------------
 
+    fn require_wiki(&self, wiki_id: &WikiId) -> SpikeResult<()> {
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
+        let r = c.query_with_params(require_wiki_query(), p)?;
+        if r.rows.is_empty() {
+            return Err(SpikeError::Store(StoreError::WikiNotFound));
+        }
+        Ok(())
+    }
+
+    fn node_exists(&self, doc: &DocumentId, node: &NodeId) -> SpikeResult<bool> {
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert("doc".to_string(), Value::String(doc.0.as_str().into()));
+        p.insert("node".to_string(), Value::String(node.0.as_str().into()));
+        let r = c.query_with_params(
+            "MATCH (n:N {doc_id: $doc, node_id: $node}) RETURN 1 AS ok",
+            p,
+        )?;
+        Ok(!r.rows.is_empty())
+    }
+
+    fn node_value_opt(&self, doc: &str, node: &str) -> SpikeResult<Option<String>> {
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert("doc".to_string(), Value::String(doc.into()));
+        p.insert("node".to_string(), Value::String(node.into()));
+        let r = c.query_with_params(
+            "MATCH (n:N {doc_id: $doc, node_id: $node}) RETURN n.value AS v",
+            p,
+        )?;
+        Ok(r.rows.first().and_then(|row| as_str(&row[0])))
+    }
+
     fn query_edges<const N: usize>(
         &self,
         query: &str,
@@ -732,6 +1149,15 @@ impl RelateStore {
         let mut p = BTreeMap::new();
         p.insert("td".to_string(), Value::String(doc.into()));
         p.insert("tn".to_string(), Value::String(node.into()));
+        // A committed fact location is live even when the hosting graph carries
+        // no such node (the landed `target_is_live` checks the fact map first).
+        let fact = c.query_with_params(
+            "MATCH (f:Fact {document_id: $td, node_id: $tn}) RETURN 1 AS live",
+            p.clone(),
+        )?;
+        if !fact.rows.is_empty() {
+            return Ok(true);
+        }
         let r = c.query_with_params(
             "MATCH (n:N {doc_id: $td, node_id: $tn}) MATCH (d:Doc {doc_id: $td}) \
              RETURN d.state AS state",
@@ -748,6 +1174,13 @@ impl RelateStore {
         let mut p = BTreeMap::new();
         p.insert("td".to_string(), Value::String(doc.into()));
         p.insert("tn".to_string(), Value::String(node.into()));
+        let fact = c.query_with_params(
+            "MATCH (f:Fact {document_id: $td, node_id: $tn}) RETURN f.value AS v",
+            p.clone(),
+        )?;
+        if let Some(row) = fact.rows.first() {
+            return Ok(as_str(&row[0]));
+        }
         let r = c.query_with_params(
             "MATCH (n:N {doc_id: $td, node_id: $tn}) RETURN n.value AS v",
             p,
@@ -799,6 +1232,99 @@ impl RelateStore {
             ReferenceState::Broken
         };
         Ok(Some(state))
+    }
+}
+
+fn require_wiki_query() -> &'static str {
+    "MATCH (w:Wiki {wiki_id: $wiki}) RETURN 1 AS ok"
+}
+
+fn dedup(citations: &[(DocumentId, NodeId)]) -> Vec<(DocumentId, NodeId)> {
+    let mut out = Vec::new();
+    for c in citations {
+        if !out.contains(c) {
+            out.push(c.clone());
+        }
+    }
+    out
+}
+
+/// Property values are lists of scalars in relate, so a citation is encoded as
+/// `"<doc>\u{1f}<node>"` (the unit separator cannot occur in the id scheme).
+fn citations_value(citations: &[(DocumentId, NodeId)]) -> Value {
+    Value::List(
+        citations
+            .iter()
+            .map(|(d, n)| Value::String(format!("{}\u{1f}{}", d.0, n.0).as_str().into()))
+            .collect::<Vec<_>>()
+            .into(),
+    )
+}
+
+fn citations_from_value(v: &Value) -> Vec<(DocumentId, NodeId)> {
+    match v {
+        Value::List(items) => items
+            .iter()
+            .filter_map(|item| {
+                let s = as_str(item)?;
+                let (d, n) = s.split_once('\u{1f}')?;
+                Some((DocumentId(d.to_string()), NodeId(n.to_string())))
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn fact_from_row(row: &[Value]) -> Fact {
+    Fact {
+        fact_key: as_str(&row[0]).unwrap_or_default(),
+        value: as_str(&row[1]).unwrap_or_default(),
+        document_id: DocumentId(as_str(&row[2]).unwrap_or_default()),
+        node_id: NodeId(as_str(&row[3]).unwrap_or_default()),
+        updated_at: as_str(&row[4]).unwrap_or_default(),
+        citations: citations_from_value(&row[5]),
+        authorship: Authorship {
+            source: parse_authorship_source(&as_str(&row[6]).unwrap_or_default()),
+            authority: parse_authorship_authority(&as_str(&row[7]).unwrap_or_default()),
+        },
+    }
+}
+
+fn authorship_source_str(s: AuthorshipSource) -> &'static str {
+    match s {
+        AuthorshipSource::Human => "Human",
+        AuthorshipSource::Agent => "Agent",
+        AuthorshipSource::LlmHost => "LlmHost",
+        AuthorshipSource::System => "System",
+    }
+}
+
+fn parse_authorship_source(s: &str) -> AuthorshipSource {
+    match s {
+        "Agent" => AuthorshipSource::Agent,
+        "LlmHost" => AuthorshipSource::LlmHost,
+        "System" => AuthorshipSource::System,
+        _ => AuthorshipSource::Human,
+    }
+}
+
+fn authorship_authority_str(a: Authority) -> &'static str {
+    match a {
+        Authority::System => "System",
+        Authority::Agent => "Agent",
+        Authority::LlmHost => "LlmHost",
+        Authority::HumanJunior => "HumanJunior",
+        Authority::HumanSenior => "HumanSenior",
+    }
+}
+
+fn parse_authorship_authority(s: &str) -> Authority {
+    match s {
+        "Agent" => Authority::Agent,
+        "LlmHost" => Authority::LlmHost,
+        "HumanJunior" => Authority::HumanJunior,
+        "HumanSenior" => Authority::HumanSenior,
+        _ => Authority::System,
     }
 }
 
