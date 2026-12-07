@@ -324,13 +324,19 @@ and the loss of the current suite as a *self-contained* oracle until it is fixed
    behaviour (transactional indexes) and retire `POST /engine/maintenance`.
 4. **D-4 — scope:** read path first (adapter, 12–18 pw) or the full fork-and-port
    (16–24 pw) in one go.
-5. **D-5 — parity oracle:** fix the three rustdoc-dependent A1 blind tests before
-   the port starts (a clean checkout must be green).
+5. **D-5 — parity oracle — RESOLVED, 2026-12-07.** The A1 blind set now
+   generates the rustdoc it reads on first use (`ensure_rustdoc`), so a clean
+   checkout is green under a plain `cargo test`; the assertions are unchanged.
+   **Caveat found while landing it:** `tests/props_u5_index_availability.rs`
+   pins the A1 blind file's §11-catalogue site **by line number**
+   (`blind_a1…:1726`), so the fix had to be line-neutral above that point (the
+   helper is appended after it). A future edit above `:1726` will redden
+   `p_sm_15` for the wrong reason; the proper follow-up is to make that witness
+   content-based, as the A1 markers elsewhere already require.
 6. **D-6 — the lexical leg — RESOLVED (b), 2026-12-07.** Add `tantivy` as the
    lexical engine beside relate. Measured in the spike: ~13–23 µs vs relate's
    23–174 ms and Gnosis's 4.6–56 ms (§8.2). The sidecar design is §11. Phase 1
-   may now port the lexical + vector legs; the remaining open decisions are
-   D-1…D-5.
+   may now port the lexical + vector legs. **Open: D-2, D-3, D-4.**
 
 ---
 

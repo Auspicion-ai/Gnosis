@@ -2478,7 +2478,38 @@ fn item_file(type_name: &str) -> Vec<String> {
 }
 
 fn rustdoc_dir() -> PathBuf {
-    repo_root().join("target").join("doc").join("gnosis")
+    let target = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| repo_root().join("target"));
+    let dir = target.join("doc").join("gnosis");
+    ensure_rustdoc(&dir);
+    dir
+}
+
+/// A clean checkout has no `target/doc`; the A1 blind set's instrument **is** the
+/// generated rustdoc, so the set generates it on first use (once per test
+/// process) instead of requiring a manual `cargo doc` before `cargo test`.
+/// `cargo doc --no-deps --lib` does not deadlock: cargo releases the build lock
+/// before it runs a test binary.
+fn ensure_rustdoc(dir: &Path) {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    if dir.exists() {
+        return;
+    }
+    ONCE.call_once(|| {
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        let status = std::process::Command::new(cargo)
+            .current_dir(repo_root())
+            .args(["doc", "--no-deps", "--lib", "--quiet"])
+            .status()
+            .expect("spawn `cargo doc --no-deps --lib` for the blind-set fixture");
+        assert!(
+            status.success(),
+            "`cargo doc --no-deps --lib` failed; the A1 blind set reads the generated rustdoc \
+             under target/doc/gnosis"
+        );
+    });
 }
 
 fn repo_root() -> PathBuf {

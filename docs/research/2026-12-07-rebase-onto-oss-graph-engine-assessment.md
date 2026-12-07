@@ -53,7 +53,7 @@ engine's own documentation and licence. No code was changed by this assessment.
 | Other substantial | `store/durable.rs` 1,894 · `bin/gnosis_server.rs` 1,378 · `wire/` 2,339 · `auth.rs` 276 · `server.rs` 131 |
 | Binaries | `gnosis` (13-line stub), `gnosis-server` (live HTTP/SSE), `gnosis-eval` (412) |
 | Runtime deps | `serde`, `serde_json`, `tokio`, `sha2`, `reqwest`, `futures`, `axum` (bin only), `getrandom` |
-| Tests | 58 `.rs` targets in `tests/`; **re-run 2026-12-07: 1,172 passed / 0 failed / 0 ignored** across 63 suites (`--test-threads=1`), **but only after `cargo doc --no-deps --lib`** — 3 A1 blind tests read `target/doc/gnosis` and fail on a clean checkout (see §1.4) |
+| Tests | 58 `.rs` targets in `tests/`; **re-run 2026-12-07: 1,172 passed / 0 failed / 0 ignored** across 63 suites (`--test-threads=1`). A clean checkout was red until D-5 (3 A1 blind tests needed `target/doc`); **fixed** — the set now generates the rustdoc itself (see §1.4) |
 
 ### 1.2 Public surface
 
@@ -116,15 +116,15 @@ Two consequences matter for a rebase:
 
 ### 1.4 Open gaps that a rebase would inherit or erase
 
-**First, a hermeticity finding from the 2026-12-07 re-run:** a clean checkout +
-`cargo test` is **red**. The A1 blind set (`tests/blind_a1_authorship_provenance_greens.rs`,
-`a1g02`/`a1g03`/`a1g14`) greps the generated rustdoc HTML under `target/doc/gnosis`
-to assert type shapes and the absence of `InsufficientAuthority`. With no
-`target/doc`, all three panic (`the generated rustdoc has no declaration for …`).
-After `cargo doc --no-deps --lib` the whole suite is **1,172 / 0 / 0**. This is a
-test-harness defect (the trio is not self-contained), not an engine defect, and
-it should be fixed before the suite is used as a rebase parity oracle — a
-hermetic oracle is the whole point.
+**Hermeticity finding from the 2026-12-07 re-run — FIXED (D-5).** A clean
+checkout + `cargo test` was **red**: the A1 blind set
+(`tests/blind_a1_authorship_provenance_greens.rs`, `a1g02`/`a1g03`/`a1g14`) greps
+the generated rustdoc HTML under `target/doc/gnosis` and panicked when it was
+absent. **Fix:** the set's `rustdoc_dir()` now calls `ensure_rustdoc()`, which
+runs `cargo doc --no-deps --lib --quiet` once per process when the directory is
+missing; the assertions are unchanged, so the blind set still reads the built
+artifact, never a source file. Verified with `target/doc` deleted: the set is
+16/16 and the full suite is **1,172 / 0 / 0** under a plain `cargo test`.
 
 From `docs/defects.md` (OPEN): unbounded request bodies on every route (`P-1`);
 `validate_rag_result` under-validates (`P-3`); `/engine/status` is a boot-time
