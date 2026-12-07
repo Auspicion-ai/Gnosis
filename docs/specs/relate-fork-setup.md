@@ -31,10 +31,14 @@
    (`CONTRIBUTING.md`). Our patches are commits on our fork, reviewable and
    rebasable; the fork keeps upstream history.
 
-## Remaining fork setup (owner; the fork itself exists)
+## Fork branches
 
-The fork has no `v1.5.0` tag and no `gnosis/*` branch yet, so the stable base is
-pinned by **commit**. Create the patch branch once, from the base:
+**`gnosis/1.5.0` exists at `2e1b4ad`** (pushed 2026-12-07). Fork patches land as
+commits on that branch; the dependency pin stays a **SHA**, never a branch, so a
+force-push or a moved ref cannot change the build.
+
+There is still no `v1.5.0` tag in the fork, so the stable base is pinned by
+commit. The branch was created from it with:
 
 ```sh
 git clone git@github.com:Auspicion-ai/relate.git

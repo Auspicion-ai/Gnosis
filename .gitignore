@@ -29,3 +29,7 @@ archive/
 
 # standalone crate build dirs (the Option A relate spike is not a workspace member)
 /crates/*/target/
+
+# local working clone of the relate fork (untracked; the product dependency
+# is a pinned git rev, never this directory)
+/relate/
