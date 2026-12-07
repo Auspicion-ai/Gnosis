@@ -343,9 +343,11 @@ async fn document_and_wiki_fields_match() {
         .list_documents(&gf.wiki_a, &ListDocumentsFilter::default())
         .await
         .expect("g list");
-    let rl = r.list_documents(&rf.wiki_a).expect("r list");
-    assert_eq!(gl.items.len(), rl.len());
-    for (a, b) in gl.items.iter().zip(rl.iter()) {
+    let rl = r
+        .list_documents(&rf.wiki_a, &ListDocumentsFilter::default())
+        .expect("r list");
+    assert_eq!(gl.items.len(), rl.items.len());
+    for (a, b) in gl.items.iter().zip(rl.items.iter()) {
         assert_eq!(a.document_id, b.document_id);
         assert_eq!(a.title, b.title);
         assert_eq!(a.state, b.state);

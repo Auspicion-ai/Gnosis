@@ -540,3 +540,11 @@ the edge.
 adapter requires `wikiId`, graph mode is not ported, and the advanced options
 (multiQuery, expand, compression, subTaskDag, binaryFirstPass) are accepted but
 ignored — they must be implemented or explicitly refused before P1 sign-off.
+
+### Addendum 12 — slice 8: CRUD wire routes (2026-12-07)
+
+The 11 CRUD routes now run over the adapter using the **landed codecs**, and a
+full lifecycle decodes identically to the landed store; parity is 19/19 (28/28
+with the spine). Gaps: no `commitToken` (the adapter lacks a store-head surface),
+the wire update passes no embeddings, and the rag/override/paged/changes/
+maintenance/SSE routes are not yet routed.

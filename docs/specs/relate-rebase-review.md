@@ -603,6 +603,35 @@ the same result ids; the adapter's status shape is asserted.
    provider; `state: Ready` with that flag is a phase-2 honesty gap (the landed
    boot ties `Ready` to a reachable provider).
 
-**Next slice:** the **wire layer** — the 22 routes, envelope, status/error map
-and SSE — over the adapter, then the phase-3 calls (D-2 durability, D-3 index
+### Slice 8 — the CRUD wire routes over the adapter
+
+**Landed.** `crates/gnosis-relate/src/wire.rs` — a transport-shaped `handle(store,
+verb, path, body) -> {status, content_type, body}` for the **11 document/wiki
+CRUD routes**, reusing the landed codecs (`Envelope`, `decode_crud_request`,
+`encode_crud_response_with_token`, `encode_crud_error`, `server_status`,
+`request_decode_*`). GET arguments come from the path/query; POSTs from the
+request envelope. Errors render the landed error envelope with the §11 status;
+decode failures render the shared `{code, message}` shape.
+
+**Parity** (`tests/wire.rs`): a full lifecycle over the wire — createWiki,
+createDocument, updateDocument (title + graph), getDocument, listDocuments,
+publish/unpublish/archive, getWiki/listWikis, deleteDocument — is decoded with
+`decode_crud_response_versioned` and compared field by field to the landed
+store's direct results; the envelope is `schemaVersion:1`/`opaque-string-v1`; the
+error map yields **404 `not_found`** (the table's spelling), **400
+`invalid_json`** and **422 `unknown_method`**.
+
+**Gaps (named, phase-2/3):**
+
+1. **No `commitToken`** on mutating responses: the adapter has no store-level
+   bookmark surface yet, so `encode_crud_response_with_token(…, None)` emits
+   `resultVersion:2` without the token. The landed server always carries it.
+2. **The wire `updateDocument` passes no embeddings** (`&[]`), so nodes written
+   through the wire are absent from the ANN leg until the provider seam is wired
+   into the handler.
+3. **Not yet routed:** `POST /rag/query`, the four override routes, the paged
+   reads + `GET /changes`, `POST /engine/maintenance`, and SSE.
+
+**Next slice:** the remaining routes (rag query/SSE, overrides, paged reads +
+changes, maintenance), then the phase-3 calls (D-2 durability, D-3 index
 freshness) and the test port.

@@ -13,9 +13,10 @@ use std::collections::{BTreeMap, HashMap};
 use gnosis::{
     Alias, Authority, Authorship, AuthorshipSource, CandidateFact, Community, CommunityContext,
     CommunityId, CommunityState, ConsistencyReferenceReport, DeclareCommunityOptions, DocState,
-    Document, DocumentId, DocumentSummary, Edge, EdgeKind, EmbeddingProvider, EngineState,
-    EngineStatus, EngineSubsystems, EntityPair, Fact, FactList, GetTriplesFilter, Graph,
-    HybridTrace, ListFactsFilter, MergeFactsOptions, Node, NodeId, NodeKind, ProfileSummary,
+    Document, DocumentId, DocumentList, DocumentSummary, Edge, EdgeKind, EmbeddingProvider,
+    EngineState, EngineStatus, EngineSubsystems, EntityPair, Fact, FactList, GetTriplesFilter,
+    Graph, HybridTrace, ListDocumentsFilter, ListFactsFilter, MergeFactsOptions, Node, NodeId,
+    NodeKind, ProfileSummary,
     ProposalOutcome, QueryAuditEntry, QueryAuditFilters, QueryMode, QueryTriplesOptions, RagChunk,
     RagQueryOptions, RagResult, RagResultItem, RagStream, RagTrace, ReferenceState, Rejection,
     ResolutionResult, ResolveEntitiesOptions, ResolveOptions, ResolvedFact, Source, StoreError,
@@ -55,6 +56,35 @@ impl RelateStore {
     // ------------------------------------------------------------------
     // Wikis and documents
     // ------------------------------------------------------------------
+
+    pub fn get_wiki(&self, wiki_id: &WikiId) -> SpikeResult<Wiki> {
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
+        let r = c.query_with_params(
+            "MATCH (w:Wiki {wiki_id: $wiki}) RETURN w.wiki_id AS id, w.name AS name",
+            p,
+        )?;
+        r.rows
+            .first()
+            .map(|row| Wiki {
+                wiki_id: WikiId(as_str(&row[0]).unwrap_or_default()),
+                name: as_str(&row[1]).unwrap_or_default(),
+            })
+            .ok_or(SpikeError::Store(StoreError::WikiNotFound))
+    }
+
+    pub fn list_wikis(&self) -> SpikeResult<Vec<Wiki>> {
+        let mut c = self.engine.connection()?;
+        let r = c.query("MATCH (w:Wiki) RETURN w.wiki_id AS id, w.name AS name ORDER BY id")?;
+        Ok(r.rows
+            .iter()
+            .map(|row| Wiki {
+                wiki_id: WikiId(as_str(&row[0]).unwrap_or_default()),
+                name: as_str(&row[1]).unwrap_or_default(),
+            })
+            .collect())
+    }
 
     pub fn create_wiki(&self, name: &str) -> SpikeResult<Wiki> {
         let (id, _) = self.engine.create_wiki(name)?;
@@ -107,6 +137,20 @@ impl RelateStore {
         graph: &Graph,
         vectors: &[(NodeId, Vec<f32>)],
         base_revision: u64,
+    ) -> SpikeResult<Document> {
+        self.update_document_meta(document_id, graph, vectors, base_revision, None, None)
+    }
+
+    /// The wire shape: `updateDocument` may also set `title` / `tags` in the same
+    /// mutation.
+    pub fn update_document_meta(
+        &self,
+        document_id: &DocumentId,
+        graph: &Graph,
+        vectors: &[(NodeId, Vec<f32>)],
+        base_revision: u64,
+        title: Option<&str>,
+        tags: Option<&[String]>,
     ) -> SpikeResult<Document> {
         let mut c = self.engine.connection()?;
         let mut p = BTreeMap::new();
@@ -289,8 +333,35 @@ impl RelateStore {
             pn.insert("now".to_string(), Value::String(now().as_str().into()));
             c.query_with_params(
                 "MATCH (d:Doc {doc_id: $doc}) SET d.revision = d.revision + 1, d.updated_at = $now",
-                pn,
+                pn.clone(),
             )?;
+            if title.is_some() || tags.is_some() {
+                let mut pm = pn.clone();
+                pm.insert(
+                    "title".to_string(),
+                    match title {
+                        Some(t) => Value::String(t.into()),
+                        None => Value::Null,
+                    },
+                );
+                pm.insert(
+                    "tags".to_string(),
+                    match tags {
+                        Some(ts) => Value::List(
+                            ts.iter()
+                                .map(|t| Value::String(t.as_str().into()))
+                                .collect::<Vec<_>>()
+                                .into(),
+                        ),
+                        None => Value::Null,
+                    },
+                );
+                c.query_with_params(
+                    "MATCH (d:Doc {doc_id: $doc}) \
+                     SET d.title = coalesce($title, d.title), d.tags = coalesce($tags, d.tags)",
+                    pm,
+                )?;
+            }
             Ok(())
         })();
         match outcome {
@@ -377,18 +448,44 @@ impl RelateStore {
         }))
     }
 
-    pub fn list_documents(&self, wiki_id: &WikiId) -> SpikeResult<Vec<DocumentSummary>> {
+    pub fn list_documents(
+        &self,
+        wiki_id: &WikiId,
+        filter: &ListDocumentsFilter,
+    ) -> SpikeResult<DocumentList> {
+        self.require_wiki(wiki_id)?;
+        let page = filter.page.unwrap_or(1);
+        let page_size = filter.page_size.unwrap_or(20);
+        if page < 1 || !(1..=100).contains(&page_size) {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "page must be >= 1 and page_size must be in 1..=100".into(),
+            )));
+        }
         let mut c = self.engine.connection()?;
         let mut p = BTreeMap::new();
         p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
         let r = c.query_with_params(
             "MATCH (d:Doc {wiki_id: $wiki}) \
              RETURN d.doc_id AS id, d.title AS title, d.state AS state, d.revision AS rev, \
-                    d.updated_at AS updated ORDER BY id",
+                    d.updated_at AS updated, d.tags AS tags ORDER BY id",
             p,
         )?;
-        Ok(r.rows
+        let mut matched: Vec<DocumentSummary> = r
+            .rows
             .iter()
+            .filter(|row| {
+                filter
+                    .state
+                    .map(|wanted| parse_doc_state(&as_str(&row[2]).unwrap_or_default()) == wanted)
+                    .unwrap_or(true)
+            })
+            .filter(|row| {
+                filter
+                    .tag
+                    .as_ref()
+                    .map(|tag| as_str_list(&row[5]).contains(tag))
+                    .unwrap_or(true)
+            })
             .map(|row| DocumentSummary {
                 document_id: DocumentId(as_str(&row[0]).unwrap_or_default()),
                 wiki_id: wiki_id.clone(),
@@ -397,7 +494,25 @@ impl RelateStore {
                 revision: as_i64(&row[3]).unwrap_or_default().max(0) as u64,
                 updated_at: as_str(&row[4]).unwrap_or_default(),
             })
-            .collect())
+            .collect();
+        matched.sort_by(|a, b| a.document_id.0.cmp(&b.document_id.0));
+        let total = matched.len();
+        let start = (page as usize - 1).saturating_mul(page_size as usize);
+        let items = if start >= total {
+            Vec::new()
+        } else {
+            matched
+                .into_iter()
+                .skip(start)
+                .take(page_size as usize)
+                .collect()
+        };
+        Ok(DocumentList {
+            items,
+            total: total as u64,
+            page,
+            page_size,
+        })
     }
 
     // ------------------------------------------------------------------

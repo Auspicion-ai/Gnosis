@@ -24,9 +24,11 @@ use relate::{Database, Value};
 
 mod lexical;
 mod store;
+mod wire;
 
 pub use lexical::LexicalIndex;
 pub use store::RelateStore;
+pub use wire::{handle as wire_handle, WireResponse};
 
 /// The spike's error surface: the two engines plus I/O.
 #[derive(Debug)]
