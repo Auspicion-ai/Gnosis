@@ -458,3 +458,16 @@ The lexical question is closed — ~1,000–7,600× faster than relate's FTS and
 hybrid is now dominated by the ANN leg (~5 ms at 20k), which is the next
 performance target. Design and the port's remaining obligations are in
 `docs/specs/relate-rebase-review.md` §11.
+
+### Addendum 4 — D-1 resolved to A1: the fork lives in its own repository (2026-12-07)
+
+The owner took the recommendation. The vendored tree is removed from `HEAD`;
+the spike consumes relate as a **pinned git dependency**
+(`relatedb/relate` at `v1.5.0`, commit `2e1b4ad`) until the `Auspicion-ai/relate`
+fork is pushed, then the pin is a one-line swap. This also dissolves the
+nested-workspace inheritance problem, because cargo clones the fork as its own
+workspace.
+
+Setup, patch policy, re-sync and the licence note:
+`docs/specs/relate-fork-setup.md`. The branch's earlier vendor commit remains in
+history only; squash before pushing if a lean branch is wanted.

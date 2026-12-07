@@ -7,7 +7,10 @@ description = "Option A rebase spike: the Gnosis domain/retrieval spine over the
 
 [dependencies]
 # The vendored fork (Apache-2.0, v1.5.0) — see ../../third_party/relate/FORK.md.
-relate = { path = "../../third_party/relate/relate/relate" }
+# D-1 = A1: the fork lives in its own repository, pinned by revision. Until the
+# Auspicion-ai fork is pushed, the pin is upstream's v1.5.0 commit (the fork's
+# base) — see ../../docs/specs/relate-fork-setup.md for the one-line swap.
+relate = { git = "https://github.com/relatedb/relate", rev = "2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68" }
 # D-6(b): a real inverted index for the lexical leg (relate v1.5.0's FTS is a
 # scan — see docs/specs/relate-rebase-review.md §8.1).
 tantivy = "0.27"

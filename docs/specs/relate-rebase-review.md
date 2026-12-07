@@ -17,7 +17,8 @@
 - **Scope note (honest):** the branch was started before this record was
   written, at the user's explicit instruction. This record is therefore a
   **pre-merge gate**, not a retroactive approval: the code on the branch is a
-  feasibility probe confined to `crates/gnosis-relate/` + `third_party/relate/`,
+  feasibility probe confined to `crates/gnosis-relate/` and a pinned git
+  dependency,
   and nothing here authorizes a change to the engine contract, the wire
   surface, or `main`.
 
@@ -101,11 +102,14 @@ performance win.
 
 ### 4.1 Repository layout (the fork)
 
-Three viable shapes; the spike's finding favours the first.
+**DECIDED 2026-12-07: A1.** The owner took the recommendation. A2 and A3 are
+retired; the in-tree vendor is removed from `HEAD` (it remains in the spike
+branch's earlier commit history only). Setup, patch policy and re-sync:
+`docs/specs/relate-fork-setup.md`.
 
 | Shape | How | Pros | Cons |
 | --- | --- | --- | --- |
-| **A1. Separate fork repo, git dependency** (recommended) | Fork `relatedb/relate` → `<org>/relate`; `relate = { git = "…", rev = "<sha>" }` | Upstream history preserved; patches are commits/PRs in the fork; no nested-workspace problem; Gnosis repo stays small | The fork is a second repo to manage; builds need network unless vendored |
+| **A1. Separate fork repo, git dependency** — **CHOSEN** | Fork `relatedb/relate` → `<org>/relate`; `relate = { git = "…", rev = "<sha>" }` | Upstream history preserved; patches are commits/PRs in the fork; no nested-workspace problem; Gnosis repo stays small | The fork is a second repo to manage; builds need network unless vendored |
 | A2. In-tree vendor + manifest normalisation | Keep `third_party/relate`, mechanically replace `workspace = true` with literals in ~30 manifests, then it can be a workspace member | Self-contained branch; patches visible in the same diff | A generated fork patch that must be re-applied on every re-sync; 55 MB in-tree |
 | A3. In-tree vendor, standalone spike crate (status quo) | `cargo test --manifest-path crates/gnosis-relate/Cargo.toml` | Zero impact on the main trio; fastest to start | Not part of the workspace/CI; the fork is a snapshot, not a buildable member |
 
@@ -172,7 +176,7 @@ snapshot as review provenance; do not build the product on A3.
 | --- | --- | --- |
 | `Cargo.toml` (root) | **Unchanged** by the spike (no `[workspace]`); A1 adds one dependency line | A1 |
 | `crates/gnosis-relate/` | New standalone spike package (branch only) | this record |
-| `third_party/relate/` | Vendored v1.5.0 snapshot + `FORK.md` | this record |
+| `relate` dependency | Pinned git rev (`relatedb/relate` v1.5.0 today; the `Auspicion-ai/relate` fork once pushed — `docs/specs/relate-fork-setup.md`) | D-1 |
 | `docs/research/…assessment.md` | Assessment of record | done |
 | `docs/specs/gnosis.md` | **Untouched** — no contract edit on this branch | later |
 | Wire contract (22 routes) | **Untouched**; the port must keep it byte-compatible | phase 3 |
@@ -311,8 +315,9 @@ and the loss of the current suite as a *self-contained* oracle until it is fixed
 
 ## 10. Open decisions (owner)
 
-1. **D-1 — fork layout:** A1 (separate repo, recommended) vs A2 (in-tree +
-   normalised manifests).
+1. **D-1 — fork layout — RESOLVED (A1), 2026-12-07.** Separate fork repository,
+   pinned by commit; the in-tree vendor is removed from `HEAD`. Setup, patch
+   policy and re-sync: `docs/specs/relate-fork-setup.md`.
 2. **D-2 — durability contract:** re-pin the wire `durability`/format to
    relate's, or keep a compatibility shim.
 3. **D-3 — index-freshness contract:** accept the deletion of the M-1…M-6
