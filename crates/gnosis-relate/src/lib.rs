@@ -34,6 +34,9 @@ pub enum SpikeError {
     Relate(relate::Error),
     Tantivy(tantivy::TantivyError),
     Io(std::io::Error),
+    /// A domain fail-state carried as the landed `StoreError`, so the adapter
+    /// and the landed engine fail with the same typed reason.
+    Store(gnosis::StoreError),
 }
 
 impl fmt::Display for SpikeError {
@@ -42,6 +45,7 @@ impl fmt::Display for SpikeError {
             Self::Relate(e) => write!(f, "relate: {e}"),
             Self::Tantivy(e) => write!(f, "tantivy: {e}"),
             Self::Io(e) => write!(f, "io: {e}"),
+            Self::Store(e) => write!(f, "store: {e}"),
         }
     }
 }
@@ -57,6 +61,12 @@ impl From<relate::Error> for SpikeError {
 impl From<tantivy::TantivyError> for SpikeError {
     fn from(e: tantivy::TantivyError) -> Self {
         Self::Tantivy(e)
+    }
+}
+
+impl From<gnosis::StoreError> for SpikeError {
+    fn from(e: gnosis::StoreError) -> Self {
+        Self::Store(e)
     }
 }
 
@@ -152,8 +162,8 @@ impl RelateEngine {
 
     /// A store-wide monotonic counter. `:memory:` is single-writer, and the
     /// durable path is one writer per store (relate's own lease), so a `MERGE`
-    /// + `SET` is sufficient here; the port will run it inside the caller's
-    /// transaction.
+    /// plus a `SET` is sufficient here; the port will run it inside the
+    /// caller's transaction.
     fn next_id(&self, counter: &str) -> SpikeResult<u64> {
         let mut c = self.db.connect()?;
         let mut p = BTreeMap::new();
@@ -372,7 +382,7 @@ impl RelateEngine {
 
     /// The lexical leg: tantivy (D-6(b)).
     pub fn bm25(&self, wiki_id: &str, query: &str, k: usize) -> SpikeResult<Vec<Hit>> {
-        Ok(self.lexical.borrow().search(wiki_id, query, k)?)
+        self.lexical.borrow().search(wiki_id, query, k)
     }
 
     /// The relate FTS leg, kept for the comparison that motivated D-6(b).

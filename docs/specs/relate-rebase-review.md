@@ -417,6 +417,38 @@ field by field, not by parallel ad-hoc structs:
    than `StoreError::ConflictError`, and timestamps are ISO-8601 but not
    compared (they are wall-clock).
 
-**Next slice:** edges + reference states + the publish gate (the consistency
-core), then facts/citations. The wire layer stays untouched until the domain
-slice is complete.
+### Slice 2 — edges, reference states, the publish gate, the report
+
+**Landed.** `:Edge` nodes carrying `{src,tgt,kind,state,cross_wiki,relation_type}`;
+`edges_from/to/by_kind/for_document`; `doc_head_for_document`; the derived
+reference-state rule for `state: None`; `publish`/`unpublish`/`archive` with the
+two-layer gate; `set_reference_state`; the `DocumentInUse` delete gate; and
+`get_consistency_report(wiki)`.
+
+**Parity** (`tests/parity.rs`, 7/7 with the earlier four): edge vectors match
+field by field; `r1` derives `Resolved`, `r2` `Stale` (snapshot `canonical v1`
+vs canonical `canonical v2`), `r3` `Broken`; both stores refuse publish with
+`UnresolvedReference`, then both publish after the re-sync + broken-edge removal
+with the same state/revision; the consistency report matches row for row; the
+doc head matches.
+
+**Findings (port decisions):**
+
+1. **Edges are nodes, not relationships.** A `Broken` link points at a target
+   that does not exist; a relationship cannot have a missing endpoint. The
+   adapter stores each edge as an `:Edge` node and traverses/filters on its
+   properties. This is the port's edge-storage decision (relationship
+   materialisation can be added later for live targets if graph traversal needs
+   it).
+2. **Only reference kinds are derived.** The landed rule processes
+   `Link|Embed|Crosslink` only; structural `DocHead`/`DocEnd` edges keep
+   `state: None`. Deriving them is a silent divergence (found by the parity test
+   on the first run).
+3. **The gate is two-layered.** It checks the stored `Broken`/`Stale` state
+   **and** the target's liveness, so a caller-supplied `Resolved` cannot smuggle
+   a dead target past publish.
+4. **Cross-wiki state is preserved, never derived** — the target is not local.
+
+**Next slice:** facts/citations (which give an embed's canonical value its
+`Fact.value` source) and `resolve_references`, then communities. The wire layer
+stays untouched until the domain slice is complete.

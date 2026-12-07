@@ -112,7 +112,7 @@ async fn seed_gnosis() -> (Store, Fixture) {
         )
         .await
         .expect("doc a2");
-    let nodes_a = vec![
+    let nodes_a = [
         node(&d1.document_id, "a1", "quartz crystal lattice"),
         node(&d1.document_id, "a2", "granite feldspar mineral"),
         node(&d1.document_id, "a3", "basalt column formation"),
@@ -219,7 +219,7 @@ fn seed_adapter() -> (RelateStore, Fixture) {
     let d2 = store
         .create_document(&w_a.wiki_id, "Field notes", &[], None)
         .expect("doc a2");
-    let nodes_a = vec![
+    let nodes_a = [
         node(&d1.document_id, "a1", "quartz crystal lattice"),
         node(&d1.document_id, "a2", "granite feldspar mineral"),
         node(&d1.document_id, "a3", "basalt column formation"),
@@ -230,8 +230,7 @@ fn seed_adapter() -> (RelateStore, Fixture) {
         nodes_a
             .iter()
             .filter(|n| &n.document_id == doc)
-            .enumerate()
-            .map(|(_, n)| (n.node_id.clone(), vec_for(&n.node_id.0)))
+            .map(|n| (n.node_id.clone(), vec_for(&n.node_id.0)))
             .collect()
     };
     for (doc, ids) in [
@@ -408,10 +407,12 @@ async fn hybrid_order_matches_the_landed_query() {
     let (r, rf) = seed_adapter();
     let qv = vec![1.0f32, 0.31, 0.0, 0.0];
 
-    let mut options = RagQueryOptions::default();
-    options.wiki_id = Some(gf.wiki_a.clone());
-    options.top_k = Some(4);
-    options.mode = Some(QueryMode::Hybrid);
+    let options = RagQueryOptions {
+        wiki_id: Some(gf.wiki_a.clone()),
+        top_k: Some(4),
+        mode: Some(QueryMode::Hybrid),
+        ..Default::default()
+    };
     let gq = g.rag_query("quartz", &options).await.expect("g hybrid");
 
     let fused = r.hybrid(&rf.wiki_a, "quartz", &qv, 4).expect("r hybrid");
@@ -422,4 +423,333 @@ async fn hybrid_order_matches_the_landed_query() {
         .collect();
     let rids: Vec<(String, String)> = fused.into_iter().map(|(d, n)| (d.0, n.0)).collect();
     assert_eq!(gids, rids);
+}
+
+// ---------------------------------------------------------------------------
+// Slice 2: edges, reference states, the publish gate and the report
+// ---------------------------------------------------------------------------
+
+struct RefFixture {
+    wiki: WikiId,
+    source: DocumentId,
+    target: DocumentId,
+}
+
+fn reference_node(
+    doc: &DocumentId,
+    id: &str,
+    value: Option<&str>,
+    target: Option<(DocumentId, NodeId)>,
+) -> Node {
+    Node {
+        document_id: doc.clone(),
+        node_id: NodeId(id.into()),
+        kind: if target.is_some() {
+            NodeKind::Reference
+        } else {
+            NodeKind::Content
+        },
+        value: value.map(|v| v.to_string()),
+        fact_key: None,
+        target,
+    }
+}
+
+fn reference_graph(
+    source: &DocumentId,
+    target: &DocumentId,
+    snapshot: Option<&str>,
+    include_broken: bool,
+) -> Graph {
+    let mut nodes = vec![
+        reference_node(source, "s1", Some("source one"), None),
+        reference_node(
+            source,
+            "r1",
+            None,
+            Some((target.clone(), NodeId("t1".into()))),
+        ),
+        reference_node(
+            source,
+            "r2",
+            snapshot,
+            Some((target.clone(), NodeId("t1".into()))),
+        ),
+    ];
+    let mut edges = vec![
+        Edge {
+            source: (source.clone(), NodeId("ROOT".into())),
+            target: (source.clone(), NodeId("s1".into())),
+            kind: EdgeKind::DocHead,
+            state: None,
+            cross_wiki: false,
+            relation_type: None,
+        },
+        Edge {
+            source: (source.clone(), NodeId("r2".into())),
+            target: (target.clone(), NodeId("t1".into())),
+            kind: EdgeKind::Embed,
+            state: None,
+            cross_wiki: false,
+            relation_type: None,
+        },
+        Edge {
+            source: (source.clone(), NodeId("r1".into())),
+            target: (target.clone(), NodeId("t1".into())),
+            kind: EdgeKind::Link,
+            state: None,
+            cross_wiki: false,
+            relation_type: None,
+        },
+    ];
+    if include_broken {
+        nodes.push(reference_node(
+            source,
+            "r3",
+            None,
+            Some((target.clone(), NodeId("missing".into()))),
+        ));
+        edges.push(Edge {
+            source: (source.clone(), NodeId("r3".into())),
+            target: (target.clone(), NodeId("missing".into())),
+            kind: EdgeKind::Link,
+            state: None,
+            cross_wiki: false,
+            relation_type: None,
+        });
+    }
+    edges.push(Edge {
+        source: (source.clone(), NodeId("s1".into())),
+        target: (source.clone(), NodeId("END".into())),
+        kind: EdgeKind::DocEnd,
+        state: None,
+        cross_wiki: false,
+        relation_type: None,
+    });
+    Graph { nodes, edges }
+}
+
+async fn seed_ref_gnosis() -> (Store, RefFixture) {
+    let store = Store::new();
+    let wiki = store.create_wiki("refs").await.expect("wiki");
+    let target = store
+        .create_document(
+            &wiki.wiki_id,
+            CreateDocumentRequest {
+                title: "Target".into(),
+                tags: None,
+                author: None,
+            },
+        )
+        .await
+        .expect("target doc");
+    store
+        .update_document(
+            &target.document_id,
+            UpdateDocumentRequest {
+                base_revision: 0,
+                graph: Graph {
+                    nodes: vec![
+                        reference_node(&target.document_id, "t1", Some("canonical v2"), None),
+                        reference_node(&target.document_id, "t2", Some("other"), None),
+                    ],
+                    edges: edges(&target.document_id, "t1", "t2"),
+                },
+                title: None,
+                tags: None,
+            },
+        )
+        .await
+        .expect("target update");
+    let source = store
+        .create_document(
+            &wiki.wiki_id,
+            CreateDocumentRequest {
+                title: "Source".into(),
+                tags: None,
+                author: None,
+            },
+        )
+        .await
+        .expect("source doc");
+    store
+        .update_document(
+            &source.document_id,
+            UpdateDocumentRequest {
+                base_revision: 0,
+                graph: reference_graph(
+                    &source.document_id,
+                    &target.document_id,
+                    Some("canonical v1"),
+                    true,
+                ),
+                title: None,
+                tags: None,
+            },
+        )
+        .await
+        .expect("source update");
+    (
+        store,
+        RefFixture {
+            wiki: wiki.wiki_id,
+            source: source.document_id,
+            target: target.document_id,
+        },
+    )
+}
+
+fn seed_ref_adapter() -> (RelateStore, RefFixture) {
+    let store = RelateStore::open_memory(DIM).expect("adapter");
+    let wiki = store.create_wiki("refs").expect("wiki");
+    let target = store
+        .create_document(&wiki.wiki_id, "Target", &[], None)
+        .expect("target doc");
+    store
+        .update_document(
+            &target.document_id,
+            &Graph {
+                nodes: vec![
+                    reference_node(&target.document_id, "t1", Some("canonical v2"), None),
+                    reference_node(&target.document_id, "t2", Some("other"), None),
+                ],
+                edges: edges(&target.document_id, "t1", "t2"),
+            },
+            &[],
+            0,
+        )
+        .expect("target update");
+    let source = store
+        .create_document(&wiki.wiki_id, "Source", &[], None)
+        .expect("source doc");
+    store
+        .update_document(
+            &source.document_id,
+            &reference_graph(
+                &source.document_id,
+                &target.document_id,
+                Some("canonical v1"),
+                true,
+            ),
+            &[],
+            0,
+        )
+        .expect("source update");
+    (
+        store,
+        RefFixture {
+            wiki: wiki.wiki_id,
+            source: source.document_id,
+            target: target.document_id,
+        },
+    )
+}
+
+fn edge_brief(e: &Edge) -> (String, String, String, String, String, Option<String>, bool) {
+    (
+        e.source.0 .0.clone(),
+        e.source.1 .0.clone(),
+        e.target.0 .0.clone(),
+        e.target.1 .0.clone(),
+        format!("{:?}", e.kind),
+        e.state.map(|s| format!("{s:?}")),
+        e.cross_wiki,
+    )
+}
+
+#[tokio::test]
+async fn reference_edges_and_states_match() {
+    let (g, gf) = seed_ref_gnosis().await;
+    let (r, rf) = seed_ref_adapter();
+    assert_eq!(gf.wiki, rf.wiki);
+    assert_eq!(gf.source, rf.source);
+    assert_eq!(gf.target, rf.target);
+
+    let gd = g.get_document(&gf.source).await.expect("g source");
+    let rd = r
+        .get_document(&rf.source)
+        .expect("r source")
+        .expect("present");
+    assert_eq!(
+        gd.graph.edges.iter().map(edge_brief).collect::<Vec<_>>(),
+        rd.graph.edges.iter().map(edge_brief).collect::<Vec<_>>()
+    );
+    // The derivation: r1 Resolved, r2 Stale (snapshot != canonical), r3 Broken.
+    let states: Vec<(String, Option<String>)> = rd
+        .graph
+        .edges
+        .iter()
+        .map(|e| (e.source.1 .0.clone(), e.state.map(|s| format!("{s:?}"))))
+        .collect();
+    assert!(states.contains(&("r1".into(), Some("Resolved".into()))));
+    assert!(states.contains(&("r2".into(), Some("Stale".into()))));
+    assert!(states.contains(&("r3".into(), Some("Broken".into()))));
+
+    let gh = g.doc_head_for_document(&gf.source).await.expect("g head");
+    let rh = r.doc_head_for_document(&rf.source).expect("r head");
+    assert_eq!(gh.node_id, rh.node_id);
+}
+
+#[tokio::test]
+async fn publish_gate_matches_and_recovers() {
+    let (g, gf) = seed_ref_gnosis().await;
+    let (r, rf) = seed_ref_adapter();
+
+    let gerr = g
+        .publish_document(&gf.source)
+        .await
+        .expect_err("g must refuse");
+    let rerr = r.publish_document(&rf.source).expect_err("r must refuse");
+    assert!(matches!(gerr, StoreError::UnresolvedReference));
+    assert!(matches!(
+        rerr,
+        gnosis_relate::SpikeError::Store(StoreError::UnresolvedReference)
+    ));
+
+    // Re-sync r2 and drop r3: the same second update on both stores.
+    let fixed = reference_graph(&gf.source, &gf.target, Some("canonical v2"), false);
+    g.update_document(
+        &gf.source,
+        UpdateDocumentRequest {
+            base_revision: 1,
+            graph: fixed.clone(),
+            title: None,
+            tags: None,
+        },
+    )
+    .await
+    .expect("g fix");
+    r.update_document(&rf.source, &fixed, &[], 1)
+        .expect("r fix");
+
+    let gp = g.publish_document(&gf.source).await.expect("g publish");
+    let rp = r.publish_document(&rf.source).expect("r publish");
+    assert_eq!(gp.state, DocState::Published);
+    assert_eq!(gp.state, rp.state);
+    assert_eq!(gp.revision, rp.revision);
+}
+
+#[tokio::test]
+async fn consistency_report_matches() {
+    let (g, gf) = seed_ref_gnosis().await;
+    let (r, rf) = seed_ref_adapter();
+
+    let gr = g.get_consistency_report(&gf.wiki).await.expect("g report");
+    let rr = r.get_consistency_report(&rf.wiki).expect("r report");
+    let brief = |x: &gnosis::ConsistencyReferenceReport| {
+        (
+            x.document_id.0.clone(),
+            x.node_id.0.clone(),
+            format!("{:?}", x.kind),
+            format!("{:?}", x.state),
+            x.target.0 .0.clone(),
+            x.target.1 .0.clone(),
+            x.cross_wiki,
+        )
+    };
+    let mut gb: Vec<_> = gr.iter().map(brief).collect();
+    let mut rb: Vec<_> = rr.iter().map(brief).collect();
+    gb.sort();
+    rb.sort();
+    assert_eq!(gb, rb);
 }

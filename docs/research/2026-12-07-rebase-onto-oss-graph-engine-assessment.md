@@ -487,3 +487,11 @@ store-wide counter** (per-kind counters diverge by one), and the landed hybrid
 **degrades the vector leg to empty without a provider** (so a parity harness
 must wire one). Gaps named for the next slice: edges/reference states, snippets,
 `ConflictError` mapping.
+
+### Addendum 6 — slice 2: edges, reference states, publish gate (2026-12-07)
+
+Slice 2 added edges + the reference-state derivation + the publish gate + the
+consistency report, and the parity set is now 7/7. Two design findings worth
+carrying: edges must be stored as **nodes** (a Broken link's target does not
+exist, so a relationship cannot represent it), and only reference kinds are
+state-derived (structural DocHead/DocEnd edges stay `None`).
