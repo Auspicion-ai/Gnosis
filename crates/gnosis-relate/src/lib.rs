@@ -23,8 +23,10 @@ use std::path::PathBuf;
 use relate::{Database, Value};
 
 mod lexical;
+mod store;
 
 pub use lexical::LexicalIndex;
+pub use store::RelateStore;
 
 /// The spike's error surface: the two engines plus I/O.
 #[derive(Debug)]
@@ -160,7 +162,7 @@ impl RelateEngine {
             "MERGE (m:Meta {name: $name}) \
              ON CREATE SET m.next = 0 \
              SET m.next = m.next + 1 \
-             RETURN m.next AS n",
+             RETURN m.next - 1 AS n",
             p,
         )?;
         Ok(as_u64(&r.rows[0][0]).unwrap_or(0))
@@ -168,7 +170,7 @@ impl RelateEngine {
 
     /// `createWiki` — returns `wiki-N` and the commit bookmark it landed on.
     pub fn create_wiki(&self, name: &str) -> SpikeResult<(String, Option<String>)> {
-        let n = self.next_id("wiki")?;
+        let n = self.next_id("id")?;
         let wiki_id = format!("wiki-{n}");
         let mut c = self.db.connect()?;
         let mut p = BTreeMap::new();
@@ -191,7 +193,7 @@ impl RelateEngine {
         wiki_id: &str,
         title: &str,
     ) -> SpikeResult<(String, Option<String>)> {
-        let n = self.next_id("doc")?;
+        let n = self.next_id("id")?;
         let doc_id = format!("doc-{n}");
         let mut c = self.db.connect()?;
         let mut p = BTreeMap::new();
@@ -464,6 +466,28 @@ impl RelateEngine {
         }
         lx.commit()?;
         Ok(())
+    }
+
+    /// The configured embedding dimension (the adapter's schema statements).
+    pub fn dim(&self) -> usize {
+        self.dim
+    }
+
+    /// A fresh connection (the adapter's transaction seams use it).
+    pub fn connection(&self) -> SpikeResult<relate::Connection> {
+        Ok(self.db.connect()?)
+    }
+
+    /// Replace one document's lexical rows (the sidecar's write path).
+    pub fn replace_lexical_doc(
+        &self,
+        wiki_id: &str,
+        doc_id: &str,
+        nodes: &[(String, String)],
+    ) -> SpikeResult<()> {
+        self.lexical
+            .borrow_mut()
+            .replace_doc(wiki_id, doc_id, nodes)
     }
 
     pub fn lexical_num_docs(&self) -> u64 {

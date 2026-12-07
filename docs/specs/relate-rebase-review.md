@@ -322,8 +322,10 @@ and the loss of the current suite as a *self-contained* oracle until it is fixed
    relate's, or keep a compatibility shim.
 3. **D-3 — index-freshness contract:** accept the deletion of the M-1…M-6
    behaviour (transactional indexes) and retire `POST /engine/maintenance`.
-4. **D-4 — scope:** read path first (adapter, 12–18 pw) or the full fork-and-port
-   (16–24 pw) in one go.
+4. **D-4 — scope — RESOLVED (adapter-first), 2026-12-07.** Build `RelateStore`
+   over the spike engine, return the landed `gnosis` types, and grow the port
+   one slice at a time with parity tests as the oracle (12–18 pw total). Phase 1
+   status and the first parity results: §12.
 5. **D-5 — parity oracle — RESOLVED, 2026-12-07.** The A1 blind set now
    generates the rustdoc it reads on first use (`ensure_rustdoc`), so a clean
    checkout is green under a plain `cargo test`; the assertions are unchanged.
@@ -375,3 +377,46 @@ spike's `RefCell` is single-threaded); (b) the `write_gen` fast-open path;
 `bm25_search` on the labelled eval corpus (rank parity, not score parity — the
 analyzers differ); (d) a rebuild/repair path surfaced through the operator
 maintenance route.
+
+---
+
+## 12. Phase 1 status — the adapter slice (2026-12-07)
+
+**Landed on the branch.** `crates/gnosis-relate/src/store.rs` — `RelateStore`,
+the document-shaped facade returning the **landed** `gnosis` types
+(`Wiki`, `Document`, `DocumentSummary`, `RagResultItem`) so parity is asserted
+field by field, not by parallel ad-hoc structs:
+
+| Surface | Implementation |
+| --- | --- |
+| `create_wiki` / `create_document` / `get_document` / `list_documents` | Cypher over `(:Wiki)`, `(:Doc)`, `(:N)`; external ids, revision, Draft state, tags, author, ISO-8601 timestamps |
+| `update_document(graph, vectors, base_revision)` | one transaction (delete + recreate nodes + bump revision, optimistic `base_revision` check), then the lexical sidecar replace |
+| `bm25` | tantivy, wiki term filter, deterministic tie-break |
+| `vector` | relate ANN, cosine, in-search wiki prefilter |
+| `hybrid` | tantivy + ANN + the exact `rrf_fuse` rule |
+
+**Parity suite** (`tests/parity.rs`, 4/4 green, plus the 9 spine tests):
+
+- document/wiki **fields and ids** match (revision, state, title, tags, author,
+  node order);
+- **lexical top-1 and top-k set** match for every query, and the other wiki's
+  matching node is invisible (no cross-wiki leak);
+- **vector ordered ids** match the landed `vector_search` for the same vectors;
+- **hybrid order** matches the landed `rag_query(mode=hybrid)` end to end.
+
+**Findings while landing it:**
+
+1. **One store-wide id counter.** Gnosis's `doc-N`/`wiki-N` share a single
+   `AtomicU64` (first wiki `wiki-0`, first doc `doc-1`). A per-kind counter
+   yields `doc-0` and silently diverges. The adapter now uses one counter.
+2. **The hybrid needs the provider wired.** The landed hybrid degrades the
+   vector leg to empty when no provider is set, so the parity test must wire the
+   same fixed provider; a missing provider looks like "hybrid = lexical".
+3. **Phase-1 gaps, named:** edges/reference states are not stored, `snippet` is
+   empty, a stale `base_revision` is reported as a `Semantic` carrier rather
+   than `StoreError::ConflictError`, and timestamps are ISO-8601 but not
+   compared (they are wall-clock).
+
+**Next slice:** edges + reference states + the publish gate (the consistency
+core), then facts/citations. The wire layer stays untouched until the domain
+slice is complete.

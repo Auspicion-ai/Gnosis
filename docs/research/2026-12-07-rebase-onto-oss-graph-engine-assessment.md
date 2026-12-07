@@ -472,3 +472,18 @@ workspace.
 Setup, patch policy, re-sync and the licence note:
 `docs/specs/relate-fork-setup.md`. The branch's earlier vendor commit remains in
 history only; squash before pushing if a lean branch is wanted.
+
+### Addendum 5 — phase 1 started: the adapter slice (2026-12-07)
+
+D-4 resolved to **adapter-first**. The branch now carries `RelateStore`
+(`crates/gnosis-relate/src/store.rs`): wikis/documents/content nodes with the
+landed `Document`/`Wiki`/`Summary` types, plus `bm25` (tantivy), `vector`
+(relate ANN) and `hybrid` (exact RRF). Four parity tests compare it against the
+landed store — fields/ids, lexical top-k, vector order, and the full hybrid
+order — and all four pass, with the 9 spine tests.
+
+Two findings that the port must not miss: Gnosis's `doc-N`/`wiki-N` share **one
+store-wide counter** (per-kind counters diverge by one), and the landed hybrid
+**degrades the vector leg to empty without a provider** (so a parity harness
+must wire one). Gaps named for the next slice: edges/reference states, snippets,
+`ConflictError` mapping.

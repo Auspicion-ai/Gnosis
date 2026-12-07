@@ -105,6 +105,22 @@ impl LexicalIndex {
         Ok(())
     }
 
+    /// Replace one document's rows: delete every row whose `doc_id` term
+    /// matches, then queue the new rows. The delete opstamp precedes the adds,
+    /// so the new rows survive (tantivy deletes only what was indexed before
+    /// the delete).
+    pub fn replace_doc(
+        &mut self,
+        wiki_id: &str,
+        doc_id: &str,
+        nodes: &[(String, String)],
+    ) -> SpikeResult<()> {
+        self.writer
+            .delete_term(Term::from_field_text(self.f_doc, doc_id));
+        self.add_nodes(wiki_id, doc_id, nodes)?;
+        self.commit()
+    }
+
     /// Publish the queued documents and reload the reader (manual policy).
     pub fn commit(&mut self) -> SpikeResult<()> {
         self.writer.commit()?;

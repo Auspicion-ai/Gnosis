@@ -14,10 +14,12 @@ relate = { git = "https://github.com/Auspicion-ai/relate", rev = "2e1b4ad81adb06
 # D-6(b): a real inverted index for the lexical leg (relate v1.5.0's FTS is a
 # scan — see docs/specs/relate-rebase-review.md §8.1).
 tantivy = "0.27"
+# ISO-8601 timestamps for the Document-shaped adapter.
+time = { version = "0.3", features = ["formatting"] }
+# The phase-1 adapter returns the landed types (Document/Wiki/RagResultItem),
+# so the engine is a regular dependency now, not only a test oracle.
+gnosis = { path = "../.." }
 
 [dev-dependencies]
-# The landed engine is the parity oracle: the spike compares its own BM25/RRF
-# output against gnosis's pure functions and its live lexical leg.
-gnosis = { path = "../.." }
 tokio = { version = "1", features = ["full", "test-util"] }
 tempfile = "3"

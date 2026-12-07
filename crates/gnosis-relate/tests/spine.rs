@@ -33,7 +33,7 @@ fn corpus() -> Vec<SpikeNode> {
 fn schema_bootstraps_and_crud_roundtrips() {
     let engine = RelateEngine::open_memory(3).expect("open");
     let (wiki, bookmark) = engine.create_wiki("geology").expect("wiki");
-    assert_eq!(wiki, "wiki-1");
+    assert_eq!(wiki, "wiki-0");
     assert!(bookmark.is_some(), "a write reports its commit bookmark");
 
     let (doc, _) = engine.create_document(&wiki, "Minerals").expect("doc");
@@ -194,7 +194,7 @@ fn lexical_sidecar_is_rebuilt_from_the_graph_on_reopen() {
     // The sidecar is derived: a fresh process rebuilds it from the graph.
     let engine = RelateEngine::open_path(path, 3).expect("reopen");
     assert_eq!(engine.lexical_num_docs(), 3);
-    let hits = engine.bm25("wiki-1", "quartz", 5).expect("rebuilt bm25");
+    let hits = engine.bm25("wiki-0", "quartz", 5).expect("rebuilt bm25");
     assert_eq!(hits[0].document_id, "doc-1");
     assert_eq!(hits[0].node_id, "n1");
 }
