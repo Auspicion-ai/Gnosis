@@ -176,7 +176,7 @@ snapshot as review provenance; do not build the product on A3.
 | --- | --- | --- |
 | `Cargo.toml` (root) | **Unchanged** by the spike (no `[workspace]`); A1 adds one dependency line | A1 |
 | `crates/gnosis-relate/` | New standalone spike package (branch only) | this record |
-| `relate` dependency | Pinned git rev (`relatedb/relate` v1.5.0 today; the `Auspicion-ai/relate` fork once pushed — `docs/specs/relate-fork-setup.md`) | D-1 |
+| `relate` dependency | Fork `Auspicion-ai/relate`, pinned at the v1.5.0 base commit `2e1b4ad` (`docs/specs/relate-fork-setup.md`) | D-1 |
 | `docs/research/…assessment.md` | Assessment of record | done |
 | `docs/specs/gnosis.md` | **Untouched** — no contract edit on this branch | later |
 | Wire contract (22 routes) | **Untouched**; the port must keep it byte-compatible | phase 3 |

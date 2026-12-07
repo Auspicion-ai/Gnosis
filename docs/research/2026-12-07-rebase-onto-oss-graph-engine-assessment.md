@@ -462,9 +462,10 @@ performance target. Design and the port's remaining obligations are in
 ### Addendum 4 — D-1 resolved to A1: the fork lives in its own repository (2026-12-07)
 
 The owner took the recommendation. The vendored tree is removed from `HEAD`;
-the spike consumes relate as a **pinned git dependency**
-(`relatedb/relate` at `v1.5.0`, commit `2e1b4ad`) until the `Auspicion-ai/relate`
-fork is pushed, then the pin is a one-line swap. This also dissolves the
+the spike consumes relate from the live fork
+(`Auspicion-ai/relate`, pinned at the v1.5.0 base commit `2e1b4ad`; the fork's
+`main` is ahead of the release and has no tags, so the base is pinned by SHA).
+This also dissolves the
 nested-workspace inheritance problem, because cargo clones the fork as its own
 workspace.
 

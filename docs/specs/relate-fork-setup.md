@@ -1,11 +1,18 @@
 # relate fork — A1 layout (decision D-1)
 
-- **Status:** DECIDED, 2026-12-07. Owner instruction: *"Take recommended on D-1."*
+- **Status:** **FORK LIVE**, 2026-12-07. Owner: *"Forked
+  git@github.com:Auspicion-ai/relate.git"*.
 - **Decision:** **A1** — the fork lives in its **own repository**, consumed by a
   pinned git dependency. No in-tree vendor.
-- **Base:** upstream `relatedb/relate`, tag `v1.5.0`,
-  commit `2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68`, Apache-2.0.
-- **Consumed by:** `crates/gnosis-relate/Cargo.toml`.
+- **Fork:** <https://github.com/Auspicion-ai/relate> (SSH
+  `git@github.com:Auspicion-ai/relate.git`).
+  - `main` = `89ebcd87cff1e4fd66c43db77b76008a7519a19c`, ahead of the release.
+  - **No tags are present in the fork** (GitHub does not copy tags on fork).
+  - The `v1.5.0` base commit `2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68` **is an
+    ancestor of `main`** and is the pinned base.
+- **Pinned by:** `crates/gnosis-relate/Cargo.toml`
+  (`git = "https://github.com/Auspicion-ai/relate"`,
+  `rev = "2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68"`).
 
 ## Why A1 (and not a vendored tree)
 
@@ -24,32 +31,34 @@
    (`CONTRIBUTING.md`). Our patches are commits on our fork, reviewable and
    rebasable; the fork keeps upstream history.
 
-## One-time setup (owner or CI admin)
+## Remaining fork setup (owner; the fork itself exists)
+
+The fork has no `v1.5.0` tag and no `gnosis/*` branch yet, so the stable base is
+pinned by **commit**. Create the patch branch once, from the base:
 
 ```sh
-# 1. Fork upstream under the suite org (or use the GitHub UI).
-gh repo fork relatedb/relate --org Auspicion-ai --clone
+git clone git@github.com:Auspicion-ai/relate.git
 cd relate
-
-# 2. Branch from the pinned base.
-git checkout -b gnosis/1.5.0 v1.5.0
-
-# 3. Apply fork patches (none today — D-6(b) moved the lexical leg to tantivy).
-#    Each patch is one commit, prefixed `gnosis:`.
-
-# 4. Publish and record the revision.
+git checkout -b gnosis/1.5.0 2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68
+# apply fork patches (none today — D-6(b) moved the lexical leg to tantivy),
+# each one commit prefixed `gnosis:`
 git push -u origin gnosis/1.5.0
-git rev-parse HEAD
 ```
 
-Then swap the pin in `crates/gnosis-relate/Cargo.toml`:
+The branch is not required for the current pin (the commit is reachable from
+`main`), but it preserves the base if upstream history moves and is where
+patches will live. **This environment cannot push** to the fork
+(`Permission denied (publickey)`), so creating the branch is an owner step.
+
+Once a patch branch exists, the pin becomes:
 
 ```toml
-relate = { git = "https://github.com/Auspicion-ai/relate", rev = "<fork-sha>" }
+relate = { git = "https://github.com/Auspicion-ai/relate", rev = "<branch-sha>" }
 ```
 
-Until the fork exists, the branch pins **upstream's v1.5.0 commit** (the fork's
-base), so the spike is buildable and reproducible today.
+(Use HTTPS in Cargo even though the fork was announced by its SSH URL: it keeps
+CI and unauthenticated clones working. SSH remains fine for the owner's local
+`git` remote.)
 
 ## Patch policy
 

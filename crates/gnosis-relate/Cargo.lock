@@ -1922,7 +1922,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 [[package]]
 name = "relate"
 version = "1.5.0"
-source = "git+https://github.com/relatedb/relate?rev=2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68#2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68"
+source = "git+https://github.com/Auspicion-ai/relate?rev=2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68#2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68"
 dependencies = [
  "indexmap",
  "relate-catalog",
@@ -1948,7 +1948,7 @@ dependencies = [
 [[package]]
 name = "relate-catalog"
 version = "1.5.0"
-source = "git+https://github.com/relatedb/relate?rev=2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68#2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68"
+source = "git+https://github.com/Auspicion-ai/relate?rev=2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68#2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68"
 dependencies = [
  "relate-core",
  "relate-model",
@@ -1958,7 +1958,7 @@ dependencies = [
 [[package]]
 name = "relate-core"
 version = "1.5.0"
-source = "git+https://github.com/relatedb/relate?rev=2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68#2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68"
+source = "git+https://github.com/Auspicion-ai/relate?rev=2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68#2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -1973,7 +1973,7 @@ dependencies = [
 [[package]]
 name = "relate-engine-api"
 version = "1.5.0"
-source = "git+https://github.com/relatedb/relate?rev=2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68#2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68"
+source = "git+https://github.com/Auspicion-ai/relate?rev=2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68#2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68"
 dependencies = [
  "relate-catalog",
  "relate-core",
@@ -1989,7 +1989,7 @@ dependencies = [
 [[package]]
 name = "relate-error"
 version = "1.5.0"
-source = "git+https://github.com/relatedb/relate?rev=2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68#2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68"
+source = "git+https://github.com/Auspicion-ai/relate?rev=2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68#2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68"
 dependencies = [
  "relate-core",
  "relate-parser",
@@ -1998,7 +1998,7 @@ dependencies = [
 [[package]]
 name = "relate-executor"
 version = "1.5.0"
-source = "git+https://github.com/relatedb/relate?rev=2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68#2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68"
+source = "git+https://github.com/Auspicion-ai/relate?rev=2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68#2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68"
 dependencies = [
  "chrono",
  "dashmap",
@@ -2028,7 +2028,7 @@ dependencies = [
 [[package]]
 name = "relate-front"
 version = "1.5.0"
-source = "git+https://github.com/relatedb/relate?rev=2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68#2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68"
+source = "git+https://github.com/Auspicion-ai/relate?rev=2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68#2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68"
 dependencies = [
  "relate-core",
  "relate-error",
@@ -2042,7 +2042,7 @@ dependencies = [
 [[package]]
 name = "relate-ir"
 version = "1.5.0"
-source = "git+https://github.com/relatedb/relate?rev=2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68#2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68"
+source = "git+https://github.com/Auspicion-ai/relate?rev=2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68#2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68"
 dependencies = [
  "relate-core",
  "relate-names",
@@ -2052,7 +2052,7 @@ dependencies = [
 [[package]]
 name = "relate-markdown"
 version = "1.5.0"
-source = "git+https://github.com/relatedb/relate?rev=2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68#2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68"
+source = "git+https://github.com/Auspicion-ai/relate?rev=2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68#2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68"
 dependencies = [
  "relate-core",
  "saphyr-parser",
@@ -2063,7 +2063,7 @@ dependencies = [
 [[package]]
 name = "relate-model"
 version = "1.5.0"
-source = "git+https://github.com/relatedb/relate?rev=2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68#2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68"
+source = "git+https://github.com/Auspicion-ai/relate?rev=2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68#2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68"
 dependencies = [
  "chrono",
  "indexmap",
@@ -2074,12 +2074,12 @@ dependencies = [
 [[package]]
 name = "relate-names"
 version = "1.5.0"
-source = "git+https://github.com/relatedb/relate?rev=2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68#2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68"
+source = "git+https://github.com/Auspicion-ai/relate?rev=2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68#2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68"
 
 [[package]]
 name = "relate-ontology"
 version = "1.5.0"
-source = "git+https://github.com/relatedb/relate?rev=2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68#2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68"
+source = "git+https://github.com/Auspicion-ai/relate?rev=2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68#2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68"
 dependencies = [
  "indexmap",
  "relate-core",
@@ -2095,7 +2095,7 @@ dependencies = [
 [[package]]
 name = "relate-parser"
 version = "1.5.0"
-source = "git+https://github.com/relatedb/relate?rev=2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68#2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68"
+source = "git+https://github.com/Auspicion-ai/relate?rev=2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68#2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68"
 dependencies = [
  "relate-model",
  "relate-names",
@@ -2104,7 +2104,7 @@ dependencies = [
 [[package]]
 name = "relate-planner"
 version = "1.5.0"
-source = "git+https://github.com/relatedb/relate?rev=2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68#2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68"
+source = "git+https://github.com/Auspicion-ai/relate?rev=2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68#2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68"
 dependencies = [
  "relate-catalog",
  "relate-core",
@@ -2118,12 +2118,12 @@ dependencies = [
 [[package]]
 name = "relate-splitter"
 version = "1.5.0"
-source = "git+https://github.com/relatedb/relate?rev=2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68#2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68"
+source = "git+https://github.com/Auspicion-ai/relate?rev=2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68#2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68"
 
 [[package]]
 name = "relate-storage"
 version = "1.5.0"
-source = "git+https://github.com/relatedb/relate?rev=2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68#2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68"
+source = "git+https://github.com/Auspicion-ai/relate?rev=2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68#2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68"
 dependencies = [
  "arrow",
  "bytes",
@@ -2147,7 +2147,7 @@ dependencies = [
 [[package]]
 name = "relate-write-local"
 version = "1.5.0"
-source = "git+https://github.com/relatedb/relate?rev=2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68#2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68"
+source = "git+https://github.com/Auspicion-ai/relate?rev=2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68#2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68"
 dependencies = [
  "relate-core",
  "relate-engine-api",
