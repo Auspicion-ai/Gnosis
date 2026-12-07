@@ -1838,3 +1838,156 @@ async fn profile_summary_matches() {
         gnosis_relate::SpikeError::Store(StoreError::WikiNotFound)
     ));
 }
+
+// ---------------------------------------------------------------------------
+// Slice 7: ragQuery / ragStream / audit / status
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn rag_query_modes_match() {
+    let (g, gf) = seed_gnosis().await;
+    let (r, _rf) = seed_adapter();
+    let wiki = gf.wiki_a.clone();
+    let provider = FixedProvider(vec![1.0, 0.31, 0.0, 0.0]);
+
+    for mode in [QueryMode::Flat, QueryMode::Vector, QueryMode::Hybrid] {
+        let options = RagQueryOptions {
+            wiki_id: Some(wiki.clone()),
+            top_k: Some(3),
+            mode: Some(mode),
+            ..Default::default()
+        };
+        let gq = g.rag_query("quartz", &options).await.expect("g rag");
+        let rq = r
+            .rag_query("quartz", &options, Some(&provider))
+            .await
+            .expect("r rag");
+        let gids: Vec<(String, String)> = gq
+            .results
+            .iter()
+            .map(|i| (i.document_id.0.clone(), i.node_id.0.clone()))
+            .collect();
+        let rids: Vec<(String, String)> = rq
+            .results
+            .iter()
+            .map(|i| (i.document_id.0.clone(), i.node_id.0.clone()))
+            .collect();
+        assert_eq!(gids, rids, "mode {mode:?}");
+        assert_eq!(
+            format!("{:?}", gq.trace),
+            format!("{:?}", rq.trace),
+            "trace {mode:?}"
+        );
+        assert_eq!(gq.engine, rq.engine);
+    }
+
+    // Validation.
+    for bad in [
+        RagQueryOptions {
+            wiki_id: Some(wiki.clone()),
+            top_k: Some(0),
+            ..Default::default()
+        },
+        RagQueryOptions {
+            wiki_id: Some(wiki.clone()),
+            top_k: Some(51),
+            ..Default::default()
+        },
+        RagQueryOptions {
+            wiki_id: Some(wiki.clone()),
+            max_hops: Some(6),
+            ..Default::default()
+        },
+        RagQueryOptions {
+            wiki_id: Some(wiki.clone()),
+            binary_first_pass: Some(true),
+            binary_candidate_pool: Some(0),
+            ..Default::default()
+        },
+    ] {
+        assert!(matches!(
+            g.rag_query("q", &bad).await.expect_err("g bad"),
+            StoreError::ValidationError(_)
+        ));
+        assert!(matches!(
+            r.rag_query("q", &bad, Some(&provider))
+                .await
+                .expect_err("r bad"),
+            gnosis_relate::SpikeError::Store(StoreError::ValidationError(_))
+        ));
+    }
+    assert!(matches!(
+        g.rag_query("", &RagQueryOptions::default())
+            .await
+            .expect_err("g empty"),
+        StoreError::ValidationError(_)
+    ));
+
+    // Audit: the three queries are recorded in order, same shape.
+    let gl = g.get_query_audit_log().await.expect("g audit");
+    let rl = r.get_query_audit_log().expect("r audit");
+    assert_eq!(gl.len(), 3);
+    assert_eq!(gl.len(), rl.len());
+    for (a, b) in gl.iter().zip(rl.iter()) {
+        assert_eq!(a.query, b.query);
+        assert_eq!(format!("{:?}", a.mode), format!("{:?}", b.mode));
+        assert_eq!(a.result_count, b.result_count);
+        assert_eq!(a.requester, b.requester);
+        assert_eq!(a.filters, b.filters);
+    }
+}
+
+#[tokio::test]
+async fn rag_stream_and_status_match_shape() {
+    let (g, gf) = seed_gnosis().await;
+    let (r, _rf) = seed_adapter();
+    let provider = FixedProvider(vec![1.0, 0.31, 0.0, 0.0]);
+    let options = RagQueryOptions {
+        wiki_id: Some(gf.wiki_a.clone()),
+        top_k: Some(2),
+        mode: Some(QueryMode::Hybrid),
+        ..Default::default()
+    };
+    use futures::StreamExt;
+    let mut gs = g.rag_stream("quartz", &options).await.expect("g stream");
+    let mut rs = r
+        .rag_stream("quartz", &options, Some(&provider))
+        .await
+        .expect("r stream");
+    let mut gids = Vec::new();
+    while let Some(chunk) = gs.next().await {
+        match chunk {
+            gnosis::RagChunk::Result(res) => {
+                gids = res
+                    .results
+                    .iter()
+                    .map(|i| (i.document_id.0.clone(), i.node_id.0.clone()))
+                    .collect();
+            }
+            gnosis::RagChunk::Done => break,
+            gnosis::RagChunk::Error(e) => panic!("g stream error: {e}"),
+        }
+    }
+    let mut rids = Vec::new();
+    while let Some(chunk) = rs.next().await {
+        match chunk {
+            gnosis::RagChunk::Result(res) => {
+                rids = res
+                    .results
+                    .iter()
+                    .map(|i| (i.document_id.0.clone(), i.node_id.0.clone()))
+                    .collect();
+            }
+            gnosis::RagChunk::Done => break,
+            gnosis::RagChunk::Error(e) => panic!("r stream error: {e}"),
+        }
+    }
+    assert_eq!(gids, rids);
+
+    let status = r.get_engine_status();
+    assert_eq!(status.state, gnosis::EngineState::Ready);
+    assert_eq!(status.version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(status.durability, "in-memory");
+    assert!(status.subsystems.store && status.subsystems.lexical && status.subsystems.vector);
+    assert!(!status.subsystems.reranker);
+}

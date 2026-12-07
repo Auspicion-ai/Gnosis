@@ -570,6 +570,39 @@ three query patterns, empty-relation and unknown-node error classes; profile
 5. **`Triple.created_at` lives in a sidecar `triple_store`** in the landed engine —
    a second timestamp source; the adapter keeps it on the edge.
 
-**Next slice:** `ragQuery`/`ragStream` (flat/vector/hybrid + validation and trace
-shapes), the query audit log and `getEngineStatus`, then the **wire layer**
-(22 routes, envelope, status/error map, SSE) and the phase-3 calls (D-2, D-3).
+### Slice 7 — `ragQuery`/`ragStream`, audit log, `getEngineStatus`
+
+**Landed.** `rag_query` with `flat`/`vector`/`hybrid` (validation copied from the
+landed `validate_rag_options`; HyDE's deterministic hypothetical string; the
+contract trace shapes, including `HybridTrace` legs); `rag_stream` (validation
+before the stream, a per-query failure as an `Error` chunk + `Done`);
+`:Audit` rows + `get_query_audit_log`; `get_engine_status` with the `durability`
+axis (`in-memory` / `durable`).
+
+**Parity** (`tests/parity.rs`, 18/18 with the earlier sixteen): the three modes
+return the same `(documentId, nodeId)` order and the same trace shape; the four
+validation fail-states match; the audit log holds the three successful queries in
+order with the same query/mode/result count/requester/filters; the stream yields
+the same result ids; the adapter's status shape is asserted.
+
+**Findings / named gaps:**
+
+1. **Audit is appended only after a successful query** — validation failures
+   leave no entry (matches the landed order).
+2. **`wikiId` is required by the adapter** (the landed surface allows `None` =
+   all wikis). Phase-2 gap; the shell always passes one.
+3. **Graph mode is not ported** (`EngineError` until the walk lands). The hybrid
+   trace still names `graph/vector/lexical` per contract; today the graph leg is
+   empty (as it is in the landed engine with no reference edges), but a corpus
+   with references would expose the gap.
+4. **Unsupported options are accepted and ignored** except where validation
+   rejects them: `multiQuery`, `expand`, `compression`, `subTaskDag`,
+   `binaryFirstPass`. HyDE is implemented with the same deterministic string.
+   The port must implement or explicitly refuse these before P1 sign-off.
+5. **Status reports `embedding: false`** because the adapter holds no wired
+   provider; `state: Ready` with that flag is a phase-2 honesty gap (the landed
+   boot ties `Ready` to a reachable provider).
+
+**Next slice:** the **wire layer** — the 22 routes, envelope, status/error map
+and SSE — over the adapter, then the phase-3 calls (D-2 durability, D-3 index
+freshness) and the test port.

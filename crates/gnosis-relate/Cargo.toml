@@ -14,6 +14,10 @@ relate = { git = "https://github.com/Auspicion-ai/relate", rev = "2e1b4ad81adb06
 # D-6(b): a real inverted index for the lexical leg (relate v1.5.0's FTS is a
 # scan — see docs/specs/relate-rebase-review.md §8.1).
 tantivy = "0.27"
+# ragStream: the chunk stream type the landed RagStore exposes.
+futures = "0.3"
+# The audit log carries QueryAuditFilters (Serialize) as a text column.
+serde_json = "1"
 # ISO-8601 timestamps for the Document-shaped adapter.
 time = { version = "0.3", features = ["formatting"] }
 # The phase-1 adapter returns the landed types (Document/Wiki/RagResultItem),

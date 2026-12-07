@@ -13,11 +13,13 @@ use std::collections::{BTreeMap, HashMap};
 use gnosis::{
     Alias, Authority, Authorship, AuthorshipSource, CandidateFact, Community, CommunityContext,
     CommunityId, CommunityState, ConsistencyReferenceReport, DeclareCommunityOptions, DocState,
-    Document, DocumentId, DocumentSummary, Edge, EdgeKind, EntityPair, Fact, FactList, Graph,
-    GetTriplesFilter, ListFactsFilter, MergeFactsOptions, Node, NodeId, NodeKind, ProfileSummary,
-    ProposalOutcome, QueryTriplesOptions, RagResultItem, ReferenceState, Rejection,
+    Document, DocumentId, DocumentSummary, Edge, EdgeKind, EmbeddingProvider, EngineState,
+    EngineStatus, EngineSubsystems, EntityPair, Fact, FactList, GetTriplesFilter, Graph,
+    HybridTrace, ListFactsFilter, MergeFactsOptions, Node, NodeId, NodeKind, ProfileSummary,
+    ProposalOutcome, QueryAuditEntry, QueryAuditFilters, QueryMode, QueryTriplesOptions, RagChunk,
+    RagQueryOptions, RagResult, RagResultItem, RagStream, RagTrace, ReferenceState, Rejection,
     ResolutionResult, ResolveEntitiesOptions, ResolveOptions, ResolvedFact, Source, StoreError,
-    Triple, TripleDirection, TriplePattern, UpdateFactRequest, Wiki, WikiId,
+    TraceDescriptor, Triple, TripleDirection, TriplePattern, UpdateFactRequest, Wiki, WikiId,
 };
 use relate::Value;
 use time::format_description::well_known::Rfc3339;
@@ -28,18 +30,21 @@ use crate::{rrf, RelateEngine, SpikeError, SpikeResult};
 /// A `RagStore`-shaped facade over [`RelateEngine`].
 pub struct RelateStore {
     engine: RelateEngine,
+    durable: bool,
 }
 
 impl RelateStore {
     pub fn open_memory(dim: usize) -> SpikeResult<Self> {
         Ok(Self {
             engine: RelateEngine::open_memory(dim)?,
+            durable: false,
         })
     }
 
     pub fn open_path(path: &str, dim: usize) -> SpikeResult<Self> {
         Ok(Self {
             engine: RelateEngine::open_path(path, dim)?,
+            durable: true,
         })
     }
 
@@ -172,10 +177,7 @@ impl RelateStore {
                 },
             );
             m.insert("ord".to_string(), Value::Int(ord as i64));
-            m.insert(
-                "created".to_string(),
-                Value::String(now().as_str().into()),
-            );
+            m.insert("created".to_string(), Value::String(now().as_str().into()));
             edge_rows.push(Value::Map(m.into()));
         }
 
@@ -1240,7 +1242,7 @@ impl RelateStore {
         let mut p = BTreeMap::new();
         p.insert(
             "doc".to_string(),
-            Value::String(subject.0.0.as_str().into()),
+            Value::String(subject.0 .0.as_str().into()),
         );
         let ord = c
             .query_with_params(
@@ -1263,19 +1265,25 @@ impl RelateStore {
                 .into(),
             ),
         );
-        p.insert("doc".to_string(), Value::String(subject.0.0.as_str().into()));
+        p.insert(
+            "doc".to_string(),
+            Value::String(subject.0 .0.as_str().into()),
+        );
         p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
-        p.insert("sd".to_string(), Value::String(subject.0.0.as_str().into()));
-        p.insert("sn".to_string(), Value::String(subject.1.0.as_str().into()));
-        p.insert("td".to_string(), Value::String(object.0.0.as_str().into()));
-        p.insert("tn".to_string(), Value::String(object.1.0.as_str().into()));
+        p.insert(
+            "sd".to_string(),
+            Value::String(subject.0 .0.as_str().into()),
+        );
+        p.insert(
+            "sn".to_string(),
+            Value::String(subject.1 .0.as_str().into()),
+        );
+        p.insert("td".to_string(), Value::String(object.0 .0.as_str().into()));
+        p.insert("tn".to_string(), Value::String(object.1 .0.as_str().into()));
         p.insert("rt".to_string(), Value::String(relation.into()));
         p.insert("ord".to_string(), Value::Int(ord));
         p.insert("now".to_string(), Value::String(now.as_str().into()));
-        p.insert(
-            "cross".to_string(),
-            Value::Bool(subject.0 != object.0),
-        );
+        p.insert("cross".to_string(), Value::Bool(subject.0 != object.0));
         c.query_with_params(
             "CREATE (:Edge {edge_id: $id, doc_id: $doc, wiki_id: $wiki, \
                             src_doc: $sd, src_node: $sn, tgt_doc: $td, tgt_node: $tn, \
@@ -1284,7 +1292,10 @@ impl RelateStore {
             p,
         )?;
         let mut pd = BTreeMap::new();
-        pd.insert("doc".to_string(), Value::String(subject.0.0.as_str().into()));
+        pd.insert(
+            "doc".to_string(),
+            Value::String(subject.0 .0.as_str().into()),
+        );
         pd.insert("now".to_string(), Value::String(now.as_str().into()));
         c.query_with_params(
             "MATCH (d:Doc {doc_id: $doc}) SET d.revision = d.revision + 1, d.updated_at = $now",
@@ -1808,6 +1819,190 @@ impl RelateStore {
     }
 
     // ------------------------------------------------------------------
+    // ragQuery / ragStream / audit / status
+    // ------------------------------------------------------------------
+
+    pub async fn rag_query(
+        &self,
+        query: &str,
+        options: &RagQueryOptions,
+        provider: Option<&dyn EmbeddingProvider>,
+    ) -> SpikeResult<RagResult> {
+        validate_rag_options(query, options)?;
+        let wiki = options
+            .wiki_id
+            .clone()
+            .ok_or_else(|| not_ported("wikiId is required by the adapter in phase 1"))?;
+        let mode = options.mode.unwrap_or(QueryMode::Flat);
+        let top_k = options.top_k.unwrap_or(10) as usize;
+
+        let results = match mode {
+            QueryMode::Flat => self.bm25(&wiki, query, top_k)?,
+            QueryMode::Vector => {
+                let provider =
+                    provider.ok_or(SpikeError::Store(StoreError::EmbeddingUnavailable))?;
+                let qvec = embed_query(query, options, provider).await?;
+                self.vector(&wiki, &qvec, top_k)?
+            }
+            QueryMode::Hybrid => {
+                let provider =
+                    provider.ok_or(SpikeError::Store(StoreError::EmbeddingUnavailable))?;
+                let qvec = embed_query(query, options, provider).await?;
+                let fused = self.hybrid(&wiki, query, &qvec, top_k)?;
+                let score = 1.0 / 61.0;
+                fused
+                    .into_iter()
+                    .map(|(d, n)| RagResultItem {
+                        document_id: d,
+                        node_id: n,
+                        score,
+                        snippet: String::new(),
+                        source: Source::Local,
+                        parent: None,
+                        stale: None,
+                    })
+                    .collect()
+            }
+            QueryMode::Graph => {
+                return Err(not_ported("graph mode is not ported yet"));
+            }
+        };
+
+        let trace = match mode {
+            QueryMode::Flat => RagTrace::Flat(TraceDescriptor {
+                mode,
+                engine: "gnosis".into(),
+                top_k: top_k as u64,
+                source: Source::Local,
+            }),
+            QueryMode::Vector => RagTrace::Vector(TraceDescriptor {
+                mode,
+                engine: "gnosis".into(),
+                top_k: top_k as u64,
+                source: Source::Local,
+            }),
+            QueryMode::Hybrid => RagTrace::Hybrid(HybridTrace {
+                mode,
+                engine: "gnosis".into(),
+                legs: vec!["graph".into(), "vector".into(), "lexical".into()],
+                top_k: top_k as u64,
+                source: Source::Local,
+            }),
+            QueryMode::Graph => unreachable!("graph returns early"),
+        };
+        let result = RagResult {
+            query: query.to_string(),
+            results,
+            engine: "gnosis".into(),
+            citations: Vec::new(),
+            trace,
+            blocked_by: None,
+        };
+        self.append_audit(query, options, mode, result.results.len() as u64)?;
+        Ok(result)
+    }
+
+    pub async fn rag_stream(
+        &self,
+        query: &str,
+        options: &RagQueryOptions,
+        provider: Option<&dyn EmbeddingProvider>,
+    ) -> SpikeResult<RagStream> {
+        // Validation errors surface before the stream (the landed shape), while a
+        // per-query failure becomes an `Error` chunk + `Done`.
+        validate_rag_options(query, options)?;
+        let outcome = self.rag_query(query, options, provider).await;
+        let chunks = match outcome {
+            Ok(result) => vec![RagChunk::Result(result), RagChunk::Done],
+            Err(e) => vec![RagChunk::Error(store_error_of(e)), RagChunk::Done],
+        };
+        Ok(Box::pin(futures::stream::iter(chunks)))
+    }
+
+    pub fn get_query_audit_log(&self) -> SpikeResult<Vec<QueryAuditEntry>> {
+        let mut c = self.engine.connection()?;
+        let r = c.query(
+            "MATCH (a:Audit) RETURN a.query AS query, a.filters AS filters, a.mode AS mode, \
+             a.result_count AS count, a.timestamp AS ts, a.requester AS requester \
+             ORDER BY a.ord",
+        )?;
+        Ok(r.rows
+            .iter()
+            .map(|row| QueryAuditEntry {
+                query: as_str(&row[0]).unwrap_or_default(),
+                filters: as_str(&row[1])
+                    .and_then(|s| serde_json::from_str::<QueryAuditFilters>(&s).ok()),
+                mode: parse_query_mode(&as_str(&row[2]).unwrap_or_default()),
+                result_count: as_i64(&row[3]).unwrap_or(0).max(0) as u64,
+                timestamp: as_str(&row[4]).unwrap_or_default(),
+                requester: as_str(&row[5]).unwrap_or_default(),
+            })
+            .collect())
+    }
+
+    fn append_audit(
+        &self,
+        query: &str,
+        options: &RagQueryOptions,
+        mode: QueryMode,
+        result_count: u64,
+    ) -> SpikeResult<()> {
+        let mut c = self.engine.connection()?;
+        let ord = c
+            .query("MATCH (a:Audit) RETURN coalesce(max(a.ord), -1) + 1 AS n")?
+            .rows
+            .first()
+            .and_then(|row| as_i64(&row[0]))
+            .unwrap_or(0);
+        let filters = options
+            .filters
+            .as_ref()
+            .and_then(|f| serde_json::to_string(f).ok())
+            .unwrap_or_default();
+        let mut p = BTreeMap::new();
+        p.insert("q".to_string(), Value::String(query.into()));
+        p.insert("f".to_string(), Value::String(filters.as_str().into()));
+        p.insert("m".to_string(), Value::String(query_mode_str(mode).into()));
+        p.insert("n".to_string(), Value::Int(result_count as i64));
+        p.insert("ts".to_string(), Value::String(now().as_str().into()));
+        p.insert(
+            "r".to_string(),
+            Value::String(
+                options
+                    .requester
+                    .clone()
+                    .unwrap_or_default()
+                    .as_str()
+                    .into(),
+            ),
+        );
+        p.insert("ord".to_string(), Value::Int(ord));
+        c.query_with_params(
+            "CREATE (:Audit {query: $q, filters: $f, mode: $m, result_count: $n, \
+                             timestamp: $ts, requester: $r, ord: $ord})",
+            p,
+        )?;
+        Ok(())
+    }
+
+    pub fn get_engine_status(&self) -> EngineStatus {
+        EngineStatus {
+            state: EngineState::Ready,
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            subsystems: EngineSubsystems {
+                store: true,
+                graph: true,
+                lexical: true,
+                vector: true,
+                embedding: false,
+                reranker: false,
+            },
+            last_error: None,
+            durability: if self.durable { "durable" } else { "in-memory" }.to_string(),
+        }
+    }
+
+    // ------------------------------------------------------------------
     // Retrieval
     // ------------------------------------------------------------------
 
@@ -2000,6 +2195,99 @@ impl RelateStore {
             ReferenceState::Broken
         };
         Ok(Some(state))
+    }
+}
+
+fn validate_rag_options(query: &str, options: &RagQueryOptions) -> SpikeResult<()> {
+    if query.is_empty() {
+        return Err(SpikeError::Store(StoreError::ValidationError(
+            "query must be non-empty".into(),
+        )));
+    }
+    if let Some(top_k) = options.top_k {
+        if !(1..=50).contains(&top_k) {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "topK must be in 1..=50".into(),
+            )));
+        }
+    }
+    if let Some(hops) = options.max_hops {
+        if !(1..=5).contains(&hops) {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "maxHops must be in 1..=5".into(),
+            )));
+        }
+    }
+    if let Some(filters) = &options.filters {
+        if let Some(edge_type) = filters.edge_type {
+            if !matches!(
+                edge_type,
+                EdgeKind::Link | EdgeKind::Embed | EdgeKind::Crosslink
+            ) {
+                return Err(SpikeError::Store(StoreError::ValidationError(
+                    "filters.edgeType must be link, embed, or crosslink".into(),
+                )));
+            }
+        }
+    }
+    if let Some(mq) = &options.multi_query {
+        if mq.enabled && mq.n == 0 {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "multiQuery.n must be a positive integer".into(),
+            )));
+        }
+    }
+    if let Some(true) = options.binary_first_pass {
+        if options.binary_candidate_pool == Some(0) {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "binaryCandidatePool must be a positive integer".into(),
+            )));
+        }
+    }
+    Ok(())
+}
+
+async fn embed_query(
+    query: &str,
+    options: &RagQueryOptions,
+    provider: &dyn EmbeddingProvider,
+) -> SpikeResult<Vec<f32>> {
+    let text = if options.hyde == Some(true) {
+        format!("{query} relevant passage")
+    } else {
+        query.to_string()
+    };
+    Ok(provider.embed(&text).await?)
+}
+
+fn not_ported(_what: &str) -> SpikeError {
+    // The adapter's phase-1 gap surface; the wire layer maps this to 502 until
+    // the feature lands (the port plan's phase 2/3).
+    SpikeError::Store(StoreError::EngineError)
+}
+
+fn store_error_of(e: SpikeError) -> StoreError {
+    match e {
+        SpikeError::Store(s) => s,
+        _ => StoreError::EngineError,
+    }
+}
+
+fn query_mode_str(m: QueryMode) -> &'static str {
+    match m {
+        QueryMode::Flat => "Flat",
+        QueryMode::Graph => "Graph",
+        QueryMode::Vector => "Vector",
+        QueryMode::Hybrid => "Hybrid",
+    }
+}
+
+fn parse_query_mode(s: &str) -> QueryMode {
+    match s {
+        "Graph" => QueryMode::Graph,
+        "Vector" => QueryMode::Vector,
+        "Hybrid" => QueryMode::Hybrid,
+        _ => QueryMode::Flat,
     }
 }
 

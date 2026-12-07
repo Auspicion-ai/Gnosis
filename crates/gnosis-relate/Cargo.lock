@@ -949,8 +949,10 @@ dependencies = [
 name = "gnosis-relate"
 version = "0.1.0"
 dependencies = [
+ "futures",
  "gnosis",
  "relate",
+ "serde_json",
  "tantivy",
  "tempfile",
  "time",

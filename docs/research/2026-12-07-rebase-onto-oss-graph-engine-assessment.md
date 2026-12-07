@@ -532,3 +532,11 @@ not validate `limit` although the contract says 1..=100, and the profile
 summary's order is a HashMap's (parity is asserted on the set of parts).
 `Triple.created_at` is a sidecar in the landed engine; the adapter keeps it on
 the edge.
+
+### Addendum 11 — slice 7: the query surface (2026-12-07)
+
+`ragQuery` (flat/vector/hybrid), `ragStream`, the audit log and
+`getEngineStatus` landed; parity is 18/18 (27/27 with the spine). Named gaps: the
+adapter requires `wikiId`, graph mode is not ported, and the advanced options
+(multiQuery, expand, compression, subTaskDag, binaryFirstPass) are accepted but
+ignored — they must be implemented or explicitly refused before P1 sign-off.
