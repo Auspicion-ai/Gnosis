@@ -417,3 +417,25 @@ Two findings from the spike change the plan:
    the outer workspace and fails (`error inheriting 'edition' …`). The fork
    should live in **its own repository** (pinned by git rev) or the vendored
    manifests must be normalised. This is recorded as gate-1 decision **D-1**.
+
+### Addendum 2 — the performance probe reverses the lexical premise (2026-12-07)
+
+Measured on the branch (`examples/bench.rs`, `examples/probe.rs`, release,
+median of 50):
+
+| operation | 2k nodes | 20k nodes | shape |
+| --- | --- | --- | --- |
+| relate FTS (`FULLTEXT … SEARCH`) | 13.5 ms | 160–176 ms | **linear** |
+| Gnosis lexical (`bm25_search`) | 4.5 ms | 56 ms | linear |
+| relate ANN (`VECTOR … SEARCH`) | 1.0 ms | 5.9 ms | **sublinear** |
+
+relate v1.5.0 executes full-text search as a live BM25 **scan**
+(`relate/relate-executor/src/exec/fulltext/mod.rs`; the plan is
+`NodeByLabelScan … SEARCH, strategy: Walker`), so the lexical leg would be a
+2–3× **regression**, not a win. The vector leg is the opposite and is the
+rebase's real retrieval benefit.
+
+Consequence: option A's benefit column is now *storage + transactions + Cypher +
+ANN*, not "a real BM25 index". The lexical leg must be re-homed — keep Gnosis's
+BM25, add `tantivy`, or patch the fork with a postings list — before phase 1.
+Recorded as decision **D-6** in `docs/specs/relate-rebase-review.md` §10.

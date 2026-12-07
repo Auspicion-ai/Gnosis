@@ -14,7 +14,8 @@
 use std::time::{Duration, Instant};
 
 use gnosis::{
-    CreateDocumentRequest, Graph, Node, NodeId, NodeKind, RagStore, Store, UpdateDocumentRequest,
+    CreateDocumentRequest, Edge, EdgeKind, Graph, Node, NodeId, NodeKind, RagStore, Store,
+    UpdateDocumentRequest,
 };
 use gnosis_relate::{RelateEngine, SpikeNode};
 
@@ -117,6 +118,26 @@ fn main() {
             target: None,
         })
         .collect();
+    // §4.1: exactly one doc-head and one doc-end.
+    let first = gnodes[0].node_id.clone();
+    let edges = vec![
+        Edge {
+            source: (gdoc.document_id.clone(), NodeId("ROOT".into())),
+            target: (gdoc.document_id.clone(), first.clone()),
+            kind: EdgeKind::DocHead,
+            state: None,
+            cross_wiki: false,
+            relation_type: None,
+        },
+        Edge {
+            source: (gdoc.document_id.clone(), first),
+            target: (gdoc.document_id.clone(), NodeId("END".into())),
+            kind: EdgeKind::DocEnd,
+            state: None,
+            cross_wiki: false,
+            relation_type: None,
+        },
+    ];
     let t = Instant::now();
     rt.block_on(store.update_document(
         &gdoc.document_id,
@@ -124,7 +145,7 @@ fn main() {
             base_revision: 0,
             graph: Graph {
                 nodes: gnodes,
-                edges: vec![],
+                edges,
             },
             title: None,
             tags: None,

@@ -47,7 +47,7 @@ assessment flagged and this spike confirms or sharpens:
 
 | # | Condition | Status |
 | --- | --- | --- |
-| V-1 | The retrieval legs (BM25, ANN, RRF) must be reachable without a fork patch | **Confirmed by the spike** — `FULLTEXT INDEX … SEARCH`, `VECTOR INDEX … SEARCH` with in-search prefilter, and an exact-RRF fusion all run on the public API |
+| V-1 | The retrieval legs (BM25, ANN, RRF) must be reachable without a fork patch | **Reachable, but the BM25 premise failed on measurement** — `FULLTEXT INDEX … SEARCH` runs and returns correct BM25 ranks, yet it is executed as a **live in-memory scan** (`relate/relate-executor/src/exec/fulltext/mod.rs`: *"the live BM25 scan"*), O(label cardinality). `VECTOR INDEX … SEARCH` is index-backed (sublinear). See §8. |
 | V-2 | The commit sequence (change cursor / commit token) must be obtainable | **Confirmed, better than expected** — `QueryResult.bookmark` is `relate:<n>`, the store's monotonic commit sequence (ADR-0502 §7), so items 18/20 of the add-on list drop from **M** to **S** and need no patch |
 | V-3 | The domain layer must be expressible in Cypher without triggers | **Open** — reference-state derivation, community staleness, fact grounding and entity resolution are propagation-heavy; they must ride the caller's transaction. This is the port's main semantic risk |
 | V-4 | The fork must be maintainable | **Weak** — no upstream PRs; every security fix is a manual re-sync. The fork should live in **its own repository**, not as an in-tree vendor (see §4.1) |
@@ -81,10 +81,19 @@ assessment flagged and this spike confirms or sharpens:
    runs as a **standalone package** (`cargo test --manifest-path
    crates/gnosis-relate/Cargo.toml`). This is a layout constraint on the fork,
    not a blocker — see §4.1.
+7. **The lexical leg is slower than what it would replace (measured).** relate
+   v1.5.0 executes full-text `SEARCH` as a live BM25 **scan**, not an inverted
+   index seek: 13.5 ms at 2k nodes, 160 ms at 20k. Gnosis's own lexical leg
+   scans the same corpus in 4.5 ms / 56 ms. Porting the lexical leg to relate
+   as-is would be a **2–3× regression**, and the hybrid inherits it. The vector
+   leg is the opposite: ANN is 1.0 ms at 2k and 5.9 ms at 20k (sublinear).
 
-**Verdict on the critique:** none of the six invalidates the proposal, but (5)
-and (6) change *how* the fork should be packaged, and (3) must be decided by the
-owner before phase 2.
+**Verdict on the critique:** none of the seven invalidates the proposal, but (5)
+and (6) change *how* the fork should be packaged, (3) must be decided by the
+owner before phase 2, and **(7) removes the lexical leg from the rebase's
+benefit column** — it must be re-homed (keep Gnosis's BM25, add tantivy, or
+patch the fork with a real inverted index) before phase 1 can claim a
+performance win.
 
 ---
 
@@ -226,6 +235,37 @@ A performance probe rides beside the tests:
 — same corpus, same lexical query, medians for relate's indexed BM25 / ANN /
 hybrid against Gnosis's scan-and-score lexical leg and one-document ingest.
 
+### 8.1 Measured results (2026-12-07, release build, median of 50)
+
+| operation | 2,000 nodes | 20,000 nodes | shape |
+| --- | --- | --- | --- |
+| relate BM25 (`FULLTEXT … SEARCH`) | 13.5 ms | 160–176 ms | **linear** (~8.8 µs/node) |
+| Gnosis lexical (`bm25_search`) | 4.5 ms | 56 ms | linear (~2.8 µs/node) |
+| relate vector (`VECTOR INDEX … SEARCH`) | 1.0 ms | 5.9 ms | **sublinear** |
+| relate batch ingest | 114 ms | 1,192 ms | linear |
+| Gnosis one-document ingest | 2.4 ms | 35 ms | linear |
+| `Database::connect()` | 1.4 µs | 1.5 µs | constant |
+
+**Verdict.** The vector premise holds; the lexical premise does not. The source
+is explicit: full-text candidate generation is *"the live BM25 scan"*
+(`relate/relate-executor/src/exec/fulltext/mod.rs`), and the planner renders
+`SEARCH` as `NodeByLabelScan … SEARCH, strategy: Walker` — a per-row predicate,
+not an index seek. `EXPLAIN`/`PROFILE` confirm it, and the procedure form
+(`db.index.fulltext.queryNodes`) measures the same, so it is the implementation,
+not the query shape.
+
+Consequences for the port:
+
+- **Do not move the lexical leg onto relate's FTS in phase 1.** Keep Gnosis's
+  BM25 (2–3× faster), or add a real inverted index (`tantivy`) beside relate,
+  or make a postings-list implementation the fork's first substantial patch.
+  The last option turns "no patches" into a main-subsystem fork and should be
+  costed as such (≈4–8 weeks).
+- **The hybrid leg must not be `relate FTS + relate ANN`** until the lexical
+  half is fixed; a hybrid at 20k would be ~180 ms, dominated by the scan.
+- **The vector leg is the rebase's real win** (sublinear, and Gnosis has no ANN
+  at all), together with storage/transactions/Cypher.
+
 **Not in the spike:** RagStore port, wire layer, durability modes, domain
 semantics (reference states, facts, communities, authorship), test port,
 fork patches, performance numbers.
@@ -234,11 +274,12 @@ fork patches, performance numbers.
 
 ## 9. Costs / benefits
 
-**Benefits bought:** a real BM25 index (no per-query corpus scan), a real ANN
-index (no frozen brute-force snapshot), transactional index freshness (deletes a
-defect class), Cypher/GQL + TCK-tested semantics, WAL/checkpoint/recovery,
-`Database::clone`, streaming results, statement timeouts, cancellation, read-only
-access mode, and nine language bindings.
+**Benefits bought:** a real **ANN** index (no frozen brute-force snapshot —
+measured sublinear), transactional index freshness (deletes a defect class),
+Cypher/GQL + TCK-tested semantics, WAL/checkpoint/recovery, `Database::clone`,
+streaming results, statement timeouts, cancellation, read-only access mode, and
+nine language bindings. **Not bought (measured):** a faster lexical leg —
+relate's FTS is a scan and is slower than Gnosis's; see §8.1.
 
 **Costs paid:** 12–18 person-weeks to P1 (adapter) or 16–24 (fork-and-port), a
 permanent fork tax, two contract decisions (durability format, index-freshness),
@@ -258,3 +299,10 @@ and the loss of the current suite as a *self-contained* oracle until it is fixed
    (16–24 pw) in one go.
 5. **D-5 — parity oracle:** fix the three rustdoc-dependent A1 blind tests before
    the port starts (a clean checkout must be green).
+6. **D-6 — the lexical leg (new, from the performance probe):** relate's FTS is a
+   scan and slower than Gnosis's. Choose: (a) keep Gnosis's BM25 beside relate
+   (dual-write, consistency burden), (b) add `tantivy` as the lexical engine
+   (real inverted index, extra dependency), or (c) make a postings-list
+   implementation the fork's first substantial patch (≈4–8 weeks). Until D-6 is
+   settled, phase 1 can port the **vector** leg and the **storage/transaction**
+   layer, but not the lexical/hybrid legs.
