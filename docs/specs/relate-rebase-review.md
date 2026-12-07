@@ -543,6 +543,33 @@ authorship; the non-canonical member is **unchanged**; conflicting values →
    `Ok(accepted:false)`; grounding and duplicate-key failures are `Err`. The wire
    layer must preserve that split.
 
-**Next slice:** the **wire layer** — the 22 routes, envelope, status/error map and
-SSE — against the adapter, then the phase-3 contract calls (D-2 durability,
-D-3 index freshness).
+### Slice 6 — triples and the profile summary
+
+**Landed.** `add_triple` (a `Relation` edge on the subject document, `relation`
+= `relation_type`, cross-document flag, revision bump), `get_triples`
+(out/in/both + `relation_type` filter) and `query_triples` (wildcard
+subject/relation/object, optional limit), all over the `:Edge` store;
+`get_profile_summary` (`"key: value; …"` over the wiki's facts + `fact_count`).
+
+**Parity** (`tests/parity.rs`, 16/16 with the earlier fourteen): triple fields
+(`created_at` excluded — wall clock), out/in/both sets, relation filter, all
+three query patterns, empty-relation and unknown-node error classes; profile
+`fact_count` and summary parts as a set, unknown wiki → `WikiNotFound`.
+
+**Findings (port decisions):**
+
+1. **A triple is a `Relation` edge**; `relation` and `relation_type` are the same
+   string, and the subject document's revision bumps on every add.
+2. **`query_triples` does not validate `limit`** although the contract says
+   1..=100 — the landed code just truncates. The adapter mirrors the code; the
+   contract/implementation gap is a tracker item, not a port bug.
+3. **`get_triples` validates the node** (unknown → `ValidationError`) and rejects
+   an empty `relationType`.
+4. **The profile summary's order is a HashMap's**, not sorted. Parity is asserted
+   on the **set** of `"key: value"` parts (the adapter uses `ORDER BY fact_key`).
+5. **`Triple.created_at` lives in a sidecar `triple_store`** in the landed engine —
+   a second timestamp source; the adapter keeps it on the edge.
+
+**Next slice:** `ragQuery`/`ragStream` (flat/vector/hybrid + validation and trace
+shapes), the query audit log and `getEngineStatus`, then the **wire layer**
+(22 routes, envelope, status/error map, SSE) and the phase-3 calls (D-2, D-3).

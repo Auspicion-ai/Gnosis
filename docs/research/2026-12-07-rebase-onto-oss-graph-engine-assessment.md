@@ -523,3 +523,12 @@ merged members (it enriches the canonical only), the presented `authorship`
 never sets the merged record (max-authority member wins), and the candidate gate
 mixes `Ok(accepted:false)` schema rejections with `Err` grounding/duplicate
 failures.
+
+### Addendum 10 — slice 6: triples and profile (2026-12-07)
+
+Triples (`add`/`get`/`query`) and the profile summary landed; parity is 16/16
+(25/25 with the spine). Two contract/implementation notes: `queryTriples` does
+not validate `limit` although the contract says 1..=100, and the profile
+summary's order is a HashMap's (parity is asserted on the set of parts).
+`Triple.created_at` is a sidecar in the landed engine; the adapter keeps it on
+the edge.

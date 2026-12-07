@@ -1673,3 +1673,168 @@ async fn merge_facts_matches() {
         gnosis_relate::SpikeError::Store(StoreError::ValidationError(_))
     ));
 }
+
+// ---------------------------------------------------------------------------
+// Slice 6: triples and the profile summary
+// ---------------------------------------------------------------------------
+
+fn triple_brief(t: &gnosis::Triple) -> (String, String, String, String, String, String, String) {
+    (
+        t.subject.0 .0.clone(),
+        t.subject.1 .0.clone(),
+        t.relation.clone(),
+        t.object.0 .0.clone(),
+        t.object.1 .0.clone(),
+        t.relation_type.clone(),
+        // created_at is wall-clock; excluded from equality by blanking it.
+        String::new(),
+    )
+}
+
+fn sorted_triples(
+    v: &[gnosis::Triple],
+) -> Vec<(String, String, String, String, String, String, String)> {
+    let mut out: Vec<_> = v.iter().map(triple_brief).collect();
+    out.sort();
+    out
+}
+
+#[tokio::test]
+async fn triples_match() {
+    let (g, gf) = seed_gnosis().await;
+    let (r, _rf) = seed_adapter();
+    let wiki = gf.wiki_a.clone();
+    let a1 = (gf.doc_a1.clone(), NodeId("a1".into()));
+    let a2 = (gf.doc_a1.clone(), NodeId("a2".into()));
+    let a4 = (gf.doc_a2.clone(), NodeId("a4".into()));
+
+    let gt1 = g.add_triple(&a1, "knows", &a2, &wiki).await.expect("g t1");
+    let rt1 = r.add_triple(&a1, "knows", &a2, &wiki).expect("r t1");
+    assert_eq!(triple_brief(&gt1), triple_brief(&rt1));
+    g.add_triple(&a1, "cites", &a4, &wiki).await.expect("g t2");
+    r.add_triple(&a1, "cites", &a4, &wiki).expect("r t2");
+
+    let out_opts = gnosis::GetTriplesFilter {
+        direction: gnosis::TripleDirection::Out,
+        relation_type: None,
+        wiki_id: wiki.clone(),
+    };
+    let gout = g.get_triples(&a1, &out_opts).await.expect("g out");
+    let rout = r.get_triples(&a1, &out_opts).expect("r out");
+    assert_eq!(sorted_triples(&gout), sorted_triples(&rout));
+    assert_eq!(gout.len(), 2);
+
+    let in_opts = gnosis::GetTriplesFilter {
+        direction: gnosis::TripleDirection::In,
+        relation_type: None,
+        wiki_id: wiki.clone(),
+    };
+    let gin = g.get_triples(&a2, &in_opts).await.expect("g in");
+    let rin = r.get_triples(&a2, &in_opts).expect("r in");
+    assert_eq!(sorted_triples(&gin), sorted_triples(&rin));
+    assert_eq!(gin.len(), 1);
+
+    let both_opts = gnosis::GetTriplesFilter {
+        direction: gnosis::TripleDirection::Both,
+        relation_type: Some("knows".into()),
+        wiki_id: wiki.clone(),
+    };
+    let gboth = g.get_triples(&a1, &both_opts).await.expect("g both");
+    let rboth = r.get_triples(&a1, &both_opts).expect("r both");
+    assert_eq!(sorted_triples(&gboth), sorted_triples(&rboth));
+    assert_eq!(gboth.len(), 1);
+
+    // queryTriples patterns.
+    let pattern = gnosis::TriplePattern {
+        subject: Some(a1.clone()),
+        relation: None,
+        object: None,
+    };
+    let opts = gnosis::QueryTriplesOptions {
+        wiki_id: wiki.clone(),
+        limit: None,
+    };
+    let gq = g.query_triples(&pattern, &opts).await.expect("g q");
+    let rq = r.query_triples(&pattern, &opts).expect("r q");
+    assert_eq!(sorted_triples(&gq), sorted_triples(&rq));
+
+    let by_rel = gnosis::TriplePattern {
+        subject: None,
+        relation: Some("cites".into()),
+        object: None,
+    };
+    let gqr = g.query_triples(&by_rel, &opts).await.expect("g qr");
+    let rqr = r.query_triples(&by_rel, &opts).expect("r qr");
+    assert_eq!(sorted_triples(&gqr), sorted_triples(&rqr));
+    assert_eq!(gqr.len(), 1);
+
+    // Error classes.
+    assert!(matches!(
+        g.add_triple(&a1, "", &a2, &wiki)
+            .await
+            .expect_err("g empty rel"),
+        StoreError::ValidationError(_)
+    ));
+    assert!(matches!(
+        r.add_triple(&a1, "", &a2, &wiki).expect_err("r empty rel"),
+        gnosis_relate::SpikeError::Store(StoreError::ValidationError(_))
+    ));
+    let missing = (gf.doc_a1.clone(), NodeId("nope".into()));
+    assert!(matches!(
+        g.get_triples(&missing, &out_opts)
+            .await
+            .expect_err("g missing"),
+        StoreError::ValidationError(_)
+    ));
+    assert!(matches!(
+        r.get_triples(&missing, &out_opts).expect_err("r missing"),
+        gnosis_relate::SpikeError::Store(StoreError::ValidationError(_))
+    ));
+}
+
+#[tokio::test]
+async fn profile_summary_matches() {
+    let (g, gf) = seed_gnosis().await;
+    let (r, _rf) = seed_adapter();
+    let wiki = gf.wiki_a.clone();
+    let cite = (gf.doc_a1.clone(), NodeId("a1".into()));
+    for (key, value) in [("b", "two"), ("a", "one")] {
+        g.create_fact(
+            &wiki,
+            &gf.doc_a1,
+            key,
+            value,
+            std::slice::from_ref(&cite),
+            &author_human(),
+        )
+        .await
+        .expect("g fact");
+        r.create_fact(
+            &wiki,
+            &gf.doc_a1,
+            key,
+            value,
+            std::slice::from_ref(&cite),
+            &author_human(),
+        )
+        .expect("r fact");
+    }
+    let gp = g.get_profile_summary(&wiki).await.expect("g profile");
+    let rp = r.get_profile_summary(&wiki).expect("r profile");
+    assert_eq!(gp.fact_count, rp.fact_count);
+    let gparts: BTreeSet<_> = gp.summary.split("; ").collect();
+    let rparts: BTreeSet<_> = rp.summary.split("; ").collect();
+    assert_eq!(gparts, rparts);
+
+    assert!(matches!(
+        g.get_profile_summary(&gnosis::WikiId("wiki-nope".into()))
+            .await
+            .expect_err("g wiki"),
+        StoreError::WikiNotFound
+    ));
+    assert!(matches!(
+        r.get_profile_summary(&gnosis::WikiId("wiki-nope".into()))
+            .expect_err("r wiki"),
+        gnosis_relate::SpikeError::Store(StoreError::WikiNotFound)
+    ));
+}

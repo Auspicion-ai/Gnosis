@@ -14,9 +14,10 @@ use gnosis::{
     Alias, Authority, Authorship, AuthorshipSource, CandidateFact, Community, CommunityContext,
     CommunityId, CommunityState, ConsistencyReferenceReport, DeclareCommunityOptions, DocState,
     Document, DocumentId, DocumentSummary, Edge, EdgeKind, EntityPair, Fact, FactList, Graph,
-    ListFactsFilter, MergeFactsOptions, Node, NodeId, NodeKind, ProposalOutcome, RagResultItem,
-    ReferenceState, Rejection, ResolutionResult, ResolveEntitiesOptions, ResolveOptions,
-    ResolvedFact, Source, StoreError, UpdateFactRequest, Wiki, WikiId,
+    GetTriplesFilter, ListFactsFilter, MergeFactsOptions, Node, NodeId, NodeKind, ProfileSummary,
+    ProposalOutcome, QueryTriplesOptions, RagResultItem, ReferenceState, Rejection,
+    ResolutionResult, ResolveEntitiesOptions, ResolveOptions, ResolvedFact, Source, StoreError,
+    Triple, TripleDirection, TriplePattern, UpdateFactRequest, Wiki, WikiId,
 };
 use relate::Value;
 use time::format_description::well_known::Rfc3339;
@@ -171,6 +172,10 @@ impl RelateStore {
                 },
             );
             m.insert("ord".to_string(), Value::Int(ord as i64));
+            m.insert(
+                "created".to_string(),
+                Value::String(now().as_str().into()),
+            );
             edge_rows.push(Value::Map(m.into()));
         }
 
@@ -273,7 +278,8 @@ impl RelateStore {
                      CREATE (:Edge {edge_id: e.id, doc_id: $doc, wiki_id: $wiki, \
                                     src_doc: e.sd, src_node: e.sn, tgt_doc: e.td, \
                                     tgt_node: e.tn, kind: e.kind, state: e.state, \
-                                    cross_wiki: e.cross, relation_type: e.rt, ord: e.ord})",
+                                    cross_wiki: e.cross, relation_type: e.rt, ord: e.ord, \
+                                    created_at: e.created})",
                     pe,
                 )?;
             }
@@ -1210,6 +1216,222 @@ impl RelateStore {
     }
 
     // ------------------------------------------------------------------
+    // Triples
+    // ------------------------------------------------------------------
+
+    pub fn add_triple(
+        &self,
+        subject: &(DocumentId, NodeId),
+        relation: &str,
+        object: &(DocumentId, NodeId),
+        wiki_id: &WikiId,
+    ) -> SpikeResult<Triple> {
+        self.require_wiki(wiki_id)?;
+        if relation.is_empty() {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "relation must be non-empty".into(),
+            )));
+        }
+        if !self.node_exists(&subject.0, &subject.1)? || !self.node_exists(&object.0, &object.1)? {
+            return Err(SpikeError::Store(StoreError::DocumentNotFound));
+        }
+        let now = now();
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert(
+            "doc".to_string(),
+            Value::String(subject.0.0.as_str().into()),
+        );
+        let ord = c
+            .query_with_params(
+                "MATCH (e:Edge {doc_id: $doc}) RETURN coalesce(max(e.ord), -1) + 1 AS n",
+                p,
+            )?
+            .rows
+            .first()
+            .and_then(|row| as_i64(&row[0]))
+            .unwrap_or(0);
+        let mut p = BTreeMap::new();
+        p.insert(
+            "id".to_string(),
+            Value::String(
+                format!(
+                    "{}/{}->{}/{}:Relation",
+                    subject.0 .0, subject.1 .0, object.0 .0, object.1 .0
+                )
+                .as_str()
+                .into(),
+            ),
+        );
+        p.insert("doc".to_string(), Value::String(subject.0.0.as_str().into()));
+        p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
+        p.insert("sd".to_string(), Value::String(subject.0.0.as_str().into()));
+        p.insert("sn".to_string(), Value::String(subject.1.0.as_str().into()));
+        p.insert("td".to_string(), Value::String(object.0.0.as_str().into()));
+        p.insert("tn".to_string(), Value::String(object.1.0.as_str().into()));
+        p.insert("rt".to_string(), Value::String(relation.into()));
+        p.insert("ord".to_string(), Value::Int(ord));
+        p.insert("now".to_string(), Value::String(now.as_str().into()));
+        p.insert(
+            "cross".to_string(),
+            Value::Bool(subject.0 != object.0),
+        );
+        c.query_with_params(
+            "CREATE (:Edge {edge_id: $id, doc_id: $doc, wiki_id: $wiki, \
+                            src_doc: $sd, src_node: $sn, tgt_doc: $td, tgt_node: $tn, \
+                            kind: 'Relation', state: null, cross_wiki: $cross, \
+                            relation_type: $rt, ord: $ord, created_at: $now})",
+            p,
+        )?;
+        let mut pd = BTreeMap::new();
+        pd.insert("doc".to_string(), Value::String(subject.0.0.as_str().into()));
+        pd.insert("now".to_string(), Value::String(now.as_str().into()));
+        c.query_with_params(
+            "MATCH (d:Doc {doc_id: $doc}) SET d.revision = d.revision + 1, d.updated_at = $now",
+            pd,
+        )?;
+        Ok(Triple {
+            subject: subject.clone(),
+            relation: relation.to_string(),
+            object: object.clone(),
+            relation_type: relation.to_string(),
+            created_at: now,
+        })
+    }
+
+    pub fn get_triples(
+        &self,
+        node: &(DocumentId, NodeId),
+        options: &GetTriplesFilter,
+    ) -> SpikeResult<Vec<Triple>> {
+        self.require_wiki(&options.wiki_id)?;
+        if !self.node_exists(&node.0, &node.1)? {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "node does not exist in document".into(),
+            )));
+        }
+        if let Some(rt) = &options.relation_type {
+            if rt.is_empty() {
+                return Err(SpikeError::Store(StoreError::ValidationError(
+                    "relationType must be non-empty".into(),
+                )));
+            }
+        }
+        let mut out = Vec::new();
+        if matches!(
+            options.direction,
+            TripleDirection::Out | TripleDirection::Both
+        ) {
+            out.extend(self.query_triple_rows(
+                "MATCH (e:Edge {wiki_id: $wiki, kind: 'Relation', src_doc: $doc, src_node: $node}) \
+                 RETURN e.src_doc AS sd, e.src_node AS sn, e.tgt_doc AS td, e.tgt_node AS tn, \
+                        e.relation_type AS rt, e.created_at AS created \
+                 ORDER BY e.ord",
+                [
+                    ("wiki", options.wiki_id.0.clone()),
+                    ("doc", node.0.0.clone()),
+                    ("node", node.1.0.clone()),
+                ],
+            )?);
+        }
+        if matches!(
+            options.direction,
+            TripleDirection::In | TripleDirection::Both
+        ) {
+            out.extend(self.query_triple_rows(
+                "MATCH (e:Edge {wiki_id: $wiki, kind: 'Relation', tgt_doc: $doc, tgt_node: $node}) \
+                 RETURN e.src_doc AS sd, e.src_node AS sn, e.tgt_doc AS td, e.tgt_node AS tn, \
+                        e.relation_type AS rt, e.created_at AS created \
+                 ORDER BY e.doc_id, e.ord",
+                [
+                    ("wiki", options.wiki_id.0.clone()),
+                    ("doc", node.0.0.clone()),
+                    ("node", node.1.0.clone()),
+                ],
+            )?);
+        }
+        if let Some(rt) = &options.relation_type {
+            out.retain(|t| &t.relation_type == rt);
+        }
+        Ok(out)
+    }
+
+    pub fn query_triples(
+        &self,
+        pattern: &TriplePattern,
+        options: &QueryTriplesOptions,
+    ) -> SpikeResult<Vec<Triple>> {
+        self.require_wiki(&options.wiki_id)?;
+        let mut out = self.query_triple_rows(
+            "MATCH (e:Edge {wiki_id: $wiki, kind: 'Relation'}) \
+             RETURN e.src_doc AS sd, e.src_node AS sn, e.tgt_doc AS td, e.tgt_node AS tn, \
+                    e.relation_type AS rt, e.created_at AS created \
+             ORDER BY e.doc_id, e.ord",
+            [("wiki", options.wiki_id.0.clone())],
+        )?;
+        if let Some(s) = &pattern.subject {
+            out.retain(|t| &t.subject == s);
+        }
+        if let Some(r) = &pattern.relation {
+            out.retain(|t| &t.relation_type == r);
+        }
+        if let Some(o) = &pattern.object {
+            out.retain(|t| &t.object == o);
+        }
+        if let Some(limit) = options.limit {
+            out.truncate(limit as usize);
+        }
+        Ok(out)
+    }
+
+    fn query_triple_rows<const N: usize>(
+        &self,
+        query: &str,
+        params: [(&str, String); N],
+    ) -> SpikeResult<Vec<Triple>> {
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        for (k, v) in params {
+            p.insert(k.to_string(), Value::String(v.as_str().into()));
+        }
+        let r = c.query_with_params(query, p)?;
+        Ok(r.rows.iter().map(|row| triple_from_row(row)).collect())
+    }
+
+    // ------------------------------------------------------------------
+    // Agent-memory surface
+    // ------------------------------------------------------------------
+
+    pub fn get_profile_summary(&self, wiki_id: &WikiId) -> SpikeResult<ProfileSummary> {
+        self.require_wiki(wiki_id)?;
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
+        let r = c.query_with_params(
+            "MATCH (f:Fact {wiki_id: $wiki}) RETURN f.fact_key AS k, f.value AS v ORDER BY k",
+            p,
+        )?;
+        let summary = r
+            .rows
+            .iter()
+            .map(|row| {
+                format!(
+                    "{}: {}",
+                    as_str(&row[0]).unwrap_or_default(),
+                    as_str(&row[1]).unwrap_or_default()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        Ok(ProfileSummary {
+            wiki_id: wiki_id.clone(),
+            summary,
+            regenerated_at: now(),
+            fact_count: r.rows.len() as u64,
+        })
+    }
+
+    // ------------------------------------------------------------------
     // Communities
     // ------------------------------------------------------------------
 
@@ -1778,6 +2000,23 @@ impl RelateStore {
             ReferenceState::Broken
         };
         Ok(Some(state))
+    }
+}
+
+fn triple_from_row(row: &[Value]) -> Triple {
+    let relation = as_str(&row[4]).unwrap_or_default();
+    Triple {
+        subject: (
+            DocumentId(as_str(&row[0]).unwrap_or_default()),
+            NodeId(as_str(&row[1]).unwrap_or_default()),
+        ),
+        relation: relation.clone(),
+        object: (
+            DocumentId(as_str(&row[2]).unwrap_or_default()),
+            NodeId(as_str(&row[3]).unwrap_or_default()),
+        ),
+        relation_type: relation,
+        created_at: as_str(&row[5]).unwrap_or_default(),
     }
 }
 
