@@ -10,10 +10,11 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use gnosis::{
-    CreateDocumentRequest, DerivedIndexes, DocState, DocumentId, Edge, EdgeKind, EmbeddingProvider,
-    EngineState, FieldType, FirstPassOptions, Graph, LexicalIndex, ListDocumentsFilter,
-    ListFactsFilter, Node, NodeId, NodeKind, QueryMode, RagQueryOptions, RagStore, ReferenceState,
-    ResolveOptions, Store, StoreError, UpdateDocumentRequest, VectorIndex, WikiId,
+    CreateDocumentRequest, DeclareCommunityOptions, DerivedIndexes, DocState, DocumentId, Edge,
+    EdgeKind, EmbeddingProvider, EngineState, FieldType, FirstPassOptions, Graph, LexicalIndex,
+    ListDocumentsFilter, ListFactsFilter, Node, NodeId, NodeKind, QueryMode, RagQueryOptions,
+    RagStore, ReferenceState, ResolveEntitiesOptions, ResolveOptions, Store, StoreError,
+    UpdateDocumentRequest, VectorIndex, WikiId,
 };
 use gnosis_relate::RelateStore;
 
@@ -982,6 +983,20 @@ async fn update_fact_propagates_stale_to_embeds() {
     r.update_document(&source_r.document_id, &make(&source_r.document_id), &[], 0)
         .expect("r src update");
 
+    // A community that incorporates the fact location.
+    let members = vec![fact_loc.clone()];
+    let copts = DeclareCommunityOptions {
+        summary: "fact cluster".into(),
+        wiki_id: wiki.clone(),
+    };
+    let gc = g
+        .declare_community(&members, &copts, &author_human())
+        .await
+        .expect("g comm");
+    let rc = r
+        .declare_community(&members, &copts, &author_human())
+        .expect("r comm");
+
     let state_of = |d: &gnosis::Document| {
         d.graph
             .edges
@@ -1030,6 +1045,16 @@ async fn update_fact_propagates_stale_to_embeds() {
     assert_eq!(state_of(&gs), Some(ReferenceState::Stale));
     assert_eq!(state_of(&gs), state_of(&rs));
     assert_eq!(gs.revision, rs.revision);
+    assert_eq!(
+        g.community_state(&gc.community_id)
+            .await
+            .expect("g fact comm"),
+        gnosis::CommunityState::Stale
+    );
+    assert_eq!(
+        r.community_state(&rc.community_id).expect("r fact comm"),
+        gnosis::CommunityState::Stale
+    );
 }
 
 #[tokio::test]
@@ -1132,4 +1157,289 @@ async fn resolve_references_matches() {
             .expect_err("r hops"),
         gnosis_relate::SpikeError::Store(StoreError::HopLimitExceeded)
     ));
+}
+
+// ---------------------------------------------------------------------------
+// Slice 4: communities and entity resolution
+// ---------------------------------------------------------------------------
+
+async fn seed_community_pair() -> (Store, RelateStore, WikiId, DocumentId, DocumentId) {
+    let (g, gf) = seed_gnosis().await;
+    let (r, _rf) = seed_adapter();
+    (g, r, gf.wiki_a, gf.doc_a1, gf.doc_a2)
+}
+
+fn community_brief(
+    c: &gnosis::Community,
+) -> (
+    String,
+    String,
+    String,
+    Vec<(String, String)>,
+    String,
+    String,
+) {
+    (
+        c.community_id.0.clone(),
+        c.wiki_id.0.clone(),
+        c.summary.clone(),
+        c.members
+            .iter()
+            .map(|(d, n)| (d.0.clone(), n.0.clone()))
+            .collect(),
+        format!("{:?}", c.authorship.source),
+        format!("{:?}", c.authorship.authority),
+    )
+}
+
+#[tokio::test]
+async fn community_lifecycle_and_staleness_match() {
+    let (g, r, wiki, doc_a1, doc_a2) = seed_community_pair().await;
+    let members = vec![
+        (doc_a1.clone(), NodeId("a1".into())),
+        (doc_a1.clone(), NodeId("a2".into())),
+    ];
+    let options = DeclareCommunityOptions {
+        summary: "rocks".into(),
+        wiki_id: wiki.clone(),
+    };
+    let gc = g
+        .declare_community(&members, &options, &author_human())
+        .await
+        .expect("g declare");
+    let rc = r
+        .declare_community(&members, &options, &author_human())
+        .expect("r declare");
+    assert_eq!(community_brief(&gc), community_brief(&rc));
+
+    assert_eq!(
+        g.community_state(&gc.community_id).await.expect("g state"),
+        r.community_state(&rc.community_id).expect("r state")
+    );
+    let gctx = g
+        .get_community_context(&gc.community_id)
+        .await
+        .expect("g ctx");
+    let rctx = r.get_community_context(&rc.community_id).expect("r ctx");
+    assert_eq!(gctx.community_id, rctx.community_id);
+    assert_eq!(gctx.summary, rctx.summary);
+    assert_eq!(gctx.members, rctx.members);
+    assert_eq!(gctx.state, rctx.state);
+
+    // Summary update: authoritative, does not clear staleness.
+    let gsum = g
+        .update_community_summary(&gc.community_id, "rocks v2", &author_human())
+        .await
+        .expect("g summary");
+    let rsum = r
+        .update_community_summary(&rc.community_id, "rocks v2", &author_human())
+        .expect("r summary");
+    assert_eq!(community_brief(&gsum), community_brief(&rsum));
+
+    // A member document update flips STALE in both stores.
+    let rewrite = |doc: &DocumentId, text: &str| Graph {
+        nodes: vec![
+            node(doc, "a1", text),
+            node(doc, "a2", "granite feldspar mineral"),
+            node(doc, "a3", "basalt column formation"),
+        ],
+        edges: edges(doc, "a1", "a3"),
+    };
+    g.update_document(
+        &doc_a1,
+        UpdateDocumentRequest {
+            base_revision: 1,
+            graph: rewrite(&doc_a1, "quartz crystal lattice v2"),
+            title: None,
+            tags: None,
+        },
+    )
+    .await
+    .expect("g update a1");
+    r.update_document(
+        &doc_a1,
+        &rewrite(&doc_a1, "quartz crystal lattice v2"),
+        &[],
+        1,
+    )
+    .expect("r update a1");
+    let gs = g.community_state(&gc.community_id).await.expect("g stale");
+    let rs = r.community_state(&rc.community_id).expect("r stale");
+    assert_eq!(gs, rs);
+    assert_eq!(gs, gnosis::CommunityState::Stale);
+
+    // Re-derive clears it.
+    let gd = g
+        .re_derive_community(&gc.community_id)
+        .await
+        .expect("g rederive");
+    let rd = r.re_derive_community(&rc.community_id).expect("r rederive");
+    assert_eq!(gd.summary, "rocks v2");
+    assert_eq!(community_brief(&gd), community_brief(&rd));
+    assert_eq!(
+        g.community_state(&gc.community_id).await.expect("g fresh"),
+        gnosis::CommunityState::Fresh
+    );
+
+    // A non-member (other document) update leaves it FRESH.
+    let other = |doc: &DocumentId| Graph {
+        nodes: vec![
+            node(doc, "a4", "quartz vein geology"),
+            node(doc, "a5", "obsidian glass texture"),
+        ],
+        edges: edges(doc, "a4", "a5"),
+    };
+    g.update_document(
+        &doc_a2,
+        UpdateDocumentRequest {
+            base_revision: 1,
+            graph: other(&doc_a2),
+            title: None,
+            tags: None,
+        },
+    )
+    .await
+    .expect("g update a2");
+    r.update_document(&doc_a2, &other(&doc_a2), &[], 1)
+        .expect("r update a2");
+    assert_eq!(
+        g.community_state(&gc.community_id)
+            .await
+            .expect("g fresh 2"),
+        r.community_state(&rc.community_id).expect("r fresh 2")
+    );
+    assert_eq!(
+        r.community_state(&rc.community_id).expect("r fresh 3"),
+        gnosis::CommunityState::Fresh
+    );
+
+    // Error classes.
+    assert!(matches!(
+        g.declare_community(
+            &[],
+            &DeclareCommunityOptions {
+                summary: "x".into(),
+                wiki_id: wiki.clone()
+            },
+            &author_human()
+        )
+        .await
+        .expect_err("g empty"),
+        StoreError::ValidationError(_)
+    ));
+    assert!(matches!(
+        r.declare_community(
+            &[],
+            &DeclareCommunityOptions {
+                summary: "x".into(),
+                wiki_id: wiki.clone()
+            },
+            &author_human()
+        )
+        .expect_err("r empty"),
+        gnosis_relate::SpikeError::Store(StoreError::ValidationError(_))
+    ));
+    assert!(matches!(
+        g.get_community(&gnosis::CommunityId("comm-nope".into()))
+            .await
+            .expect_err("g missing"),
+        StoreError::CommunityNotFound
+    ));
+    assert!(matches!(
+        r.get_community(&gnosis::CommunityId("comm-nope".into()))
+            .expect_err("r missing"),
+        gnosis_relate::SpikeError::Store(StoreError::CommunityNotFound)
+    ));
+}
+
+#[tokio::test]
+async fn entity_resolution_matches() {
+    let (g, gf) = seed_gnosis().await;
+    let (r, _rf) = seed_adapter();
+    let wiki = gf.wiki_a.clone();
+    let a1 = (gf.doc_a1.clone(), NodeId("a1".into()));
+    let a2 = (gf.doc_a1.clone(), NodeId("a2".into()));
+    let a4 = (gf.doc_a2.clone(), NodeId("a4".into()));
+
+    let mk = || ResolveEntitiesOptions {
+        canonical_id: None,
+        wiki_id: wiki.clone(),
+    };
+    let ge = g
+        .resolve_entities(
+            &[a1.clone(), a2.clone(), a4.clone()],
+            &mk(),
+            &author_human(),
+        )
+        .await
+        .expect("g resolve 1");
+    let re = r
+        .resolve_entities(
+            &[a1.clone(), a2.clone(), a4.clone()],
+            &mk(),
+            &author_human(),
+        )
+        .expect("r resolve 1");
+    assert_eq!(ge, re);
+
+    let ga = g.entity_alias_canonical(&a2).await.expect("g alias");
+    let ra = r.entity_alias_canonical(&a2).expect("r alias");
+    assert_eq!(ga, ra);
+    assert_eq!(ga, Some(a1.clone()));
+    assert_eq!(
+        g.entity_alias_canonical(&a1).await.expect("g self"),
+        r.entity_alias_canonical(&a1).expect("r self")
+    );
+    // Engine-chosen canonical records System/System.
+    assert_eq!(
+        g.entity_canonical_authorship(&a1).await.expect("g auth"),
+        r.entity_canonical_authorship(&a1).expect("r auth")
+    );
+    assert_eq!(
+        r.entity_canonical_authorship(&a1).expect("r auth 2"),
+        Some(gnosis::Authorship {
+            source: gnosis::AuthorshipSource::System,
+            authority: gnosis::Authority::System,
+        })
+    );
+
+    // Flip the canonical to a4 with an explicit choice: a1/a2 become aliases,
+    // a4's authorship is the presented one, a1 loses its entry.
+    let flip = ResolveEntitiesOptions {
+        canonical_id: Some(a4.clone()),
+        wiki_id: wiki.clone(),
+    };
+    let gf2 = g
+        .resolve_entities(
+            &[a1.clone(), a2.clone(), a4.clone()],
+            &flip,
+            &author_human(),
+        )
+        .await
+        .expect("g flip");
+    let rf2 = r
+        .resolve_entities(
+            &[a1.clone(), a2.clone(), a4.clone()],
+            &flip,
+            &author_human(),
+        )
+        .expect("r flip");
+    assert_eq!(gf2, rf2);
+    assert_eq!(
+        r.entity_alias_canonical(&a1).expect("r a1"),
+        Some(a4.clone())
+    );
+    assert_eq!(
+        r.entity_alias_canonical(&a2).expect("r a2"),
+        Some(a4.clone())
+    );
+    assert_eq!(
+        r.entity_canonical_authorship(&a4).expect("r a4 auth"),
+        Some(author_human())
+    );
+    assert_eq!(r.entity_canonical_authorship(&a1).expect("r a1 auth"), None);
+    assert_eq!(
+        g.entity_canonical_authorship(&a1).await.expect("g a1 auth"),
+        r.entity_canonical_authorship(&a1).expect("r a1 auth 2")
+    );
 }

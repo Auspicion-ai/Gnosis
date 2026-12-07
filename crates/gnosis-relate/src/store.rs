@@ -11,10 +11,11 @@
 use std::collections::{BTreeMap, HashMap};
 
 use gnosis::{
-    Authority, Authorship, AuthorshipSource, ConsistencyReferenceReport, DocState, Document,
-    DocumentId, DocumentSummary, Edge, EdgeKind, Fact, FactList, Graph, ListFactsFilter, Node,
-    NodeId, NodeKind, RagResultItem, ReferenceState, ResolveOptions, ResolvedFact, Source,
-    StoreError, UpdateFactRequest, Wiki, WikiId,
+    Alias, Authority, Authorship, AuthorshipSource, Community, CommunityContext, CommunityId,
+    CommunityState, ConsistencyReferenceReport, DeclareCommunityOptions, DocState, Document,
+    DocumentId, DocumentSummary, Edge, EdgeKind, EntityPair, Fact, FactList, Graph, ListFactsFilter,
+    Node, NodeId, NodeKind, RagResultItem, ReferenceState, ResolveEntitiesOptions, ResolveOptions,
+    ResolvedFact, ResolutionResult, Source, StoreError, UpdateFactRequest, Wiki, WikiId,
 };
 use relate::Value;
 use time::format_description::well_known::Rfc3339;
@@ -300,6 +301,16 @@ impl RelateStore {
             .collect();
         self.engine
             .replace_lexical_doc(&wiki_id, &document_id.0, &pairs)?;
+
+        // §4.4.1a on-community-member-change: every new node of this document
+        // that is a community member flips that community STALE (the landed
+        // `member_locs` predicate uses the updated graph's node set).
+        let member_locs: Vec<String> = graph
+            .nodes
+            .iter()
+            .map(|n| loc_key(document_id, &n.node_id))
+            .collect();
+        self.mark_communities_stale(&member_locs)?;
 
         self.get_document(document_id)?
             .ok_or(SpikeError::Store(StoreError::DocumentNotFound))
@@ -881,6 +892,8 @@ impl RelateStore {
         // §4.4.3 on-fact-update: every snapshot embed to the changed fact's
         // location is STALE; each referencing document's revision bumps.
         self.propagate_fact_staleness(&existing.document_id, &existing.node_id)?;
+        // §4.4.1a: a community incorporating the fact location flips STALE.
+        self.mark_communities_stale(&[loc_key(&existing.document_id, &existing.node_id)])?;
         self.get_fact(wiki_id, fact_key)
     }
 
@@ -1037,6 +1050,376 @@ impl RelateStore {
         memo.insert(node.clone(), value.clone());
         path.pop();
         Ok(value)
+    }
+
+    // ------------------------------------------------------------------
+    // Communities
+    // ------------------------------------------------------------------
+
+    pub fn declare_community(
+        &self,
+        node_ids: &[(DocumentId, NodeId)],
+        options: &DeclareCommunityOptions,
+        authorship: &Authorship,
+    ) -> SpikeResult<Community> {
+        self.require_wiki(&options.wiki_id)?;
+        if node_ids.is_empty() {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "a community requires at least one member node".into(),
+            )));
+        }
+        if options.summary.is_empty() {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "community summary must be non-empty".into(),
+            )));
+        }
+        let n = self.engine.next_id("id")?;
+        let community_id = format!("comm-{n}");
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert(
+            "id".to_string(),
+            Value::String(community_id.as_str().into()),
+        );
+        p.insert(
+            "wiki".to_string(),
+            Value::String(options.wiki_id.0.as_str().into()),
+        );
+        p.insert(
+            "summary".to_string(),
+            Value::String(options.summary.as_str().into()),
+        );
+        p.insert(
+            "members".to_string(),
+            members_value(node_ids),
+        );
+        p.insert(
+            "src".to_string(),
+            Value::String(authorship_source_str(authorship.source).into()),
+        );
+        p.insert(
+            "auth".to_string(),
+            Value::String(authorship_authority_str(authorship.authority).into()),
+        );
+        c.query_with_params(
+            "CREATE (c:Community {community_id: $id, wiki_id: $wiki, summary: $summary, \
+                                  state: 'Fresh', members: $members, auth_source: $src, \
+                                  auth_authority: $auth})",
+            p,
+        )?;
+        self.get_community(&CommunityId(community_id))
+    }
+
+    pub fn get_community(&self, community_id: &CommunityId) -> SpikeResult<Community> {
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert(
+            "id".to_string(),
+            Value::String(community_id.0.as_str().into()),
+        );
+        let r = c.query_with_params(
+            "MATCH (c:Community {community_id: $id}) \
+             RETURN c.community_id AS id, c.wiki_id AS wiki, c.summary AS summary, \
+                    c.members AS members, c.state AS state, c.auth_source AS src, \
+                    c.auth_authority AS auth",
+            p,
+        )?;
+        r.rows
+            .first()
+            .map(|row| community_from_row(row))
+            .ok_or(SpikeError::Store(StoreError::CommunityNotFound))
+    }
+
+    pub fn list_communities(&self, wiki_id: &WikiId) -> SpikeResult<Vec<Community>> {
+        self.require_wiki(wiki_id)?;
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
+        let r = c.query_with_params(
+            "MATCH (c:Community {wiki_id: $wiki}) \
+             RETURN c.community_id AS id, c.wiki_id AS wiki, c.summary AS summary, \
+                    c.members AS members, c.state AS state, c.auth_source AS src, \
+                    c.auth_authority AS auth ORDER BY id",
+            p,
+        )?;
+        Ok(r.rows.iter().map(|row| community_from_row(row)).collect())
+    }
+
+    pub fn update_community_summary(
+        &self,
+        community_id: &CommunityId,
+        summary: &str,
+        authorship: &Authorship,
+    ) -> SpikeResult<Community> {
+        if summary.is_empty() {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "community summary must be non-empty".into(),
+            )));
+        }
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert(
+            "id".to_string(),
+            Value::String(community_id.0.as_str().into()),
+        );
+        p.insert("summary".to_string(), Value::String(summary.into()));
+        p.insert(
+            "src".to_string(),
+            Value::String(authorship_source_str(authorship.source).into()),
+        );
+        p.insert(
+            "auth".to_string(),
+            Value::String(authorship_authority_str(authorship.authority).into()),
+        );
+        let r = c.query_with_params(
+            "MATCH (c:Community {community_id: $id}) \
+             SET c.summary = $summary, c.auth_source = $src, c.auth_authority = $auth \
+             RETURN c.community_id AS id",
+            p,
+        )?;
+        if r.rows.is_empty() {
+            return Err(SpikeError::Store(StoreError::CommunityNotFound));
+        }
+        self.get_community(community_id)
+    }
+
+    pub fn community_state(&self, community_id: &CommunityId) -> SpikeResult<CommunityState> {
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert(
+            "id".to_string(),
+            Value::String(community_id.0.as_str().into()),
+        );
+        let r = c.query_with_params(
+            "MATCH (c:Community {community_id: $id}) RETURN c.state AS state",
+            p,
+        )?;
+        match r.rows.first() {
+            None => Err(SpikeError::Store(StoreError::CommunityNotFound)),
+            Some(row) => Ok(parse_community_state(&as_str(&row[0]).unwrap_or_default())),
+        }
+    }
+
+    pub fn re_derive_community(&self, community_id: &CommunityId) -> SpikeResult<Community> {
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert(
+            "id".to_string(),
+            Value::String(community_id.0.as_str().into()),
+        );
+        let r = c.query_with_params(
+            "MATCH (c:Community {community_id: $id}) SET c.state = 'Fresh' \
+             RETURN c.community_id AS id",
+            p,
+        )?;
+        if r.rows.is_empty() {
+            return Err(SpikeError::Store(StoreError::CommunityNotFound));
+        }
+        self.get_community(community_id)
+    }
+
+    pub fn get_community_context(
+        &self,
+        community_id: &CommunityId,
+    ) -> SpikeResult<CommunityContext> {
+        let community = self.get_community(community_id)?;
+        let state = self.community_state(community_id)?;
+        Ok(CommunityContext {
+            community_id: community.community_id,
+            wiki_id: community.wiki_id,
+            summary: community.summary,
+            members: community.members,
+            state,
+        })
+    }
+
+    fn mark_communities_stale(&self, locs: &[String]) -> SpikeResult<()> {
+        if locs.is_empty() {
+            return Ok(());
+        }
+        let mut c = self.engine.connection()?;
+        let r = c.query("MATCH (c:Community) RETURN c.community_id AS id, c.members AS members")?;
+        for row in &r.rows {
+            let members = as_str_list(&row[1]);
+            if !members.iter().any(|m| locs.contains(m)) {
+                continue;
+            }
+            let id = as_str(&row[0]).unwrap_or_default();
+            let mut p = BTreeMap::new();
+            p.insert("id".to_string(), Value::String(id.as_str().into()));
+            c.query_with_params(
+                "MATCH (c:Community {community_id: $id}) SET c.state = 'Stale'",
+                p,
+            )?;
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------
+    // Entity resolution
+    // ------------------------------------------------------------------
+
+    pub fn resolve_entities(
+        &self,
+        entity_ids: &[(DocumentId, NodeId)],
+        options: &ResolveEntitiesOptions,
+        authorship: &Authorship,
+    ) -> SpikeResult<ResolutionResult> {
+        if entity_ids.is_empty() {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "entityIds must be non-empty".into(),
+            )));
+        }
+        for (doc, _) in entity_ids {
+            let mut c = self.engine.connection()?;
+            let mut p = BTreeMap::new();
+            p.insert("doc".to_string(), Value::String(doc.0.as_str().into()));
+            let r = c.query_with_params("MATCH (d:Doc {doc_id: $doc}) RETURN 1 AS ok", p)?;
+            if r.rows.is_empty() {
+                return Err(SpikeError::Store(StoreError::DocumentNotFound));
+            }
+        }
+        let canonical = match &options.canonical_id {
+            Some(c) => {
+                if !entity_ids.contains(c) {
+                    return Err(SpikeError::Store(StoreError::ValidationError(
+                        "canonicalId must be among entityIds".into(),
+                    )));
+                }
+                c.clone()
+            }
+            None => entity_ids[0].clone(),
+        };
+        let recorded = match &options.canonical_id {
+            Some(_) => *authorship,
+            None => Authorship {
+                source: AuthorshipSource::System,
+                authority: Authority::System,
+            },
+        };
+
+        let mut merged = Vec::new();
+        let mut aliases = Vec::new();
+        let mut c = self.engine.connection()?;
+        c.begin()?;
+        let outcome = (|| -> SpikeResult<()> {
+            let canonical_key = loc_key(&canonical.0, &canonical.1);
+            let mut p = BTreeMap::new();
+            p.insert("key".to_string(), Value::String(canonical_key.as_str().into()));
+            c.query_with_params("MATCH (a:Alias {key: $key}) DELETE a", p)?;
+
+            for e in entity_ids {
+                if *e == canonical {
+                    continue;
+                }
+                merged.push(EntityPair {
+                    from: e.clone(),
+                    to: canonical.clone(),
+                });
+                aliases.push(Alias {
+                    alias: e.clone(),
+                    canonical: canonical.clone(),
+                });
+                let key = loc_key(&e.0, &e.1);
+                // Path compression: every alias that pointed at `e` now points
+                // directly at the canonical.
+                let mut pr = BTreeMap::new();
+                pr.insert("from".to_string(), Value::String(key.as_str().into()));
+                pr.insert("to".to_string(), Value::String(canonical_key.as_str().into()));
+                c.query_with_params(
+                    "MATCH (a:Alias {canonical: $from}) SET a.canonical = $to",
+                    pr,
+                )?;
+                let mut pe = BTreeMap::new();
+                pe.insert("key".to_string(), Value::String(key.as_str().into()));
+                pe.insert(
+                    "canonical".to_string(),
+                    Value::String(canonical_key.as_str().into()),
+                );
+                c.query_with_params(
+                    "MERGE (a:Alias {key: $key}) SET a.canonical = $canonical",
+                    pe,
+                )?;
+                // A node that stops being canonical loses its authorship entry.
+                let mut pc = BTreeMap::new();
+                pc.insert("key".to_string(), Value::String(key.as_str().into()));
+                c.query_with_params("MATCH (n:Canonical {key: $key}) DELETE n", pc)?;
+            }
+
+            let mut pk = BTreeMap::new();
+            pk.insert(
+                "key".to_string(),
+                Value::String(canonical_key.as_str().into()),
+            );
+            pk.insert(
+                "src".to_string(),
+                Value::String(authorship_source_str(recorded.source).into()),
+            );
+            pk.insert(
+                "auth".to_string(),
+                Value::String(authorship_authority_str(recorded.authority).into()),
+            );
+            c.query_with_params(
+                "MERGE (n:Canonical {key: $key}) \
+                 SET n.auth_source = $src, n.auth_authority = $auth",
+                pk,
+            )?;
+            Ok(())
+        })();
+        match outcome {
+            Ok(()) => {
+                let _ = c.commit()?;
+            }
+            Err(e) => {
+                let _ = c.rollback();
+                return Err(e);
+            }
+        }
+        Ok(ResolutionResult {
+            merged,
+            aliases,
+            canonical_id: canonical,
+        })
+    }
+
+    pub fn entity_alias_canonical(&self, entity: &(DocumentId, NodeId)) -> SpikeResult<Option<(DocumentId, NodeId)>> {
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert(
+            "key".to_string(),
+            Value::String(loc_key(&entity.0, &entity.1).as_str().into()),
+        );
+        let r = c.query_with_params(
+            "MATCH (a:Alias {key: $key}) RETURN a.canonical AS canonical",
+            p,
+        )?;
+        Ok(r.rows.first().and_then(|row| {
+            as_str(&row[0]).and_then(|s| {
+                let (d, n) = s.split_once('\u{1f}')?;
+                Some((DocumentId(d.to_string()), NodeId(n.to_string())))
+            })
+        }))
+    }
+
+    pub fn entity_canonical_authorship(
+        &self,
+        canonical: &(DocumentId, NodeId),
+    ) -> SpikeResult<Option<Authorship>> {
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert(
+            "key".to_string(),
+            Value::String(loc_key(&canonical.0, &canonical.1).as_str().into()),
+        );
+        let r = c.query_with_params(
+            "MATCH (n:Canonical {key: $key}) \
+             RETURN n.auth_source AS src, n.auth_authority AS auth",
+            p,
+        )?;
+        Ok(r.rows.first().map(|row| Authorship {
+            source: parse_authorship_source(&as_str(&row[0]).unwrap_or_default()),
+            authority: parse_authorship_authority(&as_str(&row[1]).unwrap_or_default()),
+        }))
     }
 
     // ------------------------------------------------------------------
@@ -1232,6 +1615,50 @@ impl RelateStore {
             ReferenceState::Broken
         };
         Ok(Some(state))
+    }
+}
+
+fn loc_key(doc: &DocumentId, node: &NodeId) -> String {
+    format!("{}\u{1f}{}", doc.0, node.0)
+}
+
+fn members_value(members: &[(DocumentId, NodeId)]) -> Value {
+    Value::List(
+        members
+            .iter()
+            .map(|(d, n)| Value::String(loc_key(d, n).as_str().into()))
+            .collect::<Vec<_>>()
+            .into(),
+    )
+}
+
+fn members_from_value(v: &Value) -> Vec<(DocumentId, NodeId)> {
+    as_str_list(v)
+        .into_iter()
+        .filter_map(|key| {
+            let (d, n) = key.split_once('\u{1f}')?;
+            Some((DocumentId(d.to_string()), NodeId(n.to_string())))
+        })
+        .collect()
+}
+
+fn community_from_row(row: &[Value]) -> Community {
+    Community {
+        community_id: CommunityId(as_str(&row[0]).unwrap_or_default()),
+        members: members_from_value(&row[3]),
+        summary: as_str(&row[2]).unwrap_or_default(),
+        wiki_id: WikiId(as_str(&row[1]).unwrap_or_default()),
+        authorship: Authorship {
+            source: parse_authorship_source(&as_str(&row[5]).unwrap_or_default()),
+            authority: parse_authorship_authority(&as_str(&row[6]).unwrap_or_default()),
+        },
+    }
+}
+
+fn parse_community_state(s: &str) -> CommunityState {
+    match s {
+        "Stale" => CommunityState::Stale,
+        _ => CommunityState::Fresh,
     }
 }
 

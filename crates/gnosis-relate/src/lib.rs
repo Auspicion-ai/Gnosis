@@ -147,6 +147,14 @@ impl RelateEngine {
         )?;
         c.query("CREATE CONSTRAINT doc_id IF NOT EXISTS FOR (d:Doc) REQUIRE d.doc_id IS UNIQUE")?;
         c.query("CREATE CONSTRAINT node_key IF NOT EXISTS FOR (n:N) REQUIRE n.key IS UNIQUE")?;
+        c.query(
+            "CREATE CONSTRAINT community_id IF NOT EXISTS FOR (c:Community) \
+             REQUIRE c.community_id IS UNIQUE",
+        )?;
+        c.query("CREATE CONSTRAINT alias_key IF NOT EXISTS FOR (a:Alias) REQUIRE a.key IS UNIQUE")?;
+        c.query(
+            "CREATE CONSTRAINT canonical_key IF NOT EXISTS FOR (c:Canonical) REQUIRE c.key IS UNIQUE",
+        )?;
         // Kept only for the D-6(b) comparison (`bm25_relate`); the port does not
         // use relate FTS (it is a scan).
         c.query("CREATE FULLTEXT INDEX node_text IF NOT EXISTS FOR (n:N) ON EACH [n.text]")?;
@@ -164,7 +172,7 @@ impl RelateEngine {
     /// durable path is one writer per store (relate's own lease), so a `MERGE`
     /// plus a `SET` is sufficient here; the port will run it inside the
     /// caller's transaction.
-    fn next_id(&self, counter: &str) -> SpikeResult<u64> {
+    pub(crate) fn next_id(&self, counter: &str) -> SpikeResult<u64> {
         let mut c = self.db.connect()?;
         let mut p = BTreeMap::new();
         p.insert("name".to_string(), Value::String(counter.into()));

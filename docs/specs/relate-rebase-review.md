@@ -480,5 +480,41 @@ hop-limit fail-state match.
 3. **The fact location is `(document_id, "fact-{key}")`**, and update propagation
    targets that location, not the hosting node.
 
-**Next slice:** communities (`declare`/`get`/`list`/`update summary`/`state`/
-`re_derive`/`context`) and entity resolution + `merge_facts`, then the wire layer.
+### Slice 4 — communities and entity resolution
+
+**Landed.** `:Community` nodes (`community_id = comm-{global id}`, wiki, summary,
+`state`), `declare`/`get`/`list`/`update_community_summary`/`community_state`/
+`re_derive_community`/`get_community_context`; the on-member-change staleness
+flip from `update_document` (all new nodes of the updated document) and from
+`update_fact` (the fact location). Entity resolution: `:Alias` +
+`:Canonical` nodes, `resolve_entities` with authoritative overwrite, path
+compression, the engine-chosen canonical recording `System/System`, and retired
+canonicals losing their authorship entry; `entity_alias_canonical` /
+`entity_canonical_authorship`.
+
+**Parity** (`tests/parity.rs`, 12/12 with the earlier ten): community fields,
+state, context, summary update; a member-document update flips `Stale` in both,
+`re_derive` clears it, a non-member document update leaves it `Fresh`; the error
+classes match; an `update_fact` flips a community that holds the fact location
+`Stale` in both; the full entity-resolution sequence (default canonical,
+alias lookup, `System/System` authorship, re-canonicalisation with path
+compression and the retired-author entry removed) matches exactly.
+
+**Findings (port decisions):**
+
+1. **`declare_community` does not validate member existence in the landed
+   engine** (despite the decision text). The adapter mirrors the code: a member
+   may be a fact location or a not-yet-live node id.
+2. **Staleness is flipped from the updated document's *new* node set**, not from
+   the diff. A member node that is **removed** therefore does not flip the
+   community (the landed F4 case "member-node removal stays fresh").
+3. **A summary update does not clear staleness**; only `re_derive_community`
+   does.
+4. **Entity resolution is an authoritative overwrite**, not a union-find: the
+   canonical is dropped from the alias map, every other entity points at it,
+   and aliases that pointed at a re-aliased node are path-compressed. The
+   engine-chosen canonical branch records `System/System`, and a node that stops
+   being canonical loses its authorship entry.
+
+**Next slice:** `merge_facts` and `propose_candidate_fact` (small, fact-adjacent),
+then the wire layer (22 routes, envelope, SSE) against the adapter.

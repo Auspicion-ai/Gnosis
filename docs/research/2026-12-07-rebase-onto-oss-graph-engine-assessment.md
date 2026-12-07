@@ -504,3 +504,13 @@ spine). Three storage findings: relate rejects **nested list properties**
 **live target even without a graph node** (the fact map must be consulted before
 the graph in liveness/canonical derivation), and the fact location is
 `(document_id, "fact-{key}")`, which update propagation must target.
+
+### Addendum 8 — slice 4: communities and entity resolution (2026-12-07)
+
+Communities and entity resolution landed; parity is 12/12 (21/21 with the spine).
+The engine's actual semantics differ from its decision text in two ways worth
+carrying: `declare_community` does **not** validate member existence, and
+community staleness flips from the updated document's **new node set**, so a
+removed member does not mark its community stale. Entity resolution is an
+authoritative overwrite with path compression; the engine-chosen canonical
+records `System/System` and retired canonicals lose their authorship entry.
