@@ -79,7 +79,11 @@ fn main() {
     let ingest = t.elapsed();
 
     let bm25 = time(runs, || {
-        let hits = engine.bm25(&wiki, "term42", 10).expect("bm25");
+        let hits = engine.bm25(&wiki, "term42", 10).expect("tantivy bm25");
+        assert!(!hits.is_empty());
+    });
+    let bm25_relate = time(runs, || {
+        let hits = engine.bm25_relate(&wiki, "term42", 10).expect("relate fts");
         assert!(!hits.is_empty());
     });
     let qvec = &nodes[42].embedding.clone().expect("embedding");
@@ -163,13 +167,14 @@ fn main() {
 
     println!("{:<28} {:>14}", "operation", "median");
     println!("{:-<44}", "");
-    println!("{:<28} {:>11.2} ms", "relate ingest (batch)", ms(ingest));
+    println!("{:<28} {:>11.2} ms", "ingest (graph + lexical)", ms(ingest));
     println!(
         "{:<28} {:>11.2} ms",
         "gnosis ingest (one doc)",
         ms(g_ingest)
     );
-    println!("{:<28} {:>11.2} us", "relate BM25 (indexed)", us(bm25));
+    println!("{:<28} {:>11.2} us", "tantivy BM25 (D-6b)", us(bm25));
+    println!("{:<28} {:>11.2} us", "relate FTS (scan)", us(bm25_relate));
     println!("{:<28} {:>11.2} us", "gnosis lexical (scan)", us(g_bm25));
     println!("{:<28} {:>11.2} us", "relate vector (ANN)", us(vector));
     println!(

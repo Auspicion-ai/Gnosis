@@ -8,9 +8,13 @@ description = "Option A rebase spike: the Gnosis domain/retrieval spine over the
 [dependencies]
 # The vendored fork (Apache-2.0, v1.5.0) — see ../../third_party/relate/FORK.md.
 relate = { path = "../../third_party/relate/relate/relate" }
+# D-6(b): a real inverted index for the lexical leg (relate v1.5.0's FTS is a
+# scan — see docs/specs/relate-rebase-review.md §8.1).
+tantivy = "0.27"
 
 [dev-dependencies]
 # The landed engine is the parity oracle: the spike compares its own BM25/RRF
 # output against gnosis's pure functions and its live lexical leg.
 gnosis = { path = "../.." }
 tokio = { version = "1", features = ["full", "test-util"] }
+tempfile = "3"

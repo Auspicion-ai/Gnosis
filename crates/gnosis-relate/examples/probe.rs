@@ -7,8 +7,6 @@ use std::time::Instant;
 
 use relate::Value;
 
-const DIM: usize = 16;
-
 fn main() {
     let n: usize = std::env::args()
         .nth(1)

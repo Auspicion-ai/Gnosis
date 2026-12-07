@@ -158,6 +158,48 @@ fn hybrid_fuses_the_two_real_legs() {
 }
 
 #[test]
+fn tantivy_and_relate_fts_agree_on_the_top_hit() {
+    let engine = RelateEngine::open_memory(3).expect("open");
+    let (wiki, _) = engine.create_wiki("agree").expect("wiki");
+    let (doc, _) = engine.create_document(&wiki, "A").expect("doc");
+    for node in corpus() {
+        engine.add_node(&wiki, &doc, &node).expect("node");
+    }
+    let tan = engine.bm25(&wiki, "quartz", 5).expect("tantivy");
+    let rel = engine.bm25_relate(&wiki, "quartz", 5).expect("relate fts");
+    assert_eq!(tan[0].node_id, rel[0].node_id);
+    assert_eq!(tan[0].document_id, rel[0].document_id);
+}
+
+#[test]
+fn lexical_sidecar_is_rebuilt_from_the_graph_on_reopen() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store = tmp.path().join("store");
+    let path = store.to_str().expect("utf8 path");
+
+    {
+        let engine = RelateEngine::open_path(path, 3).expect("open");
+        let (wiki, _) = engine.create_wiki("durable").expect("wiki");
+        let (doc, _) = engine.create_document(&wiki, "D").expect("doc");
+        engine
+            .add_nodes_batch(&wiki, &doc, &corpus())
+            .expect("batch");
+        assert_eq!(
+            engine.bm25(&wiki, "quartz", 5).expect("bm25")[0].node_id,
+            "n1"
+        );
+        assert_eq!(engine.lexical_num_docs(), 3);
+    }
+
+    // The sidecar is derived: a fresh process rebuilds it from the graph.
+    let engine = RelateEngine::open_path(path, 3).expect("reopen");
+    assert_eq!(engine.lexical_num_docs(), 3);
+    let hits = engine.bm25("wiki-1", "quartz", 5).expect("rebuilt bm25");
+    assert_eq!(hits[0].document_id, "doc-1");
+    assert_eq!(hits[0].node_id, "n1");
+}
+
+#[test]
 fn commit_sequence_is_monotonic_across_writes() {
     let engine = RelateEngine::open_memory(3).expect("open");
     let (_, b1) = engine.create_wiki("one").expect("w1");

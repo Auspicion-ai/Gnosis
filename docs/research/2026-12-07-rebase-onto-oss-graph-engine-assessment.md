@@ -439,3 +439,22 @@ Consequence: option A's benefit column is now *storage + transactions + Cypher +
 ANN*, not "a real BM25 index". The lexical leg must be re-homed — keep Gnosis's
 BM25, add `tantivy`, or patch the fork with a postings list — before phase 1.
 Recorded as decision **D-6** in `docs/specs/relate-rebase-review.md` §10.
+
+### Addendum 3 — D-6 resolved to (b): tantivy lexical sidecar (2026-12-07)
+
+The owner chose option **(b)**. The spike now hosts the lexical leg in
+`tantivy` beside relate; same corpus, same query, release, median of 50:
+
+| operation | 2k nodes | 20k nodes |
+| --- | --- | --- |
+| **tantivy BM25 (D-6b)** | **13.4 µs** | **22.8 µs** |
+| relate FTS (scan) | 22.9 ms | 174 ms |
+| Gnosis lexical (scan) | 4.6 ms | 55.8 ms |
+| relate ANN | 1.36 ms | 5.75 ms |
+| hybrid (tantivy + ANN + RRF) | 0.94 ms | 4.94 ms |
+
+The lexical question is closed — ~1,000–7,600× faster than relate's FTS and
+~340–2,400× faster than Gnosis's scan, effectively flat in corpus size here. The
+hybrid is now dominated by the ANN leg (~5 ms at 20k), which is the next
+performance target. Design and the port's remaining obligations are in
+`docs/specs/relate-rebase-review.md` §11.

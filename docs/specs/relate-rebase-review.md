@@ -124,7 +124,8 @@ snapshot as review provenance; do not build the product on A3.
 ├─────────────────────────────────────────────────────────────┤
 │ gnosis-retrieval  RRF · modes · expand · compression · eval │  KEEP (pure, tested)
 ├─────────────────────────────────────────────────────────────┤
-│ relate        storage · WAL · tx · Cypher · FTS · VECTOR    │  VENDOR/FORK
+│ relate        storage · WAL · tx · Cypher · VECTOR          │  VENDOR/FORK
+│ tantivy       lexical BM25 sidecar (derived, rebuilt@open)  │  DEPENDENCY (D-6b)
 └─────────────────────────────────────────────────────────────┘
 ```
 
@@ -254,17 +255,37 @@ not an index seek. `EXPLAIN`/`PROFILE` confirm it, and the procedure form
 (`db.index.fulltext.queryNodes`) measures the same, so it is the implementation,
 not the query shape.
 
+### 8.2 After D-6(b): the lexical leg on tantivy
+
+The owner chose **(b)** — a real inverted index beside relate. The spike now
+hosts the lexical leg in `tantivy` (`src/lexical.rs`: a `STRING`-keyed sidecar
+with a `TEXT` field, wiki term filter, manual reader reload, deterministic
+tie-break). Same corpus, same query, release, median of 50:
+
+| operation | 2,000 nodes | 20,000 nodes | shape |
+| --- | --- | --- | --- |
+| **tantivy BM25 (D-6b)** | **13.4 µs** | **22.8 µs** | **~constant** |
+| relate FTS (scan) | 22.9 ms | 174 ms | linear |
+| Gnosis lexical (scan) | 4.6 ms | 55.8 ms | linear |
+| relate ANN | 1.36 ms | 5.75 ms | sublinear |
+| hybrid (tantivy + ANN + RRF) | 0.94 ms | 4.94 ms | dominated by ANN |
+
+**Verdict.** The lexical question is closed: tantivy is ~1,000–7,600× faster than
+relate's FTS and ~340–2,400× faster than Gnosis's scan, and its cost is
+effectively independent of corpus size at this scale. The hybrid is now
+dominated by the ANN leg (~5 ms at 20k), which is the next performance target.
+
 Consequences for the port:
 
-- **Do not move the lexical leg onto relate's FTS in phase 1.** Keep Gnosis's
-  BM25 (2–3× faster), or add a real inverted index (`tantivy`) beside relate,
-  or make a postings-list implementation the fork's first substantial patch.
-  The last option turns "no patches" into a main-subsystem fork and should be
-  costed as such (≈4–8 weeks).
-- **The hybrid leg must not be `relate FTS + relate ANN`** until the lexical
-  half is fixed; a hybrid at 20k would be ~180 ms, dominated by the scan.
-- **The vector leg is the rebase's real win** (sublinear, and Gnosis has no ANN
-  at all), together with storage/transactions/Cypher.
+- **The lexical leg is tantivy, not relate FTS.** `bm25_relate` stays only as the
+  comparison that motivated the decision; it is not on the query path.
+- **The sidecar is a derived artifact.** The graph in relate is the single
+  source of truth; the index is written after each graph commit and **rebuilt at
+  open** for durable stores (see §11). No cross-store atomic commit is needed.
+- **The hybrid is `tantivy + relate ANN + the Rust RRF`**, which the spike
+  already runs (the `hybrid` test and the bench).
+- **The vector leg is the remaining win to tune** (ANN at 5.75 ms / 20k; the
+  prefilter, `ef`-style parameters and segment layout are the levers).
 
 **Not in the spike:** RagStore port, wire layer, durability modes, domain
 semantics (reference states, facts, communities, authorship), test port,
@@ -278,8 +299,9 @@ fork patches, performance numbers.
 measured sublinear), transactional index freshness (deletes a defect class),
 Cypher/GQL + TCK-tested semantics, WAL/checkpoint/recovery, `Database::clone`,
 streaming results, statement timeouts, cancellation, read-only access mode, and
-nine language bindings. **Not bought (measured):** a faster lexical leg —
-relate's FTS is a scan and is slower than Gnosis's; see §8.1.
+nine language bindings. **The lexical leg is bought separately** (D-6(b)):
+`tantivy` at 13–23 µs, ~1,000× faster than relate's FTS and ~340× faster than
+Gnosis's scan (§8.2).
 
 **Costs paid:** 12–18 person-weeks to P1 (adapter) or 16–24 (fork-and-port), a
 permanent fork tax, two contract decisions (durability format, index-freshness),
@@ -299,10 +321,46 @@ and the loss of the current suite as a *self-contained* oracle until it is fixed
    (16–24 pw) in one go.
 5. **D-5 — parity oracle:** fix the three rustdoc-dependent A1 blind tests before
    the port starts (a clean checkout must be green).
-6. **D-6 — the lexical leg (new, from the performance probe):** relate's FTS is a
-   scan and slower than Gnosis's. Choose: (a) keep Gnosis's BM25 beside relate
-   (dual-write, consistency burden), (b) add `tantivy` as the lexical engine
-   (real inverted index, extra dependency), or (c) make a postings-list
-   implementation the fork's first substantial patch (≈4–8 weeks). Until D-6 is
-   settled, phase 1 can port the **vector** leg and the **storage/transaction**
-   layer, but not the lexical/hybrid legs.
+6. **D-6 — the lexical leg — RESOLVED (b), 2026-12-07.** Add `tantivy` as the
+   lexical engine beside relate. Measured in the spike: ~13–23 µs vs relate's
+   23–174 ms and Gnosis's 4.6–56 ms (§8.2). The sidecar design is §11. Phase 1
+   may now port the lexical + vector legs; the remaining open decisions are
+   D-1…D-5.
+
+---
+
+## 11. D-6(b) design — the tantivy lexical sidecar
+
+**Shape.** The graph in relate stays the single source of truth. The lexical
+index is a **derived artifact** beside it, exactly as Gnosis's BM25/vector
+indexes are derived today (`IMMUTABLE-DERIVED-SNAPSHOT`,
+`GRAPH-OWNS-RELATION-AND-MERGE`).
+
+| Concern | Decision |
+| --- | --- |
+| Location | `<store>.lexical/` (a **sibling** of relate's store directory, never inside it) |
+| Schema | `doc_id`/`node_id`/`wiki_id` as `STRING \| STORED` (exact match, stored for hit materialization); `text` as `TEXT` (analyzed, BM25) |
+| Wiki isolation | a `TermQuery` on `wiki_id` as a `Must` clause — applied by the index, before ranking |
+| Ordering | fetch a wider window, sort by `(score desc, doc_id, node_id)`, truncate — the same tie-break as `rrf_fuse` |
+| Write path | graph commit first (relate bookmark), then `add_nodes` + `commit()` on the sidecar; one lexical commit per batch |
+| Durability | the sidecar is rebuilt from the graph **at open** for durable stores (`rebuild_lexical`) — correct by construction, no staleness window |
+| Crash | a crash between the graph commit and the lexical commit is healed by the rebuild at next open; no cross-store commit protocol |
+| Failure | a lexical write error is returned to the caller; the graph write is already durable, so the next open/repair rebuilds |
+| Query path | `bm25` = tantivy; `bm25_relate` kept only as the comparison that motivated D-6 |
+| Hybrid | tantivy BM25 + relate ANN + the Rust RRF (no `COMBINE`, which needs a preview gate and fuses only index searches) |
+| Cost | one extra dependency (`tantivy`, Apache-2.0/MIT) and a boot-time rebuild; at 20k nodes the rebuild is a sub-second pass |
+
+**Why rebuild at open rather than persist a watermark.** relate's public API
+exposes a commit **bookmark** per write but no store-head read, so a persisted
+watermark cannot be compared without forcing a write (which advances the
+sequence and defeats the comparison). Rebuilding the derived index at open is
+the honest, single-source-of-truth choice; a `write_gen` counter written in the
+same transaction as the mutation is the phase-2 optimization when boot cost
+matters (it makes the watermark readable without a write).
+
+**What the port must add.** (a) The sidecar writer on the writer actor (the
+spike's `RefCell` is single-threaded); (b) the `write_gen` fast-open path;
+(c) the parity test that the lexical leg returns the same top-k as the landed
+`bm25_search` on the labelled eval corpus (rank parity, not score parity — the
+analyzers differ); (d) a rebuild/repair path surfaced through the operator
+maintenance route.

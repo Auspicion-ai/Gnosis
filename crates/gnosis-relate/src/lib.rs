@@ -4,7 +4,8 @@
 //! assessment's highest-risk items depend on —
 //!
 //! 1. domain schema + external-id/revision discipline on a generic property graph;
-//! 2. a real BM25 leg (`FULLTEXT INDEX … SEARCH`);
+//! 2. a real lexical leg (D-6(b): **tantivy**, because relate v1.5.0's FTS is a
+//!    live scan — see `docs/specs/relate-rebase-review.md` §8.1);
 //! 3. a real ANN leg (`VECTOR INDEX … SEARCH`, cosine, in-search prefilter);
 //! 4. hybrid RRF whose ordering is **identical** to Gnosis's `rrf_fuse` rule;
 //! 5. the monotonic commit sequence (`QueryResult.bookmark` = `relate:<n>`)
@@ -14,9 +15,56 @@
 //! communities/facts/authorship, or the test port. Those are phases 1–3 of
 //! `docs/specs/relate-rebase-review.md`.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::fmt;
+use std::path::PathBuf;
 
 use relate::{Database, Value};
+
+mod lexical;
+
+pub use lexical::LexicalIndex;
+
+/// The spike's error surface: the two engines plus I/O.
+#[derive(Debug)]
+pub enum SpikeError {
+    Relate(relate::Error),
+    Tantivy(tantivy::TantivyError),
+    Io(std::io::Error),
+}
+
+impl fmt::Display for SpikeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Relate(e) => write!(f, "relate: {e}"),
+            Self::Tantivy(e) => write!(f, "tantivy: {e}"),
+            Self::Io(e) => write!(f, "io: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for SpikeError {}
+
+impl From<relate::Error> for SpikeError {
+    fn from(e: relate::Error) -> Self {
+        Self::Relate(e)
+    }
+}
+
+impl From<tantivy::TantivyError> for SpikeError {
+    fn from(e: tantivy::TantivyError) -> Self {
+        Self::Tantivy(e)
+    }
+}
+
+impl From<std::io::Error> for SpikeError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+pub type SpikeResult<T> = Result<T, SpikeError>;
 
 /// A node as the spike indexes it. `node_id` is Gnosis's external id
 /// (`(documentId, nodeId)` becomes `doc_id` + `node_id` here).
@@ -39,36 +87,60 @@ pub struct Hit {
 pub struct RelateEngine {
     db: Database,
     dim: usize,
+    /// The lexical sidecar. `RefCell` because a tantivy `IndexWriter` needs
+    /// exclusive access while the engine's reads take `&self` (the spike is
+    /// single-threaded; the port will hold the writer on its writer actor).
+    lexical: RefCell<LexicalIndex>,
 }
 
 impl RelateEngine {
     /// Open an in-memory store and create the spike schema.
-    pub fn open_memory(dim: usize) -> relate::Result<Self> {
-        Self::from_db(Database::open(":memory:")?, dim)
+    pub fn open_memory(dim: usize) -> SpikeResult<Self> {
+        Self::from_db(
+            Database::open(":memory:")?,
+            dim,
+            LexicalIndex::new_in_ram()?,
+        )
     }
 
-    /// Open (or create) a durable store and create the spike schema.
-    pub fn open_path(path: &str, dim: usize) -> relate::Result<Self> {
-        Self::from_db(Database::open(path)?, dim)
+    /// Open (or create) a durable store, then **rebuild** the lexical sidecar
+    /// from the graph. The sidecar is a derived artifact; rebuilding at open is
+    /// correct by construction (no staleness window, no cross-store commit).
+    pub fn open_path(path: &str, dim: usize) -> SpikeResult<Self> {
+        let db = Database::open(path)?;
+        let lex_dir: PathBuf = lexical_dir(path);
+        let lexical = LexicalIndex::open_or_create(&lex_dir)?;
+        let engine = Self::from_db(db, dim, lexical)?;
+        engine.rebuild_lexical()?;
+        Ok(engine)
     }
 
-    fn from_db(db: Database, dim: usize) -> relate::Result<Self> {
-        let engine = Self { db, dim };
+    fn from_db(db: Database, dim: usize, lexical: LexicalIndex) -> SpikeResult<Self> {
+        let engine = Self {
+            db,
+            dim,
+            lexical: RefCell::new(lexical),
+        };
         engine.init_schema()?;
         Ok(engine)
     }
 
     /// Domain schema. The unique constraints are how Gnosis's opaque string
-    /// ids survive a store whose own element ids are integers; the two indexes
-    /// are the two retrieval legs.
-    fn init_schema(&self) -> relate::Result<()> {
+    /// ids survive a store whose own element ids are integers; the vector index
+    /// is the dense leg (the lexical leg is the tantivy sidecar).
+    fn init_schema(&self) -> SpikeResult<()> {
         let mut c = self.db.connect()?;
-        c.query("CREATE CONSTRAINT wiki_id FOR (w:Wiki) REQUIRE w.wiki_id IS UNIQUE")?;
-        c.query("CREATE CONSTRAINT doc_id FOR (d:Doc) REQUIRE d.doc_id IS UNIQUE")?;
-        c.query("CREATE CONSTRAINT node_key FOR (n:N) REQUIRE n.key IS UNIQUE")?;
-        c.query("CREATE FULLTEXT INDEX node_text FOR (n:N) ON EACH [n.text]")?;
+        c.query(
+            "CREATE CONSTRAINT wiki_id IF NOT EXISTS FOR (w:Wiki) REQUIRE w.wiki_id IS UNIQUE",
+        )?;
+        c.query("CREATE CONSTRAINT doc_id IF NOT EXISTS FOR (d:Doc) REQUIRE d.doc_id IS UNIQUE")?;
+        c.query("CREATE CONSTRAINT node_key IF NOT EXISTS FOR (n:N) REQUIRE n.key IS UNIQUE")?;
+        // Kept only for the D-6(b) comparison (`bm25_relate`); the port does not
+        // use relate FTS (it is a scan).
+        c.query("CREATE FULLTEXT INDEX node_text IF NOT EXISTS FOR (n:N) ON EACH [n.text]")?;
         c.query(&format!(
-            "CREATE VECTOR INDEX node_vec FOR (n:N) ON (n.embedding) WITH [n.wiki_id] \
+            "CREATE VECTOR INDEX node_vec IF NOT EXISTS FOR (n:N) ON (n.embedding) \
+             WITH [n.wiki_id] \
              OPTIONS {{indexConfig: {{`vector.dimensions`: {}, \
              `vector.similarity_function`: 'cosine'}}}}",
             self.dim
@@ -80,7 +152,7 @@ impl RelateEngine {
     /// durable path is one writer per store (relate's own lease), so a `MERGE`
     /// + `SET` is sufficient here; the port will run it inside the caller's
     /// transaction.
-    fn next_id(&self, counter: &str) -> relate::Result<u64> {
+    fn next_id(&self, counter: &str) -> SpikeResult<u64> {
         let mut c = self.db.connect()?;
         let mut p = BTreeMap::new();
         p.insert("name".to_string(), Value::String(counter.into()));
@@ -95,7 +167,7 @@ impl RelateEngine {
     }
 
     /// `createWiki` — returns `wiki-N` and the commit bookmark it landed on.
-    pub fn create_wiki(&self, name: &str) -> relate::Result<(String, Option<String>)> {
+    pub fn create_wiki(&self, name: &str) -> SpikeResult<(String, Option<String>)> {
         let n = self.next_id("wiki")?;
         let wiki_id = format!("wiki-{n}");
         let mut c = self.db.connect()?;
@@ -118,7 +190,7 @@ impl RelateEngine {
         &self,
         wiki_id: &str,
         title: &str,
-    ) -> relate::Result<(String, Option<String>)> {
+    ) -> SpikeResult<(String, Option<String>)> {
         let n = self.next_id("doc")?;
         let doc_id = format!("doc-{n}");
         let mut c = self.db.connect()?;
@@ -136,7 +208,9 @@ impl RelateEngine {
         if r.rows.is_empty() {
             // The one place the spike models a fail-state explicitly: a missing
             // wiki is an absence, not an error, in a Cypher write.
-            return Err(relate::Error::Semantic("WikiNotFound".into()));
+            return Err(SpikeError::Relate(relate::Error::Semantic(
+                "WikiNotFound".into(),
+            )));
         }
         Ok((
             as_str(&r.rows[0][0]).unwrap_or_default(),
@@ -144,13 +218,31 @@ impl RelateEngine {
         ))
     }
 
-    /// Index one document node (text + optional embedding) in one transaction.
+    /// Index one document node (text + optional embedding): the graph commit
+    /// first, then the lexical sidecar.
     pub fn add_node(
         &self,
         wiki_id: &str,
         doc_id: &str,
         node: &SpikeNode,
-    ) -> relate::Result<Option<String>> {
+    ) -> SpikeResult<Option<String>> {
+        let bookmark = self.add_node_graph(wiki_id, doc_id, node)?;
+        self.lexical.borrow_mut().add_nodes(
+            wiki_id,
+            doc_id,
+            &[(node.node_id.clone(), node.text.clone())],
+        )?;
+        self.lexical.borrow_mut().commit()?;
+        Ok(bookmark)
+    }
+
+    /// Graph-only write (no lexical), for the batch path.
+    fn add_node_graph(
+        &self,
+        wiki_id: &str,
+        doc_id: &str,
+        node: &SpikeNode,
+    ) -> SpikeResult<Option<String>> {
         let mut c = self.db.connect()?;
         let mut p = BTreeMap::new();
         p.insert(
@@ -194,16 +286,15 @@ impl RelateEngine {
         Ok(r.bookmark.clone())
     }
 
-    /// Batch ingestion: one transaction (and one commit) for many nodes — the
-    /// shape a real ingest uses, and the bench's baseline. Embedded and
-    /// text-only nodes take separate `UNWIND`s because `vector(null)` is not a
-    /// value.
+    /// Batch ingestion: one graph transaction (one commit) for many nodes, then
+    /// one lexical commit. Embedded and text-only nodes take separate
+    /// `UNWIND`s because `vector(null)` is not a value.
     pub fn add_nodes_batch(
         &self,
         wiki_id: &str,
         doc_id: &str,
         nodes: &[SpikeNode],
-    ) -> relate::Result<Option<String>> {
+    ) -> SpikeResult<Option<String>> {
         let mut with_vec: Vec<Value> = Vec::new();
         let mut without_vec: Vec<Value> = Vec::new();
         for node in nodes {
@@ -264,14 +355,27 @@ impl RelateEngine {
             )?;
             bookmark = r.bookmark.clone();
         }
+
+        // Lexical sidecar: one commit for the whole batch.
+        let pairs: Vec<(String, String)> = nodes
+            .iter()
+            .map(|n| (n.node_id.clone(), n.text.clone()))
+            .collect();
+        self.lexical
+            .borrow_mut()
+            .add_nodes(wiki_id, doc_id, &pairs)?;
+        self.lexical.borrow_mut().commit()?;
         Ok(bookmark)
     }
 
-    /// The lexical leg: relate's BM25 `FULLTEXT INDEX`. The wiki filter is the
-    /// **outer `WHERE`** (the syntax reference pins that an outer `WHERE`,
-    /// written before or after the `SEARCH`, restricts the candidate set
-    /// *before* the `LIMIT` window — so the limit counts surviving entities).
-    pub fn bm25(&self, wiki_id: &str, query: &str, k: usize) -> relate::Result<Vec<Hit>> {
+    /// The lexical leg: tantivy (D-6(b)).
+    pub fn bm25(&self, wiki_id: &str, query: &str, k: usize) -> SpikeResult<Vec<Hit>> {
+        Ok(self.lexical.borrow().search(wiki_id, query, k)?)
+    }
+
+    /// The relate FTS leg, kept for the comparison that motivated D-6(b).
+    /// **Not** the port's lexical path: it is a live BM25 scan (O(N)).
+    pub fn bm25_relate(&self, wiki_id: &str, query: &str, k: usize) -> SpikeResult<Vec<Hit>> {
         let mut c = self.db.connect()?;
         let mut p = BTreeMap::new();
         p.insert("q".to_string(), Value::String(query.into()));
@@ -291,7 +395,7 @@ impl RelateEngine {
     /// The dense leg: relate's ANN index, cosine, with the wiki prefilter
     /// declared in the index (`WITH [n.wiki_id]`) and applied **inside** the
     /// search, before ranking and `LIMIT`.
-    pub fn vector(&self, wiki_id: &str, qvec: &[f32], k: usize) -> relate::Result<Vec<Hit>> {
+    pub fn vector(&self, wiki_id: &str, qvec: &[f32], k: usize) -> SpikeResult<Vec<Hit>> {
         let mut c = self.db.connect()?;
         let mut p = BTreeMap::new();
         p.insert(
@@ -316,9 +420,9 @@ impl RelateEngine {
         Ok(r.rows.iter().map(|row| hit_from_row(row)).collect())
     }
 
-    /// Hybrid: the two ranked lists fused by the **Gnosis RRF rule** — k = 60,
-    /// each key's contributions summed in ascending order (the associativity
-    /// fix from decision `PBT-GATE-MANDATORY`), ties broken by
+    /// Hybrid: tantivy BM25 + relate ANN, fused by the **Gnosis RRF rule** —
+    /// k = 60, each key's contributions summed in ascending order (the
+    /// associativity fix from decision `PBT-GATE-MANDATORY`), ties broken by
     /// `(documentId, nodeId)` ascending.
     pub fn hybrid(
         &self,
@@ -326,7 +430,7 @@ impl RelateEngine {
         query: &str,
         qvec: &[f32],
         k: usize,
-    ) -> relate::Result<Vec<(String, String)>> {
+    ) -> SpikeResult<Vec<(String, String)>> {
         let lexical = self.bm25(wiki_id, query, k)?;
         let dense = self.vector(wiki_id, qvec, k)?;
         let lists = vec![
@@ -342,12 +446,42 @@ impl RelateEngine {
         Ok(rrf(&lists, k))
     }
 
+    /// Rebuild the lexical sidecar from the graph (the single source of truth).
+    pub fn rebuild_lexical(&self) -> SpikeResult<()> {
+        let mut c = self.db.connect()?;
+        let r = c.query(
+            "MATCH (n:N) \
+             RETURN n.doc_id AS doc, n.node_id AS node, n.wiki_id AS wiki, n.text AS text",
+        )?;
+        let mut lx = self.lexical.borrow_mut();
+        lx.clear()?;
+        for row in &r.rows {
+            let doc = as_str(&row[0]).unwrap_or_default();
+            let node = as_str(&row[1]).unwrap_or_default();
+            let wiki = as_str(&row[2]).unwrap_or_default();
+            let text = as_str(&row[3]).unwrap_or_default();
+            lx.add_nodes(&wiki, &doc, &[(node, text)])?;
+        }
+        lx.commit()?;
+        Ok(())
+    }
+
+    pub fn lexical_num_docs(&self) -> u64 {
+        self.lexical.borrow().num_docs()
+    }
+
     /// The store's commit sequence as a `u64`, parsed from the last write's
     /// bookmark (`relate:<n>`). This is the change-cursor / commit-token
     /// primitive: monotonic across every connection and surface (ADR-0502 §7).
     pub fn commit_seq_of(bookmark: &str) -> Option<u64> {
         bookmark.strip_prefix("relate:")?.parse().ok()
     }
+}
+
+fn lexical_dir(store_path: &str) -> PathBuf {
+    // A sibling directory, never inside relate's store (whose layout is its
+    // own): `<store>.lexical`.
+    PathBuf::from(format!("{store_path}.lexical"))
 }
 
 /// The exact Gnosis RRF rule (see `gnosis::rrf_fuse`): contributions are
