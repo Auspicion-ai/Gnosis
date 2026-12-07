@@ -1,0 +1,320 @@
+#!/usr/bin/env bash
+# The pre-merge gate: compile the MERGED tree, not the pull request's head.
+#
+# CI on a pull request builds the head commit. The commit that lands is the
+# merge result — head applied on top of whatever `main` is at merge time —
+# and the two are not the same tree whenever the branch and `main` have both
+# touched the same file. A rename is the sharp case: the branch's hunks
+# rename every occurrence it forked with, `main`'s newer copy of the file
+# keeps mentions in regions the hunks never reach, the merge is textually
+# clean, and the definition the branch deleted is gone. Nothing conflicts;
+# nothing compiles.
+#
+# So: build the merge before making it. `merge-tree` decides the merge in
+# object space, the result is materialized in a scratch export, and the
+# workspace is type-checked there — then the repo guards CI's Lint job runs
+# (`cargo xtask check-boundaries`) run on that same tree. A conflict is
+# reported as a conflict; a tree that merges, compiles, and still breaks a
+# guard is the case this exists for.
+#
+# Usage:
+#   scripts/premerge-check.sh --pr <number> [<base>]
+#   scripts/premerge-check.sh <rev> [<base>]
+#
+#   --pr <number> a GitHub pull request: its head is taken from `gh`, and
+#                 its base is `<base>` when given, else the PR's own base
+#                 branch. Without the flag the first positional is always
+#                 a rev — an all-digit argument is a (short) commit id,
+#                 never a PR number.
+#   <rev>         any commit-ish to merge.
+#   <base>        the base to merge onto: a branch name (default `main`),
+#                 fetched from the remote and answered through the ref that
+#                 fetch wrote — never a stale local branch; or a full 40- or
+#                 64-character commit id, used as it stands (an
+#                 after-the-fact check against a pinned base; it must be
+#                 a local commit, else exit 2). A shorter
+#                 hex spelling is a name like any other: it is fetched.
+#
+# Env:
+#   PREMERGE_TARGET_DIR   cargo target dir (default: a scratch dir removed
+#                         with the export). A relative value is resolved
+#                         against the CALLER's cwd, not the export's.
+#   PREMERGE_KEEP=1       keep the scratch export and print its path, for
+#                         inspecting a failure by hand.
+#
+# Exit: 0 the merged tree type-checks and passes the repo guards; 1 the
+#       merge conflicts, the merged tree does not compile, or it fails a
+#       repo guard — either way, do not merge; 2 usage or environment error
+#       (nothing was concluded about the merge).
+
+set -euo pipefail
+
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+# The usage text is the leading comment block itself; scripts/lib/usage.sh
+# owns the one printer.
+usage() {
+    usage_text "${BASH_SOURCE[0]}" >&2
+    exit 2
+}
+
+# Every environment/usage failure reads the same way and exits the same
+# code, so the script's prefix, stream and exit contract are stated once
+# rather than at each of the guards that enforce it. The conflict, compile
+# and repo-guard verdicts do not come through here: they exit 1, a different
+# fact.
+# `fail <message> [log]`: the message, then the head of the producer's own
+# log when one was captured. The conflict report is not a producer log — it
+# is merge-tree's own output, sliced where it is printed.
+fail() {
+    echo "premerge-check: $1" >&2
+    if [ $# -ge 2 ] && [ -f "$2" ]; then
+        sed -n '1,10p' "$2" >&2
+    fi
+    exit 2
+}
+
+# The verdict reporter, `fail`'s counterpart: the blank line, the
+# `premerge-check:` prefix on every line, the stderr stream and the exit
+# status (1 — "do not merge") are stated here, never at each arm that
+# concludes one. Only the lines that explain the verdict stay at the site.
+STATUS_DO_NOT_MERGE=1
+do_not_merge() {
+    echo >&2
+    printf 'premerge-check: %s\n' "$@" >&2
+    exit "$STATUS_DO_NOT_MERGE"
+}
+
+# The raw-block form of the same verdict, for a report that is a producer's
+# own output rather than prefixed lines: `do_not_merge_block <header> <file>`
+# prints the prefixed header, then lines 2-40 of the file as they stand, on
+# the same stream and with the same status as `do_not_merge`.
+do_not_merge_block() {
+    echo "premerge-check: $1" >&2
+    sed -n '2,40p' "$2" >&2
+    exit "$STATUS_DO_NOT_MERGE"
+}
+
+# The status-to-verdict mapping, one home. A command this gate runs has
+# three outcomes, and this is the table they are read through: it passed
+# (0), it concluded "do not merge" (1), or it never concluded at all (any
+# other status — an environment fault, never a finding).
+#   <cmd> || verdict $? <label> <log> <verdict line>...
+# `<log>` is the producer's captured stderr, or an empty string when it
+# wrote none; `fail` prints its head so an environment fault shows why the
+# command could not run.
+verdict() {
+    local status=$1 label=$2 log=$3
+    shift 3
+    case $status in
+        0) return 0 ;;
+        "$STATUS_DO_NOT_MERGE") do_not_merge "$@" ;;
+        *) fail "$label could not run (status $status)" "$log" ;;
+    esac
+}
+
+# Loaded after `fail`, per the loading contract stated once in
+# scripts/lib/usage.sh's header (existence check included). `fail` reports a
+# missing helper through the environment status (2) — never 1, which this
+# gate reserves for "do not merge".
+usage_lib="$REPO/scripts/lib/usage.sh"
+[ -f "$usage_lib" ] && [ -r "$usage_lib" ] || fail "cannot load scripts/lib/usage.sh (incomplete checkout?)"
+# shellcheck source=lib/usage.sh
+source "$usage_lib"
+
+# The scratch export is the first thing acquired and the first thing
+# released: the trap is installed with it, above every path that can exit.
+# Guarded like every other environment fault: an unguarded failure under
+# `set -e` would exit 1, the status this gate reserves for "do not merge".
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/premerge-check.XXXXXX") \
+    || fail "cannot create a scratch directory under ${TMPDIR:-/tmp}"
+cleanup() {
+    if [ "${PREMERGE_KEEP:-0}" = "1" ]; then
+        echo "premerge-check: kept $scratch" >&2
+        return
+    fi
+    rm -rf "$scratch"
+}
+trap cleanup EXIT
+
+# One anchor for every git call: the script's own repository, never the
+# caller's cwd — a run from a subdirectory or from another clone must not
+# resolve refs against the wrong repository. First, so its message is the
+# one that surfaces when $REPO is not a repository at all.
+git -C "$REPO" rev-parse --git-dir >/dev/null 2>&1 || fail "not a git repository: $REPO"
+
+# The one "does this name resolve to a commit in $REPO" predicate: the
+# anchor, the `^{commit}` peel and the redirection are stated here, so the
+# four sites that ask the question cannot drift apart.
+is_commit() {
+    git -C "$REPO" rev-parse --verify --quiet "$1^{commit}" >/dev/null
+}
+
+# The two meanings of "what to merge" are two inputs: `--pr <number>` names
+# a pull request, a positional names a rev. Nothing is sniffed from the
+# shape of a string, and head_rev/base_rev are each assigned once.
+pr_number=
+args=()
+while [ $# -gt 0 ]; do
+    case $1 in
+        --pr)
+            [ $# -ge 2 ] && [ -n "$2" ] || usage
+            pr_number=$2
+            shift 2
+            ;;
+        --pr=*)
+            pr_number=${1#--pr=}
+            [ -n "$pr_number" ] || usage
+            shift
+            ;;
+        -*) usage ;;
+        *)
+            args+=("$1")
+            shift
+            ;;
+    esac
+done
+[[ -z $pr_number || $pr_number =~ ^[0-9]+$ ]] || usage
+
+# With --pr the positionals are `[<base>]`; otherwise `<rev> [<base>]`.
+if [ -n "$pr_number" ]; then
+    [ ${#args[@]} -le 1 ] || usage
+    command -v gh >/dev/null || fail "gh is not on PATH — pass the head rev explicitly"
+    # Anchored like every git call: gh resolves its repository by walking
+    # up from the cwd, so an unanchored lookup run from another clone would
+    # read that clone's PR while every git call below runs against $REPO.
+    resolved=$(cd "$REPO" && gh pr view "$pr_number" --json headRefOid,baseRefName \
+            --jq '.headRefOid, .baseRefName' 2>"$scratch/gh.err") \
+        || fail "gh could not read PR $pr_number:" "$scratch/gh.err"
+    # One field per line: the head/base boundary is the newline. A response
+    # that does not carry both is an environment error (2), never the
+    # exit-1 "do not merge" verdict a bare failing `read` would give.
+    { read -r pr_head; read -r pr_base; } <<<"$resolved" || true
+    [ -n "$pr_head" ] && [ -n "$pr_base" ] \
+        || fail "gh returned an unexpected response for PR $pr_number:" "$scratch/gh.err"
+    head_rev=$pr_head
+    base_rev=${args[0]:-$pr_base}
+else
+    [ ${#args[@]} -ge 1 ] && [ ${#args[@]} -le 2 ] || usage
+    head_rev=${args[0]}
+    base_rev=${args[1]:-main}
+fi
+
+is_commit "$head_rev" || fail "$head_rev is not a commit (fetch it first)"
+
+# Resolve the base to the ref the merge runs against. A branch name is
+# fetched once, by its bare name, and answered through the ref that fetch
+# wrote — and the ref is verified, because a fetch succeeding only proves
+# the remote had the branch, not that this clone's refspec mapped it there
+# (a single-branch or custom-refspec clone maps other names nowhere). A
+# failed fetch is reported with git's own error rather than a guess, and it
+# is an error, never a fall back to the stale local branch of that name.
+# A base spelled as a FULL object id is a commit id used as it stands, for
+# after-the-fact checks against a pinned base; one that is not a local
+# commit is an error, never reinterpreted as a branch name. Assigns
+# `base_ref` in the caller's shell, so `fail` owns the exit status directly.
+resolve_base() {
+    local given=$1 ref
+    case $given in
+        origin/*) given=${given#origin/} ;;
+        refs/remotes/origin/*) given=${given#refs/remotes/origin/} ;;
+    esac
+    # Only a FULL object id names itself. A shorter hex spelling is a name
+    # like any other — a branch or tag can be spelled in hex — so it is
+    # fetched and verified rather than trusted as a pinned commit.
+    if [[ $given =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
+        is_commit "$given" \
+            || fail "pinned base $given is not a local commit (fetch it first)"
+        base_ref=$given
+        return 0
+    fi
+    if ! git -C "$REPO" fetch origin "$given" >/dev/null 2>"$scratch/fetch.err"; then
+        fail "cannot fetch base branch $given:" "$scratch/fetch.err"
+    fi
+    ref="refs/remotes/origin/$given"
+    if ! is_commit "$ref"; then
+        fail "fetching $given did not produce $ref — this clone's refspec does not map it, refusing to merge against an unverified base"
+    fi
+    base_ref=$ref
+}
+resolve_base "$base_rev"
+
+
+# A relative target dir is resolved against the caller's cwd, not the
+# export's — the export is removed on the way out, and a cache pointed
+# inside it would warm nothing and vanish.
+case ${PREMERGE_TARGET_DIR:-} in
+    "") target_dir=$scratch/target ;;
+    /*) target_dir=$PREMERGE_TARGET_DIR ;;
+    *) target_dir=$PWD/$PREMERGE_TARGET_DIR ;;
+esac
+
+# Environment preflight, before anything is concluded about the merge: a
+# missing cargo or an unwritable target dir is exit 2, not a verdict.
+command -v cargo >/dev/null || fail "cargo is not on PATH"
+mkdir -p "$target_dir" 2>"$scratch/mkdir.err" \
+    || fail "cannot create target dir $target_dir" "$scratch/mkdir.err"
+
+# The merge is decided in object space first, so a conflict is a conflict
+# and never a half-applied tree. merge-tree exits 1 for a conflict and
+# something other than 0 or 1 for an error (unsupported option, corrupt
+# object): the two are not the same verdict, and collapsing them would
+# report a broken environment as a conflict.
+echo "premerge-check: merging $head_rev onto $base_rev"
+merge_status=0
+git -C "$REPO" merge-tree --write-tree "$base_ref" "$head_rev" \
+    >"$scratch/tree" 2>"$scratch/tree.err" || merge_status=$?
+# The conflict report is merge-tree's own output, so it goes through the
+# verdict reporter's raw-block form; the other statuses are read through
+# the one mapping.
+if [ "$merge_status" -eq "$STATUS_DO_NOT_MERGE" ]; then
+    do_not_merge_block "the merge CONFLICTS — resolve before merging:" "$scratch/tree"
+fi
+verdict "$merge_status" "merge-tree" "$scratch/tree.err"
+tree=$(head -n 1 "$scratch/tree")
+echo "premerge-check: merged tree $tree"
+
+# Materialize exactly that tree. It is a tree, not a commit — a worktree
+# wants a commit-ish, so the tree is exported instead: the bytes checked
+# here are the merge's own, not a second merge's.
+{ mkdir -p "$scratch/wt" \
+    && git -C "$REPO" archive "$tree" | tar -x -C "$scratch/wt"; } \
+    || fail "could not materialize the merged tree"
+
+# The one anchor for running a command inside the export: the `cd` and the
+# shared CARGO_TARGET_DIR prefix are stated here, so every check the merged
+# tree gets runs the same way. The export is a tree, not a commit — nothing
+# else in the script may assume a working copy with a `.git`.
+in_export() {
+    (cd "$scratch/wt" && CARGO_TARGET_DIR="$target_dir" "$@")
+}
+
+echo "premerge-check: type-checking the merged tree (target dir $target_dir)"
+# `cargo check` is the one command here that does not go through `verdict`:
+# cargo reports a rustc diagnostic and a failure of cargo itself (a fetch, a
+# manifest, a toolchain) with the same status, so its status cannot carry
+# the cause. Every nonzero is therefore the one fact both share — the
+# merged tree is not checkable, so it is not mergeable — and cargo's own
+# output, still on the terminal above, tells the operator which it was.
+in_export cargo check --workspace --exclude relate-python || do_not_merge \
+    "THE MERGED TREE DOES NOT COMPILE." \
+    "this is the commit CI on the head cannot see — the merge would break" \
+    "$base_rev. Rebase the branch onto $base_rev, fix, and re-run."
+
+echo "premerge-check: the merged tree compiles"
+
+# The merged tree's repo-level guards, the ones the Lint job runs: a branch
+# that extracts a helper into a second unbounded `Vec<Row>` (or breaks a
+# crate boundary, or drifts a fixture copy) compiles fine and still breaks
+# main's Lint — the case a PR's own CI cannot report when its Lint job
+# fails on an unrelated setup step (REL8-2026: #671 merged with the ADR-0555
+# guard unrun). `check-boundaries` is the one command that runs all three,
+# and it reports its finding through the same status table: 1 is the guard
+# finding, anything else means the guard never ran.
+echo "premerge-check: checking the merged tree's repo guards (cargo xtask check-boundaries)"
+in_export cargo xtask check-boundaries || verdict $? "cargo xtask check-boundaries" "" \
+    "THE MERGED TREE FAILS A REPO GUARD (see above)." \
+    "CI's Lint job reports the same failure on main after the merge; fix it" \
+    "on the branch and re-run."
+
+echo "premerge-check: the merged tree passes the repo guards"

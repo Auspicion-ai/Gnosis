@@ -1,0 +1,154 @@
+name: Bulk loadtest (autocommit ladder)
+
+# One-off / keepable measurement lane: the bulk-loadtest ladder
+# (rows-per-statement, one autocommit statement per rep) across every
+# durability mode, in the pinned ADR-0070 Docker baseline environment,
+# with per-commit step histograms recorded into each report entry
+# (`--commit-timing`). The data this captures — the `sync_all`
+# distribution and rows/s vs rows-per-statement, per mode — is the
+# empirical basis for commit-batching decisions (group-commit hold
+# windows, bulk-import guidance).
+#
+# Not a gate and not freezeable: it uploads its reports as artifacts
+# only. The measurement databases live on the runner's real disk (not
+# the recipe's tmpfs /tmp), so the `sync_all` numbers are device
+# barriers, not memory writes.
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: "Bare runner label (empty = vars.LOADTEST_RUNNER)"
+        required: false
+        default: ""
+      ops:
+        description: "Comma-separated ops (bulk-loadtest --ops)"
+        required: false
+        default: "create"
+      sizes:
+        description: "Comma-separated rows-per-statement ladder (--sizes)"
+        required: false
+        default: "1,100,1000,5000"
+      reps:
+        description: "Measured reps per (op, size) — total work is sizes x reps x modes, so use a high value only at small sizes"
+        required: false
+        default: "200"
+      warmup:
+        description: "Unmeasured reps run first"
+        required: false
+        default: "20"
+      sample:
+        description: "Run every measurement under the in-process sampler and upload the stack profiles (on or empty)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bulk-loadtest
+  cancel-in-progress: false
+
+# Same anonymous-metrics opt-out as the freeze workflow (ADR-0079).
+env:
+  DO_NOT_TRACK: "1"
+
+jobs:
+  bulk-loadtest:
+    name: Autocommit ladder (per durability mode)
+    runs-on: ${{ inputs.runner || vars.LOADTEST_RUNNER }}
+    env:
+      BASELINE_ENV: docker
+      # The recipe's /tmp is tmpfs; /work is the bind-mounted checkout on
+      # the runner's disk, so the WAL barriers hit a real device.
+      URI_BULK: /work/bulk-loadtest-data
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      # Same rate-limit relief as the CI loadtest gate (LABS-248).
+      - name: Log in to Docker Hub
+        if: env.DOCKERHUB_USERNAME != ''
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Pull baseline images
+        run: bash scripts/baseline-env.sh pull
+
+      # Dispatch inputs are untrusted text that ends up in a command line
+      # twice over: once here, and again when make expands `$(ARGS)` into
+      # the recipe's shell. Both paths are closed: the values arrive through
+      # `env` (never substituted into the script text by the expression
+      # engine), and this step refuses anything outside the character sets
+      # the flags accept, so no value that reaches make can carry shell
+      # syntax. The runner holds the Docker Hub credential and a live
+      # GITHUB_TOKEN, so a crafted input would be a real execution surface.
+      - name: Validate the dispatch inputs
+        env:
+          OPS: ${{ inputs.ops }}
+          SIZES: ${{ inputs.sizes }}
+          REPS: ${{ inputs.reps }}
+          WARMUP: ${{ inputs.warmup }}
+          SAMPLE: ${{ inputs.sample }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::invalid dispatch input: $1" >&2; exit 1; }
+          [[ "${OPS}" =~ ^[a-z,-]+$ ]] || fail "ops must match [a-z,-]+ (got: ${OPS})"
+          [[ "${SIZES}" =~ ^[0-9,_kK]+$ ]] || fail "sizes must match [0-9,_kK]+ (got: ${SIZES})"
+          [[ "${REPS}" =~ ^[0-9]+$ ]] || fail "reps must be a non-negative integer (got: ${REPS})"
+          [[ "${WARMUP}" =~ ^[0-9]+$ ]] || fail "warmup must be a non-negative integer (got: ${WARMUP})"
+          [[ "${SAMPLE}" =~ ^(on)?$ ]] || fail "sample must be on or empty (got: ${SAMPLE})"
+
+      # One build (warm /work/target across the loop), then one ladder per
+      # durability mode. The first mode also pays the cold build.
+      - name: Run the ladder per durability mode
+        env:
+          OPS: ${{ inputs.ops }}
+          SIZES: ${{ inputs.sizes }}
+          REPS: ${{ inputs.reps }}
+          WARMUP: ${{ inputs.warmup }}
+          SAMPLE: ${{ inputs.sample }}
+        run: |
+          set -euo pipefail
+          # `--sample` adds per-sample overhead: the profiles exist to answer
+          # a specific question, not to run by default. Each durability mode
+          # gets its own profile root — the per-(op, size) directory names
+          # would otherwise overwrite each other across modes.
+          sample_on=""
+          if [ "${SAMPLE}" = "on" ]; then
+            sample_on=1
+          fi
+          for mode in full everysecond snapshot; do
+            echo "=== durability: ${mode} ==="
+            sample_args=""
+            if [ -n "${sample_on}" ]; then
+              sample_args="--sample /work/bulk-loadtest-samples/${mode}"
+            fi
+            make bulk-loadtest \
+              OUT_BULK="target/bulk-loadtest-${mode}.json" \
+              ARGS="--ops ${OPS} --sizes ${SIZES} --reps ${REPS} --warmup ${WARMUP} --durability-mode ${mode} --commit-timing ${sample_args}"
+          done
+
+      - name: Upload ladder reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: bulk-loadtest-reports
+          path: target/bulk-loadtest-*.json
+          if-no-files-found: error
+
+      - name: Upload stack profiles
+        if: always() && inputs.sample == 'on'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: bulk-loadtest-samples
+          path: bulk-loadtest-samples/
+          if-no-files-found: error
+
+      # After the uploads: the profiles are artifacts before the checkout is
+      # cleaned.
+      - name: Clean the measurement databases off the checkout
+        if: always()
+        run: rm -rf bulk-loadtest-data bulk-loadtest-samples

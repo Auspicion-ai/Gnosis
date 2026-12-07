@@ -1,0 +1,411 @@
+//! Option A rebase spike — the Gnosis spine over the vendored **relate** engine.
+//!
+//! Scope (deliberately small): prove the vertical slice that the parity
+//! assessment's highest-risk items depend on —
+//!
+//! 1. domain schema + external-id/revision discipline on a generic property graph;
+//! 2. a real BM25 leg (`FULLTEXT INDEX … SEARCH`);
+//! 3. a real ANN leg (`VECTOR INDEX … SEARCH`, cosine, in-search prefilter);
+//! 4. hybrid RRF whose ordering is **identical** to Gnosis's `rrf_fuse` rule;
+//! 5. the monotonic commit sequence (`QueryResult.bookmark` = `relate:<n>`)
+//!    that the change cursor / commit token can be built on.
+//!
+//! What it is **not**: the RagStore port, the wire layer, durability modes,
+//! communities/facts/authorship, or the test port. Those are phases 1–3 of
+//! `docs/specs/relate-rebase-review.md`.
+
+use std::collections::BTreeMap;
+
+use relate::{Database, Value};
+
+/// A node as the spike indexes it. `node_id` is Gnosis's external id
+/// (`(documentId, nodeId)` becomes `doc_id` + `node_id` here).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpikeNode {
+    pub node_id: String,
+    pub text: String,
+    pub embedding: Option<Vec<f32>>,
+}
+
+/// A BM25/vector hit.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hit {
+    pub document_id: String,
+    pub node_id: String,
+    pub score: f64,
+}
+
+/// The relate-backed engine spine.
+pub struct RelateEngine {
+    db: Database,
+    dim: usize,
+}
+
+impl RelateEngine {
+    /// Open an in-memory store and create the spike schema.
+    pub fn open_memory(dim: usize) -> relate::Result<Self> {
+        Self::from_db(Database::open(":memory:")?, dim)
+    }
+
+    /// Open (or create) a durable store and create the spike schema.
+    pub fn open_path(path: &str, dim: usize) -> relate::Result<Self> {
+        Self::from_db(Database::open(path)?, dim)
+    }
+
+    fn from_db(db: Database, dim: usize) -> relate::Result<Self> {
+        let engine = Self { db, dim };
+        engine.init_schema()?;
+        Ok(engine)
+    }
+
+    /// Domain schema. The unique constraints are how Gnosis's opaque string
+    /// ids survive a store whose own element ids are integers; the two indexes
+    /// are the two retrieval legs.
+    fn init_schema(&self) -> relate::Result<()> {
+        let mut c = self.db.connect()?;
+        c.query("CREATE CONSTRAINT wiki_id FOR (w:Wiki) REQUIRE w.wiki_id IS UNIQUE")?;
+        c.query("CREATE CONSTRAINT doc_id FOR (d:Doc) REQUIRE d.doc_id IS UNIQUE")?;
+        c.query("CREATE CONSTRAINT node_key FOR (n:N) REQUIRE n.key IS UNIQUE")?;
+        c.query("CREATE FULLTEXT INDEX node_text FOR (n:N) ON EACH [n.text]")?;
+        c.query(&format!(
+            "CREATE VECTOR INDEX node_vec FOR (n:N) ON (n.embedding) WITH [n.wiki_id] \
+             OPTIONS {{indexConfig: {{`vector.dimensions`: {}, \
+             `vector.similarity_function`: 'cosine'}}}}",
+            self.dim
+        ))?;
+        Ok(())
+    }
+
+    /// A store-wide monotonic counter. `:memory:` is single-writer, and the
+    /// durable path is one writer per store (relate's own lease), so a `MERGE`
+    /// + `SET` is sufficient here; the port will run it inside the caller's
+    /// transaction.
+    fn next_id(&self, counter: &str) -> relate::Result<u64> {
+        let mut c = self.db.connect()?;
+        let mut p = BTreeMap::new();
+        p.insert("name".to_string(), Value::String(counter.into()));
+        let r = c.query_with_params(
+            "MERGE (m:Meta {name: $name}) \
+             ON CREATE SET m.next = 0 \
+             SET m.next = m.next + 1 \
+             RETURN m.next AS n",
+            p,
+        )?;
+        Ok(as_u64(&r.rows[0][0]).unwrap_or(0))
+    }
+
+    /// `createWiki` — returns `wiki-N` and the commit bookmark it landed on.
+    pub fn create_wiki(&self, name: &str) -> relate::Result<(String, Option<String>)> {
+        let n = self.next_id("wiki")?;
+        let wiki_id = format!("wiki-{n}");
+        let mut c = self.db.connect()?;
+        let mut p = BTreeMap::new();
+        p.insert("id".to_string(), Value::String(wiki_id.as_str().into()));
+        p.insert("name".to_string(), Value::String(name.into()));
+        let r = c.query_with_params(
+            "CREATE (w:Wiki {wiki_id: $id, name: $name}) RETURN w.wiki_id AS id",
+            p,
+        )?;
+        Ok((
+            as_str(&r.rows[0][0]).unwrap_or_default(),
+            r.bookmark.clone(),
+        ))
+    }
+
+    /// `createDocument` — a `:Doc` node carrying the external id, revision and
+    /// state; returns the bookmark.
+    pub fn create_document(
+        &self,
+        wiki_id: &str,
+        title: &str,
+    ) -> relate::Result<(String, Option<String>)> {
+        let n = self.next_id("doc")?;
+        let doc_id = format!("doc-{n}");
+        let mut c = self.db.connect()?;
+        let mut p = BTreeMap::new();
+        p.insert("doc".to_string(), Value::String(doc_id.as_str().into()));
+        p.insert("wiki".to_string(), Value::String(wiki_id.into()));
+        p.insert("title".to_string(), Value::String(title.into()));
+        let r = c.query_with_params(
+            "MATCH (w:Wiki {wiki_id: $wiki}) \
+             CREATE (d:Doc {doc_id: $doc, wiki_id: $wiki, title: $title, \
+                            revision: 0, state: 'Draft'}) \
+             RETURN d.doc_id AS id",
+            p,
+        )?;
+        if r.rows.is_empty() {
+            // The one place the spike models a fail-state explicitly: a missing
+            // wiki is an absence, not an error, in a Cypher write.
+            return Err(relate::Error::Semantic("WikiNotFound".into()));
+        }
+        Ok((
+            as_str(&r.rows[0][0]).unwrap_or_default(),
+            r.bookmark.clone(),
+        ))
+    }
+
+    /// Index one document node (text + optional embedding) in one transaction.
+    pub fn add_node(
+        &self,
+        wiki_id: &str,
+        doc_id: &str,
+        node: &SpikeNode,
+    ) -> relate::Result<Option<String>> {
+        let mut c = self.db.connect()?;
+        let mut p = BTreeMap::new();
+        p.insert(
+            "key".to_string(),
+            Value::String(format!("{doc_id}/{}", node.node_id).into()),
+        );
+        p.insert("wiki".to_string(), Value::String(wiki_id.into()));
+        p.insert("doc".to_string(), Value::String(doc_id.into()));
+        p.insert(
+            "nid".to_string(),
+            Value::String(node.node_id.as_str().into()),
+        );
+        p.insert("text".to_string(), Value::String(node.text.as_str().into()));
+        let with_embedding = node.embedding.is_some();
+        if let Some(vec) = &node.embedding {
+            p.insert(
+                "vec".to_string(),
+                Value::List(
+                    vec.iter()
+                        .map(|f| Value::Float(*f as f64))
+                        .collect::<Vec<_>>()
+                        .into(),
+                ),
+            );
+        }
+        let cypher = if with_embedding {
+            format!(
+                "MATCH (d:Doc {{doc_id: $doc}}) \
+                 CREATE (n:N {{key: $key, wiki_id: $wiki, doc_id: $doc, node_id: $nid, \
+                              text: $text, embedding: vector($vec, {}, FLOAT32)}}) \
+                 RETURN n.node_id AS id",
+                self.dim
+            )
+        } else {
+            "MATCH (d:Doc {doc_id: $doc}) \
+             CREATE (n:N {key: $key, wiki_id: $wiki, doc_id: $doc, node_id: $nid, text: $text}) \
+             RETURN n.node_id AS id"
+                .to_string()
+        };
+        let r = c.query_with_params(&cypher, p)?;
+        Ok(r.bookmark.clone())
+    }
+
+    /// Batch ingestion: one transaction (and one commit) for many nodes — the
+    /// shape a real ingest uses, and the bench's baseline. Embedded and
+    /// text-only nodes take separate `UNWIND`s because `vector(null)` is not a
+    /// value.
+    pub fn add_nodes_batch(
+        &self,
+        wiki_id: &str,
+        doc_id: &str,
+        nodes: &[SpikeNode],
+    ) -> relate::Result<Option<String>> {
+        let mut with_vec: Vec<Value> = Vec::new();
+        let mut without_vec: Vec<Value> = Vec::new();
+        for node in nodes {
+            let mut m = BTreeMap::new();
+            m.insert(
+                "key".to_string(),
+                Value::String(format!("{doc_id}/{}", node.node_id).into()),
+            );
+            m.insert(
+                "nid".to_string(),
+                Value::String(node.node_id.as_str().into()),
+            );
+            m.insert("text".to_string(), Value::String(node.text.as_str().into()));
+            if let Some(vec) = &node.embedding {
+                m.insert(
+                    "vec".to_string(),
+                    Value::List(
+                        vec.iter()
+                            .map(|f| Value::Float(*f as f64))
+                            .collect::<Vec<_>>()
+                            .into(),
+                    ),
+                );
+                with_vec.push(Value::Map(m.into()));
+            } else {
+                without_vec.push(Value::Map(m.into()));
+            }
+        }
+
+        let mut c = self.db.connect()?;
+        let mut bookmark = None;
+        if !with_vec.is_empty() {
+            let mut p = BTreeMap::new();
+            p.insert("rows".to_string(), Value::List(with_vec.into()));
+            p.insert("wiki".to_string(), Value::String(wiki_id.into()));
+            p.insert("doc".to_string(), Value::String(doc_id.into()));
+            let r = c.query_with_params(
+                &format!(
+                    "UNWIND $rows AS r \
+                     CREATE (n:N {{key: r.key, wiki_id: $wiki, doc_id: $doc, node_id: r.nid, \
+                                  text: r.text, embedding: vector(r.vec, {}, FLOAT32)}})",
+                    self.dim
+                ),
+                p,
+            )?;
+            bookmark = r.bookmark.clone();
+        }
+        if !without_vec.is_empty() {
+            let mut p = BTreeMap::new();
+            p.insert("rows".to_string(), Value::List(without_vec.into()));
+            p.insert("wiki".to_string(), Value::String(wiki_id.into()));
+            p.insert("doc".to_string(), Value::String(doc_id.into()));
+            let r = c.query_with_params(
+                "UNWIND $rows AS r \
+                 CREATE (n:N {key: r.key, wiki_id: $wiki, doc_id: $doc, node_id: r.nid, \
+                              text: r.text})",
+                p,
+            )?;
+            bookmark = r.bookmark.clone();
+        }
+        Ok(bookmark)
+    }
+
+    /// The lexical leg: relate's BM25 `FULLTEXT INDEX`. The wiki filter is the
+    /// **outer `WHERE`** (the syntax reference pins that an outer `WHERE`,
+    /// written before or after the `SEARCH`, restricts the candidate set
+    /// *before* the `LIMIT` window — so the limit counts surviving entities).
+    pub fn bm25(&self, wiki_id: &str, query: &str, k: usize) -> relate::Result<Vec<Hit>> {
+        let mut c = self.db.connect()?;
+        let mut p = BTreeMap::new();
+        p.insert("q".to_string(), Value::String(query.into()));
+        p.insert("wiki".to_string(), Value::String(wiki_id.into()));
+        p.insert("k".to_string(), Value::Int(k as i64));
+        let r = c.query_with_params(
+            "MATCH (n:N) \
+             SEARCH n IN (FULLTEXT INDEX node_text FOR $q LIMIT $k) SCORE AS score \
+             WHERE n.wiki_id = $wiki \
+             RETURN n.doc_id AS doc, n.node_id AS node, score \
+             ORDER BY score DESC, doc ASC, node ASC",
+            p,
+        )?;
+        Ok(r.rows.iter().map(|row| hit_from_row(row)).collect())
+    }
+
+    /// The dense leg: relate's ANN index, cosine, with the wiki prefilter
+    /// declared in the index (`WITH [n.wiki_id]`) and applied **inside** the
+    /// search, before ranking and `LIMIT`.
+    pub fn vector(&self, wiki_id: &str, qvec: &[f32], k: usize) -> relate::Result<Vec<Hit>> {
+        let mut c = self.db.connect()?;
+        let mut p = BTreeMap::new();
+        p.insert(
+            "v".to_string(),
+            Value::List(
+                qvec.iter()
+                    .map(|f| Value::Float(*f as f64))
+                    .collect::<Vec<_>>()
+                    .into(),
+            ),
+        );
+        p.insert("wiki".to_string(), Value::String(wiki_id.into()));
+        p.insert("k".to_string(), Value::Int(k as i64));
+        let r = c.query_with_params(
+            "MATCH (n:N) \
+             SEARCH n IN (VECTOR INDEX node_vec FOR $v WHERE n.wiki_id = $wiki LIMIT $k) \
+             SCORE AS score \
+             RETURN n.doc_id AS doc, n.node_id AS node, score \
+             ORDER BY score DESC, doc ASC, node ASC",
+            p,
+        )?;
+        Ok(r.rows.iter().map(|row| hit_from_row(row)).collect())
+    }
+
+    /// Hybrid: the two ranked lists fused by the **Gnosis RRF rule** — k = 60,
+    /// each key's contributions summed in ascending order (the associativity
+    /// fix from decision `PBT-GATE-MANDATORY`), ties broken by
+    /// `(documentId, nodeId)` ascending.
+    pub fn hybrid(
+        &self,
+        wiki_id: &str,
+        query: &str,
+        qvec: &[f32],
+        k: usize,
+    ) -> relate::Result<Vec<(String, String)>> {
+        let lexical = self.bm25(wiki_id, query, k)?;
+        let dense = self.vector(wiki_id, qvec, k)?;
+        let lists = vec![
+            lexical
+                .iter()
+                .map(|h| (h.document_id.clone(), h.node_id.clone()))
+                .collect(),
+            dense
+                .iter()
+                .map(|h| (h.document_id.clone(), h.node_id.clone()))
+                .collect(),
+        ];
+        Ok(rrf(&lists, k))
+    }
+
+    /// The store's commit sequence as a `u64`, parsed from the last write's
+    /// bookmark (`relate:<n>`). This is the change-cursor / commit-token
+    /// primitive: monotonic across every connection and surface (ADR-0502 §7).
+    pub fn commit_seq_of(bookmark: &str) -> Option<u64> {
+        bookmark.strip_prefix("relate:")?.parse().ok()
+    }
+}
+
+/// The exact Gnosis RRF rule (see `gnosis::rrf_fuse`): contributions are
+/// grouped per key and summed in ascending order, so mathematically-tied keys
+/// cannot land one ULP apart by list order; the final order is score
+/// descending then `(documentId, nodeId)` ascending.
+pub fn rrf(lists: &[Vec<(String, String)>], top_k: usize) -> Vec<(String, String)> {
+    const K: f64 = 60.0;
+    let mut contributions: BTreeMap<(String, String), Vec<f64>> = BTreeMap::new();
+    for list in lists {
+        for (i, key) in list.iter().enumerate() {
+            contributions
+                .entry(key.clone())
+                .or_default()
+                .push(1.0 / (K + (i as f64 + 1.0)));
+        }
+    }
+    let mut fused: Vec<((String, String), f64)> = contributions
+        .into_iter()
+        .map(|(key, mut cs)| {
+            cs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            (key, cs.iter().sum())
+        })
+        .collect();
+    fused.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    fused.into_iter().take(top_k).map(|(key, _)| key).collect()
+}
+
+fn as_str(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.to_string()),
+        _ => None,
+    }
+}
+
+fn as_u64(v: &Value) -> Option<u64> {
+    match v {
+        Value::Int(i) if *i >= 0 => Some(*i as u64),
+        _ => None,
+    }
+}
+
+fn as_f64(v: &Value) -> Option<f64> {
+    match v {
+        Value::Float(f) => Some(*f),
+        Value::Int(i) => Some(*i as f64),
+        _ => None,
+    }
+}
+
+fn hit_from_row(row: &[Value]) -> Hit {
+    Hit {
+        document_id: as_str(&row[0]).unwrap_or_default(),
+        node_id: as_str(&row[1]).unwrap_or_default(),
+        score: as_f64(&row[2]).unwrap_or_default(),
+    }
+}

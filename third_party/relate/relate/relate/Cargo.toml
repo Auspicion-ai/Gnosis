@@ -1,0 +1,58 @@
+[package]
+name = "relate"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Embedded in-memory OpenCypher graph database"
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+
+[features]
+default = ["parquet"]
+# Parquet snapshot codec (ADR-0105).
+parquet = ["relate-storage/parquet"]
+# EXPERIMENTAL codec (ADR-0105's additive-feature rule); default off.
+rkyv-codec = ["relate-storage/rkyv-codec"]
+# Research-only speed-of-light kernels: forwards the executor's
+# quarantine feature (ADR-0476). Non-default: the `sol` re-export and
+# `Database::sol_graph` compile only under it. The `qpp` re-export
+# retired with the prototype (ADR-0478).
+research = ["relate-executor/research"]
+# EXPERIMENTAL, default off (ADR-0703): the Vortex columnar property store
+# (ADR-0665) wired at open — forwards to the executor's store adapter and
+# the storage codec's shard serialization. The runtime opt-in is the
+# `vortex-store` preview row or `OpenOptions::vortex_store`.
+vortex-store = ["relate-executor/vortex-store", "relate-storage/vortex-store"]
+
+[dependencies]
+# ADR-0509 §4: the facade reads IR name fields (SmallName).
+relate-names = { workspace = true }
+relate-parser = { workspace = true }
+relate-model = { workspace = true }
+relate-core = { workspace = true }
+# ADR-0502 §2: the engine's one error classification, re-exported below
+# and consulted by the bindings' error metadata.
+relate-error = { workspace = true }
+relate-ir = { workspace = true }
+relate-front = { workspace = true }
+relate-planner = { workspace = true }
+relate-engine-api = { workspace = true }
+relate-executor = { workspace = true }
+relate-ontology = { workspace = true }
+relate-storage = { workspace = true }
+relate-write-local = { workspace = true }
+relate-catalog = { workspace = true }
+# Script execution (`run_script_wire`) splits with the canonical scanner.
+relate-splitter = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+indexmap = { workspace = true }
+web-time = { workspace = true }
+
+[dev-dependencies]
+relate-executor = { workspace = true, features = ["test-hooks"] }
+tempfile = { workspace = true }
+crc32fast = { workspace = true }
+relate-test-support = { workspace = true, features = ["durability", "fold_shapes", "nested_eval", "pokec", "read_log", "vfs_walk"] }
+mimalloc = { workspace = true }

@@ -1,0 +1,249 @@
+//! The shared-execution fast path for import-invariant `CALL { … }` bodies
+//! (LABS-198): when a body never *computes* from its imported variables
+//! (they appear, if at all, only as same-name pass-through projection
+//! items), every per-row execution returns the same rows, so one execution
+//! on the first row's seed is merged against every outer row instead of
+//! re-running the body per row.
+//!
+//! Row equivalence with `call_subquery_row` holds because the body's rows
+//! carry no information from the seed beyond same-name pass-through
+//! columns, whose values the merge takes from the outer row (the per-row
+//! path's imported-name exclusion rule). The analysis lives in the
+//! executor rather than the planner because the check set is not static:
+//! for the naked `CALL { }` form it is the arms' leading importing `WITH`
+//! names, read off the runtime outer rows (plus their homogeneity), known
+//! only at execution.
+
+use std::collections::HashSet;
+
+use relate_core::Result;
+use relate_ir::{expr_vars, Clause, Expr, Projection, Query};
+
+use super::import_seed;
+use crate::exec::scope::{nested_seed_row, terminal_return_items};
+use crate::overlay::ExecGraph;
+use crate::row::Row;
+
+/// What one shared execution of a `CALL { … }` body needs: the single seed
+/// row — the first outer row's bindings. Every per-row fact the fast path
+/// needs derives from it, so the checked names are the seed's keys (one
+/// spelling, not a parallel set).
+pub(super) struct SharedExecution {
+    /// The single seed row: the first outer row's bindings.
+    pub(super) seed: Row,
+}
+
+impl SharedExecution {
+    /// Outer names the body must not *compute* from (bare same-name
+    /// pass-through projections excepted) for one shared execution to be
+    /// row-equivalent; the merge also excludes these columns, mirroring the
+    /// per-row path's imported-name exclusion. Exactly the seed's keys: for
+    /// a `(vars)` scope the seed is built from exactly those names, and for
+    /// the naked form from its arms' leading importing `WITH` names
+    /// ([`super::naked_import_row`]) — a body-exported column colliding with an
+    /// import is a same-name pass-through (a body that rebinds the name is
+    /// declined as not import-invariant), so keeping the outer row's own
+    /// value matches the per-row merge.
+    pub(super) fn check(&self) -> HashSet<String> {
+        self.seed.keys().cloned().collect()
+    }
+}
+
+/// Builds the shared-execution plan for one CALL clause execution, or
+/// `None` when the fast path cannot apply: empty input (nothing to share
+/// over — the per-row loop is behavior-identical there), `Wildcard` scope
+/// (per-row key sets may differ), or a naked body over heterogeneous outer
+/// schemas (a pass-through name missing from some outer row would gain a
+/// null export per row that the shared merge's exclusion would instead
+/// keep absent). The seed comes from the same per-row derivations
+/// (`import_seed` / [`super::naked_import_row`]) as the per-row path, so a
+/// missing import is its internal error here too.
+pub(super) fn shared_execution_plan(
+    graph: &ExecGraph<'_>,
+    query: &relate_ir::Query,
+    scope: &relate_ir::CallScope,
+    rows: &[Row],
+) -> Result<Option<SharedExecution>> {
+    let Some(first) = rows.first() else {
+        return Ok(None);
+    };
+    Ok(match scope {
+        relate_ir::CallScope::Vars(vars) if !vars.is_empty() => Some(SharedExecution {
+            seed: import_seed(vars, first)?,
+        }),
+        relate_ir::CallScope::None => {
+            // Row keys are unique (a map), so key-set equality is
+            // length-plus-containment — no per-row set allocation.
+            if rows
+                .iter()
+                .any(|row| row.len() != first.len() || row.keys().any(|k| !first.contains_key(k)))
+            {
+                return Ok(None);
+            }
+            // The naked scope seeds the body from its arms' leading
+            // importing `WITH` names, exactly like the per-row path
+            // (`call_subquery_row`) — the one derivation
+            // ([`super::naked_import_row`]). A single-arm body needs no
+            // per-arm restriction (its imports *are* the seed); a UNION
+            // body's arms can import different sets, which one shared
+            // execution cannot express, so it runs per row instead.
+            // Eligibility first: a UNION body never shares, so its seed (an
+            // allocating, fallible walk) is not built for it.
+            if query.parts.len() != 1 {
+                return Ok(None);
+            }
+            let seed = super::naked_import_row(query.parts.iter(), &nested_seed_row(graph, first))?;
+            Some(SharedExecution { seed })
+        }
+        _ => None,
+    })
+}
+
+/// An expression is body-safe when it references no checked variable. The
+/// two whole-body expression policies (no nondeterministic calls, no
+/// scope-bearing variants) run in the same one `walk_query` traversal in
+/// [`import_invariant_body`], so the per-position checks here stay
+/// variables-only.
+fn body_safe_expr(expr: &Expr, check: &HashSet<String>) -> bool {
+    let mut vars = HashSet::new();
+    expr_vars(expr, &mut vars);
+    vars.is_disjoint(check)
+}
+
+/// A projection item is import-safe when it is `*`, computes nothing from
+/// the checked variables, or passes one through under its own name. A
+/// renamed pass-through (`WITH i AS j`) would need per-row value patching
+/// the shared path does not do, so it disqualifies the body.
+fn body_safe_item(item: &Projection, check: &HashSet<String>) -> bool {
+    match &item.expr {
+        Expr::Star => true,
+        // Text-read bridge against the String-keyed safety vocabulary.
+        Expr::Variable(name) if name.with_str(|text| check.contains(text)) => {
+            item.alias.as_ref().is_none_or(|a| a == name)
+        }
+        expr => body_safe_expr(expr, check),
+    }
+}
+
+/// A pattern is body-safe when no checked name is *mentioned* anywhere in
+/// it (`path_pattern_mentions`, the canonical IR walker): a mention in any
+/// expression is a computation from the outer row, and a mention as a
+/// pattern variable is a *correlation* (`MATCH (p)` with `p` imported
+/// matches that one node), never a fresh binding — rebinding an outer name
+/// is a compile error everywhere else. Shape eligibility is the IR's own
+/// fact: `needs_gpm` covers path modes, selectors, predicates and
+/// quantified/elements-only forms, and `shortestPath` goes through its own
+/// engine — those shapes keep the fast path off rather than exercise one
+/// more shape.
+fn body_safe_pattern(pattern: &relate_ir::PathPattern, check: &HashSet<String>) -> bool {
+    if pattern.needs_gpm() || pattern.is_shortest_path_function {
+        return false;
+    }
+    let mut mentioned = HashSet::new();
+    relate_ir::path_pattern_mentions(pattern, &mut mentioned);
+    mentioned.is_disjoint(check)
+}
+
+/// Shared projection-shape check for `WITH`/`RETURN`: every item is
+/// import-safe and no ordering, positional window, or explicit grouping key
+/// computes from the checked variables. (SKIP/LIMIT themselves are allowed:
+/// an import-invariant body produces the same row stream per outer row, so
+/// the same window is selected.)
+fn body_safe_projection(
+    items: &[Projection],
+    order: &[relate_ir::OrderItem],
+    skip: &Option<Expr>,
+    limit: &Option<Expr>,
+    group_by: &Option<Vec<Expr>>,
+    check: &HashSet<String>,
+) -> bool {
+    items.iter().all(|item| body_safe_item(item, check))
+        && order.iter().all(|o| body_safe_expr(&o.expr, check))
+        && skip.as_ref().is_none_or(|e| body_safe_expr(e, check))
+        && limit.as_ref().is_none_or(|e| body_safe_expr(e, check))
+        && group_by
+            .as_ref()
+            .is_none_or(|keys| keys.iter().all(|k| body_safe_expr(k, check)))
+}
+
+/// Per-clause shape eligibility: read-only, position-insensitive clauses
+/// whose expressions compute nothing from the checked variables.
+fn body_safe_clause(clause: &Clause, check: &HashSet<String>) -> bool {
+    match clause {
+        Clause::Match {
+            patterns,
+            where_clause,
+            search,
+            ..
+        } => {
+            search.is_none()
+                && where_clause
+                    .as_ref()
+                    .is_none_or(|w| body_safe_expr(w, check))
+                && patterns.iter().all(|p| body_safe_pattern(p, check))
+        }
+        Clause::Unwind { expression, .. } => body_safe_expr(expression, check),
+        Clause::With {
+            items,
+            order,
+            skip,
+            limit,
+            where_clause,
+            group_by,
+            ..
+        } => {
+            body_safe_projection(items, order, skip, limit, group_by, check)
+                && where_clause
+                    .as_ref()
+                    .is_none_or(|w| body_safe_expr(w, check))
+        }
+        Clause::Return {
+            items,
+            order,
+            skip,
+            limit,
+            group_by,
+            ..
+        } => body_safe_projection(items, order, skip, limit, group_by, check),
+        _ => false,
+    }
+}
+
+/// Whether a `CALL { … }` body computes nothing from the checked variables
+/// (they appear, if at all, only as same-name pass-through projection
+/// items), making its result rows identical for every outer row — the
+/// precondition for sharing one execution across all of them. Restricted
+/// to a single UNION-free part ending in `RETURN`; anything else keeps
+/// per-row execution.
+///
+/// One exhaustive `walk_query` traversal applies all three policies (its
+/// matches fail compilation when the IR grows a variant): per-clause shape
+/// eligibility (`on_clause`), and two whole-body expression policies
+/// (`on_expr`): no nondeterministic call anywhere — one canonical
+/// classification, `eval::is_nondeterministic`, beside the dispatch table;
+/// a shared execution samples clock/entropy once instead of per outer row
+/// — and no scope-bearing expression variant (`EXISTS`/`COUNT`/`COLLECT`
+/// subqueries, pattern predicates/comprehensions, shortestPath — the one
+/// vocabulary is `Expr::is_scope_bearing` beside `Expr::children`), whose
+/// interiors execute per row with their own scope semantics that sharing
+/// does not analyze. Nested bodies cannot produce false verdicts from the
+/// folded `on_clause`: a nested query exists only under a clause or
+/// expression this same walk already refuses.
+pub(super) fn import_invariant_body(query: &Query, check: &HashSet<String>) -> bool {
+    if !query.is_single_flat_part() {
+        return false;
+    }
+    if terminal_return_items(&query.parts[0]).is_none() {
+        return false;
+    }
+    let mut clauses_clean = true;
+    let mut exprs_clean = true;
+    relate_ir::walk_query(
+        query,
+        &mut |clause| clauses_clean &= body_safe_clause(clause, check),
+        &mut |expr| {
+            exprs_clean &= !crate::eval::is_row_unstable_node(expr);
+        },
+    );
+    clauses_clean && exprs_clean
+}

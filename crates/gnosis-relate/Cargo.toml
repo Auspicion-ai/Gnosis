@@ -1,0 +1,16 @@
+[package]
+name = "gnosis-relate"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Option A rebase spike: the Gnosis domain/retrieval spine over the vendored relate engine."
+
+[dependencies]
+# The vendored fork (Apache-2.0, v1.5.0) — see ../../third_party/relate/FORK.md.
+relate = { path = "../../third_party/relate/relate/relate" }
+
+[dev-dependencies]
+# The landed engine is the parity oracle: the spike compares its own BM25/RRF
+# output against gnosis's pure functions and its live lexical leg.
+gnosis = { path = "../.." }
+tokio = { version = "1", features = ["full", "test-util"] }

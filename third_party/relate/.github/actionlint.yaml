@@ -1,0 +1,15 @@
+# actionlint configuration — auto-discovered from .github/ next to the
+# workflows it lints (schema:
+# https://github.com/rhysd/actionlint/blob/main/docs/config.md).
+#
+# The npm and crates.io jobs in publish-registries.yml are deliberately
+# disabled pending their manual registry-side setup (the npm and crates.io
+# sections of docs/PUBLISHING.md, ADR-0278 and ADR-0560): the `&& false`
+# guards are the documented "re-enable by dropping the guard" mechanism.
+# The constant-condition finding they raise is acknowledged here, scoped
+# to that one file and message — removing the guards to satisfy the
+# linter would enable publishing.
+paths:
+  .github/workflows/publish-registries.yml:
+    ignore:
+      - 'constant expression "false" in condition\. remove the if: section'

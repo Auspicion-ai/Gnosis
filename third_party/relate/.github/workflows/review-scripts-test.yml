@@ -1,0 +1,143 @@
+name: review-scripts-test
+
+on:
+  pull_request:
+    paths:
+      - ".github/scripts/**"
+      - "scripts/**"
+      - "Makefile"
+      - "surfaces/relate-cli/tests/fixtures/releases.json"
+      - "surfaces/relate-cli/tests/fixtures/extension/extensions.json"
+      - "distribution/extension-packages.json"
+      # The repository signing key and its fixture move together
+      # (RELEASING.md, "Repository signing key"): a rotation touching
+      # only distribution/ must still run the suite whose first case
+      # fails a fixture left on the old key — the blind spot the 11-25
+      # rotation slipped through.
+      - "distribution/repo-signing-key.asc"
+      - "distribution/repo-signing-key.fingerprint"
+      - "scripts/tests/fixtures/repo-signing/**"
+      - "extensions/*/Cargo.toml"
+      - "extensions/*/package/extension.json"
+      - ".agents/skills/stellar-review/tools/**"
+      - ".agents/skills/stellar-review/passes/**"
+      - ".agents/skills/stellar-review/SKILL.md"
+      - ".opencode/agents/**"
+      - ".claude/agents/**"
+      - ".github/workflows/opencode-review-*.yml"
+      - ".github/workflows/stellar-nightshift.yml"
+      - ".github/workflows/release.yml"
+      - ".github/workflows/release-notes.yml"
+      - ".github/workflows/install-smoke.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  bats:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Patch CVE-2026-111943 (eMudhra CA compromise)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --only-upgrade -y ca-certificates
+          sudo update-ca-certificates --fresh
+          # Post-condition (remediation assurance): the compromised root
+          # must be absent from the rebuilt store -- an on-path attacker
+          # replaying validly-signed metadata could otherwise make the
+          # upgrade a silent no-op behind a green check. A fixed runner
+          # image satisfies this too, so it never false-fails the lane.
+          if find /usr/share/ca-certificates /etc/ssl/certs -iname '*emudhra*' -print -quit | grep -q .; then
+            echo "::error::eMudhra root still trusted after CA rebuild (CVE-2026-111943)"
+            exit 1
+          fi
+          dpkg-query -W -f='ca-certificates ${Version}' ca-certificates
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install bats
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bats
+
+      - name: Run script tests
+        run: bats .github/scripts/tests/
+
+      - name: Run the PR review digest suite
+        run: python3 scripts/tests/test_pr_review_digest.py
+
+      - name: Check releases.json skeleton contract
+        run: python3 scripts/compare-releases-json-skeletons.py
+
+      # The same contract for the extension channel index (ADR-0431 §1):
+      # the publisher's expected output and the CLI's fixture must
+      # describe the same document skeleton — the skeleton checker is
+      # fixture-pair-parameterized, so the one script serves both.
+      - name: Check extensions.json skeleton contract
+        run: |
+          python3 scripts/compare-releases-json-skeletons.py \
+            .github/scripts/tests/fixtures/publish-extensions-json-expected.json \
+            surfaces/relate-cli/tests/fixtures/extension/extensions.json
+
+      - name: Run the spec-harness coverage suite (ADR-0482)
+        run: python3 scripts/tests/test_spec_harness_coverage.py
+
+      - name: Run the spec-harness gate suite (ADR-0661)
+        run: python3 scripts/tests/test_spec_harness_gate.py
+
+      - name: Run the spec-harness id-model suite (ADR-0661)
+        run: python3 scripts/tests/test_spec_harness_ids.py
+
+      - name: Run the spec-harness baseline suite (ADR-0661)
+        run: python3 scripts/tests/test_spec_harness_baseline.py
+
+      - name: Run the scripts/tests suites (one owner, the aggregate)
+        run: make test-scripts
+
+  # The winget manifests (ADR-0659 §4) are generated at release time from
+  # the release asset manifest, so no manifest is committed: this lane
+  # generates them from the checked-in fixture asset manifest — the same
+  # input shape the release job hands the generator — and puts them through
+  # the winget client's own schema gate before any release can submit them.
+  winget-manifests:
+    name: winget manifest validation
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Generate the manifests from the fixture release manifest
+        run: >
+          python scripts/winget_manifests.py generate
+          scripts/tests/fixtures/winget/assets.json
+          --version 0.16.2 --output winget-manifests
+
+      - name: Validate the manifests with winget
+        run: winget validate --manifest winget-manifests
+
+      - name: Run the winget manifest suite
+        run: python scripts/tests/test_winget_manifests.py
+
+  stellar-tools:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Patch CVE-2026-111943 (eMudhra CA compromise)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --only-upgrade -y ca-certificates
+          sudo update-ca-certificates --fresh
+          # Post-condition (remediation assurance): the compromised root
+          # must be absent from the rebuilt store -- an on-path attacker
+          # replaying validly-signed metadata could otherwise make the
+          # upgrade a silent no-op behind a green check. A fixed runner
+          # image satisfies this too, so it never false-fails the lane.
+          if find /usr/share/ca-certificates /etc/ssl/certs -iname '*emudhra*' -print -quit | grep -q .; then
+            echo "::error::eMudhra root still trusted after CA rebuild (CVE-2026-111943)"
+            exit 1
+          fi
+          dpkg-query -W -f='ca-certificates ${Version}' ca-certificates
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Run stellar-review tool tests (facts, ledger, poster, agent sync)
+        run: python3 -m unittest discover -s .agents/skills/stellar-review/tools/tests -v

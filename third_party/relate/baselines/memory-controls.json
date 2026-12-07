@@ -1,0 +1,227 @@
+{
+  "schema_version": 1,
+  "name": "memory-controls",
+  "frozen": true,
+  "rounds": 5,
+  "environment": {
+    "class": "relate-loadtest-baseline/v1",
+    "arch": "x86_64",
+    "os": "linux",
+    "build_image": "rust:1.99-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c",
+    "run_image": "debian:bookworm-20261123-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e",
+    "cpus": 2,
+    "cpu_period_us": 10000,
+    "cpu_quota_us": 20000,
+    "memory": "2g",
+    "ops": 40,
+    "warmup": 8,
+    "workers": 16,
+    "runner": "github-actions:linux-4-core-x86"
+  },
+  "knobs": {
+    "graph_scale": 10,
+    "workers": 16,
+    "read_parts": 80,
+    "write_parts": 20,
+    "max_connections": 0,
+    "concurrent_logical_workspace_limit": 55829120,
+    "ops": 40,
+    "warmup_ops": 8,
+    "seed": 1,
+    "index_mode": "both",
+    "read_query": "mix"
+  },
+  "behaviour": {
+    "connection-cap": {
+      "failure": "accept-then-close"
+    },
+    "unlimited-connections": {
+      "failure": "connection 129 accepted"
+    },
+    "concurrent-logical-workspace-limit": {
+      "failure_contains": "concurrent-logical-workspace-limit",
+      "limit": 14043
+    },
+    "workload": {
+      "connections_refused": 0
+    }
+  },
+  "cases": {
+    "connection-cap": {
+      "graph_rss_bytes": {
+        "min": 57012224,
+        "max": 57315328
+      },
+      "processing_rss_min_bytes": {
+        "min": 0,
+        "max": 569344
+      },
+      "processing_rss_max_bytes": {
+        "min": 0,
+        "max": 643072
+      },
+      "session_cost_bytes": {
+        "min": 0,
+        "max": 0
+      }
+    },
+    "unlimited-connections": {
+      "graph_rss_bytes": {
+        "min": 56815616,
+        "max": 57122816
+      },
+      "processing_rss_min_bytes": {
+        "min": 0,
+        "max": 7155712
+      },
+      "processing_rss_max_bytes": {
+        "min": 65536,
+        "max": 11042816
+      },
+      "session_cost_bytes": {
+        "min": 0,
+        "max": 0
+      }
+    },
+    "concurrent-logical-workspace-limit": {
+      "graph_rss_bytes": {
+        "min": 20246528,
+        "max": 20754432
+      },
+      "processing_rss_min_bytes": {
+        "min": 4759552,
+        "max": 4947968
+      },
+      "processing_rss_max_bytes": {
+        "min": 4939776,
+        "max": 5128192
+      },
+      "session_cost_bytes": {
+        "min": 212992,
+        "max": 217088
+      }
+    }
+  },
+  "workloads": {
+    "workload-indexed": {
+      "graph_rss_bytes": {
+        "min": 20197376,
+        "max": 20860928
+      },
+      "processing_rss_min_bytes": {
+        "min": 16654336,
+        "max": 22200320
+      },
+      "processing_rss_max_bytes": {
+        "min": 119197696,
+        "max": 132673536
+      },
+      "session_cost_bytes": {
+        "min": 3178496,
+        "max": 3571712
+      },
+      "reads_succeeded": {
+        "min": 32,
+        "max": 32
+      },
+      "writes_succeeded": {
+        "min": 8,
+        "max": 8
+      },
+      "reads_limited": {
+        "min": 0,
+        "max": 0
+      },
+      "writes_limited": {
+        "min": 0,
+        "max": 0
+      }
+    },
+    "workload-scan": {
+      "graph_rss_bytes": {
+        "min": 19124224,
+        "max": 19685376
+      },
+      "processing_rss_min_bytes": {
+        "min": 17625088,
+        "max": 32956416
+      },
+      "processing_rss_max_bytes": {
+        "min": 127057920,
+        "max": 133799936
+      },
+      "session_cost_bytes": {
+        "min": 3375104,
+        "max": 3702784
+      },
+      "reads_succeeded": {
+        "min": 32,
+        "max": 32
+      },
+      "writes_succeeded": {
+        "min": 8,
+        "max": 8
+      },
+      "reads_limited": {
+        "min": 0,
+        "max": 0
+      },
+      "writes_limited": {
+        "min": 0,
+        "max": 0
+      }
+    }
+  },
+  "calibration": {
+    "sort": {
+      "max_rss_to_logical_ratio": {
+        "min": 0.8229376257545271,
+        "max": 0.9195171026156942
+      },
+      "max_cgroup_to_logical_ratio": {
+        "min": 0.641851106639839,
+        "max": 0.7645875251509054
+      }
+    },
+    "expand": {
+      "max_rss_to_logical_ratio": {
+        "min": 0.941548001837391,
+        "max": 1.0004593477262287
+      },
+      "max_cgroup_to_logical_ratio": {
+        "min": 0.9554432705558108,
+        "max": 0.9998851234922458
+      }
+    },
+    "aggregation": {
+      "max_rss_to_logical_ratio": {
+        "min": 2.3297491039426523,
+        "max": 2.5448028673835124
+      },
+      "max_cgroup_to_logical_ratio": {
+        "min": 1.8028673835125448,
+        "max": 1.8351254480286738
+      }
+    },
+    "distinct": {
+      "max_rss_to_logical_ratio": {
+        "min": 2.015625,
+        "max": 2.1484375
+      },
+      "max_cgroup_to_logical_ratio": {
+        "min": 1.71875,
+        "max": 1.99609375
+      }
+    },
+    "create": {
+      "max_rss_to_logical_ratio": {
+        "min": 2.5537109375,
+        "max": 3.190661478599222
+      },
+      "max_cgroup_to_logical_ratio": {
+        "min": 2.515625,
+        "max": 2.7392996108949417
+      }
+    }
+  }
+}

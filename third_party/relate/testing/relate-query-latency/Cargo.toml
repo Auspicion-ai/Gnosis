@@ -1,0 +1,98 @@
+[package]
+name = "relate-query-latency"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Query-latency suite on the graph-benchmark-ldbc workload (ADR-0243)"
+publish = false
+license.workspace = true
+
+[dependencies]
+relate = { workspace = true, features = ["parquet"] }
+# The in-house fraud graph generator (R4: testing/* may depend on any
+# workspace package) — the fraud-qpp corpus workload's data source and
+# oracle (ADR-0479).
+relate-datasets = { workspace = true }
+# The canonical statement splitter, for the index scripts.
+relate-splitter = { workspace = true }
+# The workspace's one `hex` rendering and the shared pinned fetch kit
+# (data-set sha256 checks, the verified download, the lock-and-stamp
+# ensure) — the same kit ADR-0243 pins for every fetched data set.
+relate-test-support = { workspace = true, features = ["fetch", "pokec"] }
+clap = { workspace = true }
+csv = "1"
+# Pure-Rust zstd decoder and tar reader for the LDBC archives (ADR-0243).
+ruzstd = "0.9"
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tar = "0.4"
+
+[features]
+default = ["sampling"]
+# `query-latency profile`'s in-process profiler (ADR-0244): forwards to
+# relate-test-support's `profiler` feature, which owns the pprof dependency
+# (timer-signal based, so unix only; default features off — they add a C++
+# demangler — and `large-depth` keeps 1024 frames instead of 32, which the
+# engine's executor stacks exceed).
+sampling = ["relate-test-support/profiler"]
+# The research-only kernel harness example (examples/sol.rs): forwards
+# the engine's quarantine feature (ADR-0476). Non-default — the example
+# carries `required-features = ["research"]`, so a plain
+# `cargo run --example sol` reports the missing feature instead of
+# failing to compile. The `qpp` harness retired with the prototype
+# (ADR-0478).
+research = ["relate/research"]
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[[bin]]
+name = "query-latency"
+path = "src/bin/query-latency.rs"
+
+# PLAN-phase profiling harness (ADR-0508's measurement loop): EXPLAIN loop
+# over the suite's own corpus and store with per-phase timing and exact
+# heap-op counts. Dev tool, not CI-gated.
+[[bin]]
+name = "plan_bench"
+path = "src/bin/plan_bench.rs"
+
+# Pokec-shaped expansion profiling harness (LABS-1116): the
+# traverse-bench query groups over the synthetic pokec fixture, one
+# self-terminating process a sampling profiler records. Dev tool, not
+# CI-gated.
+[[bin]]
+name = "pokec_profile"
+path = "src/bin/pokec_profile.rs"
+
+# LABS-1120's measurement harness (ADR-0540 §2's always-on decision): the
+# fine-split cost on the point-read path and the price of one clock read.
+# Dev tool, not CI-gated — moved from relate/relate/tests/, where every
+# file is built and run by `cargo test -p relate`.
+[[bin]]
+name = "phase_bench"
+path = "src/bin/phase_bench.rs"
+
+# Research-only gap-measurement harness (ADR-0476): compiled only under
+# `--features research`.
+[[example]]
+name = "sol"
+required-features = ["research"]
+
+# The per-structure heap-census harness (research-gated): per-structure
+# memory of a restored store and the default-vs-wide Parquet restore
+# comparison. The engine half lives behind relate-executor's research
+# feature (ADR-0476 quarantine).
+[[example]]
+name = "heap_census"
+required-features = ["research"]
+
+# The update-shape measurement harness behind the delta-tier decisions
+# (ADR-0655, ADR-0658): the delta tier and the record store under
+# big-tx/concurrent/mixed writes, before and after a fold. Research-gated
+# like `heap_census` — it reads the census through the engine's research
+# feature.
+[[example]]
+name = "update_bench"
+required-features = ["research"]
