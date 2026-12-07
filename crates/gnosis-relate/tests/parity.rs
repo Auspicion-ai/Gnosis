@@ -1443,3 +1443,233 @@ async fn entity_resolution_matches() {
         r.entity_canonical_authorship(&a1).expect("r a1 auth 2")
     );
 }
+
+// ---------------------------------------------------------------------------
+// Slice 5: proposeCandidateFact and mergeFacts
+// ---------------------------------------------------------------------------
+
+fn author_agent() -> gnosis::Authorship {
+    gnosis::Authorship {
+        source: gnosis::AuthorshipSource::Agent,
+        authority: gnosis::Authority::HumanJunior,
+    }
+}
+
+#[tokio::test]
+async fn propose_candidate_matches() {
+    let (g, gf) = seed_gnosis().await;
+    let (r, _rf) = seed_adapter();
+    let wiki = gf.wiki_a.clone();
+    let cite = (gf.doc_a1.clone(), NodeId("a1".into()));
+
+    let candidate = gnosis::CandidateFact {
+        fact_key: "cap2".into(),
+        value: "x".into(),
+        citations: vec![cite.clone()],
+    };
+    let go = g
+        .propose_candidate_fact(&wiki, &candidate, &author_human())
+        .await
+        .expect("g propose");
+    let ro = r
+        .propose_candidate_fact(&wiki, &candidate, &author_human())
+        .expect("r propose");
+    assert!(go.accepted && ro.accepted);
+    assert_eq!(
+        fact_brief(go.fact.as_ref().expect("g fact")),
+        fact_brief(ro.fact.as_ref().expect("r fact"))
+    );
+
+    // Schema rejections are outcomes, not errors.
+    for bad in [
+        gnosis::CandidateFact {
+            fact_key: " ".into(),
+            value: "x".into(),
+            citations: vec![cite.clone()],
+        },
+        gnosis::CandidateFact {
+            fact_key: "k".into(),
+            value: " ".into(),
+            citations: vec![cite.clone()],
+        },
+        gnosis::CandidateFact {
+            fact_key: "k".into(),
+            value: "x".into(),
+            citations: vec![],
+        },
+    ] {
+        let gb = g
+            .propose_candidate_fact(&wiki, &bad, &author_human())
+            .await
+            .expect("g reject");
+        let rb = r
+            .propose_candidate_fact(&wiki, &bad, &author_human())
+            .expect("r reject");
+        assert!(!gb.accepted && !rb.accepted);
+        assert_eq!(gb.rejection, rb.rejection);
+    }
+
+    // Dangling citation and duplicate key are errors.
+    let dangling = gnosis::CandidateFact {
+        fact_key: "k".into(),
+        value: "x".into(),
+        citations: vec![(gf.doc_a1.clone(), NodeId("nope".into()))],
+    };
+    assert!(matches!(
+        g.propose_candidate_fact(&wiki, &dangling, &author_human())
+            .await
+            .expect_err("g dangling"),
+        StoreError::ValidationError(_)
+    ));
+    assert!(matches!(
+        r.propose_candidate_fact(&wiki, &dangling, &author_human())
+            .expect_err("r dangling"),
+        gnosis_relate::SpikeError::Store(StoreError::ValidationError(_))
+    ));
+    assert!(matches!(
+        g.propose_candidate_fact(&wiki, &candidate, &author_human())
+            .await
+            .expect_err("g dup"),
+        StoreError::ConflictError
+    ));
+    assert!(matches!(
+        r.propose_candidate_fact(&wiki, &candidate, &author_human())
+            .expect_err("r dup"),
+        gnosis_relate::SpikeError::Store(StoreError::ConflictError)
+    ));
+}
+
+#[tokio::test]
+async fn merge_facts_matches() {
+    let (g, gf) = seed_gnosis().await;
+    let (r, _rf) = seed_adapter();
+    let wiki = gf.wiki_a.clone();
+    let c1 = (gf.doc_a1.clone(), NodeId("a1".into()));
+    let c2 = (gf.doc_a1.clone(), NodeId("a2".into()));
+
+    g.create_fact(
+        &wiki,
+        &gf.doc_a1,
+        "m1",
+        "same",
+        std::slice::from_ref(&c1),
+        &author_agent(),
+    )
+    .await
+    .expect("g m1");
+    g.create_fact(
+        &wiki,
+        &gf.doc_a1,
+        "m2",
+        "same",
+        std::slice::from_ref(&c2),
+        &author_human(),
+    )
+    .await
+    .expect("g m2");
+    r.create_fact(
+        &wiki,
+        &gf.doc_a1,
+        "m1",
+        "same",
+        std::slice::from_ref(&c1),
+        &author_agent(),
+    )
+    .expect("r m1");
+    r.create_fact(
+        &wiki,
+        &gf.doc_a1,
+        "m2",
+        "same",
+        std::slice::from_ref(&c2),
+        &author_human(),
+    )
+    .expect("r m2");
+
+    let opts = gnosis::MergeFactsOptions {
+        canonical_key: "m1".into(),
+        wiki_id: wiki.clone(),
+    };
+    let keys = vec!["m1".to_string(), "m2".to_string()];
+    let gm = g
+        .merge_facts(&keys, &opts, &author_human())
+        .await
+        .expect("g merge");
+    let rm = r
+        .merge_facts(&keys, &opts, &author_human())
+        .expect("r merge");
+    assert_eq!(fact_brief(&gm), fact_brief(&rm));
+    // Union citations in factKeys order; the higher-authority member's whole
+    // Authorship wins.
+    assert_eq!(gm.citations.len(), 2);
+    assert_eq!(gm.authorship, author_human());
+    assert_eq!(
+        g.get_fact(&wiki, "m2").await.expect("g m2 after").citations,
+        r.get_fact(&wiki, "m2").expect("r m2 after").citations
+    );
+
+    // Conflicting values.
+    g.create_fact(
+        &wiki,
+        &gf.doc_a1,
+        "m3",
+        "other",
+        std::slice::from_ref(&c1),
+        &author_human(),
+    )
+    .await
+    .expect("g m3");
+    r.create_fact(
+        &wiki,
+        &gf.doc_a1,
+        "m3",
+        "other",
+        std::slice::from_ref(&c1),
+        &author_human(),
+    )
+    .expect("r m3");
+    let conflict_keys = vec!["m1".to_string(), "m3".to_string()];
+    assert!(matches!(
+        g.merge_facts(&conflict_keys, &opts, &author_human())
+            .await
+            .expect_err("g conflict"),
+        StoreError::ConflictError
+    ));
+    assert!(matches!(
+        r.merge_facts(&conflict_keys, &opts, &author_human())
+            .expect_err("r conflict"),
+        gnosis_relate::SpikeError::Store(StoreError::ConflictError)
+    ));
+
+    // Unknown key / empty set / canonical outside the set.
+    assert!(matches!(
+        g.merge_facts(
+            &["m1".to_string(), "nope".to_string()],
+            &opts,
+            &author_human()
+        )
+        .await
+        .expect_err("g unknown"),
+        StoreError::DocumentNotFound
+    ));
+    assert!(matches!(
+        r.merge_facts(
+            &["m1".to_string(), "nope".to_string()],
+            &opts,
+            &author_human()
+        )
+        .expect_err("r unknown"),
+        gnosis_relate::SpikeError::Store(StoreError::DocumentNotFound)
+    ));
+    assert!(matches!(
+        g.merge_facts(&[], &opts, &author_human())
+            .await
+            .expect_err("g empty"),
+        StoreError::ValidationError(_)
+    ));
+    assert!(matches!(
+        r.merge_facts(&[], &opts, &author_human())
+            .expect_err("r empty"),
+        gnosis_relate::SpikeError::Store(StoreError::ValidationError(_))
+    ));
+}

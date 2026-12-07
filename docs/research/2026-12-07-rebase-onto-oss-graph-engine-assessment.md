@@ -514,3 +514,12 @@ community staleness flips from the updated document's **new node set**, so a
 removed member does not mark its community stale. Entity resolution is an
 authoritative overwrite with path compression; the engine-chosen canonical
 records `System/System` and retired canonicals lose their authorship entry.
+
+### Addendum 9 — slice 5: propose and merge (2026-12-07)
+
+`proposeCandidateFact` and `mergeFacts` landed; parity is 14/14 (23/23 with the
+spine). Three semantics worth carrying: `mergeFacts` **does not delete** the
+merged members (it enriches the canonical only), the presented `authorship`
+never sets the merged record (max-authority member wins), and the candidate gate
+mixes `Ok(accepted:false)` schema rejections with `Err` grounding/duplicate
+failures.

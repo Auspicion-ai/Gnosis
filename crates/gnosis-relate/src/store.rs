@@ -11,11 +11,12 @@
 use std::collections::{BTreeMap, HashMap};
 
 use gnosis::{
-    Alias, Authority, Authorship, AuthorshipSource, Community, CommunityContext, CommunityId,
-    CommunityState, ConsistencyReferenceReport, DeclareCommunityOptions, DocState, Document,
-    DocumentId, DocumentSummary, Edge, EdgeKind, EntityPair, Fact, FactList, Graph, ListFactsFilter,
-    Node, NodeId, NodeKind, RagResultItem, ReferenceState, ResolveEntitiesOptions, ResolveOptions,
-    ResolvedFact, ResolutionResult, Source, StoreError, UpdateFactRequest, Wiki, WikiId,
+    Alias, Authority, Authorship, AuthorshipSource, CandidateFact, Community, CommunityContext,
+    CommunityId, CommunityState, ConsistencyReferenceReport, DeclareCommunityOptions, DocState,
+    Document, DocumentId, DocumentSummary, Edge, EdgeKind, EntityPair, Fact, FactList, Graph,
+    ListFactsFilter, MergeFactsOptions, Node, NodeId, NodeKind, ProposalOutcome, RagResultItem,
+    ReferenceState, Rejection, ResolutionResult, ResolveEntitiesOptions, ResolveOptions,
+    ResolvedFact, Source, StoreError, UpdateFactRequest, Wiki, WikiId,
 };
 use relate::Value;
 use time::format_description::well_known::Rfc3339;
@@ -1052,6 +1053,162 @@ impl RelateStore {
         Ok(value)
     }
 
+    pub fn propose_candidate_fact(
+        &self,
+        wiki_id: &WikiId,
+        candidate: &CandidateFact,
+        authorship: &Authorship,
+    ) -> SpikeResult<ProposalOutcome> {
+        self.require_wiki(wiki_id)?;
+        let reject = |field: &str, message: &str| ProposalOutcome {
+            accepted: false,
+            fact: None,
+            rejection: Some(Rejection {
+                code: "schema".into(),
+                field: field.into(),
+                message: message.into(),
+            }),
+        };
+        if candidate.fact_key.trim().is_empty() {
+            return Ok(reject("fact_key", "fact key must be non-empty"));
+        }
+        if candidate.value.trim().is_empty() {
+            return Ok(reject("value", "fact value must be non-empty"));
+        }
+        if candidate.citations.is_empty() {
+            return Ok(reject("citations", "fact requires at least one citation"));
+        }
+        for (cdoc, cnode) in &candidate.citations {
+            if !self.node_exists(cdoc, cnode)? {
+                return Err(SpikeError::Store(StoreError::ValidationError(
+                    "citation does not resolve".into(),
+                )));
+            }
+        }
+        let fact = self.create_fact(
+            wiki_id,
+            &candidate.citations[0].0,
+            &candidate.fact_key,
+            &candidate.value,
+            &candidate.citations,
+            authorship,
+        )?;
+        Ok(ProposalOutcome {
+            accepted: true,
+            fact: Some(fact),
+            rejection: None,
+        })
+    }
+
+    /// `mergeFacts`: the canonical fact keeps its key/value/location, gains the
+    /// union of the members' citations, a fresh `updated_at`, and the
+    /// **highest-authority member's whole `Authorship`** (ties by first
+    /// appearance in `fact_keys`). The presented argument is required but never
+    /// sets the record's provenance (the landed surface ignores it).
+    pub fn merge_facts(
+        &self,
+        fact_keys: &[String],
+        options: &MergeFactsOptions,
+        _authorship: &Authorship,
+    ) -> SpikeResult<Fact> {
+        if fact_keys.is_empty() {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "factKeys must be non-empty".into(),
+            )));
+        }
+        if !fact_keys.contains(&options.canonical_key) {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "canonicalKey must be among factKeys".into(),
+            )));
+        }
+        self.require_wiki(&options.wiki_id)?;
+        let mut c = self.engine.connection()?;
+        let mut pw = BTreeMap::new();
+        pw.insert(
+            "wiki".to_string(),
+            Value::String(options.wiki_id.0.as_str().into()),
+        );
+        let count =
+            c.query_with_params("MATCH (f:Fact {wiki_id: $wiki}) RETURN count(f) AS n", pw)?;
+        if count
+            .rows
+            .first()
+            .and_then(|row| as_i64(&row[0]))
+            .unwrap_or(0)
+            == 0
+        {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "no facts exist in this wiki".into(),
+            )));
+        }
+
+        let mut members = Vec::new();
+        for key in fact_keys {
+            members.push(self.get_fact(&options.wiki_id, key)?);
+        }
+        let canonical = members
+            .iter()
+            .find(|f| f.fact_key == options.canonical_key)
+            .cloned()
+            .ok_or(SpikeError::Store(StoreError::DocumentNotFound))?;
+        for f in &members {
+            if f.value != canonical.value {
+                return Err(SpikeError::Store(StoreError::ConflictError));
+            }
+        }
+        let mut citations: Vec<(DocumentId, NodeId)> = Vec::new();
+        for f in &members {
+            for cite in &f.citations {
+                if !citations.contains(cite) {
+                    citations.push(cite.clone());
+                }
+            }
+        }
+        if citations.is_empty() {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "fact requires at least one citation".into(),
+            )));
+        }
+        let merged_authorship = members
+            .iter()
+            .map(|f| f.authorship)
+            .reduce(|best, cand| {
+                if cand.authority > best.authority {
+                    cand
+                } else {
+                    best
+                }
+            })
+            .unwrap_or(canonical.authorship);
+
+        let mut p = BTreeMap::new();
+        p.insert(
+            "wiki".to_string(),
+            Value::String(options.wiki_id.0.as_str().into()),
+        );
+        p.insert(
+            "key".to_string(),
+            Value::String(options.canonical_key.as_str().into()),
+        );
+        p.insert("cites".to_string(), citations_value(&citations));
+        p.insert("now".to_string(), Value::String(now().as_str().into()));
+        p.insert(
+            "src".to_string(),
+            Value::String(authorship_source_str(merged_authorship.source).into()),
+        );
+        p.insert(
+            "auth".to_string(),
+            Value::String(authorship_authority_str(merged_authorship.authority).into()),
+        );
+        c.query_with_params(
+            "MATCH (f:Fact {wiki_id: $wiki, fact_key: $key}) \
+             SET f.citations = $cites, f.updated_at = $now, \
+                 f.auth_source = $src, f.auth_authority = $auth",
+            p,
+        )?;
+        self.get_fact(&options.wiki_id, &options.canonical_key)
+    }
+
     // ------------------------------------------------------------------
     // Communities
     // ------------------------------------------------------------------
@@ -1089,10 +1246,7 @@ impl RelateStore {
             "summary".to_string(),
             Value::String(options.summary.as_str().into()),
         );
-        p.insert(
-            "members".to_string(),
-            members_value(node_ids),
-        );
+        p.insert("members".to_string(), members_value(node_ids));
         p.insert(
             "src".to_string(),
             Value::String(authorship_source_str(authorship.source).into()),
@@ -1305,7 +1459,10 @@ impl RelateStore {
         let outcome = (|| -> SpikeResult<()> {
             let canonical_key = loc_key(&canonical.0, &canonical.1);
             let mut p = BTreeMap::new();
-            p.insert("key".to_string(), Value::String(canonical_key.as_str().into()));
+            p.insert(
+                "key".to_string(),
+                Value::String(canonical_key.as_str().into()),
+            );
             c.query_with_params("MATCH (a:Alias {key: $key}) DELETE a", p)?;
 
             for e in entity_ids {
@@ -1325,7 +1482,10 @@ impl RelateStore {
                 // directly at the canonical.
                 let mut pr = BTreeMap::new();
                 pr.insert("from".to_string(), Value::String(key.as_str().into()));
-                pr.insert("to".to_string(), Value::String(canonical_key.as_str().into()));
+                pr.insert(
+                    "to".to_string(),
+                    Value::String(canonical_key.as_str().into()),
+                );
                 c.query_with_params(
                     "MATCH (a:Alias {canonical: $from}) SET a.canonical = $to",
                     pr,
@@ -1382,7 +1542,10 @@ impl RelateStore {
         })
     }
 
-    pub fn entity_alias_canonical(&self, entity: &(DocumentId, NodeId)) -> SpikeResult<Option<(DocumentId, NodeId)>> {
+    pub fn entity_alias_canonical(
+        &self,
+        entity: &(DocumentId, NodeId),
+    ) -> SpikeResult<Option<(DocumentId, NodeId)>> {
         let mut c = self.engine.connection()?;
         let mut p = BTreeMap::new();
         p.insert(

@@ -516,5 +516,33 @@ compression and the retired-author entry removed) matches exactly.
    engine-chosen canonical branch records `System/System`, and a node that stops
    being canonical loses its authorship entry.
 
-**Next slice:** `merge_facts` and `propose_candidate_fact` (small, fact-adjacent),
-then the wire layer (22 routes, envelope, SSE) against the adapter.
+### Slice 5 — `proposeCandidateFact` and `mergeFacts`
+
+**Landed.** `propose_candidate_fact` (schema failures → `Ok(accepted:false,
+rejection)`; dangling citation / duplicate key → `Err`; accepted → a fact whose
+`document_id` is the **first citation's** document) and `merge_facts` (canonical
+key/value/location kept, citation union in `factKeys` order, `updated_at`
+refreshed, authorship = the **highest-authority member's whole `Authorship`**,
+ties by first appearance; the presented argument is required but ignored).
+
+**Parity** (`tests/parity.rs`, 14/14 with the earlier twelve): accepted fact
+fields; all three schema rejections with identical `{code, field, message}`;
+dangling-citation and duplicate-key errors; merge union order, value, and
+authorship; the non-canonical member is **unchanged**; conflicting values →
+`ConflictError`; unknown key → `DocumentNotFound`; empty set → `ValidationError`.
+
+**Findings (port decisions):**
+
+1. **`merge_facts` does not delete the merged members.** Only the canonical row is
+   updated with the union; the other facts remain readable with their own
+   citations. A "merge" here is a canonical enrichment, not a consolidation.
+2. **The presented `authorship` argument never sets the merged record.** The
+   record's provenance is derived (max authority, first-appearance tie-break);
+   the argument exists only because the surface requires it.
+3. **The candidate gate mixes outcomes and errors**: schema failures are
+   `Ok(accepted:false)`; grounding and duplicate-key failures are `Err`. The wire
+   layer must preserve that split.
+
+**Next slice:** the **wire layer** — the 22 routes, envelope, status/error map and
+SSE — against the adapter, then the phase-3 contract calls (D-2 durability,
+D-3 index freshness).
