@@ -2350,6 +2350,13 @@ impl RelateStore {
             .collect())
     }
 
+    /// The retained-window floor. The adapter records changes without a trim
+    /// policy, so nothing is discarded and no cursor can be refused today; the
+    /// wire check is in place for when relate's retention is surfaced.
+    pub fn retention_floor(&self) -> u64 {
+        0
+    }
+
     /// The current change cursor (the latest recorded change's sequence).
     pub fn change_cursor(&self) -> SpikeResult<u64> {
         let mut c = self.engine.connection()?;

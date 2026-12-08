@@ -559,6 +559,23 @@ fn parse_common_query(query: &str) -> (u64, u64, Option<String>, u64) {
 
 fn paged_response(store: &RelateStore, wiki: &str, query: &str, nodes: bool) -> WireResponse {
     let (requested_page, page_size, cursor, _) = parse_common_query(query);
+    // §3.2/§3.9 — a presented cursor below the retained floor is the pinned
+    // resync-required refusal, never a silent first page. The adapter's floor is
+    // 0 (no trim), so this is structural today.
+    if let Some(t) = &cursor {
+        if matches!(
+            gnosis::classify_cursor(t, store.retention_floor()),
+            gnosis::CursorRetention::Refused { .. }
+        ) {
+            return WireResponse::json(
+                400,
+                json!({
+                    "code": "resync_required",
+                    "message": "the presented cursor names a sequence outside the retained window; re-read the affected entities and resume de-dup",
+                }),
+            );
+        }
+    }
     let wiki_id = WikiId(wiki.to_string());
     let watermark = store.last_token().unwrap_or(0);
     // The landed resume token is `"<watermark>:<page>"`; a token naming the same
@@ -603,6 +620,12 @@ fn paged_response(store: &RelateStore, wiki: &str, query: &str, nodes: bool) -> 
 
 fn changes_response(store: &RelateStore, query: &str) -> WireResponse {
     let (_, _, _, since) = parse_common_query(query);
+    if since < store.retention_floor() {
+        return WireResponse::json(
+            400,
+            json!({"code": "resync_required", "message": "the cursor precedes the retained window"}),
+        );
+    }
     let cursor = store.change_cursor().unwrap_or_default();
     let mut body =
         format!("event: cursor\ndata: {{\"type\":\"cursor\",\"cursor\":\"{cursor}\"}}\n\n");

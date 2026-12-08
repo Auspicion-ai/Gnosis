@@ -744,8 +744,23 @@ the first result is expanded; the multiQuery refusal is asserted.
 **Gap status:** snippet/compression/expand parts of gap 5 closed; `multiQuery`
 refused (documented), `subTaskDag` validated-only.
 
-**Remaining:** the live change feed + retention-floor refusal, and the
-landed-suite port (phase 4).
+### Slice 14 — retention-floor refusal and the live-feed boundary
+
+**Landed.** The adapter exposes `retention_floor()` (currently **0**: it records
+changes without a trim policy, so nothing is discarded). Paged reads and
+`GET /changes` run the landed `classify_cursor` against that floor and render the
+pinned **400 `resync_required`** refusal when a presented cursor falls below it —
+structural today, live the moment relate's retention is surfaced.
+
+**Boundary (by design).** `RelateStore` exposes `change_cursor()` and
+`changes_since(since)` — exactly the accessors a transport needs to implement the
+live tail (the landed bin polls `journal_entries_after` on a bounded interval).
+The adapter's `GET /changes` frames the retained window and closes; the HTTP
+transport (the shell/bin) owns the long-lived subscription loop. This keeps the
+library free of a transport-shaped stream while leaving the mechanism available.
+
+**Remaining:** the landed-suite port (phase 4), and a real retention policy when
+relate exposes its WAL trim.
 
 ---
 

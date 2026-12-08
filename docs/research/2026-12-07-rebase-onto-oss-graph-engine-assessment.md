@@ -607,3 +607,12 @@ Snippets, `compression: filter` and `expand: parent` landed and match the landed
 engine; `multiQuery` is explicitly refused rather than silently ignored, and
 `subTaskDag` stays validated-only. Parity is 24/24 (33/33 with the spine). The
 only retrieval-option gap left is multiQuery (refused, documented).
+
+### Addendum 20 — slice 14: retention refusal and the feed boundary (2026-12-07)
+
+The paged-read and change-feed routes now run the landed `classify_cursor`
+against a (currently 0) retention floor and render 400 `resync_required` below
+it. The live tail stays transport-side by design: the store exposes
+`change_cursor`/`changes_since`, and the transport owns the polling loop. Parity
+is 24/24 (33/33 with the spine). Phase 4 (the landed-suite port) is the remaining
+work.
