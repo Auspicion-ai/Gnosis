@@ -39,9 +39,8 @@ use gnosis::wire::decode::DecodeError;
 use gnosis::wire::error::{code_table, from_wire};
 use gnosis::wire::status::health;
 use gnosis::{
-    build_boot_vector_index, classify_cursor, load_derived_artifacts, open_store,
-    request_decode_status, route_bijection, server_status, CommitFailure, CreateDocumentRequest,
-    CursorRetention, DerivedIndexes, DerivedLoadOutcome, DerivedMismatch, DocState, Document,
+    build_vector_index, classify_cursor, open_store, request_decode_status, route_bijection,
+    server_status, CommitFailure, CreateDocumentRequest, CursorRetention, DocState, Document,
     DocumentId, EmbeddingProvider, EngineState, Graph, ListDocumentsFilter, Node, NodeId, NodeKind,
     OpenError, ProviderIdentity, RagStore, ReferenceState, Store, StoreConfig, StoreDurability,
     StoreError, StoreMode, UpdateDocumentRequest, WikiId,
@@ -284,10 +283,10 @@ async fn dd1g01_absent_path_is_first_boot_and_writes_a_fresh_artifact() {
     );
     assert_eq!(cfg.durable_path(), Some(store_path.as_path()));
 
-    let (store, outcome) = open_store(&cfg).expect("§2.3: an absent path opens as a fresh store");
-    // §5.8(i): `open_store`'s own second term is `Absent` on the authoritative-restoration
-    // path (the load step is the BOOT's, after the probe).
-    assert_eq!(outcome, DerivedLoadOutcome::Absent);
+    let store = open_store(&cfg).expect("§2.3: an absent path opens as a fresh store");
+    // D-3: `open_store` performs no load/install step — the index is the boot's in-memory
+    // build, never a persisted artifact.
+    assert!(store.vector_index().is_none());
 
     assert_eq!(store.epoch(), 0, "§3.3 V-2: epoch == 0");
     assert_eq!(store.journal_len(), 0, "§3.3 V-2: journal_len == 0");
@@ -321,7 +320,7 @@ async fn dd1g02_commit_then_reopen_round_trips_the_authoritative_state() {
     let cfg = StoreConfig::durable(&path);
 
     let (before, wiki, doc, epoch_before, wiki_name) = {
-        let (store, _) = open_store(&cfg).expect("fresh durable store");
+        let store = open_store(&cfg).expect("fresh durable store");
         let wiki = new_wiki(&store, "wiki-alpha").await;
         let doc = new_doc(&store, &wiki, "title-alpha").await;
         let current = store.get_document(&doc).await.expect("get_document");
@@ -357,7 +356,7 @@ async fn dd1g02_commit_then_reopen_round_trips_the_authoritative_state() {
 
     assert!(epoch_before > 0, "commits advanced the epoch");
 
-    let (store, _) = open_store(&cfg).expect("reopen the same path");
+    let store = open_store(&cfg).expect("reopen the same path");
     assert_eq!(store.epoch(), epoch_before, "§2.2: the same epoch survives");
     assert_eq!(store.durability(), StoreDurability::Durable);
 
@@ -407,7 +406,7 @@ async fn dd1g03_an_observed_seq_is_durable_across_a_reopen() {
     let cfg = StoreConfig::durable(t.store_path());
     let mut observed = Vec::new();
     {
-        let (store, _) = open_store(&cfg).expect("fresh store");
+        let store = open_store(&cfg).expect("fresh store");
         let wiki = new_wiki(&store, "w").await;
         for i in 0..3 {
             let _ = new_doc(&store, &wiki, &format!("t{i}")).await;
@@ -423,7 +422,7 @@ async fn dd1g03_an_observed_seq_is_durable_across_a_reopen() {
             "§2.6.1: the commit token is the same seq the epoch reports"
         );
     }
-    let (store, _) = open_store(&cfg).expect("reopen");
+    let store = open_store(&cfg).expect("reopen");
     assert_eq!(
         store.epoch(),
         *observed.last().unwrap(),
@@ -450,7 +449,7 @@ async fn dd1g04_open_is_idempotent() {
     let (wiki, doc);
     let first;
     {
-        let (store, _) = open_store(&cfg).expect("fresh store");
+        let store = open_store(&cfg).expect("fresh store");
         wiki = new_wiki(&store, "w").await;
         doc = new_doc(&store, &wiki, "t").await;
         first = (
@@ -464,7 +463,7 @@ async fn dd1g04_open_is_idempotent() {
             "opening twice in a row is in contract"
         );
     }
-    let (store, _) = open_store(&cfg).expect("reopen");
+    let store = open_store(&cfg).expect("reopen");
     let second = (
         store.epoch(),
         store.journal_len(),
@@ -483,12 +482,12 @@ async fn dd1g05_post_restart_revision_semantics_survive_the_boundary() {
     let cfg = StoreConfig::durable(t.store_path());
     let (doc, r);
     {
-        let (store, _) = open_store(&cfg).expect("fresh store");
+        let store = open_store(&cfg).expect("fresh store");
         let wiki = new_wiki(&store, "w").await;
         doc = new_doc(&store, &wiki, "t").await;
         r = store.get_document(&doc).await.expect("doc").revision;
     }
-    let (store, _) = open_store(&cfg).expect("reopen");
+    let store = open_store(&cfg).expect("reopen");
     let restored = store.get_document(&doc).await.expect("restored doc");
     assert_eq!(restored.revision, r, "§2.6(i): restored verbatim");
     let graph = reference_bearing_graph(&doc, &restored.graph);
@@ -579,7 +578,7 @@ async fn dd1g09_corrupt_live_artifact_is_refused_and_leaves_the_bytes_alone() {
     let path = t.store_path();
     let cfg = StoreConfig::durable(&path);
     {
-        let (store, _) = open_store(&cfg).expect("fresh store");
+        let store = open_store(&cfg).expect("fresh store");
         let wiki = new_wiki(&store, "w").await;
         let _ = new_doc(&store, &wiki, "t").await;
     }
@@ -614,13 +613,13 @@ async fn dd1g10_stray_temp_artifact_does_not_change_recovery() {
     let cfg = StoreConfig::durable(&path);
     let (doc, epoch);
     {
-        let (store, _) = open_store(&cfg).expect("fresh store");
+        let store = open_store(&cfg).expect("fresh store");
         let wiki = new_wiki(&store, "w").await;
         doc = new_doc(&store, &wiki, "t").await;
         epoch = store.epoch();
     }
     plant_stray_files(&path);
-    let (store, _) = open_store(&cfg).expect("F-8: a stray temp artifact is not corruption");
+    let store = open_store(&cfg).expect("F-8: a stray temp artifact is not corruption");
     assert_eq!(
         store.epoch(),
         epoch,
@@ -643,7 +642,7 @@ async fn dd1g11_ids_are_never_reused_across_the_restart_boundary() {
     let cfg = StoreConfig::durable(t.store_path());
     let (high_doc, restored_max);
     {
-        let (store, _) = open_store(&cfg).expect("fresh store");
+        let store = open_store(&cfg).expect("fresh store");
         let wiki = new_wiki(&store, "w").await;
         let _d1 = new_doc(&store, &wiki, "one").await;
         high_doc = new_doc(&store, &wiki, "two").await;
@@ -652,7 +651,7 @@ async fn dd1g11_ids_are_never_reused_across_the_restart_boundary() {
         // high N is removed before the restart.
         store.delete_document(&high_doc).await.expect("delete");
     }
-    let (store, _) = open_store(&cfg).expect("reopen");
+    let store = open_store(&cfg).expect("reopen");
     let wiki = store.list_wikis().await.expect("wikis")[0].wiki_id.clone();
     let docs = store
         .list_documents(&wiki, &ListDocumentsFilter::default())
@@ -691,7 +690,7 @@ async fn dd1g12_cursor_is_restart_stable_and_steps_by_one() {
     let cfg = StoreConfig::durable(t.store_path());
     let cursor_before;
     {
-        let (store, _) = open_store(&cfg).expect("fresh store");
+        let store = open_store(&cfg).expect("fresh store");
         let wiki = new_wiki(&store, "w").await;
         for i in 0..4 {
             let _ = new_doc(&store, &wiki, &format!("t{i}")).await;
@@ -700,7 +699,7 @@ async fn dd1g12_cursor_is_restart_stable_and_steps_by_one() {
         assert_eq!(cursor_before, store.epoch().to_string());
         assert_ne!(cursor_before, "0");
     }
-    let (store, _) = open_store(&cfg).expect("reopen");
+    let store = open_store(&cfg).expect("reopen");
     assert_eq!(
         store.change_cursor(),
         cursor_before,
@@ -723,7 +722,7 @@ async fn dd1g12_cursor_is_restart_stable_and_steps_by_one() {
 async fn dd1g13_retention_floor_is_persisted_and_high_water_marked() {
     let t = TempDir::new("g13");
     let cfg = StoreConfig::durable(t.store_path());
-    let (store, _) = open_store(&cfg).expect("fresh store");
+    let store = open_store(&cfg).expect("fresh store");
     assert_eq!(store.retention_floor(), 0, "V-12(i): fresh floor is 0");
     let wiki = new_wiki(&store, "w").await;
     for i in 0..3 {
@@ -743,7 +742,7 @@ async fn dd1g13_retention_floor_is_persisted_and_high_water_marked() {
     let before_restart = store.retention_floor();
     drop(store);
 
-    let (store, _) = open_store(&cfg).expect("reopen");
+    let store = open_store(&cfg).expect("reopen");
     assert_eq!(
         store.retention_floor(),
         before_restart,
@@ -786,7 +785,7 @@ async fn dd1g14_cursor_classes_at_under_floor_and_the_zero_carveout() {
 
     let t = TempDir::new("g14");
     let cfg = StoreConfig::durable(t.store_path());
-    let (store, _) = open_store(&cfg).expect("fresh store");
+    let store = open_store(&cfg).expect("fresh store");
     let wiki = new_wiki(&store, "w").await;
     for i in 0..4 {
         let _ = new_doc(&store, &wiki, &format!("t{i}")).await;
@@ -828,53 +827,45 @@ async fn dd1g14_cursor_classes_at_under_floor_and_the_zero_carveout() {
 // 3. THE DERIVED-INDEX LOAD (M-classes, the role split, the epoch alignment)
 // ---------------------------------------------------------------------------
 
-/// §2.12 **M-3**'s `Absent` column + §5.8(i): with **no identity configured** the key's
-/// third term is absent, so nothing can be validated — the outcome is `Absent` and nothing
-/// is installed (`vectors: None`).
+/// **g16 — rewritten by U2a for D-3 (`relate-cutover-spec.md` §13).** The
+/// retained claim: with **no provider configured** nothing can be built, so the
+/// handle carries no index (`vector_index() == None`) and the honest wire read is
+/// `vector: false` (`F-9`). The retired half is the `Absent` outcome and the
+/// "seam installs no snapshot" pin — there is no load seam any more.
 #[tokio::test]
-async fn dd1g16_no_identity_configured_is_absent_and_installs_nothing() {
+async fn dd1g16_no_provider_configured_installs_no_index_and_reads_vector_false() {
     let t = TempDir::new("g16");
     let cfg = StoreConfig::durable(t.store_path());
     assert_eq!(cfg.provider_identity(), None);
-    let (store, _) = open_store(&cfg).expect("fresh store");
-    let before = store.snapshot();
-    let outcome = load_derived_artifacts(&store, &cfg).expect("no Err for a cache outcome");
-    assert_eq!(
-        outcome,
-        DerivedLoadOutcome::Absent,
-        "M-3's Absent column: no provider configured ⇒ nothing installable"
+    let store = open_store(&cfg).expect("fresh store");
+    assert!(
+        store.vector_index().is_none(),
+        "no provider ⇒ nothing is buildable; `open` installs nothing either"
     );
     assert!(
-        store.snapshot().vectors.is_none(),
-        "vectors: None ⇒ vector: false (F-9)"
-    );
-    assert!(
-        Arc::ptr_eq(&before, &store.snapshot()),
-        "§3.1(a): the seam installs no snapshot (it is a step function, not a second installer)"
+        !store.get_engine_status().await.subsystems.vector,
+        "vector: false (F-9) — the flag is the provider-wired capability"
     );
 }
 
-/// §2.12 (the validation key's three terms) + §5.8(ii) form (7)'s **R-STAGE-1 option (i)**
-/// + §3.3 **V-6**: with a matching key the path taken is `Loaded`; a changed provider/model
-/// identity is **M-3**; a moved `epoch` is **M-2**.
-///
-/// *Authoring disclosure:* the persisted artifact is produced by the landed writer whose
-/// existence was resolved through the **generated-rustdoc item list** (the contract pins no
-/// artifact writer; R-STAGE-1 chooses a caller-supplied fixture and G-4 pins no file name —
-/// see the report).
+/// **g17 — rewritten by U2a for D-3 (`relate-cutover-spec.md` §13).** The
+/// retained claim is the **graph/rebuild** one: the boot's build is derived from
+/// the graph and deterministic (two builds over the same corpus produce the same
+/// key set), and after a mutation the next build reflects the mutated graph (it
+/// picks up the new document's node). The retired half is the `Loaded`/M-3/M-2
+/// validation-key trichotomy — no key, no artifact, no rebuild class.
 #[tokio::test]
-async fn dd1g17_matching_key_is_loaded_and_a_perturbed_key_rebuilds() {
+async fn dd1g17_the_build_is_graph_derived_and_deterministic() {
     let t = TempDir::new("g17");
     let path = t.store_path();
     let cfg = StoreConfig::durable(&path).with_provider_identity("ollama", "model-a");
-    let store;
-    {
-        let (s, _) = open_store(&cfg).expect("fresh store");
-        let wiki = new_wiki(&s, "w").await;
-        let doc = new_doc(&s, &wiki, "t").await;
-        let current = s.get_document(&doc).await.expect("doc");
-        let graph = reference_bearing_graph(&doc, &current.graph);
-        s.update_document(
+    let store = open_store(&cfg).expect("fresh store");
+    let wiki = new_wiki(&store, "w").await;
+    let doc = new_doc(&store, &wiki, "t").await;
+    let current = store.get_document(&doc).await.expect("doc");
+    let graph = reference_bearing_graph(&doc, &current.graph);
+    store
+        .update_document(
             &doc,
             UpdateDocumentRequest {
                 base_revision: current.revision,
@@ -885,60 +876,63 @@ async fn dd1g17_matching_key_is_loaded_and_a_perturbed_key_rebuilds() {
         )
         .await
         .expect("seed a content graph so the index is built over nodes");
-        let provider = provider_arc();
-        let vectors = build_boot_vector_index(&s, Some(&provider))
-            .await
-            .expect("build the boot index");
-        assert!(
-            vectors.is_some(),
-            "§3.3 V-6: the boot build produces Some(VectorIndex) with a provider"
-        );
-        s.swap_snapshot(DerivedIndexes {
-            lexical: s.snapshot().lexical.clone(),
-            vectors,
-            epoch: s.epoch(),
-        });
-        s.persist_boot_derived_cache();
-        store = s;
-    }
 
-    let outcome = load_derived_artifacts(&store, &cfg).expect("no Err");
+    let provider = provider_arc();
+    let first = build_vector_index(&store, &provider)
+        .await
+        .expect("build the boot index");
+    let second = build_vector_index(&store, &provider)
+        .await
+        .expect("build again");
+    let mut first_keys: Vec<_> = first.entries.keys().cloned().collect();
+    let mut second_keys: Vec<_> = second.entries.keys().cloned().collect();
+    first_keys.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+    second_keys.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
     assert_eq!(
-        outcome,
-        DerivedLoadOutcome::Loaded,
-        "§2.12: every key term matched ⇒ the validated load is the fast path"
+        first_keys, second_keys,
+        "the build is deterministic over an unchanged graph"
+    );
+    assert!(
+        !first_keys.is_empty(),
+        "the build is derived from the graph's embeddable nodes (it is not empty)"
+    );
+    store.install_vector_index(first);
+    assert!(
+        store.vector_index().is_some(),
+        "the boot installs the build"
     );
 
-    let other = cfg.clone().with_provider_identity("ollama", "model-b");
+    // The rebuild is derived from the current graph: a document with no
+    // `value`-bearing node contributes nothing, while the node-bearing document
+    // still does. (A doc-count claim would be the wrong claim — D-3 derives the
+    // index from the graph, not from the document list.)
+    let _ = new_doc(&store, &wiki, "no-embeddable-nodes").await;
+    let rebuilt = build_vector_index(&store, &provider)
+        .await
+        .expect("rebuild");
+    let docs_in_build: std::collections::HashSet<String> =
+        rebuilt.entries.keys().map(|k| k.0 .0.clone()).collect();
     assert_eq!(
-        load_derived_artifacts(&store, &other).expect("no Err"),
-        DerivedLoadOutcome::Rebuilt {
-            class: DerivedMismatch::M3
-        },
-        "M-3: a different configured model identity ⇒ rebuild"
-    );
-
-    // M-2: move the corpus identity (the store's epoch) after the artifact was written.
-    let wiki = store.list_wikis().await.expect("wikis")[0].wiki_id.clone();
-    let _ = new_doc(&store, &wiki, "moves-the-epoch").await;
-    assert_eq!(
-        load_derived_artifacts(&store, &cfg).expect("no Err"),
-        DerivedLoadOutcome::Rebuilt {
-            class: DerivedMismatch::M2
-        },
-        "M-2: the artifact's epoch ≠ the restored store's epoch ⇒ rebuild"
+        docs_in_build,
+        [doc.0.clone()].into_iter().collect(),
+        "the rebuild derives exactly the graph's embeddable nodes (the node-less \
+         document contributes nothing): {docs_in_build:?}"
     );
 }
 
-/// `P-IM-25`/b + §2.8 + §3.3 **V-6**: whichever path ran, the installed snapshot's `epoch`
-/// is the store's restored `epoch`, so U6's predicate stays load-bearing and a mismatched
-/// index is never installed.
+/// **g19 — rewritten by U2a for D-3 (`relate-cutover-spec.md` §13).** The
+/// retained claim: the boot's build/install touches **no** counter — it reads the
+/// graph and writes no journal entry, so the store's `epoch` is unmoved across the
+/// install — and the build's key set is exactly the corpus's embeddable
+/// `(documentId, nodeId, FieldType::Full)` triples (nothing else is indexed).
+/// The retired half is the epoch-aligned-snapshot predicate and the stale-index
+/// loudness (`vector_index_is_fresh`), both deleted with the derived cache.
 #[tokio::test]
-async fn dd1g19_epoch_alignment_on_the_load_path_and_no_install_by_the_seam() {
+async fn dd1g19_the_build_installs_without_moving_any_counter() {
     let t = TempDir::new("g19");
     let path = t.store_path();
     let cfg = StoreConfig::durable(&path).with_provider_identity("ollama", "model-a");
-    let (store, _) = open_store(&cfg).expect("fresh store");
+    let store = open_store(&cfg).expect("fresh store");
     let wiki = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &wiki, "t").await;
     let current = store.get_document(&doc).await.expect("doc");
@@ -955,40 +949,54 @@ async fn dd1g19_epoch_alignment_on_the_load_path_and_no_install_by_the_seam() {
         )
         .await
         .expect("seed");
-    let provider = provider_arc();
-    let vectors = build_boot_vector_index(&store, Some(&provider))
-        .await
-        .expect("build");
-    assert!(vectors.is_some());
-    // The composed snapshot the boot installs carries `epoch: store.epoch()` (U6's P-IM-18,
-    // cited by §2.8) — the ONE install site is the caller's (§2.5), so the test composes it.
-    store.swap_snapshot(DerivedIndexes {
-        lexical: store.snapshot().lexical.clone(),
-        vectors,
-        epoch: store.epoch(),
-    });
-    assert_eq!(
-        store.snapshot().epoch,
-        store.epoch(),
-        "§2.8: the epoch is aligned"
-    );
-    assert_eq!(
-        gnosis::vector_index_is_fresh(&store.snapshot(), store.epoch()),
-        store.snapshot().vectors.is_some(),
-        "U6's predicate, cited unchanged by §2.8/§2.12"
-    );
+    let epoch = store.epoch();
+    let journal = store.journal_len();
 
-    // The rebuild path's alignment: a load outcome must not leave a stale/partial index.
-    let rebuilt = load_derived_artifacts(&store, &cfg).expect("no Err");
-    assert!(matches!(rebuilt, DerivedLoadOutcome::Rebuilt { .. }));
-    let snap = store.snapshot();
-    assert!(
-        snap.epoch == store.epoch() || snap.vectors.is_none(),
-        "§2.8/§2.12: an index is only ever observable with the store's own epoch"
+    let provider = provider_arc();
+    let built = build_vector_index(&store, &provider).await.expect("build");
+    // The key set: exactly the embeddable Full-field triples of the corpus, one per
+    // `value`-bearing node, and no binary/other field.
+    let embeddable: std::collections::HashSet<(DocumentId, NodeId)> = {
+        let d = store.get_document(&doc).await.expect("doc");
+        d.graph
+            .nodes
+            .iter()
+            .filter(|n| n.value.is_some())
+            .map(|n| (d.document_id.clone(), n.node_id.clone()))
+            .collect()
+    };
+    let built_keys: std::collections::HashSet<(DocumentId, NodeId)> = built
+        .entries
+        .keys()
+        .map(|(d, n, _)| (d.clone(), n.clone()))
+        .collect();
+    assert_eq!(
+        built_keys, embeddable,
+        "the build keys are exactly the corpus's embeddable nodes"
     );
-    // and a post-open mutation makes it stale loudly (U6), never silently fresh:
-    let _ = new_doc(&store, &wiki, "stale-maker").await;
-    assert!(!gnosis::vector_index_is_fresh(&snap, store.epoch()));
+    assert!(
+        built
+            .entries
+            .keys()
+            .all(|(_, _, f)| matches!(f, gnosis::FieldType::Full)),
+        "the build is full-field only"
+    );
+    store.install_vector_index(built);
+    assert_eq!(
+        store.epoch(),
+        epoch,
+        "the build/install writes no journal entry — the head is unmoved"
+    );
+    assert_eq!(
+        store.journal_len(),
+        journal,
+        "the build/install appends nothing"
+    );
+    assert!(
+        !store.get_engine_status().await.subsystems.vector,
+        "no provider is wired, so the flag is false even with an installed index — \
+         the flag is the provider term, never the index"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1294,8 +1302,8 @@ async fn dd1g24_unset_knob_is_in_memory_with_no_configured_write_path() {
     assert_eq!(cfg.store_mode(), StoreMode::InMemory);
     assert_eq!(cfg.durable_path(), None);
     assert_eq!(cfg.provider_identity(), None);
-    let (store, outcome) = open_store(&cfg).expect("V-1: Ok");
-    assert_eq!(outcome, DerivedLoadOutcome::Absent);
+    let store = open_store(&cfg).expect("V-1: Ok");
+    assert!(store.vector_index().is_none());
     assert_eq!(store.durability(), StoreDurability::InMemory);
     assert_eq!(store.durable_write_path(), None);
     assert_eq!(store.get_engine_status().await.durability, "in-memory");
@@ -1309,7 +1317,7 @@ async fn dd1g24_unset_knob_is_in_memory_with_no_configured_write_path() {
             model: "m".to_string()
         })
     );
-    let (store, _) = open_store(&inert).expect("still Ok");
+    let store = open_store(&inert).expect("still Ok");
     assert_eq!(
         store.durability(),
         StoreDurability::InMemory,
@@ -1325,7 +1333,7 @@ async fn dd1g25_durability_is_three_valued_read_time_and_never_inferred_from_sta
     let t = TempDir::new("g25");
     let in_mem = Store::new();
     let cfg = StoreConfig::durable(t.store_path());
-    let (durable, _) = open_store(&cfg).expect("durable store");
+    let durable = open_store(&cfg).expect("durable store");
 
     // (a) the three values, over the two reachable modes here (the third, "disabled", is
     // dd1g26's).
@@ -1411,13 +1419,14 @@ async fn dd1g26_failed_commit_moves_nothing_and_is_safe_to_retry() {
     let t = TempDir::new("g26");
     let path = t.store_path();
     let cfg = StoreConfig::durable(&path);
-    let (store, _) = open_store(&cfg).expect("open while the path is writable");
+    let store = open_store(&cfg).expect("open while the path is writable");
     let wiki = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &wiki, "t").await;
     let pre = store.get_document(&doc).await.expect("pre-commit doc");
     let epoch = store.epoch();
     let journal = store.journal_len();
-    let snap = store.snapshot();
+    store.install_vector_index(gnosis::VectorIndex::default());
+    let installed = store.vector_index();
     let base = pre.revision;
 
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o555)).expect("chmod 0555");
@@ -1460,9 +1469,10 @@ async fn dd1g26_failed_commit_moves_nothing_and_is_safe_to_retry() {
         pre,
         "§2.4.2: get_document afterwards returns exactly the pre-commit state"
     );
+    let after = store.vector_index();
     assert!(
-        Arc::ptr_eq(&snap, &store.snapshot()),
-        "P-IM-21: the snapshot's Arc identity is unchanged"
+        matches!((&installed, &after), (Some(a), Some(b)) if Arc::ptr_eq(a, b)),
+        "P-IM-21: the in-memory index's Arc identity is unchanged by a failed commit"
     );
     assert_eq!(
         store.get_engine_status().await.durability,
@@ -1504,7 +1514,7 @@ async fn dd1g27_state_annotations_survive_and_the_reconcile_path_holds() {
     let cfg = StoreConfig::durable(t.store_path());
     let (doc, base_before_annotation, annotated_revision, node_a, node_b);
     {
-        let (store, _) = open_store(&cfg).expect("fresh store");
+        let store = open_store(&cfg).expect("fresh store");
         let wiki = new_wiki(&store, "w").await;
         doc = new_doc(&store, &wiki, "t").await;
         let current = store.get_document(&doc).await.expect("doc");
@@ -1532,7 +1542,7 @@ async fn dd1g27_state_annotations_survive_and_the_reconcile_path_holds() {
         annotated_revision = store.get_document(&doc).await.expect("doc").revision;
     }
 
-    let (store, _) = open_store(&cfg).expect("reopen");
+    let store = open_store(&cfg).expect("reopen");
     assert_eq!(
         store
             .get_document(&doc)
@@ -1759,7 +1769,7 @@ async fn dd1g30_spawn_corrupt_store_refuses_the_boot_with_no_listener() {
     let store_path = t.store_path();
     {
         let cfg = StoreConfig::durable(&store_path);
-        let (store, _) = open_store(&cfg).expect("write a valid store first");
+        let store = open_store(&cfg).expect("write a valid store first");
         let wiki = store.create_wiki("w").await.expect("wiki");
         let _ = store
             .create_document(

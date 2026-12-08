@@ -2,29 +2,30 @@
 //!
 //! This module owns the unit's whole priced surface (§3.1): the configuration
 //! value (`StoreConfig`/`StoreMode`/`ProviderIdentity`), the open taxonomy
-//! (`OpenError`), the commit-failure type (`CommitFailure`), the derived
-//! artifacts' validation key and its six mismatch classes
-//! (`DerivedMismatch`/`DerivedLoadOutcome`), the **only** durable constructor
-//! (`open_store`), and the **lib-visible load seam**
-//! (`load_derived_artifacts`).
+//! (`OpenError`), the commit-failure type (`CommitFailure`), and the **only**
+//! durable constructor (`open_store`).
 //!
 //! ## The format this implementation chose (the layout is the design's, §2.3)
 //!
 //! A durable store is a **directory** (§2.9: "the path is the store's own
-//! directory; the format chooses its file names inside it") holding two
-//! self-describing, versioned artifacts:
+//! directory; the format chooses its file names inside it") holding one
+//! self-describing, versioned artifact:
 //!
 //! * `<dir>/gnosis-store.json` — the **authoritative** artifact: the header
 //!   `GNOSIS-STORE\x00<version>\n` followed by the serialized authoritative
 //!   corpus (§2.3's corpus clause) + the journal + the **retention floor**,
 //!   which is persisted with the checkpoint it belongs to and never recomputed
 //!   from a possibly-trimmed journal (§2.15 clause 1a pin 3).
-//! * `<dir>/gnosis-derived.json` — the **validated cache** (§2.12): the vector
-//!   index + the `embedding_cache` + the three-term validation key. It is never
-//!   authoritative; a mismatch costs a rebuild, never a refused boot.
 //! * `<dir>/<artifact>.tmp` — the **temporary artifact** of §2.4.1's
 //!   temp → `fsync` → `rename` discipline. A stray one left by a crash is
 //!   ignored and **removed** by `open` (§2.3's temp/torn-tail rule).
+//!
+//! **D-3 (`docs/specs/relate-cutover-spec.md` §13) — the derived cache is
+//! retired.** There is no `gnosis-derived.json`, no validation key, no
+//! load/persist/compose/install chain and no `DerivedLoadOutcome`: the vector
+//! index is an **in-memory** value rebuilt from the restored graph at open
+//! (`build_vector_index` + `Store::install_vector_index`) and never written
+//! beside the authoritative artifact.
 //!
 //! ## The commit discipline (§2.4.1, §2.8)
 //!
@@ -32,7 +33,8 @@
 //! critical section, **after** the `journal` edge and as the **leaf** edge of the
 //! documented order (`reference_lock → shard → sidecar → journal → durability`):
 //! it takes no lock the store does not already take, and it adds no second
-//! snapshot-install site (the boot's single `swap_snapshot` call is untouched).
+//! vector-index install site (the boot's single `install_vector_index` call is
+//! untouched).
 //!
 //! The staged-mutation rule that makes a failed commit move **nothing**
 //! observable (§2.4.2's absolute state rule): the commit's caller performs the
@@ -49,12 +51,10 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 
 use super::{
-    build_boot_vector_index, iso_now, AppendScope, Authorship, Community, CommunityId,
-    CommunityState, Document, DocumentId, EdgeIdRef, JournalEntry, NodeId, Store, StoreError, Wiki,
-    WikiId,
+    iso_now, AppendScope, Authorship, Community, CommunityId, CommunityState, Document, DocumentId,
+    EdgeIdRef, JournalEntry, NodeId, Store, StoreError, Wiki, WikiId,
 };
 
 // ---------------------------------------------------------------------------
@@ -225,46 +225,11 @@ impl From<CommitFailure> for StoreError {
 }
 
 // ---------------------------------------------------------------------------
-// §2.12 — the persisted derived artifacts, the validation key, its six classes
-// ---------------------------------------------------------------------------
-
-/// §3.1 — the six mismatch classes of §2.12's table, in the contract's own
-/// `M-<n>` order. Totality is pinned: exactly six variants and no seventh.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DerivedMismatch {
-    /// M-1 — the persisted artifact's format identifier/version.
-    M1,
-    /// M-2 — the corpus identity (`epoch`).
-    M2,
-    /// M-3 — the provider/model identity.
-    M3,
-    /// M-4 — the artifact is absent.
-    M4,
-    /// M-5 — the artifact is present but structurally invalid/partial.
-    M5,
-    /// M-6 — the key matched but the load itself failed.
-    M6,
-}
-
-/// §3.1/§5.8(i) — which path the load took.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DerivedLoadOutcome {
-    /// The persisted index validated against the key and is installed.
-    Loaded,
-    /// A rebuild ran (the mismatch class is named).
-    Rebuilt { class: DerivedMismatch },
-    /// No identity is configured and/or no rebuild can run: nothing installed.
-    Absent,
-}
-
-// ---------------------------------------------------------------------------
 // §2.3 — the artifact format: identifier, version, headers
 // ---------------------------------------------------------------------------
 
 /// The authoritative artifact's format identifier (§2.3's self-description rule).
 const STORE_MAGIC: &[u8] = b"GNOSIS-STORE";
-/// The derived (cache) artifact's format identifier.
-const DERIVED_MAGIC: &[u8] = b"GNOSIS-DERIVED";
 /// The format version this build writes and reads (§2.3). **A1 (§5.2 item 1) —
 /// bumped `1 ⇒ 2`** in the same unit that added the three `authorship` carriers:
 /// a v1 artifact carries no provenance, and `A1`'s pinned behaviour is **REFUSE,
@@ -272,10 +237,9 @@ const DERIVED_MAGIC: &[u8] = b"GNOSIS-DERIVED";
 /// the bin's non-zero exit before the bind. A v1 artifact is never read, never
 /// partially read and never silently given a minted provenance.
 const FORMAT_VERSION: u32 = 2;
-/// The authoritative artifact's file name inside the store directory.
+/// The authoritative artifact's file name inside the store directory. **D-3:**
+/// it is the store directory's only artifact.
 const STORE_FILE: &str = "gnosis-store.json";
-/// The derived cache's file name inside the store directory.
-const DERIVED_FILE: &str = "gnosis-derived.json";
 
 /// **D-D2 (§2.15.A A.1 pins 1/2)** — **the format's retention bound**: the
 /// maximum number of journal entries a durable store retains. It is a
@@ -443,7 +407,7 @@ struct Corpus {
     /// second sidecar beside `entity_resolution`: `entity_canonical_authorship`'s
     /// whole state. A **list-of-records** form rather than a map, because
     /// `serde_json` cannot serialize a `(DocumentId, NodeId)` tuple as an object
-    /// key — the same constraint `DerivedVectorEntry` records below. Decoded
+    /// key — the same constraint the retired `DerivedVectorEntry` recorded. Decoded
     /// straight back into the live map, so it is **never a second source of
     /// truth** (§4.2.7.2).
     ///
@@ -466,66 +430,6 @@ struct StoreArtifact {
     corpus: Corpus,
 }
 
-/// The persisted shape of one `VectorIndex` entry. **GATE-4 FIX PASS (finding 3,
-/// discovered while landing it):** the index's live key is the tuple
-/// `(DocumentId, NodeId, FieldType)`, which **`serde_json` cannot serialize as an
-/// object key** — so the derived cache was never writable at all (the failure was
-/// inside `serde_json::to_vec`, silently swallowed by the best-effort write). The
-/// persisted shape is therefore the same list-of-records form the authoritative
-/// corpus already uses for its own keyed maps (never a second source of truth: it
-/// is decoded straight back into the index the rebuild would produce).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct DerivedVectorEntry {
-    document_id: DocumentId,
-    node_id: NodeId,
-    kind: String,
-    vector: Vec<f32>,
-}
-
-impl DerivedVectorEntry {
-    fn of(
-        (document_id, node_id, field): &(DocumentId, NodeId, super::FieldType),
-        vector: &[f32],
-    ) -> DerivedVectorEntry {
-        DerivedVectorEntry {
-            document_id: document_id.clone(),
-            node_id: node_id.clone(),
-            kind: format!("{field:?}"),
-            vector: vector.to_vec(),
-        }
-    }
-
-    fn into_terms(self) -> Option<((DocumentId, NodeId, super::FieldType), Vec<f32>)> {
-        let field = match self.kind.as_str() {
-            "Full" => super::FieldType::Full,
-            "Binary" => super::FieldType::Binary,
-            _ => return None,
-        };
-        Some(((self.document_id, self.node_id, field), self.vector))
-    }
-}
-
-/// §2.12 — the persisted derived artifacts + their three-term validation key.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct DerivedArtifact {
-    /// The validation key's first term: the artifact's format identifier.
-    format_identifier: String,
-    /// The validation key's first term: the artifact's format version.
-    format_version: u32,
-    /// The validation key's second term: the corpus identity = the store's
-    /// `epoch()` — **never** `journal_len()` (§2.15 clause 1a pin 4).
-    corpus_epoch: u64,
-    /// The validation key's third term: the **configured** provider identity.
-    provider_kind: String,
-    provider_model: String,
-    /// The cache payload: the vector index (`DerivedIndexes.vectors`), persisted
-    /// in the list-of-records form `serde_json` can actually represent.
-    vectors: Option<Vec<DerivedVectorEntry>>,
-    /// The cache payload: the store's `embedding_cache` (§2.12's second
-    /// artifact).
-    embedding_cache: Vec<(String, Vec<f32>)>,
-}
-
 // ---------------------------------------------------------------------------
 // Path handling and the atomic write (§2.4.1's discipline)
 // ---------------------------------------------------------------------------
@@ -533,11 +437,6 @@ struct DerivedArtifact {
 /// The authoritative artifact's path inside the store directory.
 fn store_file(dir: &Path) -> PathBuf {
     dir.join(STORE_FILE)
-}
-
-/// The derived cache's path inside the store directory.
-fn derived_file(dir: &Path) -> PathBuf {
-    dir.join(DERIVED_FILE)
 }
 
 /// `Some(reason)` when the value is empty or whitespace-only (§2.9's F-3).
@@ -692,15 +591,6 @@ impl Store {
         (*guard).map(|p| p.to_path_buf())
     }
 
-    /// GATE-4 FIX PASS (finding 3) — the **configured** provider identity this
-    /// handle was opened with (§2.12's identity clause (a): an input, never a
-    /// probe outcome). `None` is the `Absent` boot. Read by the boot's
-    /// persist-the-cache step and by the composition seam, so neither has to be
-    /// handed a second copy of a value the handle already carries.
-    pub(super) fn provider_identity(&self) -> Option<ProviderIdentity> {
-        self.provider_identity.read().ok().and_then(|i| i.clone())
-    }
-
     /// §2.11 — whether the durable handle is healthy (its last commit did not
     /// fail). Never a stored mask: a read-time projection input.
     pub(super) fn durable_healthy(&self) -> bool {
@@ -802,96 +692,6 @@ impl Store {
                 },
             },
         })
-    }
-
-    /// §2.12 — persist the derived cache with its validation key, beside the
-    /// authoritative artifact. Best-effort: a cache write failure costs a rebuild
-    /// at the next boot, never a failed commit (§2.12's M-5 role split).
-    ///
-    /// `vectors`/`embedding_cache` are handed in rather than read off the live
-    /// snapshot, so the boot's own persist step (finding 3) can write the cache it
-    /// just composed without depending on a swap having already happened, while
-    /// the floor-advance path keeps passing the store's own derived state.
-    fn persist_derived_cache_payload(
-        &self,
-        epoch: u64,
-        identity: Option<&ProviderIdentity>,
-        vectors: Option<super::VectorIndex>,
-        embedding_cache: Vec<(String, Vec<f32>)>,
-    ) {
-        let Some(dir) = self.durable_dir() else {
-            return;
-        };
-        let Some(identity) = identity else {
-            return;
-        };
-        if vectors.is_none() {
-            // Nothing was built: persisting an empty cache would be a false
-            // "validated" claim at the next boot, so nothing is written.
-            return;
-        }
-        let vectors = match vectors {
-            Some(index) => {
-                let mut entries: Vec<DerivedVectorEntry> = index
-                    .entries
-                    .iter()
-                    .map(|(key, vector)| DerivedVectorEntry::of(key, vector))
-                    .collect();
-                // A deterministic persisted order (the live map has none), so a
-                // byte-comparison of two writes of the same index is stable.
-                entries.sort_by(|a, b| {
-                    (
-                        a.document_id.0.as_str(),
-                        a.node_id.0.as_str(),
-                        a.kind.as_str(),
-                    )
-                        .cmp(&(
-                            b.document_id.0.as_str(),
-                            b.node_id.0.as_str(),
-                            b.kind.as_str(),
-                        ))
-                });
-                Some(entries)
-            }
-            None => None,
-        };
-        let artifact = DerivedArtifact {
-            format_identifier: String::from_utf8_lossy(DERIVED_MAGIC).into_owned(),
-            format_version: FORMAT_VERSION,
-            corpus_epoch: epoch,
-            provider_kind: identity.kind.clone(),
-            provider_model: identity.model.clone(),
-            vectors,
-            embedding_cache,
-        };
-        if let Ok(bytes) = serde_json::to_vec(&artifact) {
-            let mut buf = header(DERIVED_MAGIC);
-            buf.extend_from_slice(&bytes);
-            let _ = write_atomic(&derived_file(&dir), &buf);
-        }
-    }
-
-    /// The store's own derived state (the `snapshot()` index + the
-    /// `embedding_cache`) persisted under the given epoch/identity.
-    fn persist_derived_cache(&self, epoch: u64, identity: Option<&ProviderIdentity>) {
-        let vectors = self.snapshot().vectors.clone();
-        let embedding_cache = self
-            .embedding_cache
-            .read()
-            .map(|c| c.entries())
-            .unwrap_or_default();
-        self.persist_derived_cache_payload(epoch, identity, vectors, embedding_cache);
-    }
-
-    /// GATE-4 FIX PASS (findings 3/4) — **the production writer for
-    /// `gnosis-derived.json`**: persist the composed derived state under the
-    /// store's current `epoch` (§2.12's validation key's corpus term is
-    /// `epoch()`, never `journal_len()`). Called by the boot immediately after
-    /// the index is composed; a no-op when no identity is configured (`Absent`)
-    /// or nothing was built.
-    pub fn persist_boot_derived_cache(&self) {
-        let identity = self.provider_identity();
-        self.persist_derived_cache(self.epoch(), identity.as_ref());
     }
 }
 
@@ -1059,9 +859,9 @@ impl Store {
     /// lock there is the deadlock class the clause forbids). This method takes its
     /// own journal lock and delegates to that body with no caller-held shard guard;
     /// on the **durable** instance the retained-journal tail of the body shortens
-    /// the window, and the derived cache is persisted afterwards (the durable
-    /// half's landed behaviour), while the **commit-path** trim writes the store
-    /// artifact ONLY (A.2 (c)).
+    /// the window and the store artifact is rewritten. **D-3:** no derived cache is
+    /// persisted afterwards (there is none), so this seam and the commit-path trim
+    /// both write the store artifact ONLY (A.2 (c)).
     ///
     /// **GATE-4 HOST-FIX PASS (H1) — this seam trims whenever the journal is over
     /// its window, not only when `input` raises the floor.** A failed commit-path
@@ -1105,8 +905,6 @@ impl Store {
             return current;
         }
         drop(journal);
-        let identity = self.provider_identity.read().ok().and_then(|i| i.clone());
-        self.persist_derived_cache(self.epoch(), identity.as_ref());
         target
     }
 
@@ -1229,15 +1027,12 @@ impl Store {
 
 /// §2.5/§3.1 — **the ONLY durable constructor**: resolve and validate the
 /// configuration → recover-or-refuse → construct the store from the recovered
-/// state → restore → determine the derived load outcome. One call, one store,
-/// one reported outcome; the restore happens **internally** (no `restore_into`
-/// seam, no partial construction).
-pub fn open_store(config: &StoreConfig) -> Result<(Store, DerivedLoadOutcome), OpenError> {
+/// state → restore. One call, one store; the restore happens **internally** (no
+/// `restore_into` seam, no partial construction) and no derived outcome is
+/// reported (D-3: the vector index is an in-memory rebuild, not a load).
+pub fn open_store(config: &StoreConfig) -> Result<Store, OpenError> {
     match config.store_mode() {
-        StoreMode::InMemory => {
-            let store = Store::new();
-            Ok((store, DerivedLoadOutcome::Absent))
-        }
+        StoreMode::InMemory => Ok(Store::new()),
         StoreMode::Durable { path } => {
             if let Some(reason) = blank_path_reason(&path.to_string_lossy()) {
                 return Err(OpenError::ConfigInvalid(reason));
@@ -1277,346 +1072,14 @@ pub fn open_store(config: &StoreConfig) -> Result<(Store, DerivedLoadOutcome), O
             };
             // The handle's configured write path + the configured provider
             // identity (§2.12's (a)/(b): an input, never a probe).
-            store.configure_durable(path.clone(), config.provider_identity().cloned());
-            // **GATE-4 FIX PASS (finding 4)** — `open_store` **installs no
-            // snapshot** (§2.12/§5.8(i)): the seam below is **pure-report** (it
-            // returns the decision and installs nothing), so this call is a
-            // *report*, not a second installer. The derived load-or-rebuild step's
-            // own composition and its ONE `swap_snapshot` site are the boot's
-            // (`compose_boot_indexes`).
-            let outcome = load_derived_artifacts(&store, config)?;
-            Ok((store, outcome))
+            store.configure_durable(path.clone());
+            // **D-3** — `open_store` loads and installs **nothing** derived: the
+            // vector index is an in-memory value the boot builds from the restored
+            // graph after this call (`build_vector_index` →
+            // `Store::install_vector_index`), and there is no cache to validate.
+            Ok(store)
         }
     }
-}
-
-/// The outcome of the §2.12 validate-and-load step, **before** it is reported (or
-/// acted on): the persisted payload when every key term matched, the mismatch
-/// class when one did not, and `Absent` when nothing can be validated at all.
-enum ValidatedCache {
-    /// M-3's `Absent` column: no identity is configured (nothing installable).
-    Absent,
-    /// A mismatch class fired (the class is reported, never installed).
-    Mismatch(DerivedMismatch),
-    /// Every key term matched: the payload is installable. **`U5-INSTALL-SEAM-EPOCH`
-    /// M4** — the corpus epoch the M-2 term validated the artifact against is carried
-    /// out of this call, so the caller's stamp and its verify-before-install compare
-    /// against **that** value and never against a later re-read (§2.2(i)).
-    Ready {
-        vectors: super::VectorIndex,
-        embedding_cache: Vec<(String, Vec<f32>)>,
-        epoch: u64,
-    },
-}
-
-/// §2.12's validate-and-load step: read the persisted derived artifact, compute
-/// the three-term validation key against the restored store, and report what the
-/// step found. **It installs nothing** (§3.1's pin: the seam does not call
-/// `swap_snapshot`; the composition and the install are the boot's).
-fn load_validated_cache(store: &Store, config: &StoreConfig) -> Result<ValidatedCache, OpenError> {
-    let Some(identity) = config.provider_identity() else {
-        // M-3's `Absent` column: no identity is configured, so no artifact can be
-        // validated and nothing is installed (`vectors: None`).
-        return Ok(ValidatedCache::Absent);
-    };
-    let Some(dir) = config.durable_path().map(|p| p.to_path_buf()) else {
-        return Ok(ValidatedCache::Absent);
-    };
-    let bytes = match fs::read(derived_file(&dir)) {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            // M-4 — no persisted artifact: a rebuild is the accepted one-time
-            // cost of the first boot after the upgrade.
-            return Ok(ValidatedCache::Mismatch(DerivedMismatch::M4));
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
-            return Ok(ValidatedCache::Mismatch(DerivedMismatch::M5));
-        }
-        Err(_) => {
-            // **RESIDUAL SRC PASS (item 1)** — M-6, and the ROLE decides it, never
-            // the error kind (§2.12's M-5 row: *"the split is by artifact role, not
-            // by corruption kind"*; §2.3/§6.3's P-TP-7 fold note: *"cache
-            // corruption never fails a boot"*). An artifact **this process cannot
-            // read at all** (e.g. `EACCES`/mode `000`) is an **I/O error reading
-            // the cache** — M-6's own class — so it costs a **rebuild**: the boot
-            // proceeds, the head is intact and no index is installed on this
-            // report. Refusing here was the defect: it made an unreadable **cache**
-            // fail closed exactly as only a corrupt **store artifact** may (§2.3).
-            return Ok(ValidatedCache::Mismatch(DerivedMismatch::M6));
-        }
-    };
-    // M-1: the artifact's own format identifier/version (the body is still
-    // readable, so a header mismatch is the class, not corruption).
-    let (version, body) = match parse_header(DERIVED_MAGIC, &bytes) {
-        Ok(v) => v,
-        Err(OpenError::FormatMismatch { .. }) => {
-            return Ok(ValidatedCache::Mismatch(DerivedMismatch::M1))
-        }
-        Err(OpenError::Corrupt(_)) => return Ok(ValidatedCache::Mismatch(DerivedMismatch::M5)),
-        Err(e) => return Err(e),
-    };
-    let artifact: DerivedArtifact = match serde_json::from_slice(body) {
-        Ok(a) => a,
-        Err(_) => return Ok(ValidatedCache::Mismatch(DerivedMismatch::M5)),
-    };
-    if artifact.format_identifier != String::from_utf8_lossy(DERIVED_MAGIC)
-        || artifact.format_version != version
-    {
-        return Ok(ValidatedCache::Mismatch(DerivedMismatch::M1));
-    }
-    // M-2: the corpus identity. The term is the store's `epoch()`, never
-    // `journal_len()` (§2.15 clause 1a pin 4). **`U5-INSTALL-SEAM-EPOCH` M4** — the
-    // read is bound here and the comparison below uses the binding, so the value the
-    // M-2 term validated against is the value carried out in `Ready` (a second read
-    // is the wrong implementation, §2.2(i)).
-    let epoch = store.epoch();
-    if artifact.corpus_epoch != epoch {
-        return Ok(ValidatedCache::Mismatch(DerivedMismatch::M2));
-    }
-    // M-3: the configured provider/model identity.
-    if artifact.provider_kind != identity.kind || artifact.provider_model != identity.model {
-        return Ok(ValidatedCache::Mismatch(DerivedMismatch::M3));
-    }
-    // The key matches: the persisted cache is installable. Every term of §2.12's
-    // key has matched, so a load that cannot run is M-6 (rebuild where one can
-    // run, `Absent` where it cannot — no provider is wired on this path).
-    let Some(vectors) = artifact.vectors else {
-        return Ok(ValidatedCache::Mismatch(DerivedMismatch::M6));
-    };
-    let mut entries: HashMap<(DocumentId, NodeId, super::FieldType), Vec<f32>> = HashMap::new();
-    for record in vectors {
-        // §2.12's M-5 row: a structurally incoherent artifact is a mismatch, never
-        // a partial install — an unknown field token invalidates the whole cache.
-        let Some((key, vector)) = record.into_terms() else {
-            return Ok(ValidatedCache::Mismatch(DerivedMismatch::M5));
-        };
-        entries.insert(key, vector);
-    }
-    Ok(ValidatedCache::Ready {
-        vectors: super::VectorIndex { entries },
-        embedding_cache: artifact.embedding_cache,
-        epoch,
-    })
-}
-
-/// §3.1/§5.8(i) — **the lib-visible load seam**: run the boot's load step
-/// in-process and return the trichotomy.
-///
-/// Three pins (§3.1): it does **not** install a snapshot (the boot's one
-/// `swap_snapshot` site is untouched); it takes the provider identity from
-/// `config` and never probes; and the class→outcome mapping is §2.12's own table
-/// with the fail-closed/store-side boundary preserved — a cache mismatch is never
-/// an `Err` (M-5's role split).
-///
-/// **GATE-4 FIX PASS (finding 4).** The seam is **pure-report**: it returns the
-/// decision and nothing else. It previously also installed a snapshot (through
-/// `install_validated_cache` → `swap_snapshot`), which contradicted §2.12/§3.1's
-/// *"`open_store` does not install a snapshot"* and §3.1's *"it does NOT call
-/// `swap_snapshot`"*. Installation now happens at exactly one site — the boot's
-/// own composition step ([`compose_boot_indexes`]).
-///
-/// ***(RESIDUAL SRC PASS (item 3), 2026-09-22 — the pre-fix text read *"and
-/// `open_store` no longer calls this seam at all"*, which this tree contradicts;
-/// the landed shape is stated here.)*** `open_store` **does** call this seam —
-/// once, at its own report step (the `load_derived_artifacts` call inside
-/// `open_store`) — and that call is the *pure-report* one §2.12/§5.8(i) pins: it
-/// produces the outcome `open_store` returns as its second result term and
-/// installs nothing. There is no second installer anywhere on this path.
-pub fn load_derived_artifacts(
-    store: &Store,
-    config: &StoreConfig,
-) -> Result<DerivedLoadOutcome, OpenError> {
-    Ok(match load_validated_cache(store, config)? {
-        ValidatedCache::Absent => DerivedLoadOutcome::Absent,
-        ValidatedCache::Mismatch(class) => DerivedLoadOutcome::Rebuilt { class },
-        ValidatedCache::Ready { .. } => DerivedLoadOutcome::Loaded,
-    })
-}
-
-/// **GATE-4 FIX PASS (findings 2/3/4)** — §2.5's boot step *"validate-and-load-or-
-/// rebuild the derived artifacts → compose the snapshot"*, as one callable step:
-///
-/// 1. run §2.12's load step (the same validate-or-mismatch decision
-///    [`load_derived_artifacts`] reports) **without installing anything**;
-/// 2. on a full key match, **install** the persisted payload (the validated cache)
-///    and return its vectors — **no** `build_boot_vector_index` call is made, so a
-///    validated-load boot does not re-embed the corpus;
-/// 3. on any mismatch, **rebuild** — `build_boot_vector_index` is the fallback,
-///    exactly as §2.5 pins — install the freshly built index in the store's own
-///    derived snapshot and return its vectors;
-/// 4. a build failure propagates to the caller (the boot's own `Err` branch, whose
-///    diagnostic and degradation are unchanged), and **no index is installed**.
-///
-/// The composition of the boot's own `DerivedIndexes` (with the `store.epoch()`
-/// term U6's `P-IM-18` pins) and the **one** `swap_snapshot` call stay the boot's
-/// (§2.5's single-site pin): this step makes the derived state
-/// *installable-and-persistable* (§2.12's cache writer reads the store's own
-/// derived state), while the value the boot installs remains bound to this call's
-/// result. Returned as `Result<Option<VectorIndex>, StoreError>` so it is total in
-/// the same **four** values the seam can produce (**`U5-INSTALL-SEAM-EPOCH` M5** —
-/// the fourth cause is this unit's discard): `Ok(None)` ⇒ no provider ⇒ nothing to
-/// install; `Ok(Some(vi))` ⇒ the composed index (loaded or rebuilt);
-/// `Err(EmbeddingUnavailable)` ⇒ a `Reachable` provider whose rebuild failed; and
-/// `Ok(None)` ⇒ **the store moved and the index was discarded** — the verify-before-
-/// install found `store.epoch() != derived_epoch`, so nothing was installed and the
-/// store's snapshot is untouched (§2.2(iii)/(iv)). **The `Ok(None)` *value* is shared
-/// with the no-provider cause; only the fourth cause is new** (§2.3). The discard is
-/// **silent**: no diagnostic, no `Err`, no state change (§2.2(iii)).
-pub async fn compose_boot_indexes(
-    store: &Store,
-    provider: Option<&Arc<dyn super::EmbeddingProvider>>,
-) -> Result<Option<super::VectorIndex>, StoreError> {
-    let config = match store.provider_identity() {
-        Some(identity) => StoreConfig::durable(store.durable_dir().unwrap_or_default())
-            .with_provider_identity(&identity.kind, &identity.model),
-        None => StoreConfig::in_memory(),
-    };
-    // The load branch's own capture is **the M-2 read itself**, carried out of
-    // `load_validated_cache` in the private `Ready` (§2.2(i)) — never a second read.
-    if let Ok(ValidatedCache::Ready {
-        vectors,
-        embedding_cache,
-        epoch,
-    }) = load_validated_cache(store, &config)
-    {
-        // §2.2(iii) — VERIFY BEFORE THE INSTALL: the loaded index is installable only
-        // while the store still sits on the epoch M-2 validated its `corpus_epoch`
-        // against. On a mismatch the discarded load is **not installed at all**, so
-        // the store's snapshot (and its `Arc` identity) is untouched (§2.2(iv)).
-        if store.epoch() != epoch {
-            return Ok(None);
-        }
-        // §2.8's epoch re-stamp: the loaded snapshot's `epoch` is the derived epoch
-        // M-2 validated against, so U6's freshness predicate holds on the loaded path
-        // exactly as it does on the rebuilt one.
-        store.install_validated_cache(vectors.clone(), embedding_cache, epoch);
-        return Ok(Some(vectors));
-    }
-    // The mismatch path — and §2.12's M-6 row (the cache bytes could not be read
-    // at all, so the load itself failed): REBUILD is the fallback, derived from the
-    // corpus the capture immediately below identifies (§2.2(i)).
-    // §2.2(i) — the rebuild branch's CAPTURE: the epoch of the corpus this rebuild
-    // derives its index from, read **immediately before** `build_boot_vector_index`
-    // — the landed order is capture → build → re-read → mismatch `Ok(None)` (before
-    // the install call) → install (§2.2(iii)). It is this branch's OWN capture,
-    // never the load branch's: that branch's verify compares against the M-2 epoch
-    // it carries out of `load_validated_cache` in `Ready`, so the load path can
-    // never borrow this read (§2.2(i), §5.1 limb 3(b)'s per-branch pairing).
-    let derived_epoch = store.epoch();
-    let built = build_boot_vector_index(store, provider).await?;
-    if let Some(vectors) = built.as_ref() {
-        // §2.2(iii) — VERIFY BEFORE THE INSTALL: the walk is non-atomic, so a commit
-        // that landed inside it is not in this index. The arm returns `Ok(None)`
-        // **without reaching the install call below** — no install, no
-        // `swap_snapshot`, no cache load — leaving the store's snapshot untouched
-        // (§2.2(iv)).
-        if store.epoch() != derived_epoch {
-            return Ok(None);
-        }
-        // The rebuilt index is installed into the store's derived snapshot (the
-        // §2.12 cache's second consumer), so the boot's own persist step can write
-        // it: a cache that is built but never installable is never persisted, and
-        // the next boot could only ever rebuild again (§2.8's fold). The stamp is the
-        // **pre-walk** epoch (§2.2(ii)).
-        let embedding_cache = store
-            .embedding_cache
-            .read()
-            .map(|c| c.entries())
-            .unwrap_or_default();
-        store.install_validated_cache(vectors.clone(), embedding_cache, derived_epoch);
-    }
-    Ok(built)
-}
-
-/// `U5-INDEX-AVAILABILITY` M1 — **the operator-triggered re-derivation**: the
-/// runtime repair's entry point, defined beside [`compose_boot_indexes`] and
-/// re-exported at the crate root.
-///
-/// It runs the closed unit's order **itself**, and it **builds directly**:
-///
-/// 1. **capture** — `let derived_epoch = store.epoch();`, a `let`-binding taken
-///    **immediately before** the build call (the entry point's OWN capture, never
-///    a fresh re-read wearing the persisted claim's clothes);
-/// 2. **build** — [`build_boot_vector_index`] (the same build the seam's rebuild
-///    branch calls, byte-unchanged), with the store's **wired** provider read once
-///    ([`Store::embedding_provider`]) and **no** configuration reconstruction and
-///    **no** cache read;
-/// 3. **verify before the install** — a re-read of `store.epoch()` compared against
-///    that capture; on a move, `Ok(false)` with nothing installed, nothing
-///    persisted and **no diagnostic** (the discard is silent);
-/// 4. **install** — through the private [`Store::install_validated_cache`], the
-///    file's ONLY `swap_snapshot` site (this call is the one piece the entry
-///    point takes from the seam; the seam itself is **not** called, so its load
-///    branch is unreachable from here);
-/// 5. **persist — only after the install and only while the store still sits at the
-///    captured epoch** — through the **payload-taking** crate-private writer
-///    [`Store::persist_derived_cache_payload`], whose epoch argument is the SAME
-///    identifier step 3 compared against and whose payload comes from ONE
-///    post-install read-and-test of the snapshot (the pair-binding condition).
-///    `persist_derived_cache` — the snapshot-reading sibling — is never called
-///    here.
-///
-/// # Returned outcome
-///
-/// * `Ok(true)` — the index is installed **and** the store still sat at the epoch
-///   it was derived from at the pair-binding read;
-/// * `Ok(false)` — **nothing was installed**: the no-provider cause and the
-///   raced-and-discarded cause share this value (`Ok(false)` alone is therefore
-///   never a success claim — the honest observable is the flag plus the refusing
-///   leg plus the refusal class);
-/// * `Err(StoreError::EmbeddingUnavailable)` — a wired provider whose rebuild
-///   failed; nothing partial is published and no state changes.
-///
-/// **A call on an already-fresh index is a FULL REBUILD, not a no-op** — there is
-/// no "already fresh ⇒ skip" arm and no freshness short-circuit here.
-pub async fn rebuild_vector_index(store: &Store) -> Result<bool, StoreError> {
-    let provider = store.embedding_provider();
-    // (1) THE ENTRY POINT'S OWN CAPTURE — a `let`, before the build call.
-    let derived_epoch = store.epoch();
-    // (2) BUILD DIRECTLY (no config reconstruction, no cache read, no seam).
-    let built = build_boot_vector_index(store, provider.as_ref()).await?;
-    let Some(vectors) = built else {
-        // No provider wired: nothing is installed and nothing may be persisted.
-        return Ok(false);
-    };
-    // (3) RE-READ AND VERIFY — no install on a move; the discard is silent.
-    if store.epoch() != derived_epoch {
-        return Ok(false);
-    }
-    // (4) THE ONE DELEGATED STEP: the install, through the private site. It is handed
-    // the cache clone read here (the install's own read, NOT a pre-install one taken
-    // before the snapshot's post-install pair-binding read below), and the persist
-    // receives the IDENTICAL clone — ONE cache read binds both terms, so the value
-    // installed and the value persisted cannot diverge (§2.2(b)(1)(iii)). The
-    // `let snap = store.snapshot();` in (5) stays AFTER the install: bound before it,
-    // the snapshot carries `vectors: None`/`epoch: 0` and the persist is silently
-    // skipped (measured; `P-SM-15` clause (c) reddens).
-    let embedding_cache = store
-        .embedding_cache
-        .read()
-        .map(|c| c.entries())
-        .unwrap_or_default();
-    store.install_validated_cache(vectors, embedding_cache.clone(), derived_epoch);
-    // (5) PERSIST — after the install, under the CAPTURED epoch, skipped when the
-    // store has moved. `snap` is step 4/5's POST-INSTALL pair-binding read: it is
-    // bound AFTER the install (a pre-install `snap` binds `vectors: None` and
-    // silently skips the persist — `P-SM-15` (c) measures exactly that), and the
-    // `embedding_cache` handed to the writer below is the same single read the
-    // install was handed. The epoch argument is the captured identifier, never the
-    // value just read.
-    let snap = store.snapshot();
-    if store.epoch() == derived_epoch {
-        if let Some(vectors) = snap.vectors.clone() {
-            let identity = store.provider_identity();
-            store.persist_derived_cache_payload(
-                derived_epoch,
-                identity.as_ref(),
-                Some(vectors),
-                embedding_cache,
-            );
-        }
-    }
-    Ok(true)
 }
 
 /// Load the authoritative artifact's bytes into a `Corpus` (§2.3's fail-closed
@@ -1853,42 +1316,17 @@ impl Store {
         Ok(store)
     }
 
-    /// Bind the configured write path + provider identity on a freshly opened
-    /// durable handle (the constructor's own configuration step).
-    fn configure_durable(&self, path: PathBuf, identity: Option<ProviderIdentity>) {
+    /// Bind the configured write path on a freshly opened durable handle (the
+    /// constructor's own configuration step). **D-3:** no provider identity is
+    /// carried on the handle — the §2.12 validation key it fed is retired; the
+    /// boot's build receives the provider directly.
+    fn configure_durable(&self, path: PathBuf) {
         if let Ok(mut slot) = self.durable_path.write() {
             // Interned once per open: the configured path is an input and never
             // changes for this handle, so `durable_write_path()` can hand back
             // the `&Path` the contract pins.
             *slot = Some(&*Box::leak(path.into_boxed_path()));
         }
-        if let Ok(mut slot) = self.provider_identity.write() {
-            *slot = identity;
-        }
         self.durable_healthy.store(true, Ordering::Release);
-    }
-
-    /// §2.12's validated-load install: every key term matched, so the persisted
-    /// cache is installed as the store's derived snapshot — stamped with the
-    /// **derived epoch** the caller passes in (§2.8's re-stamp, and
-    /// **`U5-INSTALL-SEAM-EPOCH` M1**: the stamp is **never** a fresh `self.epoch()`
-    /// read taken after the build it installs — that read was the defect's own
-    /// spelling, and it made an index derived from an older corpus read **fresh**).
-    /// The caller has already verified that `store.epoch()` still equals
-    /// `derived_epoch` (§2.2(iii)), so the installed snapshot is honest at every
-    /// instant.
-    fn install_validated_cache(
-        &self,
-        vectors: super::VectorIndex,
-        embedding_cache: Vec<(String, Vec<f32>)>,
-        derived_epoch: u64,
-    ) {
-        let mut snapshot = (*self.snapshot()).clone();
-        snapshot.vectors = Some(vectors);
-        snapshot.epoch = derived_epoch;
-        self.swap_snapshot(snapshot);
-        if let Ok(cache) = self.embedding_cache.write() {
-            cache.load_entries(embedding_cache);
-        }
     }
 }

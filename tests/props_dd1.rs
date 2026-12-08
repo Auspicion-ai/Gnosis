@@ -57,12 +57,10 @@ use gnosis::error::{code_table, from_wire};
 use gnosis::status::health;
 use gnosis::{
     open_store, request_decode_status, server_status, CommitFailure, CommunityState,
-    CreateDocumentRequest, DeclareCommunityOptions, DerivedIndexes, DerivedLoadOutcome,
-    DerivedMismatch, Document, DocumentId, Edge, EdgeKind, EngineState, FieldType, Graph,
-    ListDocumentsFilter, Node, NodeId, NodeKind, OpenError, RagStore, ReferenceState, Store,
-    StoreConfig, StoreError, UpdateDocumentRequest, VectorIndex, WikiId,
+    CreateDocumentRequest, DeclareCommunityOptions, Document, DocumentId, Edge, EdgeKind,
+    EngineState, Graph, ListDocumentsFilter, Node, NodeId, NodeKind, OpenError, RagStore,
+    ReferenceState, Store, StoreConfig, StoreError, UpdateDocumentRequest, VectorIndex, WikiId,
 };
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -546,40 +544,6 @@ fn dir_files(dir: &Path) -> Vec<PathBuf> {
     v
 }
 
-/// The artifact the production writer just added to the store directory.
-fn new_artifact(dir: &Path, before: &[PathBuf]) -> PathBuf {
-    let after = dir_files(dir);
-    let fresh: Vec<&PathBuf> = after.iter().filter(|p| !before.contains(*p)).collect();
-    assert_eq!(
-        fresh.len(),
-        1,
-        "the cache writer must add exactly one artifact to the store directory (found {fresh:?})"
-    );
-    fresh[0].clone()
-}
-
-/// Write the derived cache through the store's **own** production writer
-/// (`persist_boot_derived_cache`, the §2.12 writer the boot runs) and return the
-/// bytes it persisted, so every perturbation below starts from a real,
-/// validating artifact rather than a hand-written layout.
-fn seed_persisted_cache(store: &Store, path: &Path, doc: &DocumentId) -> (PathBuf, Vec<u8>) {
-    let before = dir_files(path);
-    let mut entries = HashMap::new();
-    entries.insert(
-        (doc.clone(), NodeId("n0".into()), FieldType::Full),
-        vec![1.0, 2.0],
-    );
-    store.swap_snapshot(DerivedIndexes {
-        lexical: None,
-        vectors: Some(VectorIndex { entries }),
-        epoch: store.epoch(),
-    });
-    store.persist_boot_derived_cache();
-    let artifact = new_artifact(path, &before);
-    let bytes = std::fs::read(&artifact).expect("the persisted artifact's bytes");
-    (artifact, bytes)
-}
-
 /// The artifact's own header terminator: the byte that ends its version term.
 /// The perturbation below must not invent a layout, so this is read off the
 /// bytes the format wrote and **asserted** to be a decimal digit.
@@ -722,7 +686,7 @@ async fn p_im_20_open_recovery_equality() {
         // (0) the absent path is first boot.
         if shape == 0 {
             match open_store(&cfg_durable(&path)) {
-                Ok((store, _)) if store.epoch() == 0 && store.journal_len() == 0 => {}
+                Ok(store) if store.epoch() == 0 && store.journal_len() == 0 => {}
                 other => push_cex(
                     &mut cexes,
                     format!("absent path must be a fresh Ok(epoch 0), got {other:?}"),
@@ -736,7 +700,7 @@ async fn p_im_20_open_recovery_equality() {
         let before = {
             let opened = open_store(&cfg_durable(&path));
             let store = match opened {
-                Ok((s, _)) => s,
+                Ok(s) => s,
                 Err(e) => {
                     push_cex(&mut cexes, format!("first boot must be Ok: {e:?}"));
                     cases += 1;
@@ -932,7 +896,7 @@ async fn p_im_20_open_recovery_equality() {
 
         let (state_before, epoch_before, floor_before) = before;
         match open_store(&cfg_durable(&path)) {
-            Ok((s2, _)) => {
+            Ok(s2) => {
                 let state_after = collect_state(&s2).await;
                 if state_after != state_before {
                     push_cex(
@@ -982,7 +946,7 @@ async fn p_im_20_open_recovery_equality() {
                 }
                 // Idempotence: a second open with no intervening mutation.
                 match open_store(&cfg_durable(&path)) {
-                    Ok((s3, _)) => {
+                    Ok(s3) => {
                         if s3.epoch() != s2.epoch() || collect_state(&s3).await != state_after {
                             push_cex(
                                 &mut cexes,
@@ -1005,7 +969,7 @@ async fn p_im_20_open_recovery_equality() {
     let tmp = TempRoot::new("pim20corrupt");
     let path = tmp.store_path();
     {
-        let (store, _) = open_store(&cfg_durable(&path)).expect("seed boot");
+        let store = open_store(&cfg_durable(&path)).expect("seed boot");
         let w = mk_wiki(&store, "corrupt").await;
         let _ = mk_doc(&store, &w, "corrupt-doc").await;
     }
@@ -1203,7 +1167,7 @@ async fn p_im_21_commit_atomic_no_partial() {
     for i in 0..(D1_B_IM21 - 2) {
         let tmp = TempRoot::new("pim21");
         let path = tmp.store_path();
-        let (store, _) = match open_store(&cfg_durable(&path)) {
+        let store = match open_store(&cfg_durable(&path)) {
             Ok(v) => v,
             Err(e) => {
                 push_cex(&mut a_cexes, format!("open must be Ok: {e:?}"));
@@ -1306,7 +1270,8 @@ async fn p_im_21_commit_atomic_no_partial() {
         let rev = store.get_document(&d).await.expect("doc").revision;
         let epoch_before = store.epoch();
         let len_before = store.journal_len();
-        let snap_before = store.snapshot();
+        store.install_vector_index(VectorIndex::default());
+        let index_before = store.vector_index();
         let token_before = store.committed_seq();
 
         set_dir_writable(&path, false);
@@ -1332,10 +1297,13 @@ async fn p_im_21_commit_atomic_no_partial() {
                 "a failed commit must not bump the revision".into(),
             );
         }
-        if !Arc::ptr_eq(&snap_before, &store.snapshot()) {
+        if !match (&index_before, &store.vector_index()) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        } {
             push_cex(
                 &mut a_cexes,
-                "a failed commit must not swap the snapshot".into(),
+                "a failed commit must not replace the in-memory vector index".into(),
             );
         }
         if store.committed_seq() != token_before {
@@ -1583,7 +1551,7 @@ async fn p_im_21_commit_atomic_no_partial() {
         let tmp = TempRoot::new("pim21h1");
         let path = tmp.store_path();
         match open_store(&cfg_durable(&path)) {
-            Ok((store, _)) => {
+            Ok(store) => {
                 let w = mk_wiki(&store, "pim21h1").await;
                 let d = mk_doc(&store, &w, "pim21h1").await;
                 store.trim_bound_advance(B);
@@ -1700,7 +1668,7 @@ async fn p_im_21_commit_atomic_no_partial() {
         let tmp = TempRoot::new("pim21j");
         let path = tmp.store_path();
         match open_store(&cfg_durable(&path)) {
-            Ok((store, _)) => {
+            Ok(store) => {
                 let (target, _referencing) = seed_reference_pair(&store, "pim21j").await;
                 store.trim_bound_advance(B);
                 let head_before = store.epoch();
@@ -1962,7 +1930,7 @@ async fn p_im_22_commit_failure_dedicated_outcome() {
     for i in 0..(D1_B_IM22 - 2) {
         let tmp = TempRoot::new("pim22");
         let path = tmp.store_path();
-        let (store, _) = match open_store(&cfg_durable(&path)) {
+        let store = match open_store(&cfg_durable(&path)) {
             Ok(v) => v,
             Err(e) => {
                 push_cex(&mut cexes, format!("open must be Ok: {e:?}"));
@@ -2097,7 +2065,7 @@ async fn p_im_22_commit_failure_dedicated_outcome() {
                 // residual, finding 5/46 — so only the journal/epoch half is
                 // asserted here, never *nothing moved*.)
                 let path2 = tmp.store_path().join("second");
-                let (store2, _) = open_store(&cfg_durable(&path2)).expect("second open");
+                let store2 = open_store(&cfg_durable(&path2)).expect("second open");
                 let (target2, _ref2) = seed_reference_pair(&store2, "pim22b").await;
                 let head2 = store2.epoch();
                 let len2 = store2.journal_len();
@@ -2345,7 +2313,7 @@ async fn p_im_23_durability_derived_value() {
             }
             1 => {
                 // durable + healthy, zero or more commits ⇒ "durable" at ANY state
-                let (store, _) = match open_store(&cfg_durable(&path)) {
+                let store = match open_store(&cfg_durable(&path)) {
                     Ok(v) => v,
                     Err(e) => {
                         push_cex(&mut cexes, format!("open must be Ok: {e:?}"));
@@ -2371,7 +2339,7 @@ async fn p_im_23_durability_derived_value() {
             }
             _ => {
                 // durable + a broken write path ⇒ "disabled", even at Ready
-                let (store, _) = match open_store(&cfg_durable(&path)) {
+                let store = match open_store(&cfg_durable(&path)) {
                     Ok(v) => v,
                     Err(e) => {
                         push_cex(&mut cexes, format!("open must be Ok: {e:?}"));
@@ -2415,8 +2383,8 @@ async fn p_im_23_durability_derived_value() {
         // same `durability` value.
         let pa = tmp.root.join("a-store");
         let pb = tmp.root.join("b-store");
-        let (a, _) = open_store(&cfg_durable(&pa)).expect("open a");
-        let (b, _) = open_store(&cfg_durable(&pb)).expect("open b");
+        let a = open_store(&cfg_durable(&pa)).expect("open a");
+        let b = open_store(&cfg_durable(&pb)).expect("open b");
         a.set_engine_state(EngineState::Ready);
         b.set_engine_state(EngineState::Degraded);
         let (ra, rb) = (
@@ -2451,7 +2419,7 @@ async fn p_im_23_durability_derived_value() {
         let tmp = TempRoot::new("pim23trim");
         let path = tmp.store_path();
         match open_store(&cfg_durable(&path)) {
-            Ok((store, _)) => {
+            Ok(store) => {
                 let w = mk_wiki(&store, "pim23trim").await;
                 let d = mk_doc(&store, &w, "pim23trim").await;
                 store.trim_bound_advance(B);
@@ -2597,7 +2565,7 @@ async fn p_im_24_id_no_reuse_across_restore() {
         let shape = rng.below(5);
 
         let (hi, deleted) = {
-            let (store, _) = match open_store(&cfg_durable(&path)) {
+            let store = match open_store(&cfg_durable(&path)) {
                 Ok(v) => v,
                 Err(e) => {
                     push_cex(&mut cexes, format!("open must be Ok: {e:?}"));
@@ -2678,7 +2646,7 @@ async fn p_im_24_id_no_reuse_across_restore() {
             (hi, deleted)
         };
 
-        let (store, _) = match open_store(&cfg_durable(&path)) {
+        let store = match open_store(&cfg_durable(&path)) {
             Ok(v) => v,
             Err(e) => {
                 push_cex(&mut cexes, format!("reopen must be Ok: {e:?}"));
@@ -2824,7 +2792,7 @@ async fn p_sm_9_durability_pure_read_and_retained_cursor() {
         let store = match mode {
             0 => Store::new(),
             _ => match open_store(&cfg_durable(&path)) {
-                Ok((s, _)) => s,
+                Ok(s) => s,
                 Err(e) => {
                     push_cex(&mut a_cexes, format!("open must be Ok: {e:?}"));
                     cases += 1;
@@ -2846,7 +2814,8 @@ async fn p_sm_9_durability_pure_read_and_retained_cursor() {
         };
         let epoch_before = store.epoch();
         let len_before = store.journal_len();
-        let snap_before = store.snapshot();
+        store.install_vector_index(VectorIndex::default());
+        let index_before = store.vector_index();
         let first = health(&before);
         let second = health(&store.get_engine_status().await);
         if first.durability != second.durability {
@@ -2869,10 +2838,13 @@ async fn p_sm_9_durability_pure_read_and_retained_cursor() {
                 "the status read must append no journal entry and move no counter".into(),
             );
         }
-        if !Arc::ptr_eq(&snap_before, &store.snapshot()) {
+        if !match (&index_before, &store.vector_index()) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        } {
             push_cex(
                 &mut a_cexes,
-                "the status read must not swap the snapshot".into(),
+                "the status read must not replace the in-memory vector index".into(),
             );
         }
         // A read interleaved between the two status reads must not move the value.
@@ -3071,7 +3043,7 @@ async fn p_sm_9_durability_pure_read_and_retained_cursor() {
         // Restart stability + the post-recovery REPEAT (never a gap).
         if mode > 0 {
             match open_store(&cfg_durable(&path)) {
-                Ok((s2, _)) => {
+                Ok(s2) => {
                     if s2.committed_seq() != c1 {
                         push_cex(
                             &mut b_cexes,
@@ -3281,7 +3253,7 @@ async fn p_sm_9_durability_pure_read_and_retained_cursor() {
             // (ii) the refusal and the floor survive the re-open; (iii) the rewind
             // never lowers the floor; (iv) the retained entries stay contiguous.
             match open_store(&cfg_durable(&path)) {
-                Ok((s3, _)) => {
+                Ok(s3) => {
                     if s3.retention_floor() < prod_floor {
                         push_cex(
                             &mut b_cexes,
@@ -3400,7 +3372,7 @@ async fn p_tp_7_hostile_open_total() {
     for shape in 0..D1_B_TP7 {
         let tmp = TempRoot::new("ptp7");
         let path = tmp.store_path();
-        let variant_class = |r: &Result<(Store, DerivedLoadOutcome), OpenError>| match r {
+        let variant_class = |r: &Result<Store, OpenError>| match r {
             Ok(_) => "ok",
             Err(OpenError::Io(_)) => "io",
             Err(OpenError::Corrupt(_)) => "corrupt",
@@ -3414,7 +3386,7 @@ async fn p_tp_7_hostile_open_total() {
         let mut seeded: Option<PathBuf> = None;
         if (5..=8).contains(&(shape % 9)) {
             {
-                let (store, _) = open_store(&cfg_durable(&path)).expect("seed a real store");
+                let store = open_store(&cfg_durable(&path)).expect("seed a real store");
                 let w = mk_wiki(&store, "ptp7-seed").await;
                 let _ = mk_doc(&store, &w, "ptp7-seed-doc").await;
             }
@@ -3531,7 +3503,7 @@ async fn p_tp_7_hostile_open_total() {
         }
         // the permitted fail-open case: absent ⇒ fresh, epoch 0 (the closed set's
         // `Ok` member; the inner match is the same arm, written once).
-        if let Ok((s, _)) = &first {
+        if let Ok(s) = &first {
             if s.epoch() != 0 {
                 push_cex(&mut cexes, "a fresh store must have epoch() == 0".into());
             }
@@ -3560,13 +3532,13 @@ async fn p_tp_7_hostile_open_total() {
         std::fs::create_dir_all(stray_path.parent().expect("the fixture's parent"))
             .expect("mkdir the stray fixture's parent");
         {
-            let (store, _) = open_store(&cfg_durable(&stray_path)).expect("seed");
+            let store = open_store(&cfg_durable(&stray_path)).expect("seed");
             let w = mk_wiki(&store, "stray").await;
             let _ = mk_doc(&store, &w, "stray-doc").await;
         }
         std::fs::write(stray_path.join("gnosis-store.tmp"), b"torn tail").expect("stray");
         match open_store(&cfg_durable(&stray_path)) {
-            Ok((store, _)) => {
+            Ok(store) => {
                 let w = store
                     .list_wikis()
                     .await
@@ -3602,48 +3574,56 @@ async fn p_tp_7_hostile_open_total() {
         std::fs::create_dir_all(split_path.parent().expect("the fixture's parent"))
             .expect("mkdir the role-split fixture's parent");
         let split_cfg = cfg_durable_ollama(&split_path, "nomic-embed-text");
-        let cache_artifact = {
-            let (store, _) = open_store(&split_cfg).expect("seed the role-split store");
+        // **U2a/D-3 — the role split, rewritten.** The pre-D-3 case corrupted a
+        // persisted cache beside a valid store. The cache role is retired, so the
+        // surviving claim is the role split itself: a **foreign**
+        // `gnosis-derived.json` beside a valid store is never read, never
+        // validated and never refuses the boot; the authoritative state is
+        // untouched and the directory's only *owned* artifact stays the store.
+        let (cache_artifact, head_before) = {
+            let store = open_store(&split_cfg).expect("seed the role-split store");
             let w = mk_wiki(&store, "split").await;
-            let d = mk_doc(&store, &w, "split-doc").await;
-            let (artifact, _bytes) = seed_persisted_cache(&store, &split_path, &d);
-            artifact
+            let _ = mk_doc(&store, &w, "split-doc").await;
+            (split_path.join("gnosis-derived.json"), store.epoch())
         };
-        let head_before = open_store(&split_cfg)
-            .expect("the valid store opens with its cache")
-            .0
-            .epoch();
-        std::fs::write(&cache_artifact, b"\x00\x01 a corrupt cache").expect("corrupt the cache");
+        std::fs::write(&cache_artifact, b"\x00\x01 a corrupt foreign cache")
+            .expect("plant the corrupt foreign cache");
         match open_store(&split_cfg) {
-            Ok((store, outcome)) => {
+            Ok(store) => {
                 if store.epoch() != head_before {
                     push_cex(
                         &mut cexes,
-                        "a corrupt CACHE must not disturb the authoritative state".into(),
+                        "a foreign/corrupt CACHE file must not disturb the authoritative state"
+                            .into(),
                     );
                 }
-                if outcome
-                    != (DerivedLoadOutcome::Rebuilt {
-                        class: DerivedMismatch::M5,
-                    })
-                {
+                if store.vector_index().is_some() {
                     push_cex(
                         &mut cexes,
-                        format!("the corrupt cache's own class is M-5, got {outcome:?}"),
+                        "a foreign cache file is never installed (there is no load step)".into(),
                     );
                 }
-                if store.snapshot().vectors.is_some() {
-                    push_cex(
-                        &mut cexes,
-                        "a mismatched index is never installed (the honesty clause)".into(),
-                    );
+                if split_path.join("gnosis-derived.json").exists() {
+                    // The planted file is the fixture's, not the store's: the store
+                    // itself writes only `gnosis-store.json`.
+                    if std::fs::read_dir(&split_path)
+                        .expect("read split dir")
+                        .flatten()
+                        .filter(|e| e.path().is_file())
+                        .count()
+                        != 2
+                    {
+                        push_cex(
+                            &mut cexes,
+                            "the store owns exactly one artifact; the foreign file is ours".into(),
+                        );
+                    }
                 }
             }
             Err(e) => push_cex(
                 &mut cexes,
                 format!(
-                    "§2.12's role split: a corrupt CACHE costs a rebuild, never a refused boot \
-                     — got {e:?}"
+                    "D-3's role split: a foreign cache file never refuses the boot — got {e:?}"
                 ),
             ),
         }

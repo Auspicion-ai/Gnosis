@@ -127,7 +127,7 @@ fn valid_graph(doc: &DocumentId) -> Graph {
 }
 
 async fn open_and_seed(path: &Path) -> (Store, WikiId, DocumentId) {
-    let (store, _) = open_store(&cfg_durable(path)).expect("a fresh durable path opens Ok");
+    let store = open_store(&cfg_durable(path)).expect("a fresh durable path opens Ok");
     let wiki = store
         .create_wiki("dd2-g4-wiki")
         .await

@@ -26,7 +26,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use gnosis::store::durable::{open_store, DerivedMismatch, StoreConfig, StoreDurability};
+use gnosis::store::durable::{open_store, StoreConfig, StoreDurability};
 use gnosis::store::{
     classify_cursor, CursorRetention, EmbeddingProvider, RagStore, Store, StoreError,
 };
@@ -99,9 +99,7 @@ impl Drop for TempDir {
 
 /// §2.5 — `open` is the ONLY durable constructor and restores internally.
 fn open(path: &Path) -> Store {
-    let (store, _outcome) =
-        open_store(&StoreConfig::durable(path)).expect("a fresh temp path opens as a store");
-    store
+    open_store(&StoreConfig::durable(path)).expect("a fresh temp path opens as a store")
 }
 
 /// A.3's O-8 — the test-only per-store bound supplier. It supplies a *number*; the
@@ -661,10 +659,10 @@ async fn g15_no_read_path_and_no_boot_trims_and_reads_move_nothing() {
         let _ = classify_cursor("1", floor);
         let _ = store.journal_entries_after(0);
         let _ = store.change_cursor();
-        let before = store.snapshot();
+        let before = store.vector_index();
         assert!(
-            Arc::ptr_eq(&before, &store.snapshot()),
-            "P-SM-9/a: a read does not swap the derived snapshot"
+            before.is_none() && store.vector_index().is_none(),
+            "P-SM-9/a: a read does not install a vector index (there is no derived snapshot)"
         );
     }
     assert_eq!(
@@ -1264,20 +1262,26 @@ async fn g13_a_trim_discards_only_covered_log_and_no_authoritative_state() {
     );
 }
 
-/// g14 — §6.3's D-D2 shape (b), the **derived** half · §2.15 clause 1a pin 4 · A.2's
-/// derived-cache clause (c): a trim moves `journal_len()`/`retention_floor()` and **never
-/// `epoch()`**, so a store that trimmed between two boots still takes the **`Loaded`** path
-/// with an **unchanged key** — "only an M-1/M-3/M-5/M-6 condition can force its rebuild".
+/// g14 — §6.3's D-D2 shape (b), the **derived** half · §2.15 clause 1a pin 4 ·
+/// A.2's derived-cache clause (c), **rewritten by U2a for D-3**: a trim moves
+/// `journal_len()`/`retention_floor()` and **never `epoch()`**; the derived cache
+/// is retired, so the retained claim is that a trim leaves the **authoritative**
+/// artifact as the only persisted state and the next boot rebuilds the vector
+/// index **in memory** (`vector_index()` is `None` until the boot's own build) —
+/// i.e. no trim-derived term (floor or journal length) can ever force or forbid a
+/// rebuild, because there is no cache and no validation key to invalidate.
 ///
-/// **Why two stores:** the sharpest reachable form of "an unchanged key" is a PAIR at the
-/// same `epoch()` whose floors differ (the trim's own terms), since the production trim can
-/// only run inside a commit — a trim and the head's advance are one event, so a single store
-/// cannot present "same epoch, different floor" across a boot. Store A trims (bound supplied
-/// through A.3's O-8), store B does not; both carry a persisted cache written at the same
-/// epoch. Both take `Loaded`, i.e. neither `retention_floor()` nor `journal_len()` is a key
-/// term. The M-3 probe below keeps the assertion non-vacuous.
+/// **Why two stores:** the sharpest reachable form of "no trim term is a cache
+/// key" is a PAIR at the same `epoch()` whose floors differ (the trim's own
+/// terms), since the production trim can only run inside a commit — a trim and the
+/// head's advance are one event, so a single store cannot present "same epoch,
+/// different floor" across a boot. Store A trims (bound supplied through A.3's
+/// O-8), store B does not. Both reopens hold exactly one artifact
+/// (`gnosis-store.json`), no `gnosis-derived.json`, and no loaded index. The
+/// foreign-artifact probe below keeps the assertion non-vacuous: a
+/// `gnosis-derived.json` planted beside the store is **never** read or validated.
 #[tokio::test]
-async fn g14_the_persisted_derived_cache_still_takes_the_loaded_path_after_a_trim() {
+async fn g14_a_trim_never_leaves_a_derived_cache_to_invalidate() {
     let trimmed_dir = TempDir::new("g14-trimmed");
     let plain_dir = TempDir::new("g14-plain");
     let trimmed_config =
@@ -1287,22 +1291,31 @@ async fn g14_the_persisted_derived_cache_still_takes_the_loaded_path_after_a_tri
     let provider: Arc<dyn EmbeddingProvider> = Arc::new(StubProvider);
 
     for (config, bounded) in [(&trimmed_config, true), (&plain_config, false)] {
-        let (store, _) = open_store(config).expect("fresh durable store");
+        let store = open_store(config).expect("fresh durable store");
         if bounded {
             with_bound(&store, SMALL_BOUND);
         }
         for i in 0..=SMALL_BOUND {
             wiki(&store, &format!("w{i}")).await;
         }
+        // The boot's in-memory build — installed, never persisted.
         store.set_embedding_provider(provider.clone());
-        gnosis::store::durable::compose_boot_indexes(&store, Some(&provider))
+        let index = gnosis::build_vector_index(&store, &provider)
             .await
-            .expect("the boot's compose step builds and installs an index for the stub provider");
-        store.persist_boot_derived_cache();
+            .expect("the boot's build succeeds for the stub provider");
+        store.install_vector_index(index);
+        assert!(
+            !config
+                .durable_path()
+                .expect("durable")
+                .join("gnosis-derived.json")
+                .exists(),
+            "D-3: the boot's index build writes no derived artifact"
+        );
     }
 
-    let (trimmed, _) = open_store(&trimmed_config).expect("the trimmed path reopens");
-    let (plain, _) = open_store(&plain_config).expect("the control path reopens");
+    let trimmed = open_store(&trimmed_config).expect("the trimmed path reopens");
+    let plain = open_store(&plain_config).expect("the control path reopens");
     assert_eq!(
         trimmed.epoch(),
         plain.epoch(),
@@ -1314,31 +1327,51 @@ async fn g14_the_persisted_derived_cache_still_takes_the_loaded_path_after_a_tri
     );
     assert_ne!(trimmed.journal_len(), plain.journal_len());
 
-    for (store, config, label) in [
-        (&trimmed, &trimmed_config, "trimmed"),
-        (&plain, &plain_config, "control"),
+    let artifact_names = |dir: &Path| -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .expect("the store directory is readable")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().is_file())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+
+    for (store, dir, label) in [
+        (&trimmed, trimmed_dir.path(), "trimmed"),
+        (&plain, plain_dir.path(), "control"),
     ] {
-        let outcome = gnosis::store::durable::load_derived_artifacts(store, config)
-            .expect("the load step reports rather than fails");
         assert_eq!(
-            outcome,
-            gnosis::store::durable::DerivedLoadOutcome::Loaded,
-            "clause 1a pin 4 ({label}): the validation key reads epoch(), never journal_len(),              so a trim cannot force a rebuild — the key is unchanged and the path is `Loaded`"
+            artifact_names(dir),
+            vec!["gnosis-store.json".to_string()],
+            "clause 1a pin 4 ({label}): a trim leaves the authoritative artifact as the \
+             directory's ONLY persisted state — no derived cache exists to invalidate"
+        );
+        assert!(
+            store.vector_index().is_none(),
+            "({label}) D-3: a reopened store loads no index — the boot builds it in memory"
         );
     }
 
-    // the negative control: a moved KEY term rebuilds, so `Loaded` is a live decision.
-    let mismatched =
-        StoreConfig::durable(trimmed_dir.path()).with_provider_identity("ollama", "other");
-    let (probe, _) = open_store(&mismatched).expect("reopens again");
-    let rebuilt = gnosis::store::durable::load_derived_artifacts(&probe, &mismatched)
-        .expect("the load step reports rather than fails");
+    // the negative control: a foreign `gnosis-derived.json` is never read. The
+    // reopen still succeeds at the same head and still loads no index, so there is
+    // no load/validate/rebuild decision left for a trim term to influence.
+    let head_before = trimmed.epoch();
+    std::fs::write(
+        trimmed_dir.path().join("gnosis-derived.json"),
+        b"GNOSIS-DERIVED\x001\n{}",
+    )
+    .expect("plant a foreign artifact");
+    let probe = open_store(&trimmed_config).expect("a foreign file never refuses a boot");
     assert_eq!(
-        rebuilt,
-        gnosis::store::durable::DerivedLoadOutcome::Rebuilt {
-            class: DerivedMismatch::M3
-        },
-        "M-3: the provider/model identity term is live, so the `Loaded` verdicts above are real"
+        probe.epoch(),
+        head_before,
+        "a foreign file never disturbs the authoritative state"
+    );
+    assert!(
+        probe.vector_index().is_none(),
+        "a foreign `gnosis-derived.json` is never loaded (there is no load step)"
     );
 }
 

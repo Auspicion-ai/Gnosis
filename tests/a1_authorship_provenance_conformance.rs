@@ -831,7 +831,7 @@ async fn a1_s9_s10_engine_chosen_canonical_records_system() {
 async fn a1_f3_failed_resolve_commit_leaves_no_new_entry() {
     let tmp = TempRoot::new("a1-f3");
     let path = tmp.store_path();
-    let (store, _) = open_store(&cfg_durable(&path)).expect("F-3: first boot");
+    let store = open_store(&cfg_durable(&path)).expect("F-3: first boot");
     let (w, _doc, members) = fixture(&store, "f3", &["e1", "e2"]).await;
     let canonical = members[0].clone();
     let alias = members[1].clone();
@@ -959,7 +959,7 @@ async fn a1_f3_failed_resolve_commit_leaves_no_new_entry() {
 async fn a1_f3b_per_key_remove_x_rollback_keeps_a_disjoint_concurrent_commit() {
     let tmp = TempRoot::new("a1-f3-cas");
     let path = tmp.store_path();
-    let (store, _) = open_store(&cfg_durable(&path)).expect("F-3 CAS: first boot");
+    let store = open_store(&cfg_durable(&path)).expect("F-3 CAS: first boot");
     let store = Arc::new(store);
 
     let (w_a, _doc_a, members_a) = fixture(&store, "cas-a", &["e1", "e2"]).await;
@@ -1145,7 +1145,7 @@ async fn a1_f3b_per_key_remove_x_rollback_keeps_a_disjoint_concurrent_commit() {
 async fn a1_f3_cas_isolated_failed_rollback_skips_a_key_a_concurrent_commit_replaced() {
     let tmp = TempRoot::new("a1-f3-cas-isolated");
     let path = tmp.store_path();
-    let (store, _) = open_store(&cfg_durable(&path)).expect("F-3 CAS isolated: first boot");
+    let store = open_store(&cfg_durable(&path)).expect("F-3 CAS isolated: first boot");
     let store = Arc::new(store);
 
     let (w, _doc, members) = fixture(&store, "cas-iso", &["e1", "e2"]).await;
@@ -1473,7 +1473,7 @@ async fn a1_f4_conflicting_merge_refuses_before_any_write() {
 async fn a1_f4b_failed_merge_commit_restores_value_and_authorship_preimage() {
     let tmp = TempRoot::new("a1-f4b");
     let path = tmp.store_path();
-    let (store, _) = open_store(&cfg_durable(&path)).expect("F-4b: first boot");
+    let store = open_store(&cfg_durable(&path)).expect("F-4b: first boot");
     let (w, doc, members) = fixture(&store, "f4b", &["n1"]).await;
     let cite = vec![members[0].clone()];
 
@@ -1562,7 +1562,7 @@ async fn a1_f4b_failed_merge_commit_restores_value_and_authorship_preimage() {
 async fn a1_f5_failed_update_fact_keeps_pre_image_provenance() {
     let tmp = TempRoot::new("a1-f5");
     let path = tmp.store_path();
-    let (store, _) = open_store(&cfg_durable(&path)).expect("F-5: first boot");
+    let store = open_store(&cfg_durable(&path)).expect("F-5: first boot");
     let (w, doc, members) = fixture(&store, "f5", &["n1"]).await;
     store
         .create_fact(&w, &doc, "k", "v1", &[members[0].clone()], &agent_agent())
@@ -1664,7 +1664,7 @@ async fn a1_s16_carriers_round_trip_through_a_durable_reopen() {
 
     let canonical;
     {
-        let (store, _) = open_store(&cfg_durable(&path)).expect("S-16: first boot");
+        let store = open_store(&cfg_durable(&path)).expect("S-16: first boot");
         let (w, doc, members) = fixture(&store, "rt", &["e1", "e2"]).await;
         canonical = members[0].clone();
 
@@ -1696,7 +1696,7 @@ async fn a1_s16_carriers_round_trip_through_a_durable_reopen() {
 
     // The reopen: a NEW handle on the SAME path, in the same process (§7.1's
     // `P-IM-34` lib-level observable).
-    let (reopened, _) = open_store(&cfg_durable(&path)).expect("S-16: reopen");
+    let reopened = open_store(&cfg_durable(&path)).expect("S-16: reopen");
     let wikis = reopened.list_wikis().await.unwrap();
     let w = wikis[0].wiki_id.clone();
 
@@ -1800,7 +1800,7 @@ async fn a1_f2_dropped_authorship_key_fails_closed_and_mints_nothing() {
     let tmp = TempRoot::new("a1-f2");
     let path = tmp.store_path();
     {
-        let (store, _) = open_store(&cfg_durable(&path)).expect("F-2: first boot");
+        let store = open_store(&cfg_durable(&path)).expect("F-2: first boot");
         let (w, doc, members) = fixture(&store, "mint", &["n1"]).await;
         store
             .create_fact(&w, &doc, "k", "v", &[members[0].clone()], &human_senior())
@@ -1851,7 +1851,7 @@ async fn a1_f2b_null_valued_authorship_key_fails_closed_and_mints_nothing() {
         let tmp = TempRoot::new("a1-f2b-term");
         let path = tmp.store_path();
         {
-            let (store, _) = open_store(&cfg_durable(&path)).expect("F-2b: first boot");
+            let store = open_store(&cfg_durable(&path)).expect("F-2b: first boot");
             let (w, _doc, members) = fixture(&store, "nullterm", &["n1", "n2"]).await;
             store
                 .resolve_entities(
@@ -1884,7 +1884,7 @@ async fn a1_f2b_null_valued_authorship_key_fails_closed_and_mints_nothing() {
         let tmp = TempRoot::new("a1-f2b-fact");
         let path = tmp.store_path();
         {
-            let (store, _) = open_store(&cfg_durable(&path)).expect("F-2b: first boot");
+            let store = open_store(&cfg_durable(&path)).expect("F-2b: first boot");
             let (w, doc, members) = fixture(&store, "nullfact", &["n1"]).await;
             store
                 .create_fact(&w, &doc, "k", "v", &[members[0].clone()], &human_senior())
@@ -1929,7 +1929,7 @@ async fn a1_f2b_null_valued_authorship_key_fails_closed_and_mints_nothing() {
 async fn a1_s17_first_boot_writes_an_empty_authorship_corpus_term() {
     let tmp = TempRoot::new("a1-s17");
     let path = tmp.store_path();
-    let (_store, _outcome) = open_store(&cfg_durable(&path)).expect("S-17: first boot");
+    let _store = open_store(&cfg_durable(&path)).expect("S-17: first boot");
     let (_p, bytes) = read_artifact(&path);
     let body = json_body(&bytes);
     let term = body["corpus"]

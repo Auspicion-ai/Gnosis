@@ -49,8 +49,8 @@ use std::time::Duration;
 use gnosis::wire::envelope::{current_schema_version, ID_FORMAT_OPAQUE_STRING_V1};
 use gnosis::wire::status::health;
 use gnosis::{
-    boot_wiring, BootProvider, DerivedIndexes, DocumentId, EmbeddingProvider, EngineState,
-    EngineStatus, EngineSubsystems, FieldType, NodeId, RagStore, Store, StoreError, VectorIndex,
+    boot_wiring, BootProvider, DocumentId, EmbeddingProvider, EngineState, EngineStatus,
+    EngineSubsystems, FieldType, NodeId, RagStore, Store, StoreError, VectorIndex,
 };
 
 const SERVER_BIN: &str = env!("CARGO_BIN_EXE_gnosis-server");
@@ -139,12 +139,8 @@ type BootCase = (
 /// predicate: "the **current derived snapshot** carries a vector index"). An
 /// **empty** `VectorIndex` is the pinned `Some(…)` boundary: the capability is
 /// the index being *wired*, not its entry count.
-fn snapshot_with_empty_vector_index() -> DerivedIndexes {
-    DerivedIndexes {
-        lexical: None,
-        vectors: Some(VectorIndex::default()),
-        epoch: 0,
-    }
+fn empty_vector_index() -> VectorIndex {
+    VectorIndex::default()
 }
 
 /// The same index with one entry, so the "entry count is irrelevant" half is
@@ -156,7 +152,7 @@ fn snapshot_with_empty_vector_index() -> DerivedIndexes {
 /// freshness term (`snapshot().epoch == epoch()`), turning
 /// `assert_flags_match_predicates` red on a fresh store. The fixture is aligned,
 /// not re-derived.
-fn snapshot_with_populated_vector_index() -> DerivedIndexes {
+fn populated_vector_index() -> VectorIndex {
     let mut entries: HashMap<(DocumentId, NodeId, FieldType), Vec<f32>> = HashMap::new();
     entries.insert(
         (
@@ -166,11 +162,7 @@ fn snapshot_with_populated_vector_index() -> DerivedIndexes {
         ),
         vec![0.5, 0.5],
     );
-    DerivedIndexes {
-        lexical: None,
-        vectors: Some(VectorIndex { entries }),
-        epoch: 0,
-    }
+    VectorIndex { entries }
 }
 
 /// The honest U3-time vectors (§9.5.2's `P-IM-9` observable + V-8.1's U3-stage
@@ -205,9 +197,10 @@ fn provider_absent_expected() -> EngineSubsystems {
 /// pair (index, epoch) is a single clone), and every fixture in this file is
 /// epoch-`0` on a fresh `Store::new()`, so the added term is satisfied by them.
 async fn expected_from_store(s: &Store) -> EngineSubsystems {
-    let snap = s.snapshot();
+    // **D-3** — `vector` is the provider-wired capability (the relate adapter's
+    // own value); the index axis is not a flag term and there is no epoch term.
     core_true_with(
-        snap.vectors.is_some() && snap.epoch == s.epoch(),
+        s.embedding_provider().is_some(),
         s.embedding_provider().is_some(),
     )
 }
@@ -218,9 +211,8 @@ async fn assert_flags_match_predicates(s: &Store, label: &str) -> EngineSubsyste
         got,
         expected_from_store(s).await,
         "U3: {label}: flags must equal the capability predicates \
-         (store/graph/lexical true, reranker false, vector == snapshot().vectors.is_some() \
-         && snapshot().epoch == epoch() (U6's freshness term), \
-         embedding == embedding_provider().is_some())"
+         (store/graph/lexical true, reranker false, \
+         vector == embedding == embedding_provider().is_some() (D-3))"
     );
     got
 }
@@ -556,47 +548,46 @@ async fn u3_2_provider_absent_boot_is_not_ready_and_claims_no_dead_capability() 
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn u3_3_vector_flag_is_the_wired_index_including_some_empty() {
+async fn u3_3_vector_flag_is_the_provider_wired_capability() {
     let s = Store::new();
 
     let fresh = assert_flags_match_predicates(&s, "fresh store").await;
     assert_eq!(
         fresh,
         provider_absent_expected(),
-        "U3-3: a fresh store (vectors:None, no provider) reports the honest \
+        "U3-3: a fresh store (no index, no provider) reports the honest \
          provider-absent vector"
     );
 
-    s.swap_snapshot(DerivedIndexes::default());
-    let explicit_none = assert_flags_match_predicates(&s, "default snapshot").await;
+    // **D-3** — the index axis cannot move the flag: an empty index, a populated
+    // index and no index all read the same with no provider wired.
+    s.install_vector_index(empty_vector_index());
+    let empty_index = assert_flags_match_predicates(&s, "empty VectorIndex").await;
     assert!(
-        !explicit_none.vector,
-        "U3-3 (§9.5.2 P-IM-7): `vector` is false exactly while the current snapshot \
-         has no vector index"
+        !empty_index.vector,
+        "U3-3 (D-3): an installed-but-providerless index must not claim `vector:true`"
     );
 
-    // The pinned boundary: an EMPTY VectorIndex still means the capability is
-    // wired (the predicate is `snapshot().vectors.is_some()`, not an entry count).
-    s.swap_snapshot(snapshot_with_empty_vector_index());
-    let empty_index = assert_flags_match_predicates(&s, "Some(empty VectorIndex)").await;
-    assert!(
-        empty_index.vector,
-        "U3-3 (§9.5.2 P-IM-7): `Some(empty VectorIndex)` ⇒ `vector:true` — the \
-         capability is the index being WIRED, not its entry count"
-    );
-
-    s.swap_snapshot(snapshot_with_populated_vector_index());
+    s.install_vector_index(populated_vector_index());
     let populated = assert_flags_match_predicates(&s, "populated VectorIndex").await;
     assert!(
-        populated.vector,
-        "U3-3 (§9.5.2 P-IM-7): a populated index is `vector:true` too"
+        !populated.vector,
+        "U3-3 (D-3): a populated index with no provider must not claim `vector:true`"
+    );
+
+    // Wiring the provider is what turns the capability on — for every index shape.
+    s.set_embedding_provider(provider());
+    let wired = assert_flags_match_predicates(&s, "populated VectorIndex + provider").await;
+    assert!(
+        wired.vector && wired.embedding,
+        "U3-3 (D-3): a wired provider claims both `vector` and `embedding`"
     );
 
     for (label, flags) in [
         ("fresh", &fresh),
-        ("explicit None", &explicit_none),
         ("empty index", &empty_index),
         ("populated index", &populated),
+        ("wired", &wired),
     ] {
         assert!(
             flags.store && flags.graph && flags.lexical,
@@ -649,8 +640,8 @@ async fn u3_4_flags_track_the_provider_seam_across_the_four_states() {
             );
             assert_eq!(
                 flags.vector,
-                s.snapshot().vectors.is_some(),
-                "U3-4 (§9.5.2 P-IM-7): `vector == s.snapshot().vectors.is_some()` \
+                s.embedding_provider().is_some(),
+                "U3-4 (D-3): `vector == s.embedding_provider().is_some()` \
                  (state {state:?}, provider_wired={wired})"
             );
             assert!(
@@ -677,7 +668,6 @@ async fn u3_5_wired_provider_keeps_embedding_true_with_the_degradation_in_state(
     let s = Store::new();
     s.set_embedding_provider(provider());
     s.set_engine_state(EngineState::Degraded);
-    s.swap_snapshot(DerivedIndexes::default());
 
     let status = s.get_engine_status().await;
     assert_eq!(
@@ -701,10 +691,11 @@ async fn u3_5_wired_provider_keeps_embedding_true_with_the_degradation_in_state(
     let flags = assert_flags_match_predicates(&s, "Degraded + wired provider").await;
     assert_eq!(
         flags,
-        core_true_with(false, true),
-        "U3-5 (§9.5.2 P-IM-8): the honest vector for `{{Degraded, provider:Some, \
-         no index}}` is {{store:true, graph:true, lexical:true, vector:false, \
-         embedding:true, reranker:false}} — the flag tracks the seam, not the state"
+        core_true_with(true, true),
+        "U3-5 (§9.5.2 P-IM-8 + D-3): the honest vector for `{{Degraded, \
+         provider:Some, no index}}` is {{store:true, graph:true, lexical:true, \
+         vector:true, embedding:true, reranker:false}} — the flags track the seam, \
+         not the state"
     );
 
     // The other half of the pin: with NO provider wired, the DEGRADED state still
@@ -755,8 +746,8 @@ async fn u3_6_reranker_is_false_in_every_reachable_state() {
         EngineState::Unavailable,
     ];
     let snapshots = [
-        ("no index", DerivedIndexes::default()),
-        ("empty index", snapshot_with_empty_vector_index()),
+        ("no index", None),
+        ("empty index", Some(empty_vector_index())),
     ];
     for state in states {
         for wired in [false, true] {
@@ -766,7 +757,9 @@ async fn u3_6_reranker_is_false_in_every_reachable_state() {
                     s.set_embedding_provider(provider());
                 }
                 s.set_engine_state(state);
-                s.swap_snapshot(snap);
+                if let Some(index) = snap {
+                    s.install_vector_index(index);
+                }
                 let flags = assert_flags_match_predicates(
                     &s,
                     &format!("{state:?}/wired={wired}/{snap_label}"),
@@ -802,48 +795,40 @@ async fn u3_6_reranker_is_false_in_every_reachable_state() {
 
 #[tokio::test]
 async fn u3_7_boot_wiring_three_outcomes_are_exact() {
-    let snapshots = [
-        ("traceless", DerivedIndexes::default()),
-        ("vector-bearing", snapshot_with_empty_vector_index()),
+    let cases: [(&str, BootProvider, EngineState, bool); 3] = [
+        (
+            "Absent",
+            BootProvider::Absent,
+            EngineState::Unavailable,
+            false,
+        ),
+        (
+            "Unreachable",
+            BootProvider::Unreachable,
+            EngineState::Degraded,
+            false,
+        ),
+        (
+            "Reachable",
+            BootProvider::Reachable(provider()),
+            EngineState::Ready,
+            true,
+        ),
     ];
-    for (snap_label, snap) in snapshots {
-        let cases: [(&str, BootProvider, EngineState, bool); 3] = [
-            (
-                "Absent",
-                BootProvider::Absent,
-                EngineState::Unavailable,
-                false,
-            ),
-            (
-                "Unreachable",
-                BootProvider::Unreachable,
-                EngineState::Degraded,
-                false,
-            ),
-            (
-                "Reachable",
-                BootProvider::Reachable(provider()),
-                EngineState::Ready,
-                true,
-            ),
-        ];
-        for (label, provider, want_state, want_embedding) in cases {
-            let (state, vector) = boot_wiring(provider, &snap);
-            assert_eq!(
-                state, want_state,
-                "U3-7 (§9.5.2 P-IM-9): `{label}` ⇒ state {want_state:?} \
-                 (Absent ⇒ Unavailable; Unreachable ⇒ Degraded; Reachable ⇒ Ready) \
-                 — snapshot {snap_label}"
-            );
-            assert_eq!(
-                vector,
-                core_true_with(snap.vectors.is_some(), want_embedding),
-                "U3-7 (§9.5.2 P-IM-9): `{label}` ⇒ the derived vector of WHAT WAS \
-                 WIRED (store/graph/lexical true, reranker false, \
-                 vector == snapshot.vectors.is_some(), embedding == (a provider was \
-                 wired)) — snapshot {snap_label}"
-            );
-        }
+    for (label, provider, want_state, want_embedding) in cases {
+        let (state, vector) = boot_wiring(provider);
+        assert_eq!(
+            state, want_state,
+            "U3-7 (§9.5.2 P-IM-9): `{label}` ⇒ state {want_state:?} \
+             (Absent ⇒ Unavailable; Unreachable ⇒ Degraded; Reachable ⇒ Ready)"
+        );
+        assert_eq!(
+            vector,
+            core_true_with(want_embedding, want_embedding),
+            "U3-7 (§9.5.2 P-IM-9 + D-3): `{label}` ⇒ the derived vector of WHAT WAS \
+             WIRED (store/graph/lexical true, reranker false, \
+             vector == embedding == (a provider was wired))"
+        );
     }
 }
 
@@ -855,8 +840,8 @@ async fn u3_7_boot_wiring_three_outcomes_are_exact() {
 #[tokio::test]
 async fn u3_8_boot_wiring_vector_equals_the_stores_derived_read() {
     let snapshots = [
-        ("traceless", DerivedIndexes::default()),
-        ("vector-bearing", snapshot_with_empty_vector_index()),
+        ("no index", None),
+        ("index-bearing", Some(empty_vector_index())),
     ];
     for (snap_label, snap) in snapshots {
         // BootProvider is not `Copy`, so the three cases are built per iteration
@@ -882,7 +867,7 @@ async fn u3_8_boot_wiring_vector_equals_the_stores_derived_read() {
             ),
         ];
         for (label, provider, wired_provider, want_state) in cases {
-            let (state, returned_vector) = boot_wiring(provider, &snap);
+            let (state, returned_vector) = boot_wiring(provider);
             assert_eq!(
                 state, want_state,
                 "U3-8: the returned EngineState is what the boot applies ({label})"
@@ -894,7 +879,9 @@ async fn u3_8_boot_wiring_vector_equals_the_stores_derived_read() {
             // Reachable case. NEVER `set_subsystems`.
             let s = Store::new();
             s.set_engine_state(state);
-            s.swap_snapshot(snap.clone());
+            if let Some(index) = &snap {
+                s.install_vector_index(index.clone());
+            }
             if let Some(ref p) = wired_provider {
                 s.set_embedding_provider(Arc::clone(p));
             }
@@ -912,26 +899,23 @@ async fn u3_8_boot_wiring_vector_equals_the_stores_derived_read() {
             );
             assert_eq!(
                 returned_vector,
-                core_true_with(snap.vectors.is_some(), wired_provider.is_some()),
+                core_true_with(wired_provider.is_some(), wired_provider.is_some()),
                 "U3-8: the returned vector is the derived capability vector of what \
-                 this boot wired ({label}, snapshot {snap_label})"
+                 this boot wired ({label}, index {snap_label})"
             );
         }
     }
 
     // The U3-time Reachable vector, spelled out (V-8.1's U3-stage variant).
-    let (state, vector) = boot_wiring(
-        BootProvider::Reachable(provider()),
-        &DerivedIndexes::default(),
-    );
+    let (state, vector) = boot_wiring(BootProvider::Reachable(provider()));
     assert_eq!(state, EngineState::Ready, "U3-8: Reachable ⇒ Ready");
     assert_eq!(
         vector,
-        core_true_with(false, true),
-        "U3-8 (§9.5.2 P-IM-9): `Reachable` ⇒ exactly {{store:true, graph:true, \
-         lexical:true, vector:false, embedding:true, reranker:false}} at U3-time"
+        core_true_with(true, true),
+        "U3-8 (§9.5.2 P-IM-9 + D-3): `Reachable` ⇒ exactly {{store:true, graph:true, \
+         lexical:true, vector:true, embedding:true, reranker:false}}"
     );
-    let (state, vector) = boot_wiring(BootProvider::Absent, &DerivedIndexes::default());
+    let (state, vector) = boot_wiring(BootProvider::Absent);
     assert_eq!(
         state,
         EngineState::Unavailable,
@@ -964,10 +948,9 @@ async fn u3_9_repeated_status_read_is_side_effect_free() {
                 s.set_embedding_provider(provider());
             }
             s.set_engine_state(state);
-            s.swap_snapshot(snapshot_with_empty_vector_index());
+            s.install_vector_index(empty_vector_index());
 
-            let snap_before = s.snapshot();
-            let vectors_before = snap_before.vectors.is_some();
+            let index_before = s.vector_index();
             let epoch_before = s.epoch();
             let journal_before = s.journal_len();
 
@@ -985,7 +968,7 @@ async fn u3_9_repeated_status_read_is_side_effect_free() {
             assert_eq!(a.subsystems, b.subsystems, "U3-9: every flag identical");
             assert_eq!(a.last_error, b.last_error, "U3-9: last_error identical");
 
-            let snap_after = s.snapshot();
+            let index_after = s.vector_index();
             assert_eq!(
                 s.epoch(),
                 epoch_before,
@@ -999,14 +982,12 @@ async fn u3_9_repeated_status_read_is_side_effect_free() {
                  (state {state:?}, wired={wired})"
             );
             assert!(
-                Arc::ptr_eq(&snap_before, &snap_after),
-                "U3-9 (§9.5.2 P-SM-5): the derived snapshot's Arc identity is \
+                match (&index_before, &index_after) {
+                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                    _ => false,
+                },
+                "U3-9 (§9.5.2 P-SM-5): the in-memory index's Arc identity is \
                  unchanged by a status read (state {state:?}, wired={wired})"
-            );
-            assert_eq!(
-                snap_after.vectors.is_some(),
-                vectors_before,
-                "U3-9 (§9.5.2 P-SM-5): the snapshot's `vectors` presence is unchanged"
             );
         }
     }
@@ -1174,7 +1155,6 @@ fn u3_10_health_report_is_frozen_shape_and_verbatim_projection() {
 async fn u3_11_injected_mask_does_not_produce_any_flag() {
     let s = Store::new();
     s.set_engine_state(EngineState::Degraded);
-    s.swap_snapshot(DerivedIndexes::default());
 
     let before = s.get_engine_status().await.subsystems;
     assert_eq!(
@@ -1245,13 +1225,13 @@ async fn u3_12_repeated_live_status_read_is_identical() {
 
 #[test]
 fn u3_13_honest_u3_time_vectors_match_v8_1_stage_and_v8_2() {
-    // V-8.1's U3-stage variant: `{store:true, graph:true, lexical:true,
-    // vector:false, embedding:true, reranker:false}` (the index is not built
-    // until U5).
+    // V-8.1, **D-3-amended**: `{store:true, graph:true, lexical:true,
+    // vector:true, embedding:true, reranker:false}` (the vector flag is the
+    // provider-wired capability; the old index-presence term is retired).
     let ready_u3_stage = EngineStatus {
         state: EngineState::Ready,
         version: "v".to_string(),
-        subsystems: core_true_with(false, true),
+        subsystems: core_true_with(true, true),
         last_error: None,
         durability: "in-memory".to_string(),
     };
@@ -1263,9 +1243,9 @@ fn u3_13_honest_u3_time_vectors_match_v8_1_stage_and_v8_2() {
     );
     assert_eq!(
         report.subsystems,
-        core_true_with(false, true),
-        "U3-13 (V-8.1, U3-stage variant): {{store:true, graph:true, lexical:true, \
-         vector:false, embedding:true, reranker:false}}"
+        core_true_with(true, true),
+        "U3-13 (V-8.1, D-3-amended): {{store:true, graph:true, lexical:true, \
+         vector:true, embedding:true, reranker:false}}"
     );
     assert_eq!(report.last_error, None, "U3-13: V-8.1's lastError is null");
 
@@ -1278,8 +1258,8 @@ fn u3_13_honest_u3_time_vectors_match_v8_1_stage_and_v8_2() {
     let subs = json.get("subsystems").and_then(|v| v.as_object()).unwrap();
     assert_eq!(
         subs.get("vector").and_then(|v| v.as_bool()),
-        Some(false),
-        "U3-13 (§5.8's unit split): `vector` stays false until U5's boot index build"
+        Some(true),
+        "U3-13 (D-3): a wired provider claims `vector:true` (the capability)"
     );
     assert_eq!(
         subs.get("reranker").and_then(|v| v.as_bool()),

@@ -39,7 +39,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use gnosis::{
-    CompressionMode, CreateDocumentRequest, DerivedIndexes, Document, DocumentId, Edge, EdgeKind,
+    CompressionMode, CreateDocumentRequest, Document, DocumentId, Edge, EdgeKind,
     EmbeddingProvider, FieldType, FirstPassOptions, Graph, MultiQueryOptions, Node, NodeId,
     NodeKind, QueryAuditFilters, QueryMode, RagQueryOptions, RagResult, RagStore, Store,
     StoreError, UpdateDocumentRequest, VectorIndex, WikiId,
@@ -137,11 +137,7 @@ fn seed_vectors(store: &Store, entries: Vec<((DocumentId, NodeId), Vec<f32>)>) {
     // aligned to the epoch of the store each call site consumes (every call site
     // runs after corpus seeding, so `epoch: 1` would be STALE under U6's
     // predicate — and `vector_search`'s refuse is ON at that site).
-    store.swap_snapshot(DerivedIndexes {
-        lexical: None,
-        vectors: Some(vi),
-        epoch: store.epoch(),
-    });
+    store.install_vector_index(vi);
 }
 
 /// Create a real document in `w` with a single content node and return its
@@ -370,23 +366,28 @@ async fn vector_search_embedding_provider_unreachable_is_unavailable() {
     assert_eq!(err, StoreError::EmbeddingUnavailable);
 }
 
-/// Fail-state FS-14: a vector leg whose vector index is not built →
-/// `VectorIndexUnavailable`.
+/// **D-3 (C-6)** — a vector leg with **no installed index** answers an EMPTY ANN
+/// (`Ok(vec![])`), never FS-14: the variant stays reserved but has no producer.
+/// The rewritten row keeps the original precondition (a real doc, no seeded
+/// index) and asserts the new, honest outcome.
 #[tokio::test]
-async fn vector_search_vector_index_not_built_is_unavailable() {
+async fn vector_search_with_no_installed_index_answers_an_empty_ann() {
     let store = Arc::new(Store::new());
     let w = new_wiki(&store, "w").await;
-    // A real doc so the wiki "has documents", but NO vector index is seeded.
+    // A real doc so the wiki "has documents", but NO vector index is installed.
     let _ = new_content_doc(&store, &w, "d0", "n0", "alpha").await;
     let fp = FirstPassOptions {
         binary_first_pass: false,
         binary_candidate_pool: 0,
     };
-    let err = store
+    let hits = store
         .vector_search(&w, "q", 5, &MockProvider::ok(), &fp)
         .await
-        .unwrap_err();
-    assert_eq!(err, StoreError::VectorIndexUnavailable);
+        .expect("an absent index is an empty ANN, never a refusal");
+    assert!(
+        hits.is_empty(),
+        "the empty ANN serves no hits, got {hits:?}"
+    );
 }
 
 /// State (§4.5.3a.3): coarse-to-fine — `binaryFirstPass` uses the `binary` field
@@ -412,11 +413,7 @@ async fn vector_search_binary_first_pass_narrows_pool_then_full_cosine() {
     // snapshots): each label is aligned to the epoch of the store that consumes it
     // — an epoch-`1` label on a store already past epoch `1` is STALE, and the
     // named `vector_search`/`mode=Vector` consumers below would answer FS-14.
-    store.swap_snapshot(DerivedIndexes {
-        lexical: None,
-        vectors: Some(vi),
-        epoch: store.epoch(),
-    });
+    store.install_vector_index(vi);
 
     let fp = FirstPassOptions {
         binary_first_pass: true,
@@ -525,11 +522,7 @@ async fn binary_candidate_pool_none_default_caps_pool_at_tenx_topk() {
     // snapshots): each label is aligned to the epoch of the store that consumes it
     // — an epoch-`1` label on a store already past epoch `1` is STALE, and the
     // named `vector_search`/`mode=Vector` consumers below would answer FS-14.
-    store.swap_snapshot(DerivedIndexes {
-        lexical: None,
-        vectors: Some(vi),
-        epoch: store.epoch(),
-    });
+    store.install_vector_index(vi);
     store.set_embedding_provider(Arc::new(MockProvider::ok()));
     store.set_engine_state(gnosis::EngineState::Ready);
 
@@ -896,11 +889,7 @@ async fn hyde_opt_in_routes_hypothetical_through_vector_leg() {
     // snapshots): each label is aligned to the epoch of the store that consumes it
     // — an epoch-`1` label on a store already past epoch `1` is STALE, and the
     // named `vector_search`/`mode=Vector` consumers below would answer FS-14.
-    store.swap_snapshot(DerivedIndexes {
-        lexical: None,
-        vectors: Some(vi),
-        epoch: store.epoch(),
-    });
+    store.install_vector_index(vi);
 
     // Prove the provider is text-sensitive (different text → different vector);
     // otherwise the `hyde:false` exclusion below would be vacuous.

@@ -26,12 +26,11 @@
 //! `GNOSIS_SERVER_OLLAMA_URL`/`_TIMEOUT_MS`/`GNOSIS_SERVER_STORE_PATH`.
 
 use gnosis::{
-    compose_boot_indexes, load_derived_artifacts, open_store, CandidateFact, CommunityState,
-    CreateDocumentRequest, DeclareCommunityOptions, DerivedIndexes, DerivedLoadOutcome,
-    DerivedMismatch, DocState, Document, DocumentId, Edge, EdgeKind, EmbeddingProvider,
+    build_vector_index, open_store, CandidateFact, CommunityState, CreateDocumentRequest,
+    DeclareCommunityOptions, DocState, Document, DocumentId, Edge, EdgeKind, EmbeddingProvider,
     GetTriplesFilter, Graph, ListDocumentsFilter, MergeFactsOptions, Node, NodeId, NodeKind,
     RagStore, ResolveEntitiesOptions, Store, StoreConfig, StoreError, TripleDirection,
-    UpdateDocumentRequest, UpdateFactRequest, VectorIndex, WikiId,
+    UpdateDocumentRequest, UpdateFactRequest, WikiId,
 };
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -256,7 +255,8 @@ impl EmbeddingProvider for CountingProvider {
 }
 
 /// A provider fixture whose `embed` **always fails** (U6's `EmbeddingUnavailable`
-/// shape): a boot that reaches it is a boot that took the **rebuild** path.
+/// shape). Retained after D-3 as the always-failing provider fixture.
+#[allow(dead_code)]
 #[derive(Clone, Default)]
 struct FailingProvider;
 
@@ -427,7 +427,7 @@ async fn gate4_01_concurrent_commits_keep_the_head_and_the_artifact_one_event() 
 
     let tmp = TempRoot::new("race");
     let path = tmp.store_path();
-    let (store, _) = open_store(&cfg_durable(&path)).expect("open");
+    let store = open_store(&cfg_durable(&path)).expect("open");
     let store = Arc::new(store);
     // The seed's own commit is one journal entry (§2.4.1).
     let wiki = mk_wiki(&store, "race").await;
@@ -516,7 +516,7 @@ async fn gate4_01_concurrent_commits_keep_the_head_and_the_artifact_one_event() 
     // held. An artifact written from a stale snapshot reads a LOWER head here.
     let head_before_restart = store.epoch();
     drop(store);
-    let (reopened, _) = open_store(&cfg_durable(&path)).expect("reopen");
+    let reopened = open_store(&cfg_durable(&path)).expect("reopen");
     assert_eq!(
         reopened.epoch(),
         head_before_restart,
@@ -563,211 +563,186 @@ fn count(hay: &str, needle: &str) -> usize {
     hay.matches(needle).count()
 }
 
-/// **Finding 2 — the boot's load-or-rebuild step is actually called, and the
-/// composed `vectors` term is bound from it (never from a bare build call).**
+/// **Finding 2, rewritten by U2a for D-3 — the boot builds the index in memory
+/// and installs it; there is no load-or-rebuild step left.**
 ///
-/// §5.8(ii) form (4): the load-or-rebuild call occurs **exactly once** in the boot
-/// region; the fallback build call is **at most once**; the composed `vectors`
-/// binding is bound from the load-or-rebuild expression; and form (1)'s order is
-/// probe → load-or-rebuild → compose → install.
+/// The pre-D-3 finding was that the boot never called the persisted-cache load
+/// step. With the derived cache retired the surviving obligation is the chain the
+/// boot must actually run: probe → build (exactly once, for a wired provider) →
+/// the ONE install site. The source-text pins are the same shape, moved onto the
+/// current symbols.
 #[test]
-fn gate4_02_the_boot_calls_the_load_step_and_binds_vectors_from_it() {
+fn gate4_02_the_boot_builds_the_index_and_installs_it() {
     let bin = include_str!("../src/bin/gnosis_server.rs");
     let region = boot_region(bin);
 
     assert_eq!(
-        count(region, "load_derived_artifacts("),
+        count(region, "gnosis::build_vector_index("),
         1,
-        "§5.8(ii) form (4a): the load-or-rebuild call occurs exactly once in the boot region"
+        "D-3: the boot's in-memory build occurs exactly once in the boot region"
     );
     assert_eq!(
-        count(region, "compose_boot_indexes("),
+        count(region, "store.install_vector_index("),
         1,
-        "§5.8(ii) form (4a): the step that performs load-or-rebuild occurs exactly once"
-    );
-    assert!(
-        count(region, "build_boot_vector_index(") <= 1,
-        "§5.8(ii) form (4b): the fallback build call is AT MOST once in the boot region — a \
-         witness that must find it unconditionally is asserting the pre-fold boot"
+        "D-3: exactly ONE install site in the boot region"
     );
     assert_eq!(
-        count(region, "DerivedIndexes {"),
-        1,
-        "§5.8(ii) form (4c): the composed snapshot is bound exactly once"
-    );
-    assert_eq!(
-        count(region, "vectors: built.ok().flatten()"),
-        1,
-        "§5.8(ii) form (4c): the composed `vectors` term is bound from the \
-         load-or-rebuild expression's result, never from a bare build call"
+        count(region, "gnosis::load_derived_artifacts(")
+            + count(region, "compose_boot_indexes(")
+            + count(region, "persist_boot_derived_cache("),
+        0,
+        "D-3: no load/compose/persist step remains on the boot path"
     );
 
-    // §2.5's in-force sequence: probe → load-or-rebuild → compose → the one install.
+    // The pinned sequence: probe → build → install → engine state.
     let probe = region.find("is_available()").expect("the probe");
-    let load = region.find("load_derived_artifacts(").expect("the load");
-    let compose = region.find("DerivedIndexes {").expect("the composition");
-    let install = region.find("swap_snapshot(").expect("the install");
+    let build = region
+        .find("gnosis::build_vector_index(")
+        .expect("the build");
+    let install = region
+        .find("store.install_vector_index(")
+        .expect("the install");
+    let state = region
+        .find("store.set_engine_state(")
+        .expect("the engine-state application");
     assert!(
-        probe < load && load < compose && compose < install,
-        "§5.8(ii) form (1): probe ({probe}) → load-or-rebuild ({load}) → compose \
-         ({compose}) → install ({install})"
-    );
-    assert_eq!(
-        count(region, "swap_snapshot("),
-        1,
-        "§5.8(ii) form (2): exactly ONE install site in the boot region"
+        probe < build && build < install && install < state,
+        "the boot order: probe ({probe}) → build ({build}) → install ({install}) → \
+         set_engine_state ({state})"
     );
 }
 
-/// **Finding 2/4 — `Loaded` is reachable, and a validated-load boot makes NO
-/// `embed` call at all.**
+/// **Finding 2/4, rewritten by U2a for D-3 — the boot's build is the ONLY path,
+/// and every boot rebuilds.**
 ///
-/// The executable half of finding 2: the store is seeded and a matching derived
-/// cache is written by the production writer, after which (1) the §3.1 seam
-/// reports `Loaded`, and (2) the boot's composition step returns the persisted
-/// index **without touching the provider** — so a provider whose `embed` always
-/// fails still produces an index-bearing boot. The counter-probe shows the
-/// mismatch path really does reach the provider.
+/// The pre-D-3 claim ("a validated load makes no embed call") has no subject: the
+/// cache is retired. The surviving claim is the inverse and it is load-bearing for
+/// D-3: the first boot embeds the corpus exactly once per embeddable node, nothing
+/// is persisted, and a **second boot of the same path rebuilds** (it embeds again)
+/// — there is no persisted shortcut to take.
 #[tokio::test]
-async fn gate4_02b_loaded_is_reachable_and_the_load_path_makes_no_embed_call() {
+async fn gate4_02b_the_boot_build_embeds_once_per_node_and_every_boot_rebuilds() {
     let tmp = TempRoot::new("loaded");
     let path = tmp.store_path();
     let cfg = cfg_durable_ollama(&path, "nomic-embed-text");
-    let (store, _) = open_store(&cfg).expect("open");
+    let store = open_store(&cfg).expect("open");
     let wiki = mk_wiki(&store, "loaded").await;
     mk_plain_doc(&store, &wiki, "loaded-1").await;
-
-    // The production writer of `gnosis-derived.json` (§2.12), on the composed
-    // state — exactly what the boot does after its index is composed.
-    store.swap_snapshot(DerivedIndexes {
-        lexical: None,
-        vectors: Some(VectorIndex::default()),
-        epoch: store.epoch(),
-    });
-    store.persist_boot_derived_cache();
-
-    // (1) The seam's own report: a matching key ⇒ `Loaded`.
-    assert_eq!(
-        load_derived_artifacts(&store, &cfg).expect("the load step is total"),
-        DerivedLoadOutcome::Loaded,
-        "§2.12: every validation-key term matched ⇒ Loaded (and the seam installs nothing)"
-    );
-
-    // (2) The boot's composition step takes the load path: a validated load makes
-    // no embed call, so a provider whose `embed` ALWAYS FAILS is never reached.
-    let failing: Arc<dyn EmbeddingProvider> = Arc::new(FailingProvider);
-    let composed = compose_boot_indexes(&store, Some(&failing))
-        .await
-        .expect("a validated load makes no embed call, so a failing provider is never reached");
-    assert!(
-        composed.is_some(),
-        "§2.12: the validated cache is installed as the boot's index"
-    );
-    assert!(
-        store.snapshot().vectors.is_some(),
-        "§2.5: the loaded path ends in the boot's composed snapshot"
-    );
-    assert_eq!(
-        store.snapshot().epoch,
-        store.epoch(),
-        "§2.8: the loaded snapshot's epoch is the store's restored epoch"
-    );
-
-    // The counter-probe: a genuinely DIFFERENT configured identity must REBUILD,
-    // i.e. reach the provider. The identity is an input of the OPEN (it is part of
-    // the handle's own configuration), so the probe reopens the same path with
-    // another model — the cache's recorded identity then disagrees with the
-    // currently configured one (§2.12's M-3 row).
+    let epoch = store.epoch();
     drop(store);
-    let counting = CountingProvider::default();
-    let counter: Arc<dyn EmbeddingProvider> = Arc::new(counting.clone());
-    let other = cfg_durable_ollama(&path, "another-model");
-    let (store_b, outcome_b) = open_store(&other).expect("reopen with another identity");
-    assert_eq!(
-        outcome_b,
-        DerivedLoadOutcome::Rebuilt {
-            class: DerivedMismatch::M3
-        },
-        "§2.12's M-3 row: a different configured model is a rebuild"
-    );
-    let rebuilt = compose_boot_indexes(&store_b, Some(&counter))
+
+    // The first boot's build: the counting provider sees one call per embeddable
+    // node (the fixture document's nodes) and the index is installed in memory.
+    let counted = CountingProvider::default();
+    let provider: Arc<dyn EmbeddingProvider> = Arc::new(counted.clone());
+    let first = open_store(&cfg).expect("first boot");
+    let index = build_vector_index(&first, &provider)
         .await
-        .expect("the rebuild runs");
-    assert!(
-        counting.calls() > 0,
-        "§2.12's M-3 row: the mismatch path REBUILDS (the rebuild embeds the corpus)"
-    );
-    assert!(
-        rebuilt.is_some(),
-        "the rebuilt index is composed into the boot's snapshot"
-    );
+        .expect("the build succeeds");
+    let nodes = index
+        .entries
+        .keys()
+        .filter(|k| matches!(k.2, gnosis::FieldType::Full))
+        .count();
+    assert!(nodes > 0, "the fixture's corpus has embeddable nodes");
     assert_eq!(
-        store_b.snapshot().epoch,
-        store_b.epoch(),
-        "§2.8's epoch alignment holds on the rebuilt path too"
+        counted.calls(),
+        nodes as u64,
+        "exactly one `embed` call per embeddable node"
+    );
+    first.install_vector_index(index);
+    assert!(first.vector_index().is_some());
+    drop(first);
+
+    // Nothing was persisted: the directory holds the authoritative artifact only.
+    let names: Vec<String> = std::fs::read_dir(&path)
+        .expect("read the store dir")
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().is_file())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["gnosis-store.json".to_string()],
+        "D-3: the boot's index is in-memory only — no derived artifact is written"
+    );
+
+    // The second boot rebuilds: the provider is reached again (no persisted load).
+    let counted2 = CountingProvider::default();
+    let provider2: Arc<dyn EmbeddingProvider> = Arc::new(counted2.clone());
+    let second = open_store(&cfg).expect("second boot");
+    assert!(
+        second.vector_index().is_none(),
+        "open loads no index — the boot's own build is the only source"
+    );
+    assert_eq!(second.epoch(), epoch, "the authoritative head is unchanged");
+    let rebuilt = build_vector_index(&second, &provider2)
+        .await
+        .expect("the second boot's build succeeds");
+    second.install_vector_index(rebuilt);
+    assert!(
+        counted2.calls() > 0,
+        "the second boot rebuilds (there is no persisted shortcut)"
     );
 }
 
 // ===========================================================================
-// FINDING 3 (HIGH) — the persisted derived cache has a production writer.
+// FINDING 3 (HIGH), REWRITTEN — the production boot path writes no derived
+// artifact (D-3 retired the persisted cache).
 // ===========================================================================
 
-/// **Finding 3 — the cache is written on a production path, and the next boot
-/// takes the validated load.**
+/// **Finding 3 rewritten — the production boot path writes no derived artifact.**
 ///
-/// The finding: the only writer was reachable through the **test-only** floor
-/// seam, so `gnosis-derived.json` was never written and a boot could only ever
-/// take `Rebuilt{M-4}`. The regression runs the boot's own persist step, then a
-/// **second boot of the same path**, and asserts the second boot reports `Loaded`
-/// (not `Rebuilt{M-4}`) and embeds nothing.
+/// The pre-D-3 finding was that no production writer existed for
+/// `gnosis-derived.json`. D-3 removes the artifact, so the regression is the
+/// complement: the boot's in-memory build plus install leaves the store directory
+/// with the authoritative artifact and nothing else, and the next boot rebuilds
+/// rather than loading.
 #[tokio::test]
-async fn gate4_03_the_derived_cache_is_written_on_a_production_path() {
+async fn gate4_03_the_production_boot_path_writes_no_derived_artifact() {
     let tmp = TempRoot::new("persist");
     let path = tmp.store_path();
     let cfg = cfg_durable_ollama(&path, "nomic-embed-text");
-
-    // The first boot: seed, compose (the rebuild — nothing is persisted yet), and
-    // run the boot's own persist step.
-    let (store, _) = open_store(&cfg).expect("open");
+    let store = open_store(&cfg).expect("open");
     let wiki = mk_wiki(&store, "persist").await;
     mk_plain_doc(&store, &wiki, "persist-1").await;
+    let epoch = store.epoch();
+
     let counting = CountingProvider::default();
     let provider: Arc<dyn EmbeddingProvider> = Arc::new(counting.clone());
-    let built = compose_boot_indexes(&store, Some(&provider))
+    let built = build_vector_index(&store, &provider)
         .await
-        .expect("the first boot rebuilds");
-    assert!(built.is_some(), "the first boot builds an index");
-    assert!(counting.calls() > 0, "the first boot embeds the corpus");
-    store.persist_boot_derived_cache();
-    let epoch = store.epoch();
+        .expect("the boot's build succeeds");
+    assert!(counting.calls() > 0, "the boot embeds the corpus");
+    store.install_vector_index(built);
     drop(store);
 
-    // The second boot of the same path: the persisted cache now validates.
-    let (store2, outcome) = open_store(&cfg).expect("reopen");
+    let names: Vec<String> = std::fs::read_dir(&path)
+        .expect("read the store dir")
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().is_file())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
     assert_eq!(
-        outcome,
-        DerivedLoadOutcome::Loaded,
-        "§2.8/§2.12: the persisted derived cache is validated on the next boot — a boot \
-         that can only ever report Rebuilt{{M-4}} has no production writer"
+        names,
+        vec!["gnosis-store.json".to_string()],
+        "D-3: the production path persists the authoritative artifact only"
     );
-    let second = CountingProvider::default();
-    let provider2: Arc<dyn EmbeddingProvider> = Arc::new(second.clone());
-    let composed = compose_boot_indexes(&store2, Some(&provider2))
-        .await
-        .expect("the validated load succeeds");
     assert!(
-        composed.is_some(),
-        "the second boot installs the persisted index"
+        !path.join("gnosis-derived.json").exists(),
+        "`no_derived_artifact_is_written`: the cache file is never created"
     );
+
+    // The second boot: no load step exists, so it rebuilds (the epoch is unmoved).
+    let second = open_store(&cfg).expect("reopen");
     assert_eq!(
-        second.calls(),
-        0,
-        "§2.8: a validated load replaces re-embedding the corpus — no embed call is made"
-    );
-    assert_eq!(
-        store2.epoch(),
+        second.epoch(),
         epoch,
-        "the authoritative head is unchanged across the two boots"
+        "the head is unchanged across the boots"
+    );
+    assert!(
+        second.vector_index().is_none(),
+        "the second boot starts with no index; its own build supplies one"
     );
 }
 
@@ -775,70 +750,57 @@ async fn gate4_03_the_derived_cache_is_written_on_a_production_path() {
 // FINDING 4 (HIGH) — the load seam installs nothing.
 // ===========================================================================
 
-/// **Finding 4 — `load_derived_artifacts` is pure-report, and `open_store`
-/// installs no snapshot either.**
+/// **Finding 4, rewritten by U2a for D-3 — `open_store` installs nothing, and the
+/// boot's own install is the only site.**
 ///
-/// §2.12/§5.8(i): *"`open_store` itself installs no snapshot"*; §3.1: the seam
-/// *"does NOT call `swap_snapshot` and installs no snapshot"*. The finding was the
-/// chain `open_store` → `load_derived_artifacts` → `install_validated_cache` →
-/// `swap_snapshot`, i.e. a second installer.
+/// The pre-D-3 finding was that a second installer (the load seam) ran before the
+/// boot's composition. The seam is retired; the surviving obligation is that
+/// `open_store` performs **no** build and **no** install — a reopened handle has no
+/// index until the boot's own build/install — so there is exactly one installer.
 #[tokio::test]
-async fn gate4_04_the_load_seam_and_open_store_install_no_snapshot() {
+async fn gate4_04_open_store_installs_no_index_and_the_boot_install_is_the_only_site() {
     let tmp = TempRoot::new("pure");
     let path = tmp.store_path();
     let cfg = cfg_durable_ollama(&path, "nomic-embed-text");
-    let (store, _) = open_store(&cfg).expect("open");
+    let store = open_store(&cfg).expect("open");
     let wiki = mk_wiki(&store, "pure").await;
     mk_plain_doc(&store, &wiki, "pure-1").await;
-    store.swap_snapshot(DerivedIndexes {
-        lexical: None,
-        vectors: Some(VectorIndex::default()),
-        epoch: store.epoch(),
-    });
-    store.persist_boot_derived_cache();
+    let counting = CountingProvider::default();
+    let provider: Arc<dyn EmbeddingProvider> = Arc::new(counting.clone());
+    let built = build_vector_index(&store, &provider)
+        .await
+        .expect("the build succeeds");
+    store.install_vector_index(built);
+    assert!(store.vector_index().is_some());
     drop(store);
 
-    // `open_store` on a store whose cache is VALID must still install nothing.
-    let (store2, outcome) = open_store(&cfg).expect("reopen");
-    assert_eq!(
-        outcome,
-        DerivedLoadOutcome::Loaded,
-        "the open call's report says the cache validates"
-    );
+    // `open_store` installs nothing on a reopening handle — no index, no embed.
+    let counted = CountingProvider::default();
+    let store2 = open_store(&cfg).expect("reopen");
     assert!(
-        store2.snapshot().vectors.is_none(),
-        "§2.12/§5.8(i): `open_store` installs NO snapshot — the loaded snapshot arrives \
-         only at the boot's ONE installation site"
+        store2.vector_index().is_none(),
+        "D-3/§5.8(i): `open_store` installs NO index — the boot's build/install is the \
+         ONE installation site"
+    );
+    assert_eq!(
+        counted.calls(),
+        0,
+        "open performs no embed (it has no build step)"
     );
     assert!(
         !store2.get_engine_status().await.subsystems.vector,
-        "and the honest read is therefore `vector: false` until the boot composes"
+        "no provider is wired on the reopened handle, so the honest read is `vector: false`"
     );
 
-    // The seam itself, called directly, is pure-report too: the snapshot Arc is
-    // untouched by a `Loaded` decision.
-    let snapshot_before = store2.snapshot();
-    assert_eq!(
-        load_derived_artifacts(&store2, &cfg).expect("total"),
-        DerivedLoadOutcome::Loaded
-    );
-    assert!(
-        Arc::ptr_eq(&snapshot_before, &store2.snapshot()),
-        "§3.1: the seam does NOT call `swap_snapshot` — the snapshot Arc is untouched"
-    );
-
-    // And the boot's own composition step is where the install happens.
-    let counting = CountingProvider::default();
-    let provider: Arc<dyn EmbeddingProvider> = Arc::new(counting.clone());
-    assert!(compose_boot_indexes(&store2, Some(&provider))
+    // The boot's own build/install is where the index appears — one installer.
+    let counting2 = CountingProvider::default();
+    let provider2: Arc<dyn EmbeddingProvider> = Arc::new(counting2.clone());
+    let built2 = build_vector_index(&store2, &provider2)
         .await
-        .expect("load")
-        .is_some());
-    assert!(
-        store2.snapshot().vectors.is_some(),
-        "the ONE installation site installs the validated cache"
-    );
-    assert_eq!(counting.calls(), 0, "a validated load embeds nothing");
+        .expect("the boot's build");
+    store2.install_vector_index(built2);
+    assert!(store2.vector_index().is_some());
+    assert!(counting2.calls() > 0, "the build embeds the corpus");
 }
 
 // ===========================================================================
@@ -870,7 +832,7 @@ macro_rules! failed_commit {
 async fn gate4_05a_create_wiki_rolls_back_on_a_failed_commit() {
     let tmp = TempRoot::new("rb-wiki");
     let path = tmp.store_path();
-    let (store, _) = open_store(&cfg_durable(&path)).expect("open");
+    let store = open_store(&cfg_durable(&path)).expect("open");
     let before = store.list_wikis().await.expect("list").len();
 
     failed_commit!(path, store.create_wiki("rb-wiki"));
@@ -893,7 +855,7 @@ async fn gate4_05a_create_wiki_rolls_back_on_a_failed_commit() {
 async fn gate4_05b_declare_community_rolls_back_on_a_failed_commit() {
     let tmp = TempRoot::new("rb-comm");
     let path = tmp.store_path();
-    let (store, _) = open_store(&cfg_durable(&path)).expect("open");
+    let store = open_store(&cfg_durable(&path)).expect("open");
     let wiki = mk_wiki(&store, "rb-comm").await;
     let doc = mk_plain_doc(&store, &wiki, "rb-comm-1").await;
     let members = vec![(doc.document_id.clone(), doc.graph.nodes[0].node_id.clone())];
@@ -926,7 +888,7 @@ async fn gate4_05b_declare_community_rolls_back_on_a_failed_commit() {
 async fn gate4_05c_update_community_summary_rolls_back_on_a_failed_commit() {
     let tmp = TempRoot::new("rb-summary");
     let path = tmp.store_path();
-    let (store, _) = open_store(&cfg_durable(&path)).expect("open");
+    let store = open_store(&cfg_durable(&path)).expect("open");
     let wiki = mk_wiki(&store, "rb-summary").await;
     let doc = mk_plain_doc(&store, &wiki, "rb-summary-1").await;
     let members = vec![(doc.document_id.clone(), doc.graph.nodes[0].node_id.clone())];
@@ -964,7 +926,7 @@ async fn gate4_05c_update_community_summary_rolls_back_on_a_failed_commit() {
 async fn gate4_05d_merge_facts_rolls_back_on_a_failed_commit() {
     let tmp = TempRoot::new("rb-merge");
     let path = tmp.store_path();
-    let (store, _) = open_store(&cfg_durable(&path)).expect("open");
+    let store = open_store(&cfg_durable(&path)).expect("open");
     let wiki = mk_wiki(&store, "rb-merge").await;
     let doc = mk_plain_doc(&store, &wiki, "rb-merge-1").await;
     let cite = vec![(doc.document_id.clone(), doc.graph.nodes[0].node_id.clone())];
@@ -1003,7 +965,7 @@ async fn gate4_05d_merge_facts_rolls_back_on_a_failed_commit() {
 async fn gate4_05e_create_fact_rolls_back_on_a_failed_commit() {
     let tmp = TempRoot::new("rb-fact");
     let path = tmp.store_path();
-    let (store, _) = open_store(&cfg_durable(&path)).expect("open");
+    let store = open_store(&cfg_durable(&path)).expect("open");
     let wiki = mk_wiki(&store, "rb-fact").await;
     let doc = mk_plain_doc(&store, &wiki, "rb-fact-1").await;
     let cite = vec![(doc.document_id.clone(), doc.graph.nodes[0].node_id.clone())];
@@ -1026,7 +988,7 @@ async fn gate4_05e_create_fact_rolls_back_on_a_failed_commit() {
 async fn gate4_05f_propose_candidate_fact_rolls_back_on_a_failed_commit() {
     let tmp = TempRoot::new("rb-cand");
     let path = tmp.store_path();
-    let (store, _) = open_store(&cfg_durable(&path)).expect("open");
+    let store = open_store(&cfg_durable(&path)).expect("open");
     let wiki = mk_wiki(&store, "rb-cand").await;
     let doc = mk_plain_doc(&store, &wiki, "rb-cand-1").await;
     let cite = vec![(doc.document_id.clone(), doc.graph.nodes[0].node_id.clone())];
@@ -1058,7 +1020,7 @@ async fn gate4_05f_propose_candidate_fact_rolls_back_on_a_failed_commit() {
 async fn gate4_05g_update_fact_rolls_back_on_a_failed_commit() {
     let tmp = TempRoot::new("rb-upd");
     let path = tmp.store_path();
-    let (store, _) = open_store(&cfg_durable(&path)).expect("open");
+    let store = open_store(&cfg_durable(&path)).expect("open");
     let wiki = mk_wiki(&store, "rb-upd").await;
     let doc = mk_plain_doc(&store, &wiki, "rb-upd-1").await;
     let cite = vec![(doc.document_id.clone(), doc.graph.nodes[0].node_id.clone())];
@@ -1101,7 +1063,7 @@ async fn gate4_05g_update_fact_rolls_back_on_a_failed_commit() {
 async fn gate4_05h_re_derive_community_rolls_back_on_a_failed_commit() {
     let tmp = TempRoot::new("rb-derive");
     let path = tmp.store_path();
-    let (store, _) = open_store(&cfg_durable(&path)).expect("open");
+    let store = open_store(&cfg_durable(&path)).expect("open");
     let wiki = mk_wiki(&store, "rb-derive").await;
     let doc = mk_plain_doc(&store, &wiki, "rb-derive-1").await;
     let members = vec![(doc.document_id.clone(), doc.graph.nodes[0].node_id.clone())];
@@ -1158,7 +1120,7 @@ async fn gate4_05h_re_derive_community_rolls_back_on_a_failed_commit() {
 async fn gate4_06_update_document_restores_the_known_nodes_sidecar() {
     let tmp = TempRoot::new("known");
     let path = tmp.store_path();
-    let (store, _) = open_store(&cfg_durable(&path)).expect("open");
+    let store = open_store(&cfg_durable(&path)).expect("open");
     let wiki = mk_wiki(&store, "known").await;
     let doc = mk_plain_doc(&store, &wiki, "known-1").await;
     let never_committed = NodeId("n-never-committed".to_string());
@@ -1209,7 +1171,7 @@ async fn gate4_06_update_document_restores_the_known_nodes_sidecar() {
 async fn gate4_15_durability_reads_disabled_after_a_failed_commit() {
     let tmp = TempRoot::new("dis");
     let path = tmp.store_path();
-    let (store, _) = open_store(&cfg_durable(&path)).expect("open");
+    let store = open_store(&cfg_durable(&path)).expect("open");
     let wiki = mk_wiki(&store, "dis").await;
     let doc = mk_plain_doc(&store, &wiki, "dis-1").await;
     assert_eq!(
@@ -1266,7 +1228,7 @@ async fn gate4_15_durability_reads_disabled_after_a_failed_commit() {
     //   between, so the assertion cannot be a race).
     let tmp2 = TempRoot::new("dis-contend");
     let path2 = tmp2.store_path();
-    let (store2, _) = open_store(&cfg_durable(&path2)).expect("open");
+    let store2 = open_store(&cfg_durable(&path2)).expect("open");
     let store2 = Arc::new(store2);
     let wiki2 = mk_wiki(&store2, "dis-contend").await;
     let doc2 = mk_plain_doc(&store2, &wiki2, "dis-contend-1").await;
@@ -1328,139 +1290,68 @@ async fn gate4_15_durability_reads_disabled_after_a_failed_commit() {
 // RESIDUAL SRC PASS (2026-09-22) — items 1 and 2 of the residual src list.
 // ===========================================================================
 
-/// §2.12's `Mismatch`/`Rebuilt` class of a read that could not return bytes at
-/// all is **M-6** (`Mismatch(M6)`); the outcome's own `Loaded`/`Absent` halves are
-/// unchanged. Used as the pinned expected value below.
-const UNREADABLE_CACHE_CLASS: DerivedMismatch = DerivedMismatch::M6;
-
-/// **Residual src pass, item 1 (2026-09-22) — an unreadable CACHE costs a rebuild
-/// and never refuses the boot.**
-///
-/// The defect (measured by the gate-4 test-side pass, and it reproduced here
-/// before the fix): `load_validated_cache` mapped only `NotFound` (⇒ M-4) and
-/// `InvalidData` (⇒ M-5) to a rebuild class and answered every other read error
-/// with `Err(OpenError::Io(..))`, so a derived artifact this process cannot read
-/// (mode `000`) **refused the boot** — the fail-closed policy §2.3 reserves for
-/// the **store artifact**.
-///
-/// The contract's role split is explicit: §2.12's M-5 row — *"this is the class
-/// that must never fail closed: a corrupt **cache** costs a rebuild, while a
-/// corrupt **store artifact** refuses the boot … the split is by artifact
-/// **role**, not by corruption **kind**"* — and §6.3's `P-TP-7` fold note —
-/// *"cache corruption never fails a boot"*. An artifact that cannot be read **at
-/// all** is a cache-side illness by role, and its class is **M-6** (§2.12:
-/// *"an I/O error reading bytes that passed the header check"*) — the same family
-/// as M-5, i.e. the rebuild path.
-#[cfg(unix)]
 #[tokio::test]
-async fn residual_01_an_unreadable_cache_costs_a_rebuild_and_never_refuses_the_boot() {
+async fn residual_01_an_unreadable_foreign_derived_file_never_refuses_the_boot() {
     use std::os::unix::fs::PermissionsExt;
 
     let tmp = TempRoot::new("unreadable-cache");
     let path = tmp.store_path();
     let cfg = cfg_durable_ollama(&path, "nomic-embed-text");
-    let (store, _) = open_store(&cfg).expect("open");
+    let store = open_store(&cfg).expect("open");
     let wiki = mk_wiki(&store, "unreadable").await;
     let _ = mk_plain_doc(&store, &wiki, "unreadable-1").await;
     let epoch = store.epoch();
     assert!(
         epoch > 0,
-        "the fixture commits at least one entry, so the cache term is non-trivial"
+        "the fixture commits at least one entry, so the directory is non-trivial"
     );
-
-    // The cache is the artifact the format ITSELF wrote (the store's own
-    // production writer), discovered from the directory listing — no file name
-    // and no byte layout is assumed (§8A.4 G-4).
-    let files_before: Vec<PathBuf> = std::fs::read_dir(&path)
-        .expect("read store dir")
-        .flatten()
-        .map(|e| e.path())
-        .collect();
-    store.swap_snapshot(DerivedIndexes {
-        lexical: None,
-        vectors: Some(VectorIndex::default()),
-        epoch: store.epoch(),
-    });
-    store.persist_boot_derived_cache();
-    let fresh: Vec<PathBuf> = std::fs::read_dir(&path)
-        .expect("read store dir")
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| !files_before.contains(p))
-        .collect();
-    assert_eq!(
-        fresh.len(),
-        1,
-        "the cache writer adds exactly one artifact ({fresh:?})"
-    );
-    let cache = fresh[0].clone();
     drop(store);
 
-    // The fixture validates BEFORE the perturbation, so the unreadability below
-    // is the discriminating cause of the class.
-    let (validated, matched) = open_store(&cfg).expect("a matching cache is a boot");
-    assert_eq!(
-        matched,
-        DerivedLoadOutcome::Loaded,
-        "the artifact the format wrote validates until it is made unreadable"
-    );
-    assert_eq!(
-        validated.epoch(),
-        epoch,
-        "the authoritative state is intact"
-    );
-    drop(validated);
-
-    // The perturbation: mode `000` on the CACHE ONLY (the store artifact stays
-    // readable).
+    // D-3: the cache role is retired, so the fixture plants a FOREIGN
+    // `gnosis-derived.json` — the artifact the pre-D-3 writer produced is never
+    // created by this tree. The perturbation makes it unreadable.
+    let cache = path.join("gnosis-derived.json");
+    std::fs::write(&cache, b"GNOSIS-DERIVED\x001\n{}").expect("plant a foreign artifact");
     std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o000))
-        .expect("chmod 000 the derived artifact");
+        .expect("chmod 000 the foreign artifact");
     let read: std::io::Result<Vec<u8>> = std::fs::read(&cache);
     assert!(
         read.is_err(),
-        "fixture precondition: the cache must genuinely be unreadable by this process \
+        "fixture precondition: the foreign file must genuinely be unreadable by this process \
          ({read:?}) — under root the mode is not enforced, so this is asserted rather \
          than assumed"
     );
 
-    // §2.12/§2.3: the boot PROCEEDS. Nothing about an unreadable cache is allowed
-    // to refuse it.
+    // The boot PROCEEDS: nothing about an unreadable non-authoritative file is
+    // allowed to refuse it (there is no read of it at all).
     let reopened = open_store(&cfg);
     std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o644))
-        .expect("restore the cache's mode before the temp root is dropped");
-    let (store2, outcome) =
-        reopened.expect("§2.12's role split: an unreadable CACHE never refuses the boot");
-    assert_eq!(
-        outcome,
-        DerivedLoadOutcome::Rebuilt {
-            class: UNREADABLE_CACHE_CLASS
-        },
-        "§2.12's M-6 (an I/O error reading the cache): a rebuild class, never an Err"
-    );
+        .expect("restore the foreign file's mode before the temp root is dropped");
+    let store2 = reopened.expect("an unreadable foreign file never refuses the boot");
     assert_eq!(
         store2.epoch(),
         epoch,
         "§2.3: the store artifact was intact, so the authoritative head is unmoved"
     );
     assert!(
-        store2.snapshot().vectors.is_none(),
-        "no partial install: the unreadable cache installs nothing (§2.12)"
+        store2.vector_index().is_none(),
+        "no partial install: a foreign artifact installs nothing (there is no load step)"
     );
     assert!(
         !store2.get_engine_status().await.subsystems.vector,
-        "and the honest read is `vector: false`"
+        "and the honest read is `vector: false` (no provider is wired)"
     );
 
-    // The store stays usable: a commit on the rebuilt handle lands.
+    // The store stays usable: a commit on the reopened handle lands.
     let before = store2.epoch();
     store2
         .create_wiki("after-the-rebuild")
         .await
-        .expect("the rebuilt store is usable");
+        .expect("the reopened store is usable");
     assert_eq!(
         store2.epoch(),
         before + 1,
-        "the rebuilt store commits normally (the cache's illness never touched it)"
+        "the reopened store commits normally (the foreign file never touched it)"
     );
     assert_eq!(
         store2
@@ -1485,7 +1376,7 @@ async fn residual_01_an_unreadable_cache_costs_a_rebuild_and_never_refuses_the_b
 async fn residual_02_a_failed_create_document_leaves_nothing_in_the_shard() {
     let tmp = TempRoot::new("rb-create-doc");
     let path = tmp.store_path();
-    let (store, _) = open_store(&cfg_durable(&path)).expect("open");
+    let store = open_store(&cfg_durable(&path)).expect("open");
     let wiki = mk_wiki(&store, "rb-create-doc").await;
     let _seeded = mk_plain_doc(&store, &wiki, "rb-create-doc-1").await;
     let ids_before: Vec<String> = store
@@ -1600,7 +1491,7 @@ async fn residual_02_a_failed_create_document_leaves_nothing_in_the_shard() {
 async fn gate4_16_the_commit_head_is_published_inside_the_journal_critical_section() {
     let tmp = TempRoot::new("h1-catch");
     let path = tmp.store_path();
-    let (store, _) = open_store(&cfg_durable(&path)).expect("open");
+    let store = open_store(&cfg_durable(&path)).expect("open");
     let store = Arc::new(store);
     let _seed = mk_wiki(&store, "h1-seed").await;
     assert_eq!(store.epoch(), 1, "the seed wiki's own commit is one entry");
@@ -1701,7 +1592,7 @@ async fn gate4_16_the_commit_head_is_published_inside_the_journal_critical_secti
     drop(second);
     let head = store.epoch();
     drop(store);
-    let (reopened, _) = open_store(&cfg_durable(&path)).expect(
+    let reopened = open_store(&cfg_durable(&path)).expect(
         "H-1: the artifact the commits wrote must load — the duplicate-`seq` artifact \
                  was refused by the contiguity check with Corrupt(\"…1 then 1\")",
     );
@@ -1729,7 +1620,7 @@ async fn gate4_17_concurrent_guardless_commits_keep_seq_unique_and_the_head_whol
 
     let tmp = TempRoot::new("h1-soak");
     let path = tmp.store_path();
-    let (store, _) = open_store(&cfg_durable(&path)).expect("open");
+    let store = open_store(&cfg_durable(&path)).expect("open");
     let store = Arc::new(store);
     let _seed = mk_wiki(&store, "h1-soak-seed").await;
 
@@ -1791,7 +1682,7 @@ async fn gate4_17_concurrent_guardless_commits_keep_seq_unique_and_the_head_whol
 
     let head = store.epoch();
     drop(store);
-    let (reopened, _) = open_store(&cfg_durable(&path)).expect("the boot accepts the artifact");
+    let reopened = open_store(&cfg_durable(&path)).expect("the boot accepts the artifact");
     assert_eq!((reopened.epoch(), reopened.journal_len()), (head, head));
 }
 
@@ -1811,7 +1702,7 @@ async fn gate4_17_concurrent_guardless_commits_keep_seq_unique_and_the_head_whol
 async fn gate4_18_a_failed_commit_never_clobbers_a_concurrently_committed_mapping() {
     let tmp = TempRoot::new("h2-cas");
     let path = tmp.store_path();
-    let (store, _) = open_store(&cfg_durable(&path)).expect("open");
+    let store = open_store(&cfg_durable(&path)).expect("open");
     let store = Arc::new(store);
     let wiki = mk_wiki(&store, "h2").await;
     let doc_a = mk_doc_with_nodes(&store, &wiki, "h2-a", 2).await;
@@ -1918,7 +1809,7 @@ async fn gate4_18_a_failed_commit_never_clobbers_a_concurrently_committed_mappin
 async fn gate4_19_a_failed_update_fact_restores_the_community_states_it_flipped() {
     let tmp = TempRoot::new("h5-comm");
     let path = tmp.store_path();
-    let (store, _) = open_store(&cfg_durable(&path)).expect("open");
+    let store = open_store(&cfg_durable(&path)).expect("open");
     let wiki = mk_wiki(&store, "h5").await;
     let doc = mk_plain_doc(&store, &wiki, "h5-1").await;
     let cite = vec![(doc.document_id.clone(), doc.graph.nodes[0].node_id.clone())];
@@ -2009,7 +1900,7 @@ async fn gate4_20_create_wiki_and_declare_community_release_their_reserved_ids()
     // are shifted by exactly the number of failed commits.
     let tmp = TempRoot::new("h7-subject");
     let path = tmp.store_path();
-    let (store, _) = open_store(&cfg_durable(&path)).expect("open");
+    let store = open_store(&cfg_durable(&path)).expect("open");
     let wiki = mk_wiki(&store, "h7").await;
     let doc = mk_plain_doc(&store, &wiki, "h7-1").await;
     let member = vec![(doc.document_id.clone(), doc.graph.nodes[0].node_id.clone())];
@@ -2030,7 +1921,7 @@ async fn gate4_20_create_wiki_and_declare_community_release_their_reserved_ids()
     // The control: byte-for-byte the same setup and tail, with no failed commit.
     let tmp2 = TempRoot::new("h7-control");
     let path2 = tmp2.store_path();
-    let (control, _) = open_store(&cfg_durable(&path2)).expect("open");
+    let control = open_store(&cfg_durable(&path2)).expect("open");
     let cwiki = mk_wiki(&control, "h7").await;
     let _cdoc = mk_plain_doc(&control, &cwiki, "h7-1").await;
     let (control_wiki, control_comm) = successful_tail(&control, &cwiki).await;
@@ -2051,8 +1942,8 @@ async fn gate4_20_create_wiki_and_declare_community_release_their_reserved_ids()
 // ===========================================================================
 
 /// The fix pass is store-side: it adds no route, no §11 row and no wire field. The
-/// two items it does add are §2.5/§2.12's own obligations (`compose_boot_indexes`
-/// and the boot's persist step), and the pinned surfaces below are unmoved.
+/// **D-3** landing adds one in-memory value (`Store::install_vector_index`) and no
+/// persisted artifact; the pinned surfaces below are unmoved.
 #[test]
 fn gate4_surface_guard_no_new_route_or_wire_code() {
     assert_eq!(
@@ -2066,47 +1957,45 @@ fn gate4_surface_guard_no_new_route_or_wire_code() {
         "§2.14: the 22nd §11 row is unchanged"
     );
 
-    // **GATE-4 RE-CHECK FIX PASS (H-3)** — the **install-site census this guard
-    // lacked** (it counted routes and wire codes only). §5.8(ii) form (2) pins
-    // exactly ONE `swap_snapshot(` in the bin's boot region (`gate4_02` asserts it);
-    // what no witness covered is the **lib** side of the same surface. The census is
-    // a closed list of the `src/` call sites that can install a derived snapshot:
-    //   1. `src/store/durable.rs` — `install_validated_cache`, the install the boot's
-    //      composition reaches through the crate-root `compose_boot_indexes`;
-    //   2. `src/bin/gnosis_server.rs` — the boot's own single site (§5.8(ii)(2));
-    //   3. `src/bin/gnosis_eval.rs` — the P3 eval vehicle, outside the boot path.
-    // `load_derived_artifacts` and `open_store` are **not** in the set (§3.1's pin
-    // (a): the seam installs nothing), which `gate4_04` asserts behaviourally.
-    // **Still open, named (H-3):** the contract permits the *boot's* single install
-    // site only (§3.1's `load_derived_artifacts` row: *"the composition and the swap
-    // remain the boot's"*; P-IM-25: no second `swap_snapshot` call site), while
-    // item 1 above is a **lib-visible** installer — and two landed assertions
-    // (`gate4_04`: *"the ONE installation site installs the validated cache"*, and
-    // `props_dd1`'s per-class snapshot checks) require it. Making it one installer
-    // would contradict those bytes, so the figure is pinned here instead: a THIRD
-    // install site in `src/` now fails this test.
+    // **U2a (D-3) — the install-site census, rewritten.** The derived-cache
+    // install (`install_validated_cache`/`swap_snapshot`) is retired; the only
+    // installer left is the in-memory `install_vector_index`. The census is a
+    // closed list of the `src/` sites that can install an index:
+    //   1. `src/bin/gnosis_server.rs` — the boot's own single site;
+    //   2. `src/bin/gnosis_eval.rs` — the P3 eval vehicle, outside the boot path;
+    //   3. `src/store/durable.rs` — none (no derived artefact is loaded);
+    //   4. `src/store/mod.rs` — the definition only, behind a caller's back never.
     assert_eq!(
-        count(include_str!("../src/store/durable.rs"), ".swap_snapshot("),
-        1,
-        "H-3: exactly one lib install site (the validated-cache install)"
+        count(
+            include_str!("../src/store/durable.rs"),
+            "install_vector_index("
+        ),
+        0,
+        "D-3: the load path never installs an index"
     );
     assert_eq!(
         count(
             include_str!("../src/bin/gnosis_server.rs"),
-            ".swap_snapshot("
+            ".install_vector_index("
         ),
         1,
-        "§5.8(ii) form (2): exactly one install site in the server boot"
+        "exactly one install site in the server boot"
     );
     assert_eq!(
-        count(include_str!("../src/bin/gnosis_eval.rs"), ".swap_snapshot("),
+        count(
+            include_str!("../src/bin/gnosis_eval.rs"),
+            ".install_vector_index("
+        ),
         1,
         "the eval vehicle owns its own install, outside the boot path"
     );
     assert_eq!(
-        count(include_str!("../src/store/mod.rs"), ".swap_snapshot("),
+        count(
+            include_str!("../src/store/mod.rs"),
+            ".install_vector_index("
+        ),
         0,
-        "H-3: the store itself never installs a derived snapshot behind a caller's back"
+        "the store itself never installs an index behind a caller's back"
     );
     assert_eq!(DocState::Draft, DocState::Draft);
 }

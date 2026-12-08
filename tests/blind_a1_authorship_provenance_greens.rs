@@ -324,7 +324,7 @@ async fn a1g04_persisted_carriers_round_trip() {
     };
 
     let (wiki_id, doc_id, canonical, community_id, fact_key) = {
-        let (store, _outcome) =
+        let store =
             open_store(&StoreConfig::durable(&dir)).expect("A1 §5.1: a fresh durable store opens");
         assert_eq!(
             store.durability(),
@@ -404,7 +404,7 @@ async fn a1g04_persisted_carriers_round_trip() {
     };
 
     // The durable reopen: a NEW handle on the SAME path (`A1 §7.1 P-IM-34`).
-    let (reopened, _outcome) =
+    let reopened =
         open_store(&StoreConfig::durable(&dir)).expect("the store reopens on the same path");
 
     let community = reopened
@@ -467,7 +467,7 @@ async fn a1g04_persisted_carriers_round_trip() {
 /// (*"the `canonical_id: None` case with a `HumanSenior` argument"*).
 #[tokio::test]
 async fn a1g05_engine_chosen_canonical_records_system() {
-    let (store, _a) = open_store(&StoreConfig::in_memory()).expect("in-memory store");
+    let store = open_store(&StoreConfig::in_memory()).expect("in-memory store");
     let wiki = store.create_wiki("a1g05-wiki").await.expect("wiki");
     let doc = store
         .create_document(
@@ -599,7 +599,7 @@ async fn a1g05_engine_chosen_canonical_records_system() {
 /// were created with) + note 16; §7.1 `P-IM-35`; `engine-wire-contract.md` §14.3 clause 5.
 #[tokio::test]
 async fn a1g06_merge_record_is_the_r_c_max() {
-    let (store, _a) = open_store(&StoreConfig::in_memory()).expect("in-memory store");
+    let store = open_store(&StoreConfig::in_memory()).expect("in-memory store");
     let wiki = store.create_wiki("a1g06-wiki").await.expect("wiki");
     let doc = store
         .create_document(
@@ -778,7 +778,7 @@ async fn a1g06_merge_record_is_the_r_c_max() {
 /// carried before the call"*), §7.1 `P-SM-10`, §14.3 clause 6(d).
 #[tokio::test]
 async fn a1g07_rederive_preserves_provenance() {
-    let (store, _a) = open_store(&StoreConfig::in_memory()).expect("in-memory store");
+    let store = open_store(&StoreConfig::in_memory()).expect("in-memory store");
     let wiki = store.create_wiki("a1g07-wiki").await.expect("wiki");
     let doc = store
         .create_document(
@@ -856,7 +856,7 @@ async fn a1g07_rederive_preserves_provenance() {
 /// no `authorship`."*).
 #[tokio::test]
 async fn a1g08_set_reference_state_is_not_a_carrier_write() {
-    let (store, _a) = open_store(&StoreConfig::in_memory()).expect("in-memory store");
+    let store = open_store(&StoreConfig::in_memory()).expect("in-memory store");
     let wiki = store.create_wiki("a1g08-wiki").await.expect("wiki");
     let doc = store
         .create_document(
@@ -949,7 +949,7 @@ async fn a1g08_set_reference_state_is_not_a_carrier_write() {
 async fn a1g09_v1_artifact_is_refused() {
     let dir = temp_dir("a1g09");
     {
-        let (_store, _outcome) =
+        let _store =
             open_store(&StoreConfig::durable(&dir)).expect("first boot writes a fresh artifact");
     }
     let artifact = find_artifact(&dir);
@@ -1055,7 +1055,7 @@ async fn a1g09_v1_artifact_is_refused() {
 async fn a1g10_dropped_authorship_key_is_refused() {
     let dir = temp_dir("a1g10");
     let carriers = {
-        let (store, _outcome) =
+        let store =
             open_store(&StoreConfig::durable(&dir)).expect("first boot writes a fresh artifact");
         let wiki = store.create_wiki("a1g10-wiki").await.expect("wiki");
         let doc = store
@@ -1154,7 +1154,7 @@ async fn a1g10_dropped_authorship_key_is_refused() {
             "RED (class): A1 §5.3 item 2 / §12 item 9 pin `OpenError::Corrupt(_)` for the \
              dropped-key artifact; observed {other:?}"
         ),
-        Ok((store, _outcome)) => panic!(
+        Ok(store) => panic!(
             "RED (mint): A1 §5.3 items 1/2 — a v2 artifact with the `authorship` key removed by hand \
              was ACCEPTED. `#[serde(default)]` on a carrier (or a defaulted provenance) would let the \
              engine serve a record whose provenance it never recorded: fail closed, never mint. \
@@ -1191,7 +1191,7 @@ async fn a1g10_dropped_authorship_key_is_refused() {
 /// `P-IM-37`, `engine-wire-contract.md` §14.3 clause 1 + note 3.
 #[tokio::test]
 async fn a1g11_seven_surfaces_record_presented_verbatim() {
-    let (store, _a) = open_store(&StoreConfig::in_memory()).expect("in-memory store");
+    let store = open_store(&StoreConfig::in_memory()).expect("in-memory store");
     let wiki = store.create_wiki("a1g11-wiki").await.expect("wiki");
     let doc = store
         .create_document(
@@ -1424,7 +1424,7 @@ async fn a1g11_seven_surfaces_record_presented_verbatim() {
 /// `authorship` field."*).
 #[tokio::test]
 async fn a1g12_propose_candidate_records_on_the_accepted_path_only() {
-    let (store, _a) = open_store(&StoreConfig::in_memory()).expect("in-memory store");
+    let store = open_store(&StoreConfig::in_memory()).expect("in-memory store");
     let wiki = store.create_wiki("a1g12-wiki").await.expect("wiki");
     let doc = store
         .create_document(
@@ -1538,7 +1538,7 @@ async fn a1g12_propose_candidate_records_on_the_accepted_path_only() {
 /// `canonical = e2` ⇒ `Ok(None)` for `e1` … and the new value for `e2`"*), §12 item 12.
 #[tokio::test]
 async fn a1g13_remove_pin_prior_canonical_is_an_alias() {
-    let (store, _a) = open_store(&StoreConfig::in_memory()).expect("in-memory store");
+    let store = open_store(&StoreConfig::in_memory()).expect("in-memory store");
     let wiki = store.create_wiki("a1g13-wiki").await.expect("wiki");
     let doc = store
         .create_document(
@@ -1783,7 +1783,7 @@ async fn a1g14_insufficient_authority_is_absent() {
 
     // (iii) the behavioural negative: a LOWER-authority write is not refused (`§2.3` item 4 —
     //       "no path in this unit compares two authorities"; `§1`'s "no enforcement" clause).
-    let (store, _a) = open_store(&StoreConfig::in_memory()).expect("in-memory store");
+    let store = open_store(&StoreConfig::in_memory()).expect("in-memory store");
     let wiki = store.create_wiki("a1g14-wiki").await.expect("wiki");
     let doc = store
         .create_document(
@@ -1875,8 +1875,7 @@ async fn a1g14_insufficient_authority_is_absent() {
 #[tokio::test]
 async fn a1g15_v2_artifact_carries_the_key() {
     let dir = temp_dir("a1g15");
-    let (store, _outcome) =
-        open_store(&StoreConfig::durable(&dir)).expect("a fresh durable store opens (V-2)");
+    let store = open_store(&StoreConfig::durable(&dir)).expect("a fresh durable store opens (V-2)");
     assert_eq!(
         store.epoch(),
         0,
@@ -1985,14 +1984,11 @@ async fn a1g16_cross_process_restart() {
         .expect("re-executing this test binary in helper mode");
 
     // Phase 1: the child's own process created and opened the store at this path and reported the
-    // document id it minted (the parent never assumes an engine-assigned id).
-    wait_for_file(&doc_file);
-    let doc_id = DocumentId(
-        std::fs::read_to_string(&doc_file)
-            .expect("the child's document-id report")
-            .trim()
-            .to_string(),
-    );
+    // document id it minted (the parent never assumes an engine-assigned id). The wait is for a
+    // **non-empty** report, not merely for the file's existence: `std::fs::write` creates the file
+    // before its bytes are written, so a bare `exists()` poll can read an empty id and then query a
+    // key (`("", "n1")`) that never existed — the one scheduling race this barrier had.
+    let doc_id = wait_for_doc_id(&doc_file);
 
     // Phase 2: the child writes the three carriers through the public API, acknowledges, exits.
     touch(&go);
@@ -2004,7 +2000,7 @@ async fn a1g16_cross_process_restart() {
     );
 
     // A NEW PROCESS booted on that path — this one — must read the carriers back.
-    let (reopened, _outcome) = open_store(&StoreConfig::durable(&path))
+    let reopened = open_store(&StoreConfig::durable(&path))
         .expect("a second process boots on the path the first process wrote");
 
     let wikis = reopened.list_wikis().await.expect("list_wikis");
@@ -2084,7 +2080,7 @@ fn child_run(path: &Path, go: &Path, ack: &Path, doc_file: &Path) -> i32 {
         .build()
         .expect("a tokio runtime for the helper");
     let result = runtime.block_on(async {
-        let (store, _outcome) =
+        let store =
             open_store(&StoreConfig::durable(path)).map_err(|e| format!("open_store: {e:?}"))?;
 
         let wiki = store
@@ -2166,6 +2162,25 @@ fn wait_for_file(path: &Path) {
         assert!(
             Instant::now() < deadline,
             "the barrier file `{}` never appeared within 60s",
+            path.display()
+        );
+        std::thread::yield_now();
+    }
+}
+
+/// Wait for a **non-empty** document-id report and return it (the phase-1 barrier).
+fn wait_for_doc_id(path: &Path) -> DocumentId {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            let id = text.trim();
+            if !id.is_empty() {
+                return DocumentId(id.to_string());
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the document-id report `{}` never carried an id within 60s",
             path.display()
         );
         std::thread::yield_now();

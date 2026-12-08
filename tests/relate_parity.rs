@@ -11,11 +11,11 @@ use std::sync::Arc;
 
 use gnosis::relate::RelateStore;
 use gnosis::{
-    CreateDocumentRequest, DeclareCommunityOptions, DerivedIndexes, DocState, DocumentId, Edge,
-    EdgeKind, EmbeddingProvider, EngineState, FieldType, FirstPassOptions, Graph, LexicalIndex,
-    ListDocumentsFilter, ListFactsFilter, Node, NodeId, NodeKind, QueryMode, RagQueryOptions,
-    RagStore, ReferenceState, ResolveEntitiesOptions, ResolveOptions, Store, StoreError,
-    UpdateDocumentRequest, VectorIndex, WikiId,
+    CreateDocumentRequest, DeclareCommunityOptions, DocState, DocumentId, Edge, EdgeKind,
+    EmbeddingProvider, EngineState, FieldType, FirstPassOptions, Graph, ListDocumentsFilter,
+    ListFactsFilter, Node, NodeId, NodeKind, QueryMode, RagQueryOptions, RagStore, ReferenceState,
+    ResolveEntitiesOptions, ResolveOptions, Store, StoreError, UpdateDocumentRequest, VectorIndex,
+    WikiId,
 };
 
 const DIM: usize = 4;
@@ -186,11 +186,7 @@ async fn seed_gnosis() -> (Store, Fixture) {
             vec_for(&n.node_id.0),
         );
     }
-    store.swap_snapshot(DerivedIndexes {
-        lexical: Some(LexicalIndex { built: true }),
-        vectors: Some(idx),
-        epoch: store.epoch(),
-    });
+    store.install_vector_index(idx);
     store.set_engine_state(EngineState::Ready);
     store.set_embedding_provider(Arc::new(FixedProvider(vec![1.0, 0.31, 0.0, 0.0])));
 

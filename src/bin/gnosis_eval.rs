@@ -12,8 +12,8 @@
 
 use gnosis::{
     contextual_precision, contextual_recall, mrr_at_k, ndcg_at_k, CreateDocumentRequest,
-    DerivedIndexes, DocumentId, Edge, EdgeKind, EmbeddingProvider, EngineState, FieldType, Graph,
-    Node, NodeId, NodeKind, QueryMode, RagQueryOptions, RagResult, RagStore, Store, StoreError,
+    DocumentId, Edge, EdgeKind, EmbeddingProvider, EngineState, FieldType, Graph, Node, NodeId,
+    NodeKind, QueryMode, RagQueryOptions, RagResult, RagStore, Store, StoreError,
     UpdateDocumentRequest, VectorIndex, WikiId,
 };
 use serde::Deserialize;
@@ -276,11 +276,7 @@ async fn seed_store(
         for ((d, n), v) in vector_entries {
             vi.entries.insert((d, n, FieldType::Full), v);
         }
-        store.swap_snapshot(DerivedIndexes {
-            lexical: None,
-            vectors: Some(vi),
-            epoch: 1,
-        });
+        store.install_vector_index(vi);
     }
 
     Ok((store, key_map, wiki_map))

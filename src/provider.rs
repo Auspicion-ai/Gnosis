@@ -1,7 +1,7 @@
 //! §7.2 P2 §9.5.6 surface #6 + `(R1)`/`(R2)` — the **provider request bound**
 //! and the knob's pure resolver: the two lib-visible seams a `[[bin]]`-only
 //! obligation needs so it stays assertable from `cargo test`
-//! (`boot_wiring`/`build_boot_vector_index` are the F11 precedent).
+//! (`boot_wiring`/`build_vector_index` are the F11 precedent).
 //!
 //! Nothing here reads configuration, the environment, the network or the store:
 //! [`resolve_provider_timeout`] is a pure, total `Option<&str> → Duration`

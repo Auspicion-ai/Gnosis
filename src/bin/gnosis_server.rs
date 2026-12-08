@@ -52,62 +52,32 @@ use gnosis::wire::graph::{
 use gnosis::wire::sse::encode_event;
 use gnosis::wire::status::health;
 use gnosis::{
-    boot_wiring, classify_cursor, compose_boot_indexes, decode_query_request, provider_client,
-    request_decode_status, server_status, BootProvider, DeclareCommunityOptions, DerivedIndexes,
-    Document, Edge, EmbeddingProvider, EngineState, JournalEntry, MergeFactsOptions, Node,
-    QueryDecodeError, QueryPath, RagStore, ResolveEntitiesOptions, SseParams, StoreError, WikiId,
+    boot_wiring, classify_cursor, decode_query_request, provider_client, request_decode_status,
+    server_status, BootProvider, DeclareCommunityOptions, Document, Edge, EmbeddingProvider,
+    JournalEntry, MergeFactsOptions, Node, QueryDecodeError, QueryPath, RagStore,
+    ResolveEntitiesOptions, SseParams, StoreError, WikiId,
 };
 
 type AppState = Arc<Store>;
 
-/// `U5-INDEX-AVAILABILITY` M5 (§4.5) — **the operator-only repair route**:
-/// `POST /engine/maintenance`, its own handler, no body, no path/query parameter.
+/// **D-3 (`docs/specs/relate-cutover-spec.md` §4.2 / §13)** — the operator-only
+/// maintenance route: `POST /engine/maintenance`, its own handler, no body, no
+/// path/query parameter.
 ///
-/// The handler is a thin wire shell over `gnosis::rebuild_vector_index`: it calls
-/// the entry point and then renders **existing** statuses only (§4.5's table):
-///
-/// * **row 1 (200 `index_rebuilt`)** — `Ok(true)` **and** §4.6's joint read holds
-///   at the handler's own read (the flag, the freshness predicate and the served
-///   leg). `index_rebuilt` is a MESSAGE-LEVEL token in the body, never a §11 wire
-///   code and never a `StoreError` rendering (the `resync_required` precedent);
-/// * **row 1b (503)** — `Ok(true)` while the joint read does **not** hold: the
-///   epoch axis (the store moved between the entry point's verify and this read)
-///   or the engine-state axis (the index is fresh and the flag reads `true`, while
-///   the served leg refuses because the engine is not `Ready`);
-/// * **row 2 (503)** — `Ok(false)`: nothing was installed (no provider, or
-///   raced-and-discarded);
-/// * **row 3 (503 `embedding_unavailable`)** — the build's own `Err`.
-///
-/// **The handler discriminates by NEITHER axis nor cause:** every refusal renders
-/// `transport_error_response(&e)` — the shared `{"code","message"}` body — so the
-/// `code` is `server_status(&e)`'s own for the leg that refused and **never a
-/// literal**. Reading store state and the store's epoch is not configuration: the
-/// bin's closed FIVE-read set is untouched, and the discard stays silent (no
-/// diagnostic line, no new spelling — §1.2 item 10).
+/// The route's effect is **the lexical sidecar and nothing else**
+/// (`Store::rebuild_lexical_index`): no `gnosis-derived.json` is written, no
+/// vector index is installed, and the epoch/journal/engine-state are untouched.
+/// On the legacy store the lexical leg is derived from the graph at read time, so
+/// the pass is a no-op by construction; after U1c the same effect is the relate
+/// adapter's tantivy `rebuild_lexical`. The success body keeps the message-level
+/// `index_rebuilt` token (never a §11 wire code); a refusal is the shared
+/// `{"code","message"}` projection of the leg's own error.
 async fn engine_maintenance_handler(State(store): State<AppState>) -> Response {
-    match gnosis::rebuild_vector_index(&store).await {
-        // Rows 1/1b — an `Ok(true)` is NOT the licence for a 200: §4.6's joint read
-        // is evaluated here, after the entry point returned, and a read that does
-        // not hold takes the refusal path.
-        Ok(true) => {
-            let status = store.get_engine_status().await;
-            let fresh = gnosis::vector_index_is_fresh(&store.snapshot(), store.epoch());
-            if !status.subsystems.vector || !fresh || status.state != EngineState::Ready {
-                // The readiness term is the served leg's own first refusal (the
-                // pre-READY gate precedes the freshness leg), and the freshness term
-                // is the explicit leg's own `VectorIndexUnavailable`. The code
-                // follows the leg that refused in each case — and it is
-                // `server_status`'s, never a literal.
-                let refusal = if status.state != EngineState::Ready {
-                    StoreError::EngineUnavailable
-                } else {
-                    StoreError::VectorIndexUnavailable
-                };
-                return transport_error_response(&refusal);
-            }
+    match store.rebuild_lexical_index() {
+        Ok(()) => {
             let body = serde_json::json!({
                 "code": "index_rebuilt",
-                "message": "the derived vector index was re-derived, verified and installed",
+                "message": "the lexical index was rebuilt from the graph",
             })
             .to_string();
             (
@@ -117,19 +87,6 @@ async fn engine_maintenance_handler(State(store): State<AppState>) -> Response {
             )
                 .into_response()
         }
-        // Row 2 — nothing was installed (no wired provider, or raced-and-discarded).
-        // The honest refusal is the freshness leg's own: on a `Ready` store it is
-        // FS-14's `VectorIndexUnavailable`, and on a non-`Ready` store the pre-READY
-        // gate fires first, so it is FS-8's `EngineUnavailable`.
-        Ok(false) => {
-            let refusal = if store.get_engine_status().await.state == EngineState::Ready {
-                StoreError::VectorIndexUnavailable
-            } else {
-                StoreError::EngineUnavailable
-            };
-            transport_error_response(&refusal)
-        }
-        // Row 3 — the build's own `Err`, rendered through the shared map.
         Err(e) => transport_error_response(&e),
     }
 }
@@ -1094,14 +1051,6 @@ struct OllamaProvider {
 }
 
 impl OllamaProvider {
-    /// §2.12's identity clause (a)'s vehicle clause — the configured provider
-    /// **kind**: the same resolved pair reaches the provider constructor and
-    /// `StoreConfig`, so the validation key's third term is an input rather than a
-    /// probe outcome.
-    fn kind(&self) -> &'static str {
-        "ollama"
-    }
-
     /// `Some` only when `GNOSIS_SERVER_OLLAMA_URL` is set (the server does NOT
     /// fabricate a provider — without the env var no provider is wired).
     ///
@@ -1180,15 +1129,14 @@ impl EmbeddingProvider for OllamaProvider {
 /// (unset ⇒ in-memory, byte-identical to before this unit; no CLI flag, no config
 /// file). Read in the same resolution step as the provider's URL/model, so an
 /// invalid value is a **boot failure before the bind** (§2.9's fail-closed rule).
-fn store_config(identity: Option<(&str, &str)>) -> gnosis::StoreConfig {
-    let value = std::env::var("GNOSIS_SERVER_STORE_PATH").ok();
-    let cfg = match value {
+///
+/// **D-3:** the configured provider identity is no longer part of the store
+/// config — it was §2.12's validation-key term and the derived cache is retired;
+/// the boot's own provider probe is what the in-memory index build receives.
+fn store_config() -> gnosis::StoreConfig {
+    match std::env::var("GNOSIS_SERVER_STORE_PATH").ok() {
         None => gnosis::StoreConfig::in_memory(),
         Some(path) => gnosis::StoreConfig::durable(path),
-    };
-    match identity {
-        Some((kind, model)) => cfg.with_provider_identity(kind, model),
-        None => cfg,
     }
 }
 
@@ -1200,25 +1148,23 @@ async fn main() {
     // stderr diagnostic + a non-zero exit BEFORE the loopback bind: no port is
     // listening, so no HTTP status is produced at all (F-7).
     let probe_provider = OllamaProvider::from_env();
-    let identity = probe_provider.as_ref().map(|p| (p.kind(), p.model.clone()));
-    let config = store_config(identity.as_ref().map(|(k, m)| (*k, m.as_str())));
-    let (store, _load_outcome) = match gnosis::open_store(&config) {
-        Ok(v) => v,
+    let config = store_config();
+    let store = match gnosis::open_store(&config) {
+        Ok(store) => store,
         Err(e) => {
             eprintln!("gnosis-server: the durable store could not be opened: {e}");
             std::process::exit(1);
         }
     };
     let store = Arc::new(store);
-    // §6 boot sequence + §9.5.2 (U3) + §9.5.5 (U5): probe the provider, build the
+    // §6 boot sequence + §9.5.2 (U3) + **D-3**: probe the provider, build the
     // `BootProvider`, then apply ONLY the `EngineState` `boot_wiring` returns,
-    // plus the boot's own wiring — the snapshot swap and, only in the
-    // `Reachable` case, `set_embedding_provider`. The returned flag vector is
-    // the DERIVED projection (an assertion surface), so it is NOT applied: the
-    // boot writes **no** flag mask, and `GET /engine/status` derives the honest
-    // vector from what was actually wired (no fabricated READY, and no
+    // plus the boot's own wiring — the in-memory vector index install (the
+    // `Reachable` case only) and `set_embedding_provider`. The returned flag
+    // vector is the DERIVED projection (an assertion surface), so it is NOT
+    // applied: the boot writes **no** flag mask, and `GET /engine/status` derives
+    // the honest vector from what was actually wired (no fabricated READY, and no
     // `embedding:true` when no provider is wired).
-    let boot_snapshot = DerivedIndexes::default();
     let (provider, wired): (BootProvider, Option<Arc<dyn EmbeddingProvider>>) = match probe_provider
     {
         None => (BootProvider::Absent, None),
@@ -1231,91 +1177,42 @@ async fn main() {
             }
         }
     };
-    // §9.5.5 (U5) — the boot index build, now the **fallback** of the §2.12
-    // load-or-rebuild step below. Built for a `Reachable` provider only (an
+    // **D-3 (`relate-cutover-spec.md` §13)** — the in-memory vector-index build,
+    // in its pinned place: AFTER the provider probe and BEFORE the engine-state
+    // application. Built for a `Reachable` provider only (an
     // `Absent`/`Unreachable` boot passes no provider, so **no** `embed` call is
-    // attempted and the index-free snapshot is kept unchanged), over the whole
-    // store's corpus, and composed into the snapshot from the returned
-    // `Option<VectorIndex>` alone — the rest of the boot snapshot is untouched:
-    //   * `Ok(Some(vi))` ⇒ an index-bearing snapshot (an empty index included);
-    //   * `Ok(None)`     ⇒ `vectors: None` (no provider: nothing to build);
-    //   * `Err(_)`       ⇒ the failed build's `Err` is discarded with the whole
-    //     local index; `built.ok().flatten()` leaves `vectors: None`.
-    // The provider was probed successfully, so it IS wired even on the failure
-    // branch — the one behavioural difference from the `Unreachable` branch.
-    //
-    // §D-D1 §2.5/§2.12 — **the load-or-rebuild step**, in its pinned place: AFTER
-    // the provider probe (the probe decides M-3's rebuild-vs-nothing column and
-    // whether a rebuild can run at all) and BEFORE the composition and the ONE
-    // install site below.
-    //
-    // * `load_derived_artifacts` is the §3.1 lib-visible load seam: it runs
-    //   §2.12's validate-and-load step, **installs nothing** (`swap_snapshot` is
-    //   the boot's single site, below) and reports which path ran
-    //   (`Loaded` / `Rebuilt{class}` / `Absent`).
-    // * `compose_boot_indexes` performs the pinned step itself — a full key match
-    //   installs the validated cache and returns its vectors with **no**
-    //   `build_boot_vector_index(` call at all; any mismatch **rebuilds**, the
-    //   fallback. The composed `vectors` term below is bound from THIS call, never
-    //   from a bare build call.
-    // * `Err(_)` ⇒ a `Reachable` provider whose *rebuild* failed: the failed
-    //   build's `Err` is discarded with the whole local index, exactly as before.
-    let load_outcome = gnosis::load_derived_artifacts(&store, &config);
-    let built = compose_boot_indexes(&store, wired.as_ref()).await;
-    let build_ok = built.is_ok();
-    // §9.5.6 surface #4 (`P-IM-19`) — on a build `Err` the boot writes **one**
-    // operator-read stderr line, BEFORE the composition that consumes `built` (so
-    // the reason is visible even when the composition and the wiring below it are
-    // unchanged), and changes nothing else: no state, no flag, no `last_error`,
-    // no wire code. The bin's own `eprintln!` stderr precedent — no logging crate.
-    if let Err(err) = &built {
-        eprintln!("gnosis-server: boot vector-index build failed: {err}");
-    }
-    // **GATE-4 RE-CHECK FIX PASS (H-6)** — the load step's own report, **wired**
-    // (it was read and discarded: `let _ = &load_outcome;`). §2.12 pins the
-    // mismatch classes' observation as a **stderr diagnostic naming the class**
-    // (M-1/M-2/M-3/M-5/M-6 always; M-4 only where the artifact was expected, i.e.
-    // on a store that has already committed — a fresh store's absence is normal,
-    // §2.12's M-4 row). The report term itself stays unwired: it is never a wire
-    // value and never a stored flag (§5.8(i)(c)).
-    if let Ok(gnosis::DerivedLoadOutcome::Rebuilt { class }) = &load_outcome {
-        if !(*class == gnosis::DerivedMismatch::M4 && store.epoch() == 0) {
-            eprintln!("gnosis-server: derived cache mismatch ({class:?}), rebuilding the index");
-        }
-    }
-    // §9.5.6 rule 2 (`P-IM-18`) — the composed snapshot's epoch is the STORE's
-    // epoch: the build reads the store and writes nothing to it, so that epoch is
-    // the same before and after it and the boot's own index is genuinely FRESH
-    // (without the term a boot index would read stale-by-construction on any
-    // store whose epoch is non-zero). Both branches compose with it.
-    let snapshot = DerivedIndexes {
-        vectors: built.ok().flatten(),
-        epoch: store.epoch(),
-        ..boot_snapshot
+    // attempted and the handle keeps no index), over the whole store's corpus, and
+    // installed through the one `install_vector_index` site. Nothing is persisted:
+    // there is no derived cache and no load step; the next boot rebuilds.
+    //   * `Ok(vi)` ⇒ the index is installed (an empty corpus gives an empty index);
+    //   * `Err(_)` ⇒ the failed build is discarded whole and `vector` stays the
+    //     provider-wired capability; the boot keeps `Ready` (the provider IS wired)
+    //     and writes one operator-read stderr line (`P-IM-19`'s landed shape).
+    let built = match &wired {
+        Some(provider) => Some(gnosis::build_vector_index(&store, provider).await),
+        None => None,
     };
-    // A failed `Reachable` build degrades through the EXISTING
-    // `boot_wiring(BootProvider::Unreachable, &snapshot)`-shaped derived pair —
-    // no new branch, no new state — while the `Reachable` branch keeps `Ready`.
-    // The returned flag vector is discarded (the store derives its own at read
-    // time), so the failure branch writes **no** mask either.
+    let mut build_ok = true;
+    if let Some(Err(err)) = &built {
+        eprintln!("gnosis-server: boot vector-index build failed: {err}");
+        build_ok = false;
+    }
+    if let Some(Ok(index)) = built {
+        store.install_vector_index(index);
+    }
+    // A failed `Reachable` build degrades the ENGINE STATE through the EXISTING
+    // `boot_wiring(BootProvider::Unreachable)`-shaped pair — no new branch, no new
+    // state — while the `Reachable` branch keeps `Ready`. The returned flag vector
+    // is discarded (the store derives its own at read time), so the failure branch
+    // writes **no** mask either.
     let (state, _derived_flags) = match provider {
         BootProvider::Reachable(reachable) if build_ok => {
-            boot_wiring(BootProvider::Reachable(reachable), &snapshot)
+            boot_wiring(BootProvider::Reachable(reachable))
         }
-        BootProvider::Reachable(_) => boot_wiring(BootProvider::Unreachable, &snapshot),
-        BootProvider::Absent => boot_wiring(BootProvider::Absent, &snapshot),
-        BootProvider::Unreachable => boot_wiring(BootProvider::Unreachable, &snapshot),
+        BootProvider::Reachable(_) => boot_wiring(BootProvider::Unreachable),
+        BootProvider::Absent => boot_wiring(BootProvider::Absent),
+        BootProvider::Unreachable => boot_wiring(BootProvider::Unreachable),
     };
-    store.swap_snapshot(snapshot);
-    // §D-D1 §2.12 (gate-4 finding 3) — **the production writer of the persisted
-    // derived cache.** The §2.8/§2.12 fold is not satisfied by a test-only seam:
-    // the boot persists the index it just composed/installed under the store's own
-    // `epoch` (the validation key's corpus term) so the NEXT boot can take the
-    // validated `Loaded` path instead of re-embedding the corpus. Best-effort by
-    // §2.12's M-5 role split (a cache-write failure costs a rebuild, never the
-    // boot); no identity configured (`Absent`) or nothing built ⇒ nothing written
-    // (an empty cache would be a false "validated" claim).
-    store.persist_boot_derived_cache();
     if let Some(provider) = wired {
         store.set_embedding_provider(provider);
     }

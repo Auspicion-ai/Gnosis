@@ -32,8 +32,7 @@ use gnosis::{
 };
 // §9.5.2 U3 additions (probe 6: the `boot_wiring`-vs-derived coupling).
 use gnosis::{
-    boot_wiring, BootProvider, DerivedIndexes, EmbeddingProvider, FieldType, RagStore, Store,
-    VectorIndex,
+    boot_wiring, BootProvider, EmbeddingProvider, FieldType, RagStore, Store, VectorIndex,
 };
 use std::future::Future;
 use std::pin::Pin;
@@ -1226,32 +1225,33 @@ async fn boot_wiring_couples_to_the_derived_read() {
     /// `Absent`/`Unreachable` shape and every non-boot-constructed store), or
     /// index-bearing (`ready_vectors == true` — the post-U5 `Reachable` boot
     /// shape, which the amended V-8.1 fixture projects).
-    fn boot_snapshot(ready_vectors: bool) -> DerivedIndexes {
-        let mut snapshot = DerivedIndexes::default();
-        if ready_vectors {
-            let mut vi = VectorIndex::default();
-            vi.entries.insert(
-                (
-                    DocumentId("d1".to_string()),
-                    NodeId("n1".to_string()),
-                    FieldType::Full,
-                ),
-                vec![1.0, 0.0],
-            );
-            snapshot.vectors = Some(vi);
+    fn boot_index(ready_vectors: bool) -> Option<VectorIndex> {
+        if !ready_vectors {
+            return None;
         }
-        snapshot
+        let mut vi = VectorIndex::default();
+        vi.entries.insert(
+            (
+                DocumentId("d1".to_string()),
+                NodeId("n1".to_string()),
+                FieldType::Full,
+            ),
+            vec![1.0, 0.0],
+        );
+        Some(vi)
     }
 
     /// Apply the pinned wiring path (never a mask write) and read the store.
     async fn derived_read(
         provider: BootProvider,
         wired: Option<Arc<dyn EmbeddingProvider>>,
-        snapshot: DerivedIndexes,
+        index: Option<VectorIndex>,
     ) -> EngineSubsystems {
-        let (state, _flags) = boot_wiring(provider, &snapshot);
+        let (state, _flags) = boot_wiring(provider);
         let store = Store::new();
-        store.swap_snapshot(snapshot);
+        if let Some(index) = index {
+            store.install_vector_index(index);
+        }
         if let Some(p) = wired {
             store.set_embedding_provider(p);
         }
@@ -1264,7 +1264,7 @@ async fn boot_wiring_couples_to_the_derived_read() {
     let reached = derived_read(
         BootProvider::Reachable(Arc::new(Provider { available: true })),
         Some(Arc::new(Provider { available: true })),
-        boot_snapshot(true),
+        boot_index(true),
     )
     .await;
     assert_eq!(
@@ -1279,7 +1279,7 @@ async fn boot_wiring_couples_to_the_derived_read() {
     );
 
     // (2) V-8.2's producer: no provider at all ⇒ no `embedding` claim.
-    let absent = derived_read(BootProvider::Absent, None, boot_snapshot(false)).await;
+    let absent = derived_read(BootProvider::Absent, None, boot_index(false)).await;
     assert_eq!(
         absent,
         honest_degraded_subsystems(),
@@ -1288,7 +1288,7 @@ async fn boot_wiring_couples_to_the_derived_read() {
     // (3) …and the CONFIGURED-but-UNREACHABLE boot derives the same honest
     // vector (the boot wires no provider in that branch), so the two boot
     // outcomes of §9.5.2's table agree with one literal.
-    let unreachable = derived_read(BootProvider::Unreachable, None, boot_snapshot(false)).await;
+    let unreachable = derived_read(BootProvider::Unreachable, None, boot_index(false)).await;
     assert_eq!(
         unreachable,
         honest_degraded_subsystems(),
@@ -1301,7 +1301,7 @@ async fn boot_wiring_couples_to_the_derived_read() {
     let u5 = derived_read(
         BootProvider::Reachable(Arc::new(Provider { available: true })),
         Some(Arc::new(Provider { available: true })),
-        boot_snapshot(true),
+        boot_index(true),
     )
     .await;
     let u5_expected = honest_ready_subsystems();

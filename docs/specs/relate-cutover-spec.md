@@ -621,3 +621,67 @@ tests that need the relate-backed crate-root `Store`
 `a_stale_sidecar_costs_a_rebuild_not_a_refused_boot`,
 `maintenance_rebuilds_only_the_lexical_sidecar`,
 `a_mutation_is_visible_to_the_ann_leg_immediately`) move to U2/U1c accordingly.
+
+## 14. U2a landed (2026-12-08) — the durable derived seam is gone
+
+**Scope.** §13's deferred half: the **legacy store's** durable derived-cache
+seam. The durable artifact itself (`gnosis-store.json`), the commit/floor
+semantics and the relate-backed served path are **U2b/U1c**, untouched here.
+
+**Removed (the seam).** `DerivedIndexes`, `DerivedMismatch`,
+`DerivedLoadOutcome`, `LexicalIndex` (the BM25 marker), `vector_index_is_fresh`,
+`build_boot_vector_index`, `load_derived_artifacts`, `compose_boot_indexes`,
+`install_validated_cache`, `persist_derived_cache`/`persist_boot_derived_cache`
+and the payload writer, the `gnosis-derived.json` path/format/validation key
+(`DERIVED_MAGIC`/`DERIVED_FILE`/`DerivedArtifact`/`DerivedVectorEntry`), the
+`ValidatedCache`/`load_validated_cache` step, the `Store::provider_identity`
+handle field and its accessor, and the boot's load→compose→install→persist
+chain. `open_store` now returns `Result<Store, OpenError>`.
+
+**What replaces it.** One public in-memory value on the legacy store —
+`Store::vector_index()` / `install_vector_index()` — built from the graph at open
+by `build_vector_index(&store, &provider)` and installed once by the boot. No
+artifact, no epoch term, no validation key, no refused boot, and **no
+stale-index fail-state**: an absent index is an empty ANN (`Ok(vec![])`).
+`subsystems.vector` is now the **provider-wired capability** (`vector ==
+embedding == embedding_provider().is_some()`), exactly the relate adapter's
+value, and `boot_wiring(BootProvider)` keeps the state/flag split.
+`POST /engine/maintenance` is re-homed to `Store::rebuild_lexical_index()`
+(lexical only; the legacy lexical leg is live-derived, so the pass touches
+nothing — after U1c the adapter's tantivy rebuild is the served effect).
+
+**Retained rows rewritten (not retired).** `props_dd1` `P-IM-20`…`P-IM-24`
+(dropped derived-validation assertions; the equivalent graph/rebuild claims are
+asserted — the corrupted-path family, the failed-commit no-move probes, the
+restored-state equality, the epoch/floor relation, and the id no-reuse across
+restore are all unchanged in claim), `blind_dd1` `g16`/`g17`/`g19`,
+`blind_dd2` `g14`, the 16 `props_gnosis_server` u5/u6 rows
+(`P-IM-10`…`P-IM-19`, `P-SM-7`, `P-SM-8`, `P-TP-5`; `P-TP-6` needed no
+claim change), and the non-row derived-cache tests in
+`dd1_durable_store_conformance`, `dd1_gate4_host_findings`,
+`blind_u3_status_honesty_greens`, `wire_conformance`, `rag_query_integration`,
+`retrieval_stack_integration`, `props_retrieval`, `relate_parity`. **No row was
+retired** (delta 0 from the rewrites).
+
+**New acceptance tests (the two §5 U3 tests possible now).**
+`no_derived_artifact_is_written` and
+`maintenance_rebuilds_only_the_lexical_sidecar`
+(`tests/u2a_derived_seam_retirement.rs`, `+2`).
+
+**Measured.** Full suite **1,328 passed / 0 failed / 5 ignored** (unchanged from
+§13) **plus the two new tests = 1,330 / 0 / 5**;
+`scripts/test-relate.sh` **273 / 0 / 5**; `cargo build`,
+`cargo clippy --all-targets` and `cargo fmt --check` clean.
+
+**Deferred, named.**
+* **U1c:** `the_lexical_sidecar_is_rebuilt_at_open`,
+  `a_stale_sidecar_costs_a_rebuild_not_a_refused_boot` and
+  `a_mutation_is_visible_to_the_ann_leg_immediately` need the relate-backed
+  crate-root `Store`; the legacy oracle's `rebuild_lexical_index` is a
+  by-construction no-op until the adapter is served.
+* **U2b:** the durable artifact's own semantics (one-commit mutation, token,
+  three-valued axis, recovery/refuse, floor) and the `durable-store-spec.md`
+  §2.12 prose (superseded by D-3; the spec text is not edited here).
+* **U1c/U2b:** `StoreConfig::with_provider_identity`/`ProviderIdentity` remain a
+  pinned, now-inert configuration value (the §2.12 key's third term); the relate
+  WAL/token/fence semantics land on the served path.

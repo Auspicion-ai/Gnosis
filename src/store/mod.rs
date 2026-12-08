@@ -32,9 +32,10 @@ use std::fmt;
 
 /// D-D1 — the durable store (§2–§2.15): the configuration value, the open
 /// taxonomy, the atomic commit, recover-or-refuse `open`, the retention floor's
-/// persistence, the persisted derived cache with its validation key, and the two
-/// lib-visible seams (`open_store`, `load_derived_artifacts`). Declared here so
-/// it reaches the private fields the constructor discipline needs (§2.5).
+/// persistence, and the **one** lib-visible seam (`open_store`). **D-3
+/// (`relate-cutover-spec.md` §13):** the persisted derived cache and its
+/// validation key are retired. Declared here so it reaches the private fields the
+/// constructor discipline needs (§2.5).
 pub mod durable;
 use std::future::Future;
 use std::pin::Pin;
@@ -910,47 +911,14 @@ pub struct VectorIndex {
     pub entries: HashMap<(DocumentId, NodeId, FieldType), Vec<f32>>,
 }
 
-/// §4.5.3 — the immutable BM25 **lexical index** snapshot over
-/// `factKey`/`title`/`tags`/node text. `built` flags whether the leg is built
-/// (a not-built leg → `LexicalIndexUnavailable`). Internals are a §4.5
-/// Implementer concern.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LexicalIndex {
-    pub built: bool,
-}
-
-/// IMMUTABLE-DERIVED-SNAPSHOT — the derived-snapshot container holding the
-/// immutable BM25 + vector (and profile) indexes, swapped atomically behind the
-/// store's `RwLock<Arc<DerivedIndexes>>`. Query-time reads clone the `Arc`
-/// (cheap) and read lock-free; a writer rebuilds and swaps on the epoch feed.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct DerivedIndexes {
-    pub lexical: Option<LexicalIndex>,
-    pub vectors: Option<VectorIndex>,
-    pub epoch: u64,
-}
-
-/// §7.2 P2 §9.5.6 surface #1 — the **vector-index freshness predicate**: the one
-/// shared term both the status derivation and every vector leg consult, so the
-/// derived `subsystems.vector` flag and the leg it describes can never disagree.
-///
-/// ```text
-/// vector_index_is_fresh(snapshot, store_epoch)
-///     ≜ snapshot.vectors.is_some() ∧ snapshot.epoch == store_epoch
-/// ```
-///
-/// **Total and pure**: no network, no lock beyond the caller's own read, no
-/// mutation. A `vectors: None` snapshot is never fresh (the `is_some()` term
-/// short-circuits), so the epoch term is only reachable for index-bearing
-/// snapshots. The freshness term is an **equality** — a snapshot whose `epoch`
-/// is *ahead* of the store's is likewise not fresh (no "later than" reading).
-///
-/// The caller reads `self.snapshot()` **once** (one `Arc` clone) and passes that
-/// clone's epoch pair here, so `(index served from, epoch compared)` is a single
-/// snapshot.
-pub fn vector_index_is_fresh(snapshot: &DerivedIndexes, store_epoch: u64) -> bool {
-    snapshot.vectors.is_some() && snapshot.epoch == store_epoch
-}
+// D-3 (`docs/specs/relate-cutover-spec.md` §4.2, §13) — the derived-cache
+// container (`DerivedIndexes`: `lexical`/`vectors`/`epoch`), the BM25 marker
+// (`LexicalIndex`) and the freshness predicate (`vector_index_is_fresh`) are
+// **retired**. The legacy store keeps exactly one in-memory derived value — the
+// multi-field `VectorIndex` below, rebuilt from the graph at open — and no
+// epoch/validation key, no persisted artifact and no stale-index fail-state.
+// The vector leg's availability is the provider-wired capability
+// (`get_engine_status`), never an index/freshness predicate.
 
 /// §4.5.3a.3 — the coarse-to-fine vector-search first-pass options:
 /// `binaryFirstPass` (select a candidate pool by binary distance first, then
@@ -997,23 +965,9 @@ impl EmbeddingCache {
             .unwrap()
             .insert(text.to_string(), embedding);
     }
-    /// D-D1 (§2.12) — the cache's whole contents, for the persisted derived
-    /// artifact (the cache is the second persisted artifact of the Q3 fold).
-    pub(crate) fn entries(&self) -> Vec<(String, Vec<f32>)> {
-        self.inner
-            .read()
-            .unwrap()
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect()
-    }
-    /// D-D1 (§2.12) — install a validated cache load.
-    pub(crate) fn load_entries(&self, entries: Vec<(String, Vec<f32>)>) {
-        let mut inner = self.inner.write().unwrap();
-        for (k, v) in entries {
-            inner.insert(k, v);
-        }
-    }
+    // **D-3** — `entries()`/`load_entries()` were the persisted-cache payload and
+    // its validated-load install; the derived artifact is retired, so the cache is
+    // a plain in-process memo (`get`/`insert`) and nothing serializes it.
 }
 
 // ---------------------------------------------------------------------------
@@ -1314,8 +1268,12 @@ pub enum StoreError {
     /// FS-13 (§4.5.3/§4.6.1) — `ragQuery`/`ragStream` in `mode: 'vector'`/
     /// `'hybrid'` (or with `hyde: true`) when the embedding provider is unreachable.
     EmbeddingUnavailable,
-    /// FS-14 (§4.5.3/§4.6.1) — `ragQuery`/`ragStream` in `mode: 'vector'`/
-    /// `'hybrid'` when the vector index is not built.
+    /// FS-14 (§4.5.3/§4.6.1) — **RESERVED (D-3 / C-6, `relate-cutover-spec.md`
+    /// §4.2/§13).** The variant and its §11 row (`503
+    /// "vector_index_unavailable"`) stay for wire stability and for the wire
+    /// contract's closed 22-row map, but **no path in this tree produces it**:
+    /// the legacy store serves an empty ANN when no index is installed, and the
+    /// relate adapter's transactional ANN always exists.
     VectorIndexUnavailable,
     /// FS-15 (§4.5.3/§4.6.1) — `ragQuery`/`ragStream` in `mode: 'hybrid'` when
     /// the BM25 lexical index is not built.
@@ -1363,7 +1321,7 @@ impl fmt::Display for StoreError {
             EngineError => "engine returned a malformed result",
             TraceUnavailable => "result carries no provenance trace",
             EmbeddingUnavailable => "embedding provider unreachable",
-            VectorIndexUnavailable => "vector index is not built",
+            VectorIndexUnavailable => "vector index is not built (reserved: no producer)",
             LexicalIndexUnavailable => "lexical BM25 index is not built",
             RerankerUnavailable => "reranker model unavailable",
             CompressionFailed => "compression failed and could not degrade",
@@ -1825,8 +1783,8 @@ pub trait RagStore: Send + Sync {
     /// `compression`, non-boolean `hyde`/`binaryFirstPass`, non-positive
     /// `binaryCandidatePool`, non-boolean-object `subTaskDag`); `EngineError`;
     /// `TraceUnavailable`; `HopLimitExceeded`; `CycleDetected`;
-    /// `EmbeddingUnavailable`; `VectorIndexUnavailable`;
-    /// `LexicalIndexUnavailable`; `RerankerUnavailable`; `CompressionFailed`;
+    /// `EmbeddingUnavailable`; `LexicalIndexUnavailable`; `RerankerUnavailable`;
+    /// `CompressionFailed`;
     /// `HyDEGenerationFailed`; `MultiQueryExpansionFailed`; `SubTaskDagFailed`.
     /// Every call **appends** a `QueryAuditEntry` (§4.3.4) recording
     /// `{query, filters, mode, resultCount, timestamp, requester}` so
@@ -1870,9 +1828,10 @@ pub trait RagStore: Send + Sync {
     /// §4.5.3 / §4.5.3a — the vector leg over the embedding provider + the
     /// multi-field vector index (keyed `(documentId, nodeId, fieldType)`), with
     /// optional coarse-to-fine `binaryFirstPass`. Failures:
-    /// `EmbeddingUnavailable` (provider unreachable), `VectorIndexUnavailable`
-    /// (vector index not built). A `binaryFirstPass` when the `binary` field is
-    /// not built **degrades to the `full`-field search`** (not an error).
+    /// `EmbeddingUnavailable` (provider unreachable). **D-3:** an absent index
+    /// is an empty ANN (`Ok(vec![])`), never FS-14 (reserved). A
+    /// `binaryFirstPass` when the `binary` field is not built **degrades to the
+    /// `full`-field search`** (not an error).
     fn vector_search(
         &self,
         wiki_id: &WikiId,
@@ -2103,12 +2062,14 @@ pub struct Store {
     // §4.5 — RAG/agent-memory retrieval state (added by the §4.5 TestWriter,
     // RED-first). These are the §4.5 retrieval seams' hosts.
     // -----------------------------------------------------------------------
-    /// IMMUTABLE-DERIVED-SNAPSHOT — the immutable derived snapshot (BM25 +
-    /// multi-field vector + profile indexes) swapped atomically behind this
-    /// `RwLock<Arc<DerivedIndexes>>`. Query-time reads clone the `Arc` and read
-    /// lock-free; a writer rebuilds and `swap_snapshot`s (IMMUTABLE-DERIVED-
-    /// SNAPSHOT, `docs/research/gnosis-data-structures-concurrency-plan.md` §3).
-    derived: RwLock<Arc<DerivedIndexes>>,
+    /// D-3 (`docs/specs/relate-cutover-spec.md` §13) — the legacy store's
+    /// **in-memory** multi-field vector index, rebuilt from the graph at open.
+    /// It is a derived, rebuildable value with **no persisted artifact and no
+    /// epoch term**: there is no validation key, no `gnosis-derived.json`, and no
+    /// staleness fail-state (FS-14 is reserved, never produced). `None` means
+    /// nothing has been built on this handle (no provider at open), which the
+    /// vector leg answers as an **empty** index — never a refusal.
+    vector_index: RwLock<Option<Arc<VectorIndex>>>,
     /// §4.6.1 — the engine connection state (`READY`/`STARTING`/`DEGRADED`/
     /// `UNAVAILABLE`). `rag_query`/`rag_stream` honor `EngineUnavailable` when
     /// not `READY` (FS-8). Initialized `Unavailable`; the boot/§4.5 wiring sets it.
@@ -2149,9 +2110,6 @@ pub struct Store {
     /// construction, so the interned form is both the honest representation and
     /// the type the borrow survives.
     durable_path: RwLock<Option<&'static std::path::Path>>,
-    /// The **configured** provider identity (§2.12's identity clause (a)): a
-    /// test-supplied/launch-time value, the validation key's third term.
-    provider_identity: RwLock<Option<durable::ProviderIdentity>>,
     /// §2.11 — the durable handle's health: `true` unless the last commit (or
     /// the last floor advance) failed. A **read-time projection input**, never a
     /// stored `durability` mask (the value is derived in `get_engine_status`).
@@ -2252,11 +2210,11 @@ impl Store {
             entity_resolution: RwLock::new(HashMap::new()),
             entity_authorship: RwLock::new(HashMap::new()),
             known_nodes: RwLock::new(HashMap::new()),
-            // §4.5 — fresh store starts with no derived indexes built (the §4.2/
-            // §4.4 rebuild-on-epoch feed builds them) and a `UNAVAILABLE` engine
-            // (the §4.5 boot wiring transitions it to `READY` once subsystems are
-            // up). The audit log starts empty.
-            derived: RwLock::new(Arc::new(DerivedIndexes::default())),
+            // D-3 — a fresh store has no in-memory vector index yet (there is no
+            // persisted artifact to load and no derived snapshot to compose) and a
+            // `UNAVAILABLE` engine (the boot wiring transitions it to `READY` once
+            // subsystems are up). The audit log starts empty.
+            vector_index: RwLock::new(None),
             engine_state: RwLock::new(EngineState::Unavailable),
             // §4.6.1 — the LEGACY hard-coded mask (all six `true`), read by
             // NOTHING: U3 replaced it as the status producer with the read-time
@@ -2276,10 +2234,10 @@ impl Store {
             // §4.5 boot/Implementer injects one to run the dense leg from
             // `ragQuery` (the vector/hybrid/hyde legs read this seam).
             embedding_provider: EmbeddingProviderSlot::default(),
-            // D-D1: an in-memory store has no configured write path, no
-            // configured provider identity and a healthy (vacuous) handle.
+            // D-D1: an in-memory store has no configured write path and a healthy
+            // (vacuous) handle. **D-3:** it also carries no provider identity —
+            // the §2.12 validation key it fed is retired.
             durable_path: RwLock::new(None),
-            provider_identity: RwLock::new(None),
             durable_healthy: std::sync::atomic::AtomicBool::new(true),
             // H-1: no production caller installs a commit hook, so the fire points
             // are no-ops on every served path.
@@ -2770,24 +2728,38 @@ impl Store {
     }
 
     // -----------------------------------------------------------------------
-    // §4.5 — RAG/agent-memory retrieval infrastructure (RED-first). The
-    // `snapshot`/`swap_snapshot` pair is the **immutable-derived-snapshot**
-    // concurrency vehicle (IMMUTABLE-DERIVED-SNAPSHOT) — trivial Arc get/set,
-    // not §4.5 retrieval logic — so the concurrency test can genuinely contend
-    // concurrent readers on the lock-free snapshot with a concurrent rebuild swap.
+    // D-3 — the legacy store's in-memory vector index. The `Arc` swap keeps the
+    // lock-free-read concurrency vehicle (readers clone the `Arc` and read it
+    // without holding the store lock while a rebuild installs a new index); it is
+    // **not** an epoch-labelled derived snapshot.
     // -----------------------------------------------------------------------
 
-    /// IMMUTABLE-DERIVED-SNAPSHOT — clone the current immutable derived snapshot
-    /// (a cheap `Arc` bump; the read side is lock-free on the snapshot afterward).
-    pub fn snapshot(&self) -> Arc<DerivedIndexes> {
-        self.derived.read().unwrap().clone()
+    /// Clone the current in-memory vector index, if one was built on this handle
+    /// (a cheap `Arc` bump; the read side is lock-free on the index afterward).
+    pub fn vector_index(&self) -> Option<Arc<VectorIndex>> {
+        self.vector_index.read().unwrap().clone()
     }
 
-    /// IMMUTABLE-DERIVED-SNAPSHOT — atomically swap in a freshly rebuilt derived
-    /// snapshot (the epoch-driven rebuild vehicle). Readers in flight keep the
-    /// old snapshot — no partial index states, no data races.
-    pub fn swap_snapshot(&self, new: DerivedIndexes) {
-        *self.derived.write().unwrap() = Arc::new(new);
+    /// Atomically install a freshly built in-memory vector index (the rebuild
+    /// vehicle). Readers in flight keep the old index — no partial index states,
+    /// no data races.
+    pub fn install_vector_index(&self, index: VectorIndex) {
+        *self.vector_index.write().unwrap() = Some(Arc::new(index));
+    }
+
+    /// **D-3 (`relate-cutover-spec.md` §4.2 / §13)** — the re-homed
+    /// `POST /engine/maintenance` effect: rebuild the **lexical** index and
+    /// nothing else.
+    ///
+    /// The legacy store's lexical leg is derived from the graph at read time
+    /// (`lexical_rank`'s shard scan), so it has no persisted sidecar and no
+    /// separate structure to rebuild: the postcondition ("the lexical index
+    /// reflects the graph") holds before and after, and this pass touches
+    /// **nothing** — no `gnosis-derived.json`, no vector index install, no
+    /// `epoch`/journal move, no engine-state change. After U1c the adapter's
+    /// tantivy `rebuild_lexical` is the served implementation of this same effect.
+    pub fn rebuild_lexical_index(&self) -> Result<(), StoreError> {
+        Ok(())
     }
 
     /// §4.6.1 test/boot hook — set the engine connection state
@@ -6069,17 +6041,13 @@ impl RagStore for Store {
             store: true,
             graph: true,
             lexical: true,
-            // `vector` ⇔ the CURRENT derived snapshot carries a vector index
-            // **that is not stale** (post-U5 the boot builds one over the store's
-            // corpus for a `Reachable` provider — `build_boot_vector_index` — and
-            // composes it at `store.epoch()`, so a freshly booted reachable server
-            // reads `true`, an EMPTY index included, while an
-            // `Absent`/`Unreachable` boot, a failed build, or an index composed
-            // before a later mutation leaves/become `false`). The freshness term
-            // is the shared predicate (§9.5.6 surface #1/#2), so the flag and the
-            // vector leg are one statement: a stale index is neither served
-            // explicitly (FS-14) nor through fusion (empty leg).
-            vector: vector_index_is_fresh(&self.snapshot(), self.epoch()),
+            // **D-3 (`relate-cutover-spec.md` §13/U3)** — `vector` is the
+            // **provider-wired capability**, exactly as the relate adapter reports
+            // it: the transactional/ in-memory ANN leg can serve iff a provider is
+            // wired to embed the query. There is no derived snapshot to be fresh
+            // and no index-presence term (FS-14 is reserved, never produced), so a
+            // rebuild cannot flip the flag and a mutation cannot make it stale.
+            vector: self.embedding_provider().is_some(),
             // `embedding` ⇔ a query-surface provider is wired. This is the wired
             // CAPABILITY, not live reachability — the `state`/`last_error` pair
             // reports an unreachable provider (§9.5.2 P-IM-8).
@@ -6161,26 +6129,24 @@ impl RagStore for Store {
         first_pass: &FirstPassOptions,
     ) -> Result<Vec<RagResultItem>, StoreError> {
         // §4.5.3a — multi-field vector leg. FS-3: invalid `binaryCandidatePool`
-        // (`0` with `binaryFirstPass`) → `ValidationError`. FS-14: no vector
-        // index built **or a stale one** → `VectorIndexUnavailable`. FS-13:
-        // unreachable provider → `EmbeddingUnavailable`. §4.5.3a.4:
+        // (`0` with `binaryFirstPass`) → `ValidationError`. §4.5.3a.4:
         // `binaryFirstPass` with no `binary` field degrades to the `full` search
-        // (not an error).
+        // (not an error). **D-3:** there is no index-presence/staleness refusal
+        // (FS-14 is reserved); a handle with no in-memory index answers an empty
+        // index. FS-13 (unreachable provider) still surfaces through `embed`.
         if first_pass.binary_first_pass && first_pass.binary_candidate_pool == 0 {
             return Err(StoreError::ValidationError(
                 "binaryCandidatePool must be a positive integer".into(),
             ));
         }
-        // The **explicit** site (`§9.5.6`'s per-site consultation clause): refuse
-        // ON, on the shared freshness predicate, read off ONE snapshot clone and
-        // **before** the provider check (so a stale index never reaches `embed`).
-        let snap = self.snapshot();
-        let index = match (vector_index_is_fresh(&snap, self.epoch()), &snap.vectors) {
-            (true, Some(index)) => index.clone(),
-            _ => return Err(StoreError::VectorIndexUnavailable),
-        };
+        let index = self.vector_index();
         let qvec = self.embed_text(query, provider).await?;
-        Ok(self.vector_leg(&index, Some(wiki_id), &qvec, top_k as usize, first_pass))
+        match index {
+            Some(index) => {
+                Ok(self.vector_leg(&index, Some(wiki_id), &qvec, top_k as usize, first_pass))
+            }
+            None => Ok(Vec::new()),
+        }
     }
 
     async fn get_community_context(
@@ -6985,10 +6951,10 @@ impl Store {
     /// §4.5.1 `vector` mode — the REAL dense leg driven from the `ragQuery` query
     /// surface (HIGH-1 / HIGH-3). Embeds the query via the injected
     /// embedding-provider seam (`set_embedding_provider`), cosine-similarity over
-    /// the wiki-scoped `full`-field vector snapshot, and returns the vector-leg
-    /// hits. Fail-states are genuinely reachable from `ragQuery`:
-    /// `VectorIndexUnavailable` (index not built, FS-14), `EmbeddingUnavailable`
-    /// (provider unreachable, FS-13). With `hyde: true` the hypothetical snippet
+    /// the wiki-scoped `full`-field vector index, and returns the vector-leg
+    /// hits. Fail-states reachable from `ragQuery`: `EmbeddingUnavailable`
+    /// (provider unreachable, FS-13). **D-3:** an absent index answers an empty
+    /// ANN, never FS-14 (reserved). With `hyde: true` the hypothetical snippet
     /// is embedded and routed through the vector leg instead of the raw query
     /// text; `generate_hypothetical` is total (LOW-E), so `HyDEGenerationFailed`
     /// is a reserved variant — a provider embed failure here is an
@@ -7008,14 +6974,10 @@ impl Store {
         ),
         StoreError,
     > {
-        // The **explicit** site (`§9.5.6`'s per-site consultation clause): refuse
-        // ON, on the shared freshness predicate, before the provider check — so a
-        // stale index answers FS-14 and never FS-13 (the order pin).
-        let snap = self.snapshot();
-        let index = match (vector_index_is_fresh(&snap, self.epoch()), &snap.vectors) {
-            (true, Some(index)) => index.clone(),
-            _ => return Err(StoreError::VectorIndexUnavailable),
-        };
+        // **D-3** — no index-presence/staleness refusal (FS-14 is reserved). The
+        // query is embedded through the wired provider; a handle with no in-memory
+        // index answers the empty ANN (an empty result, not an error).
+        let index = self.vector_index();
         let provider = self
             .embedding_provider()
             .ok_or(StoreError::EmbeddingUnavailable)?;
@@ -7040,7 +7002,10 @@ impl Store {
         } else {
             self.embed_text(query, provider.as_ref()).await?
         };
-        let results = self.vector_leg(&index, options.wiki_id.as_ref(), &qvec, top_k, &fp);
+        let results = match &index {
+            Some(index) => self.vector_leg(index, options.wiki_id.as_ref(), &qvec, top_k, &fp),
+            None => Vec::new(),
+        };
         let trace = RagTrace::Vector(TraceDescriptor {
             mode: QueryMode::Vector,
             engine: "gnosis".to_string(),
@@ -7090,19 +7055,13 @@ impl Store {
             options.filters.as_ref(),
         );
 
-        // VECTOR leg — the real dense leg, degrading to empty when the index is
-        // **unbuilt or stale** or no provider is wired (HIGH-2). A provider
-        // embed failure in hybrid also degrades the leg to empty (hybrid is
-        // resilient). The **fusion** site consults the SAME freshness predicate
-        // with its refuse **suppressed** (§9.5.6's per-site consultation clause):
-        // a stale index yields an empty leg and `Ok`, never an `Err` — and never
-        // a stale hit, so the flag's `false` and the leg's emptiness agree.
+        // VECTOR leg — the real dense leg, degrading to empty when no in-memory
+        // index has been built or no provider is wired (HIGH-2). **D-3:** there is
+        // no freshness refusal here — the fusion site consults presence only, and a
+        // provider embed failure in hybrid also degrades the leg to empty (hybrid
+        // is resilient).
         let mut vec_vals: Vec<RagResultItem> = Vec::new();
-        let snap = self.snapshot();
-        let index = match (vector_index_is_fresh(&snap, self.epoch()), &snap.vectors) {
-            (true, Some(index)) => Some(index.clone()),
-            _ => None,
-        };
+        let index = self.vector_index();
         if let Some(index) = index {
             if let Some(provider) = self.embedding_provider() {
                 let fp = FirstPassOptions {
@@ -7907,47 +7866,38 @@ impl Store {
 }
 
 // ---------------------------------------------------------------------------
-// §7.2 P2 §9.5.5 U5 — the boot vector-index build (`P-IM-10`…`P-IM-15`,
-// `strat:boot-index-build`).
+// D-3 (`docs/specs/relate-cutover-spec.md` §13) — the in-memory vector-index
+// build. The boot calls this for a `Reachable` provider and installs the result
+// through `Store::install_vector_index`; nothing is persisted and nothing is
+// validated at the next boot (there is no derived artifact). `P-IM-10`…`P-IM-15`
+// and `P-TP-5` are the retained rows that cover this build; their claims are
+// unchanged except that "no provider ⇒ `Ok(None)`" is now the caller's own shape
+// (a provider is a parameter, never an `Option` inside the build).
 // ---------------------------------------------------------------------------
 //
-// **The body lives in this module (pinned by §9.5.5's surface #1):** the corpus
-// walk reads `Store.shards` and `StoreShard.docs`, both module-private, so **no**
-// new accessor, `pub` field or test-visible corpus hook is added — only the
-// function's **name** is re-exported from `src/lib.rs` (the F11 lib-seam
-// precedent, exactly as `boot_wiring` is), so the boot lifecycle stays assertable
-// without reaching the `[[bin]]` target.
+// **The body lives in this module** because the corpus walk reads `Store.shards`
+// and `StoreShard.docs`, both module-private, so no accessor or test hook is
+// added; only the function's **name** is re-exported from `src/lib.rs`.
 //
-// Contract (§9.5.5's contract tables (1), (2) and (4)) — a total, three-valued
-// function of its two inputs:
-//   * `Ok(None)` ⇒ **no provider was supplied**: nothing is to be built (the boot
-//     keeps its index-free snapshot). This is **not** an error, and **no**
-//     `embed` call is made;
-//   * `Ok(Some(vi))` ⇒ a provider was supplied and **every** `embed` call
-//     succeeded, with `vi.entries`' keys **exactly** the corpus's embeddable
-//     `(documentId, nodeId, FieldType::Full)` triples (`entries` may be empty for
-//     an empty corpus — an empty index IS an index, never `None`);
-//   * `Err(StoreError::EmbeddingUnavailable)` ⇒ a provider was supplied and an
-//     `embed` call failed: the index under construction is discarded **whole**
-//     (atomicity — no partial index is ever returned or observable).
+// Contract — a total, two-valued function of its two inputs:
+//   * `Ok(vi)` ⇒ **every** `embed` call succeeded, with `vi.entries`' keys
+//     **exactly** the corpus's embeddable `(documentId, nodeId, FieldType::Full)`
+//     triples (`entries` may be empty for an empty corpus — an empty index IS an
+//     index);
+//   * `Err(StoreError::EmbeddingUnavailable)` ⇒ an `embed` call failed: the index
+//     under construction is discarded **whole** (atomicity — no partial index is
+//     ever returned or observable).
 //
-// The build **reads** the store and writes **nothing** to it: no `swap_snapshot`,
-// no journal entry, no `epoch` move, no provider wiring (only the caller installs
-// the composed `DerivedIndexes` through one swap). It consults **no** env var and
-// makes **no** availability probe of its own (the boot's probe already produced
-// the `BootProvider`). It is **full-field and node-level**: exactly one
-// `FieldType::Full` entry per embeddable node, and the `binary` field is
-// deliberately **not** built (the coarse first pass degrades to the full field
-// without error, so `vector:true` means the full-field dense leg is wired).
-pub async fn build_boot_vector_index(
+// The build **reads** the store and writes **nothing** to it: no install, no
+// journal entry, no `epoch` move, no provider wiring. It consults **no** env var
+// and makes **no** availability probe of its own. It is **full-field and
+// node-level**: exactly one `FieldType::Full` entry per embeddable node, and the
+// `binary` field is deliberately **not** built (the coarse first pass degrades to
+// the full field without error).
+pub async fn build_vector_index(
     store: &Store,
-    provider: Option<&Arc<dyn EmbeddingProvider>>,
-) -> Result<Option<VectorIndex>, StoreError> {
-    // (1) No provider ⇒ no index is to be built, and no `embed` call is made.
-    let Some(provider) = provider else {
-        return Ok(None);
-    };
-
+    provider: &Arc<dyn EmbeddingProvider>,
+) -> Result<VectorIndex, StoreError> {
     // (2) The corpus: every node of every document in every shard (all wikis, all
     // shards — no wiki filter; the leg wiki-scopes at read time), walked in a
     // stable, input-derived order so the build never depends on `HashMap`
@@ -7983,7 +7933,7 @@ pub async fn build_boot_vector_index(
             .map_err(|_| StoreError::EmbeddingUnavailable)?;
         entries.insert((document_id, node_id, FieldType::Full), vector);
     }
-    Ok(Some(VectorIndex { entries }))
+    Ok(VectorIndex { entries })
 }
 
 /// §4.5.3 / §4.5.3a — cosine similarity over the shared prefix (handles the

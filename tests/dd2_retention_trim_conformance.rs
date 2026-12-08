@@ -242,7 +242,7 @@ fn valid_graph(doc: &DocumentId) -> Graph {
 /// landed D-D1 tests rests on exactly this: the production trim cannot fire
 /// below `256` retained entries).
 async fn open_and_seed(path: &Path) -> (Store, WikiId, DocumentId) {
-    let (store, _) = open_store(&cfg_durable(path)).expect("a fresh durable path opens Ok");
+    let store = open_store(&cfg_durable(path)).expect("a fresh durable path opens Ok");
     let wiki = store
         .create_wiki("dd2-wiki")
         .await
@@ -791,7 +791,7 @@ async fn dd2_o5_floor_persists_and_the_recovery_filter_refills_the_window() {
 
     // O-5: `open` the SAME path — the floor is RESTORED, not recomputed to 0 or 1
     // and not re-derived from the retained journal's length.
-    let (reopened, _) = open_store(&cfg_durable(&path)).expect("reopen is Ok");
+    let reopened = open_store(&cfg_durable(&path)).expect("reopen is Ok");
     assert_eq!(
         reopened.retention_floor(),
         floor,
@@ -887,7 +887,7 @@ async fn dd2_recover_never_trims_and_a_rewind_never_lowers_the_floor() {
     let floor_before = store.retention_floor();
 
     // A boot never compacts: a second open of the SAME path sees the same window.
-    let (reopened, _) = open_store(&cfg_durable(&path)).expect("reopen is Ok");
+    let reopened = open_store(&cfg_durable(&path)).expect("reopen is Ok");
     assert!(
         reopened.retention_floor() >= floor_before,
         "O-6/I6: a rewinding recovery raises or holds the floor, never lowers it ({} -> {})",
@@ -1129,7 +1129,7 @@ async fn dd2_cursor_consequences_at_a_production_floor() {
 
     // A restart-stable floor keeps refusing, and the carve-out is gone once the
     // store is trimmed.
-    let (reopened, _) = open_store(&cfg_durable(&path)).expect("reopen is Ok");
+    let reopened = open_store(&cfg_durable(&path)).expect("reopen is Ok");
     assert_eq!(reopened.retention_floor(), floor);
     assert!(
         matches!(

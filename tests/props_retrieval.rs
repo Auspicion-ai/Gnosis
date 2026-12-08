@@ -40,11 +40,11 @@ use std::sync::Arc;
 
 use futures::StreamExt;
 use gnosis::{
-    rrf_fuse, CreateDocumentRequest, DerivedIndexes, Document, DocumentId, Edge, EdgeKind,
-    EmbeddingProvider, EngineState, ExpandMode, FieldType, Graph, ListDocumentsFilter,
-    MultiQueryOptions, Node, NodeId, NodeKind, QueryMode, RagChunk, RagQueryOptions, RagResult,
-    RagResultItem, RagStore, RagStream, RagTrace, ReferenceState, Store, StoreError,
-    UpdateDocumentRequest, VectorIndex, WikiId, RRF_K,
+    rrf_fuse, CreateDocumentRequest, Document, DocumentId, Edge, EdgeKind, EmbeddingProvider,
+    EngineState, ExpandMode, FieldType, Graph, ListDocumentsFilter, MultiQueryOptions, Node,
+    NodeId, NodeKind, QueryMode, RagChunk, RagQueryOptions, RagResult, RagResultItem, RagStore,
+    RagStream, RagTrace, ReferenceState, Store, StoreError, UpdateDocumentRequest, VectorIndex,
+    WikiId, RRF_K,
 };
 
 // ===========================================================================
@@ -251,11 +251,7 @@ fn seed_vectors(store: &Store, entries: Vec<((DocumentId, NodeId), Vec<f32>)>) {
     // §9.5.6's same-unit obligation: the label is aligned to the epoch of the store
     // each call site consumes (all five call sites follow corpus seeding, i.e.
     // epoch `>= 3`; an epoch-`1` label is STALE under U6's predicate).
-    store.swap_snapshot(DerivedIndexes {
-        lexical: None,
-        vectors: Some(vi),
-        epoch: store.epoch(),
-    });
+    store.install_vector_index(vi);
 }
 
 /// Deterministic in-memory embedding provider (fixed vector; availability fixed).

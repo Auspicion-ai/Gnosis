@@ -902,7 +902,7 @@ async fn p_im_34_provenance_corpus_round_trip() {
     let path = tmp.store_path();
 
     let (w, doc, canonical, community_id, community_au, fact_au) = {
-        let (store, _) = open_store(&cfg_durable(&path)).expect("P-IM-34: first boot");
+        let store = open_store(&cfg_durable(&path)).expect("P-IM-34: first boot");
         let (w, doc, members) = fixture(&store, "rt34", &["e1", "e2"]).await;
         let committed = [
             au(AuthorshipSource::Human, Authority::HumanSenior),
@@ -971,7 +971,7 @@ async fn p_im_34_provenance_corpus_round_trip() {
     };
 
     // The reopen: a new handle on the same path (the lib-level observable).
-    let (reopened, _) = open_store(&cfg_durable(&path)).expect("P-IM-34: reopen");
+    let reopened = open_store(&cfg_durable(&path)).expect("P-IM-34: reopen");
     let community = reopened
         .get_community(&community_id)
         .await
@@ -1076,7 +1076,7 @@ async fn p_im_34_provenance_corpus_round_trip() {
     }
 
     // The SECOND reopen.
-    let (reopened2, _) = open_store(&cfg_durable(&path)).expect("P-IM-34: second reopen");
+    let reopened2 = open_store(&cfg_durable(&path)).expect("P-IM-34: second reopen");
     let fact_after = reopened2
         .get_fact(&w, &canonical_fact_key)
         .await
@@ -2250,7 +2250,7 @@ async fn p_sm_10_rederive_preserves_provenance() {
     {
         let tmp = TempRoot::new("a1-sm10-fail");
         let path = tmp.store_path();
-        let (dstore, _) = open_store(&cfg_durable(&path)).expect("P-SM-10: first boot");
+        let dstore = open_store(&cfg_durable(&path)).expect("P-SM-10: first boot");
         let (w, doc, members) = fixture(&dstore, "sm10fail", &["n1", "n2"]).await;
         let declared = au(AuthorshipSource::Human, Authority::HumanSenior);
         let c = dstore
@@ -2480,7 +2480,7 @@ async fn p_tp_8_reserved_variant_negative_probe() {
         let tmp = TempRoot::new("a1-tp8-null");
         let path = tmp.store_path();
         {
-            let (store, _) = open_store(&cfg_durable(&path)).expect("P-TP-8: first boot");
+            let store = open_store(&cfg_durable(&path)).expect("P-TP-8: first boot");
             let (w, doc, members) = fixture(&store, "tp8null", &["n1"]).await;
             store
                 .create_fact(

@@ -170,15 +170,12 @@ use gnosis::{
 // pinned lib-visible boot-wiring seam `boot_wiring`, `P-IM-9`).
 use gnosis::status;
 use gnosis::{
-    boot_wiring, BootProvider, DerivedIndexes, EmbeddingProvider, EngineState, EngineStatus,
-    EngineSubsystems, FieldType, RagChunk, RagStore, Store, VectorIndex,
+    boot_wiring, BootProvider, EmbeddingProvider, EngineState, EngineStatus, EngineSubsystems,
+    FieldType, RagStore, Store, VectorIndex,
 };
-// §9.5.5 U5 additions — the lib-visible boot index build (surface #1). ABSENT
-// today: this import is the U5 missing-symbol red set.
-use gnosis::build_boot_vector_index;
-// §9.5.6 `P-IM-17`'s stale-`stream` half — the chunk stream is polled once for
-// its first chunk (the gate-4 finding H8).
-use futures::StreamExt as _;
+// D-3 (`relate-cutover-spec.md` §13) — the in-memory build replacing U5's
+// derived-cache boot step (`build_boot_vector_index`).
+use gnosis::build_vector_index;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -4334,7 +4331,9 @@ fn u3_capability_vector(s: &Store) -> EngineSubsystems {
         store: true,
         graph: true,
         lexical: true,
-        vector: s.snapshot().vectors.is_some(),
+        // D-3: the vector capability is the provider-wired leg (the same value the
+        // relate adapter reports); the in-memory index is not a flag term.
+        vector: s.embedding_provider().is_some(),
         embedding: s.embedding_provider().is_some(),
         reranker: false,
     }
@@ -4351,12 +4350,16 @@ fn u3_capability_vector(s: &Store) -> EngineSubsystems {
 /// `EngineState`'s axis, not the flag's). Because this side comes from the
 /// generator's own inputs, a wrong `snapshot()`/`embedding_provider()` seam can
 /// no longer satisfy both sides of the comparison.
-fn u3_derived_expectation(retained: &DerivedIndexes, provider_wired: bool) -> EngineSubsystems {
+fn u3_derived_expectation(provider_wired: bool) -> EngineSubsystems {
     EngineSubsystems {
         store: true,
         graph: true,
         lexical: true,
-        vector: retained.vectors.is_some(),
+        // **D-3** — the flag is the provider-wired capability. The old
+        // index-presence term is gone: the expectation deliberately does not take
+        // the index axis, so the rows below can prove that axis cannot move the
+        // flag (a stronger, non-independent claim from the generator's inputs).
+        vector: provider_wired,
         embedding: provider_wired,
         reranker: false,
     }
@@ -4429,15 +4432,10 @@ fn u3_unreachable_provider() -> Arc<dyn EmbeddingProvider> {
 /// `empty_vector_index` (probe 1) wires `Some(VectorIndex::default())` — an
 /// index with **no entries**, which is still a WIRED index — while
 /// `vector_present` wires a populated one and neither wires `None`.
-fn u3_snapshot_for(st: U3State) -> DerivedIndexes {
+fn u3_index_for(st: U3State) -> Option<VectorIndex> {
     if st.empty_vector_index {
-        return DerivedIndexes {
-            lexical: None,
-            vectors: Some(VectorIndex::default()),
-            epoch: 0,
-        };
+        return Some(VectorIndex::default());
     }
-    let mut derived = DerivedIndexes::default();
     if st.vector_present {
         let mut vi = VectorIndex::default();
         vi.entries.insert(
@@ -4448,9 +4446,9 @@ fn u3_snapshot_for(st: U3State) -> DerivedIndexes {
             ),
             vec![1.0, 0.0],
         );
-        derived.vectors = Some(vi);
+        return Some(vi);
     }
-    derived
+    None
 }
 
 /// One corpus state for the `P-IM-7`/`P-IM-8` rows: the two capability axes
@@ -4503,10 +4501,12 @@ impl U3State {
 /// Materialize a corpus state into a real `Store` (never via `set_subsystems`),
 /// returning the store together with the `DerivedIndexes` value the state
 /// WIRED (the retained independent expectation — probe 3).
-fn u3_store_with_snapshot(st: U3State) -> (Store, DerivedIndexes) {
+fn u3_store_with_index(st: U3State) -> (Store, Option<VectorIndex>) {
     let s = Store::new();
-    let retained = u3_snapshot_for(st);
-    s.swap_snapshot(retained.clone());
+    let retained = u3_index_for(st);
+    if let Some(index) = &retained {
+        s.install_vector_index(index.clone());
+    }
     if st.provider {
         if st.unreachable_provider {
             s.set_embedding_provider(u3_unreachable_provider());
@@ -4521,7 +4521,7 @@ fn u3_store_with_snapshot(st: U3State) -> (Store, DerivedIndexes) {
 /// The store half of `u3_store_with_snapshot` for callers that do not need the
 /// retained snapshot.
 fn u3_store(st: U3State) -> Store {
-    u3_store_with_snapshot(st).0
+    u3_store_with_index(st).0
 }
 
 /// A short label for a corpus state (counterexample messages).
@@ -4584,13 +4584,13 @@ fn u3_last_error_is_degraded_reason(status: &EngineStatus) -> bool {
 /// store's `snapshot()`/`embedding_provider()` seam, so a wrong seam cannot
 /// satisfy both sides of the comparison (probe 3).
 macro_rules! u3_check_capability_flags {
-    ($store:expr, $retained:expr, $provider_wired:expr, $label:expr, $cexes:ident) => {{
+    ($store:expr, $provider_wired:expr, $label:expr, $cexes:ident) => {{
         let derived = $store.get_engine_status().await.subsystems;
-        let want = u3_derived_expectation($retained, $provider_wired);
+        let want = u3_derived_expectation($provider_wired);
         for m in u3_flag_mismatches(&derived, &want) {
             push_cex!(
                 $cexes,
-                "{} ⇒ flag {m} (retained derived expectation {want:?})",
+                "{} ⇒ flag {m} (generator-input expectation {want:?})",
                 $label
             );
         }
@@ -4656,17 +4656,18 @@ async fn u3_p_im_7_flag_truth_capability() {
         if cexes.len() >= 5 {
             break;
         }
-        let (store, retained) = u3_store_with_snapshot(st);
+        let (store, _retained) = u3_store_with_index(st);
         let label = u3_state_label(st);
         // Probe 3: the expectation comes from the retained generator input.
-        let derived = u3_check_capability_flags!(store, &retained, st.provider, label, cexes);
-        // Probe 1, asserted on the raw axis as well: an EMPTY wired index is
-        // still a wired index (`is_some()`, never `!entries.is_empty()`).
-        if st.empty_vector_index && !derived.vector {
+        let derived = u3_check_capability_flags!(store, st.provider, label, cexes);
+        // **D-3** — an installed index (empty or not) is NOT a flag term: the
+        // empty-index state has no provider, so the flag must read `false`; the
+        // probe proves the index axis cannot move the flag.
+        if st.empty_vector_index && derived.vector {
             push_cex!(
                 cexes,
-                "{label} ⇒ vector:false for Some(EMPTY VectorIndex) \
-                 (the flag is the WIRING, not the entry count)"
+                "{label} ⇒ vector:true for an installed index with no provider \
+                 (D-3: the flag is the provider-wired capability)"
             );
         }
         // The two always-true core legs and the unconditional `reranker:false`
@@ -4790,9 +4791,9 @@ async fn u3_p_im_8_embedding_flag() {
         if cexes.len() >= 5 {
             break;
         }
-        let (store, retained) = u3_store_with_snapshot(U3State::new(state, false, false));
+        let (store, _retained) = u3_store_with_index(U3State::new(state, false, false));
         let label = format!("{state:?}+None");
-        let f = u3_check_capability_flags!(store, &retained, false, label, cexes);
+        let f = u3_check_capability_flags!(store, false, label, cexes);
         if f.embedding {
             push_cex!(
                 cexes,
@@ -4824,9 +4825,8 @@ async fn u3_p_im_8_embedding_flag() {
         if cexes.len() >= 5 {
             break;
         }
-        let (store, retained) = u3_store_with_snapshot(U3State::new(state, false, true));
-        let derived =
-            u3_check_capability_flags!(store, &retained, true, format!("{state:?}+Some"), cexes);
+        let (store, _retained) = u3_store_with_index(U3State::new(state, false, true));
+        let derived = u3_check_capability_flags!(store, true, format!("{state:?}+Some"), cexes);
         if !derived.embedding {
             push_cex!(cexes, "{state:?}+Some(provider) ⇒ embedding:false");
         }
@@ -4837,29 +4837,29 @@ async fn u3_p_im_8_embedding_flag() {
     // a POPULATED wired index with a provider wired ⇒ `vector:true` **and**
     // `embedding:true`, both from the retained generator input.
     {
-        let (store, retained) =
-            u3_store_with_snapshot(U3State::new(EngineState::Ready, true, true));
+        let (store, _retained) = u3_store_with_index(U3State::new(EngineState::Ready, true, true));
         let label = "Ready+Some+populated-index".to_string();
-        let f = u3_check_capability_flags!(store, &retained, true, label, cexes);
+        let f = u3_check_capability_flags!(store, true, label, cexes);
         if !f.vector {
-            push_cex!(cexes, "{label} ⇒ vector:false for a populated index");
+            push_cex!(cexes, "{label} ⇒ vector:false with a provider wired");
         }
         cases += 1;
     }
-    // …and an EMPTY-but-wired index, provider absent ⇒ `vector:true` exactly
-    // because the index is WIRED (probe 1's boundary: never `!entries.is_empty()`).
+    // …and an installed-but-providerless index ⇒ `vector:false`: **D-3** removed
+    // the index-presence term, so an index alone can never claim the capability.
     {
         let st = U3State::empty_index(EngineState::Unavailable);
-        let (store, retained) = u3_store_with_snapshot(st);
+        let (store, retained) = u3_store_with_index(st);
         let label = u3_state_label(st);
-        let f = u3_check_capability_flags!(store, &retained, false, label, cexes);
-        if !f.vector {
+        let f = u3_check_capability_flags!(store, false, label, cexes);
+        if f.vector {
             push_cex!(
                 cexes,
-                "{label} ⇒ vector:false for Some(EMPTY VectorIndex) \
-                 (the flag is the WIRING, not the entry count)"
+                "{label} ⇒ vector:true for an installed index with no provider \
+                 (D-3: the index axis is not a flag term)"
             );
         }
+        assert!(retained.is_some(), "the probe installs the empty index");
         cases += 1;
     }
 
@@ -4868,14 +4868,14 @@ async fn u3_p_im_8_embedding_flag() {
     // unreachability. This is the case that distinguishes the flag from
     // reachability, and it is why a `Degraded` state alone must not excuse a
     // `false` claim in the other direction.
-    let (wired, retained) =
-        u3_store_with_snapshot(U3State::wired_but_unreachable(EngineState::Degraded, false));
+    let (wired, _retained) =
+        u3_store_with_index(U3State::wired_but_unreachable(EngineState::Degraded, false));
     let d = wired.get_engine_status().await;
     // Probe 2 (inverted embedding-reachability probe), asserted against the
     // RETAINED input: a provider with `is_available() == false` is still a WIRED
     // capability ⇒ `embedding:true`, and the unreachability signal is
     // `last_error`, never a `false` flag.
-    let want = u3_derived_expectation(&retained, true);
+    let want = u3_derived_expectation(true);
     for m in u3_flag_mismatches(&d.subsystems, &want) {
         push_cex!(
             cexes,
@@ -4907,7 +4907,7 @@ async fn u3_p_im_8_embedding_flag() {
     // The independent expectation for the WIRE side: the retained input says a
     // provider was wired, so the honest flag is `true` and `last_error` is the
     // unreachability signal.
-    if !u3_derived_expectation(&retained, true).embedding {
+    if !u3_derived_expectation(true).embedding {
         push_cex!(cexes, "the retained generator input wired no provider");
     }
     cases += 1;
@@ -4919,9 +4919,9 @@ async fn u3_p_im_8_embedding_flag() {
         let mut st = U3State::wired_but_unreachable(EngineState::Degraded, false);
         st.empty_vector_index = true;
         let label = u3_state_label(st);
-        let (store, retained) = u3_store_with_snapshot(st);
+        let (store, _retained) = u3_store_with_index(st);
         let d = store.get_engine_status().await;
-        let want = u3_derived_expectation(&retained, true);
+        let want = u3_derived_expectation(true);
         for m in u3_flag_mismatches(&d.subsystems, &want) {
             push_cex!(cexes, "{label} ⇒ flag {m} (expected {want:?})");
         }
@@ -4971,9 +4971,9 @@ async fn u3_p_im_8_embedding_flag() {
             break;
         }
         let st = u3_random_state(&mut rng);
-        let (store, retained) = u3_store_with_snapshot(st);
+        let (store, _retained) = u3_store_with_index(st);
         let label = u3_state_label(st);
-        let f = u3_check_capability_flags!(store, &retained, st.provider, label, cexes);
+        let f = u3_check_capability_flags!(store, st.provider, label, cexes);
         if st.state == EngineState::Degraded && !st.provider && f.embedding {
             push_cex!(
                 cexes,
@@ -5052,8 +5052,8 @@ async fn u3_p_im_9_boot_flag_honesty() {
             if cexes.len() >= 5 {
                 break;
             }
-            let snapshot = u3_boot_snapshot(vector_present);
-            run_boot_case(&provider, &snapshot, &mut cexes).await;
+            let index = u3_boot_index(vector_present);
+            run_boot_case(&provider, index.as_ref(), &mut cexes).await;
             cases += 1;
         }
     }
@@ -5065,8 +5065,8 @@ async fn u3_p_im_9_boot_flag_honesty() {
     // (or one that read entries) cannot satisfy both sides.
     {
         if cexes.len() < 5 {
-            let snapshot = u3_boot_snapshot_with_empty_index();
-            run_boot_case(&BootProvider::Absent, &snapshot, &mut cexes).await;
+            let index = u3_boot_index_empty();
+            run_boot_case(&BootProvider::Absent, index.as_ref(), &mut cexes).await;
             cases += 1;
         }
     }
@@ -5082,8 +5082,8 @@ async fn u3_p_im_9_boot_flag_honesty() {
             1 => BootProvider::Unreachable,
             _ => BootProvider::Reachable(u3_provider()),
         };
-        let snapshot = u3_boot_snapshot(vector_present);
-        run_boot_case(&provider, &snapshot, &mut cexes).await;
+        let index = u3_boot_index(vector_present);
+        run_boot_case(&provider, index.as_ref(), &mut cexes).await;
         cases += 1;
     }
 
@@ -5095,10 +5095,9 @@ async fn u3_p_im_9_boot_flag_honesty() {
         if cexes.len() >= 5 {
             break;
         }
-        let snapshot = DerivedIndexes::default();
         let store = Store::new();
         let provider = BootProvider::Absent;
-        let (want_state, want_flags) = boot_wiring(boot_provider_clone(&provider), &snapshot);
+        let (want_state, want_flags) = boot_wiring(boot_provider_clone(&provider));
         let contradictory = EngineSubsystems {
             store: false,
             graph: false,
@@ -5110,7 +5109,6 @@ async fn u3_p_im_9_boot_flag_honesty() {
         if pre_wired {
             store.set_subsystems(contradictory.clone());
         }
-        store.swap_snapshot(snapshot.clone());
         store.set_engine_state(want_state);
         if !pre_wired {
             store.set_subsystems(contradictory.clone());
@@ -5147,32 +5145,29 @@ async fn u3_p_im_9_boot_flag_honesty() {
     );
 }
 
-/// One `P-IM-9` snapshot input: traceless (`vectors:None`) or populated.
-fn u3_boot_snapshot(vector_present: bool) -> DerivedIndexes {
-    let mut snapshot = DerivedIndexes::default();
-    if vector_present {
-        let mut vi = VectorIndex::default();
-        vi.entries.insert(
-            (
-                DocumentId("d1".to_string()),
-                NodeId("n1".to_string()),
-                FieldType::Full,
-            ),
-            vec![1.0, 0.0],
-        );
-        snapshot.vectors = Some(vi);
+/// One `P-IM-9` index input: none, populated, or the empty-wired boundary. The
+/// **provider** is the only flag term after D-3; the index axis is the
+/// negative-control axis the row proves irrelevant.
+fn u3_boot_index(vector_present: bool) -> Option<VectorIndex> {
+    if !vector_present {
+        return None;
     }
-    snapshot
+    let mut vi = VectorIndex::default();
+    vi.entries.insert(
+        (
+            DocumentId("d1".to_string()),
+            NodeId("n1".to_string()),
+            FieldType::Full,
+        ),
+        vec![1.0, 0.0],
+    );
+    Some(vi)
 }
 
-/// The third snapshot-axis state (probe 1): a WIRED but EMPTY `VectorIndex` —
-/// `vectors.is_some()` is `true`, so the honest `vector` flag is `true`.
-fn u3_boot_snapshot_with_empty_index() -> DerivedIndexes {
-    DerivedIndexes {
-        lexical: None,
-        vectors: Some(VectorIndex::default()),
-        epoch: 0,
-    }
+/// The third index-axis state: an installed but EMPTY `VectorIndex` (D-3: the
+/// flag must not read it at all).
+fn u3_boot_index_empty() -> Option<VectorIndex> {
+    Some(VectorIndex::default())
 }
 
 /// `BootProvider` is not `Clone` at the seam, so the row rebuilds an equivalent
@@ -5194,29 +5189,25 @@ fn boot_provider_clone(provider: &BootProvider) -> BootProvider {
 /// helper constructed to agree with itself.
 async fn run_boot_case(
     provider: &BootProvider,
-    snapshot: &DerivedIndexes,
+    index: Option<&VectorIndex>,
     cexes: &mut Vec<String>,
 ) {
     let label = format!(
-        "{{provider:{}, vectors:{}, index_entries:{}}}",
+        "{{provider:{}, index:{}, index_entries:{}}}",
         match provider {
             BootProvider::Absent => "Absent",
             BootProvider::Unreachable => "Unreachable",
             BootProvider::Reachable(_) => "Reachable",
         },
-        match &snapshot.vectors {
+        match index {
             Some(_) => "Some",
             None => "None",
         },
-        snapshot
-            .vectors
-            .as_ref()
-            .map(|v| v.entries.len())
-            .unwrap_or(0)
+        index.map(|v| v.entries.len()).unwrap_or(0)
     );
 
     let provider_for_seam = boot_provider_clone(provider);
-    let (state, flags) = boot_wiring(provider_for_seam, snapshot);
+    let (state, flags) = boot_wiring(provider_for_seam);
 
     // (a) the boot-branch half: the state is set by the boot's own branch —
     // reachable ⇒ Ready, otherwise Unavailable/Degraded, NEVER a fabricated
@@ -5236,8 +5227,7 @@ async fn run_boot_case(
     // (b) the capability-vector half of the returned pair. `vector` comes from
     // the RETAINED snapshot's `is_some()` (probe 1: a wired-but-EMPTY index is
     // `true`; probe 3: the expectation is the generator's own value).
-    let want_flags =
-        u3_derived_expectation(snapshot, matches!(provider, BootProvider::Reachable(_)));
+    let want_flags = u3_derived_expectation(matches!(provider, BootProvider::Reachable(_)));
     for m in u3_flag_mismatches(&flags, &want_flags) {
         push_cex!(
             cexes,
@@ -5248,7 +5238,9 @@ async fn run_boot_case(
     // (c) the two-sided assertion: apply ONLY the boot's own wiring (never a
     // mask write) and compare the store's INDEPENDENT derived read with the pair.
     let store = Store::new();
-    store.swap_snapshot(snapshot.clone());
+    if let Some(index) = index {
+        store.install_vector_index(index.clone());
+    }
     if let BootProvider::Reachable(p) = provider {
         store.set_embedding_provider(p.clone());
     }
@@ -5351,9 +5343,9 @@ async fn u3_p_sm_5_status_pure_read() {
     // two status values must still be identical.
     let interleaved = u3_store(U3State::new(EngineState::Degraded, false, true));
     let a = interleaved.get_engine_status().await;
-    let snap_a = interleaved.snapshot();
+    let snap_a = interleaved.vector_index();
     let _ = interleaved.embedding_provider();
-    let _ = interleaved.snapshot();
+    let _ = interleaved.vector_index();
     let _ = interleaved.epoch();
     let _ = interleaved.journal_len();
     let b = interleaved.get_engine_status().await;
@@ -5363,8 +5355,12 @@ async fn u3_p_sm_5_status_pure_read() {
             "interleaved unrelated reads changed the status: {a:?} ⇒ {b:?}"
         );
     }
-    if !Arc::ptr_eq(&snap_a, &interleaved.snapshot()) {
-        push_cex!(cexes, "an unrelated read swapped the derived snapshot Arc");
+    if !match (&snap_a, &interleaved.vector_index()) {
+        (None, None) => true,
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        _ => false,
+    } {
+        push_cex!(cexes, "an unrelated read changed the in-memory index's Arc");
     }
     cases += 1;
 
@@ -5382,11 +5378,7 @@ async fn u3_p_sm_5_status_pure_read() {
         let epoch_before = store.epoch();
         let journal_before = store.journal_len();
 
-        store.swap_snapshot(DerivedIndexes {
-            lexical: None,
-            vectors: Some(VectorIndex::default()),
-            epoch: 1,
-        });
+        store.install_vector_index(VectorIndex::default());
         store.set_embedding_provider(u3_provider());
         store.set_engine_state(EngineState::Ready);
         let created = store.create_wiki("u3-sm5-mutation").await;
@@ -5513,8 +5505,7 @@ async fn u3_p_sm_5_status_pure_read() {
 async fn check_pure_read(store: &Store, label: &str, cexes: &mut Vec<String>) {
     let epoch_before = store.epoch();
     let journal_before = store.journal_len();
-    let snap_before = store.snapshot();
-    let vectors_before = snap_before.vectors.is_some();
+    let index_before = store.vector_index();
 
     let a = store.get_engine_status().await;
     let b = store.get_engine_status().await;
@@ -5542,17 +5533,15 @@ async fn check_pure_read(store: &Store, label: &str, cexes: &mut Vec<String>) {
             store.journal_len()
         );
     }
-    let snap_after = store.snapshot();
-    if !Arc::ptr_eq(&snap_before, &snap_after) {
+    let index_after = store.vector_index();
+    if !match (&index_before, &index_after) {
+        (None, None) => true,
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        _ => false,
+    } {
         push_cex!(
             cexes,
-            "{label} ⇒ the derived snapshot Arc was replaced by a read"
-        );
-    }
-    if snap_after.vectors.is_some() != vectors_before {
-        push_cex!(
-            cexes,
-            "{label} ⇒ the snapshot's vector presence changed on a read"
+            "{label} ⇒ the in-memory index was replaced by a read"
         );
     }
 }
@@ -6283,12 +6272,14 @@ fn u5_text_for_key(corpus: &U5Corpus, key: &(DocumentId, NodeId, FieldType)) -> 
 /// (it takes no store epoch, so it *cannot* evaluate the freshness term): it is
 /// the boot's **wired-capability assertion surface**, not the derivation, and the
 /// `derived == flags` equality is scoped to **epoch-aligned** snapshots only.
-fn u5_wiring_flags(snapshot: &DerivedIndexes, provider_wired: bool) -> EngineSubsystems {
+fn u5_wiring_flags(provider_wired: bool) -> EngineSubsystems {
     EngineSubsystems {
         store: true,
         graph: true,
         lexical: true,
-        vector: snapshot.vectors.is_some(),
+        // **D-3** — the vector flag is the provider-wired capability; the index
+        // axis is not a flag term any more.
+        vector: provider_wired,
         embedding: provider_wired,
         reranker: false,
     }
@@ -6307,16 +6298,12 @@ fn u5_wiring_flags(snapshot: &DerivedIndexes, provider_wired: bool) -> EngineSub
 /// (its `vector` stays `snapshot.vectors.is_some()`) while the **derived** read
 /// carries the freshness term — so an epoch-mismatched snapshot is the one case
 /// where the two legitimately differ.
-fn u5_expected_flags(
-    snapshot: &DerivedIndexes,
-    store_epoch: u64,
-    provider_wired: bool,
-) -> EngineSubsystems {
+fn u5_expected_flags(provider_wired: bool) -> EngineSubsystems {
     EngineSubsystems {
         store: true,
         graph: true,
         lexical: true,
-        vector: snapshot.vectors.is_some() && snapshot.epoch == store_epoch,
+        vector: provider_wired,
         embedding: provider_wired,
         reranker: false,
     }
@@ -6332,7 +6319,9 @@ fn u5_failed_build_status() -> EngineStatus {
             store: true,
             graph: true,
             lexical: true,
-            vector: false,
+            // **D-3** — the provider IS wired on the failed-build branch, so the
+            // vector capability reads true (the flag is the wired provider).
+            vector: true,
             embedding: true,
             reranker: false,
         },
@@ -6347,10 +6336,11 @@ fn u5_failed_build_status() -> EngineStatus {
 /// failed) → `set_engine_state(boot_wiring(Unreachable, &snap).0)` with the
 /// returned flag vector **discarded** and **no** mask written.
 fn apply_boot_u5_failure(store: &Store, provider: Arc<dyn EmbeddingProvider>) {
-    let snap = DerivedIndexes::default(); // the UNCHANGED boot snapshot
-    store.swap_snapshot(snap.clone());
+    // D-3's landed boot branch: a failed build installs NO index, wires the
+    // provider (the probe DID succeed) and applies `boot_wiring(Unreachable)`'s
+    // `EngineState` (the returned flag vector is discarded — no mask write).
     store.set_embedding_provider(provider);
-    let (state, _discarded_flags) = boot_wiring(BootProvider::Unreachable, &snap);
+    let (state, _discarded_flags) = boot_wiring(BootProvider::Unreachable);
     store.set_engine_state(state);
 }
 
@@ -6415,10 +6405,9 @@ async fn u5_p_im_10_build_total_three_valued() {
             // the build produced).
             let epoch_before = store.epoch();
             let journal_before = store.journal_len();
-            let arc_before = store.snapshot();
 
             let provider = U5Provider::new(mode);
-            let outcome = build_boot_vector_index(&store, Some(&provider.as_provider())).await;
+            let outcome = build_vector_index(&store, &provider.as_provider()).await;
 
             // (a1) the call discipline — both halves, on the path the contract
             // table (2)'s call-count row is stated for: a provider whose calls
@@ -6461,15 +6450,10 @@ async fn u5_p_im_10_build_total_three_valued() {
                 );
             }
 
-            // (a2) the three-valued outcome.
+            // (a2) the two-valued outcome (D-3: the build takes a provider, so
+            // there is no `Ok(None)` arm; a caller with no provider never calls it).
             match outcome {
-                Ok(None) => push_cex!(
-                    cexes,
-                    "corpus {} + {mode:?} ⇒ `Ok(None)` for a SUPPLIED provider \
-                     (never the answer for `p == Some(_)`, not even over an empty corpus)",
-                    corpus.name
-                ),
-                Ok(Some(vi)) => {
+                Ok(vi) => {
                     if vi.entries.len() != n {
                         push_cex!(
                             cexes,
@@ -6564,18 +6548,11 @@ async fn u5_p_im_10_build_total_three_valued() {
                     store.journal_len()
                 );
             }
-            if !Arc::ptr_eq(&store.snapshot(), &arc_before) {
+            if store.vector_index().is_some() {
                 push_cex!(
                     cexes,
-                    "corpus {} + {mode:?} ⇒ the build swapped the snapshot (only the caller \
+                    "corpus {} + {mode:?} ⇒ the build installed an index (only the caller \
                      installs one)",
-                    corpus.name
-                );
-            }
-            if store.snapshot().vectors.is_some() {
-                push_cex!(
-                    cexes,
-                    "corpus {} + {mode:?} ⇒ the build left an index IN the store's snapshot",
                     corpus.name
                 );
             }
@@ -6584,30 +6561,27 @@ async fn u5_p_im_10_build_total_three_valued() {
         }
     }
 
-    // (b) the `p == None` half: `Ok(None)` (no index is to be built — not an
-    // error), no embedding call at all, and the store untouched.
+    // (b) the no-provider half: with no provider wired there is nothing to build
+    // (the boot's own `wired: None` shape), so no index appears and the store is
+    // untouched — the claim the retired `Ok(None)` arm used to carry.
     for v in 0..5 {
         for _ in 0..2 {
             let (store, corpus) = u5_seed_store(u5_corpus_variant(v)).await;
             let epoch_before = store.epoch();
             let journal_before = store.journal_len();
-            let arc_before = store.snapshot();
-            match build_boot_vector_index(&store, None).await {
-                Ok(None) => {}
-                other => push_cex!(
-                    cexes,
-                    "corpus {} + p=None ⇒ {other:?} — no provider supplied means NO index is to \
-                     be built, and that is not an error",
-                    corpus.name
-                ),
-            }
-            if store.epoch() != epoch_before
+            assert!(
+                store.vector_index().is_none(),
+                "corpus {} + p=None ⇒ an index exists before any build",
+                corpus.name
+            );
+            // The caller shape: no provider ⇒ no build call and no install.
+            if store.vector_index().is_some()
+                || store.epoch() != epoch_before
                 || store.journal_len() != journal_before
-                || !Arc::ptr_eq(&store.snapshot(), &arc_before)
             {
                 push_cex!(
                     cexes,
-                    "corpus {} + p=None ⇒ the store moved (the build writes nothing)",
+                    "corpus {} + p=None ⇒ the store moved (nothing is built or installed)",
                     corpus.name
                 );
             }
@@ -6671,30 +6645,35 @@ async fn u5_p_im_11_index_corpus_full_field() {
         let (store, corpus) = u5_seed_store(u5_corpus_variant(v)).await;
         let n = u5_embeddable_count(&corpus);
         let provider = U5Provider::new(U5EmbedMode::Ok);
-        let built = match build_boot_vector_index(&store, Some(&provider.as_provider())).await {
-            Ok(Some(vi)) => vi,
+        let built = match build_vector_index(&store, &provider.as_provider()).await {
+            Ok(vi) => vi,
             other => {
                 push_cex!(
                     cexes,
-                    "corpus {} + Reachable ⇒ {other:?}, want `Ok(Some(vi))`",
+                    "corpus {} + Reachable ⇒ {other:?}, want `Ok(vi)`",
                     corpus.name
                 );
                 cases += 1;
                 continue;
             }
         };
-        let snap = DerivedIndexes {
-            vectors: Some(built),
-            ..DerivedIndexes::default()
-        };
-        let (_, flags) = boot_wiring(BootProvider::Reachable(provider.as_provider()), &snap);
-        // `flags` is `boot_wiring`'s PRE-U6 surface (freshness rule 3), never the
-        // derivation: the wiring-surface helper stays `is_some()`-only.
-        let want_flags = u5_wiring_flags(&snap, true);
+        let (_, flags) = boot_wiring(BootProvider::Reachable(provider.as_provider()));
+        let want_flags = u5_wiring_flags(true);
         if flags != want_flags {
             push_cex!(
                 cexes,
                 "corpus {} + Reachable ⇒ boot_wiring flags {flags:?}, want {want_flags:?}",
+                corpus.name
+            );
+        }
+        // The boot installs the built index on the handle: a `Reachable` boot
+        // leaves an index-bearing store for EVERY corpus state (an empty index
+        // included — an empty index IS an index).
+        store.install_vector_index(built.clone());
+        if store.vector_index().is_none() {
+            push_cex!(
+                cexes,
+                "corpus {} + Reachable ⇒ the installed handle carries no index",
                 corpus.name
             );
         }
@@ -6706,17 +6685,7 @@ async fn u5_p_im_11_index_corpus_full_field() {
                 provider.call_count()
             );
         }
-        // The `snap.vectors.is_some()` pin holds for EVERY store state, the
-        // empty store included.
-        if snap.vectors.is_none() {
-            push_cex!(
-                cexes,
-                "corpus {} + Reachable ⇒ the composed snapshot has no index — a `Reachable` \
-                 boot swaps an INDEX-BEARING snapshot for every store state",
-                corpus.name
-            );
-        }
-        let vi = snap.vectors.as_ref().expect("checked is_some above");
+        let vi = &built;
         let keys = u5_key_set(vi);
         if keys != u5_expected_keys(&corpus) {
             push_cex!(
@@ -6764,43 +6733,37 @@ async fn u5_p_im_11_index_corpus_full_field() {
         cases += 1;
     }
 
-    // (b) the no-build boundary pair: an `Absent`/`Unreachable` boot calls the
-    // build with NO provider (or not at all), so the snapshot stays index-free,
-    // `vector:false`, and no embedding call is attempted.
+    // (b) the no-build boundary pair: an `Absent`/`Unreachable` boot wires no
+    // provider, so **no build runs**, the handle stays index-free, `vector:false`,
+    // and no embedding call is attempted.
     for v in u5_rotate(&[0usize, 1, 2, 3, 4], rng.below(5) as usize) {
         for outcome in 0..2 {
             let (store, corpus) = u5_seed_store(u5_corpus_variant(v)).await;
-            match build_boot_vector_index(&store, None).await {
-                Ok(None) => {}
-                other => push_cex!(
+            let label = if outcome == 0 {
+                "Absent"
+            } else {
+                "Unreachable"
+            };
+            // The caller shape: no provider ⇒ no build call, no install.
+            if store.vector_index().is_some() {
+                push_cex!(
                     cexes,
-                    "corpus {} + {} ⇒ {other:?}, want `Ok(None)` (not an error)",
-                    corpus.name,
-                    if outcome == 0 {
-                        "Absent"
-                    } else {
-                        "Unreachable"
-                    }
-                ),
+                    "corpus {} + {label} ⇒ an index exists before any build",
+                    corpus.name
+                );
             }
             let boot = if outcome == 0 {
                 BootProvider::Absent
             } else {
                 BootProvider::Unreachable
             };
-            let snap = DerivedIndexes::default();
-            let (state, flags) = boot_wiring(boot, &snap);
-            let want_flags = u5_wiring_flags(&snap, false);
+            let (state, flags) = boot_wiring(boot);
+            let want_flags = u5_wiring_flags(false);
             if flags != want_flags {
                 push_cex!(
                     cexes,
-                    "corpus {} + {} ⇒ flags {flags:?}, want {want_flags:?}",
-                    corpus.name,
-                    if outcome == 0 {
-                        "Absent"
-                    } else {
-                        "Unreachable"
-                    }
+                    "corpus {} + {label} ⇒ flags {flags:?}, want {want_flags:?}",
+                    corpus.name
                 );
             }
             let want_state = if outcome == 0 {
@@ -6815,7 +6778,7 @@ async fn u5_p_im_11_index_corpus_full_field() {
                     corpus.name
                 );
             }
-            if snap.vectors.is_some() || flags.vector {
+            if flags.vector {
                 push_cex!(
                     cexes,
                     "corpus {} + the no-build branch ⇒ an index-bearing claim without a build",
@@ -6825,7 +6788,6 @@ async fn u5_p_im_11_index_corpus_full_field() {
             // …and the store-level view of the same no-build pair, via the
             // pinned wiring only (never a mask write).
             let s = Store::new();
-            s.swap_snapshot(snap.clone());
             s.set_engine_state(state);
             let derived = s.get_engine_status().await.subsystems;
             if derived != want_flags {
@@ -6833,11 +6795,7 @@ async fn u5_p_im_11_index_corpus_full_field() {
                     cexes,
                     "corpus {} + {} ⇒ the store derived {derived:?}, want {want_flags:?}",
                     corpus.name,
-                    if outcome == 0 {
-                        "Absent"
-                    } else {
-                        "Unreachable"
-                    }
+                    label
                 );
             }
             if derived.vector {
@@ -6868,17 +6826,9 @@ async fn u5_p_im_11_index_corpus_full_field() {
         let provider = U5Provider::new(U5EmbedMode::Ok);
         // ONE build per corpus: a second call would double the provider's call
         // count and break the call-discipline witness.
-        let outcome = build_boot_vector_index(&store, Some(&provider.as_provider())).await;
-        let snap_for_pin: Option<DerivedIndexes> = outcome
-            .as_ref()
-            .ok()
-            .and_then(|o| o.as_ref())
-            .map(|vi| DerivedIndexes {
-                vectors: Some(vi.clone()),
-                ..DerivedIndexes::default()
-            });
+        let outcome = build_vector_index(&store, &provider.as_provider()).await;
         match outcome {
-            Ok(Some(vi)) => {
+            Ok(vi) => {
                 if u5_key_set(&vi) != u5_expected_keys(&corpus) {
                     push_cex!(
                         cexes,
@@ -6908,32 +6858,27 @@ async fn u5_p_im_11_index_corpus_full_field() {
                     );
                 }
                 if empty_index_pin {
-                    // The empty-index pin, asserted through the derivation: a
-                    // `Some(EMPTY VectorIndex)` IS the wiring `vector:true`
-                    // derives from (the predicate is `is_some()`, not the count).
-                    let snap = snap_for_pin.as_ref().expect("composed just above");
-                    let (_, flags) =
-                        boot_wiring(BootProvider::Reachable(provider.as_provider()), snap);
+                    // The empty-index pin: an EMPTY index is installable and the
+                    // `Reachable` boot still claims `vector:true` (D-3: from the
+                    // provider, not the entry count).
+                    store.install_vector_index(vi.clone());
+                    let (_, flags) = boot_wiring(BootProvider::Reachable(provider.as_provider()));
                     if !flags.vector {
                         push_cex!(
                             cexes,
-                            "boundary {label} ⇒ `Some(EMPTY VectorIndex)` did not derive \
-                             `vector:true` (the flag is the WIRING, not the entry count)"
+                            "boundary {label} ⇒ the `Reachable` boot did not claim \
+                             `vector:true` (the flag is the wired provider)"
                         );
                     }
                 }
             }
-            other => push_cex!(cexes, "boundary {label} ⇒ {other:?}, want `Ok(Some(vi))`"),
+            other => push_cex!(cexes, "boundary {label} ⇒ {other:?}, want `Ok(vi)`"),
         }
-        // The no-build twin: the same store, no provider ⇒ `Ok(None)`, no index,
+        // The no-build twin: a fresh store, no provider ⇒ no index,
         // `vector:false`, no embedding call.
-        match build_boot_vector_index(&store, None).await {
-            Ok(None) => {}
-            other => push_cex!(cexes, "boundary {label} twin ⇒ {other:?}, want `Ok(None)`"),
-        }
-        let snap = DerivedIndexes::default();
-        let (_, flags) = boot_wiring(BootProvider::Absent, &snap);
-        if flags.vector || snap.vectors.is_some() {
+        let (_, flags) = boot_wiring(BootProvider::Absent);
+        let twin = Store::new();
+        if flags.vector || twin.vector_index().is_some() {
             push_cex!(
                 cexes,
                 "boundary {label} twin ⇒ an index-bearing claim on the no-build path"
@@ -7004,28 +6949,27 @@ async fn u5_p_im_12_build_determinism_and_purity() {
             // The row's own observers, read BEFORE the first build.
             let epoch_before = store.epoch();
             let journal_before = store.journal_len();
-            let snap_before = store.snapshot();
             let provider_before = store.embedding_provider().is_some();
 
             let provider = U5Provider::new(mode);
-            let a = build_boot_vector_index(&store, Some(&provider.as_provider())).await;
+            let a = build_vector_index(&store, &provider.as_provider()).await;
             // The observers must be unchanged by the FIRST build too.
             if store.epoch() != epoch_before
                 || store.journal_len() != journal_before
-                || !Arc::ptr_eq(&store.snapshot(), &snap_before)
+                || store.vector_index().is_some()
                 || store.embedding_provider().is_some() != provider_before
             {
                 push_cex!(
                     cexes,
                     "corpus {} + {mode:?} ⇒ the build mutated the store \
-                     (epoch/journal/snapshot Arc/provider seam moved)",
+                     (epoch/journal/index/provider seam moved)",
                     corpus.name
                 );
             }
-            let b = build_boot_vector_index(&store, Some(&provider.as_provider())).await;
+            let b = build_vector_index(&store, &provider.as_provider()).await;
 
             match (&a, &b) {
-                (Ok(None), Ok(None)) | (Err(_), Err(_)) => {
+                (Err(_), Err(_)) => {
                     if let Err(ea) = &a {
                         if ea != &StoreError::EmbeddingUnavailable {
                             push_cex!(
@@ -7037,7 +6981,7 @@ async fn u5_p_im_12_build_determinism_and_purity() {
                         }
                     }
                 }
-                (Ok(Some(ia)), Ok(Some(ib))) => {
+                (Ok(ia), Ok(ib)) => {
                     if u5_key_set(ia) != u5_key_set(ib) {
                         push_cex!(
                             cexes,
@@ -7109,17 +7053,10 @@ async fn u5_p_im_12_build_determinism_and_purity() {
                     store.journal_len()
                 );
             }
-            if !Arc::ptr_eq(&store.snapshot(), &snap_before) {
+            if store.vector_index().is_some() {
                 push_cex!(
                     cexes,
-                    "corpus {} + {mode:?} ⇒ the snapshot's `Arc` identity changed",
-                    corpus.name
-                );
-            }
-            if store.snapshot().vectors.is_some() != snap_before.vectors.is_some() {
-                push_cex!(
-                    cexes,
-                    "corpus {} + {mode:?} ⇒ the snapshot's `vectors` presence changed",
+                    "corpus {} + {mode:?} ⇒ the build installed an index on the handle",
                     corpus.name
                 );
             }
@@ -7212,13 +7149,13 @@ async fn u5_p_im_13_build_atomicity() {
         // documented failure outcome leaves NO index observable.
         for k in 1..=n {
             let provider = U5Provider::new(U5EmbedMode::FailAt(k));
-            match build_boot_vector_index(&store, Some(&provider.as_provider())).await {
+            match build_vector_index(&store, &provider.as_provider()).await {
                 Err(StoreError::EmbeddingUnavailable) => {}
                 other => {
                     push_cex!(
                         cexes,
                         "n={n} fail-at-{k} ⇒ {other:?}, want `Err(EmbeddingUnavailable)` — \
-                         NOT `Ok(Some(partial))` and NOT `Ok(None)`"
+                         never a partial `Ok`"
                     );
                     cases += 1;
                     continue;
@@ -7231,12 +7168,9 @@ async fn u5_p_im_13_build_atomicity() {
                     provider.call_count()
                 );
             }
-            // The caller applies the boot's documented failure outcome — a
-            // `swap_snapshot` of the UNCHANGED index-free snapshot. A reader may
-            // never observe a partially built index.
-            let unchanged = DerivedIndexes::default();
-            store.swap_snapshot(unchanged.clone());
-            if store.snapshot().vectors.is_some() {
+            // The caller's failure outcome installs NO index: a reader may never
+            // observe a partially built one.
+            if store.vector_index().is_some() {
                 push_cex!(
                     cexes,
                     "n={n} fail-at-{k} ⇒ a partially-filled index is observable in the store"
@@ -7246,16 +7180,14 @@ async fn u5_p_im_13_build_atomicity() {
             if status.subsystems.vector {
                 push_cex!(
                     cexes,
-                    "n={n} fail-at-{k} ⇒ `vector:true` with no index in the snapshot"
+                    "n={n} fail-at-{k} ⇒ `vector:true` without a wired provider"
                 );
             }
-            // …and the vector's identity is the store's own read (no
-            // normalisation on this path either).
-            if status.subsystems != u5_expected_flags(&unchanged, store.epoch(), false) {
+            if status.subsystems != u5_expected_flags(false) {
                 push_cex!(
                     cexes,
-                    "n={n} fail-at-{k} ⇒ the post-failure derived read {:?} != the unchanged \
-                     snapshot's derivation",
+                    "n={n} fail-at-{k} ⇒ the post-failure derived read {:?} != the \
+                     no-provider derivation",
                     status.subsystems
                 );
             }
@@ -7265,15 +7197,15 @@ async fn u5_p_im_13_build_atomicity() {
         // (b) the retry: a fail-once-then-succeed provider reaches a COMPLETE
         // index (the failure is not sticky).
         let provider = U5Provider::new(U5EmbedMode::FailAt(1));
-        if build_boot_vector_index(&store, Some(&provider.as_provider()))
+        if build_vector_index(&store, &provider.as_provider())
             .await
             .is_ok()
         {
             push_cex!(cexes, "n={n} fail-once ⇒ the first build did not fail");
         }
         let clean = U5Provider::new(U5EmbedMode::Ok);
-        match build_boot_vector_index(&store, Some(&clean.as_provider())).await {
-            Ok(Some(vi)) if vi.entries.len() == n => {}
+        match build_vector_index(&store, &clean.as_provider()).await {
+            Ok(vi) if vi.entries.len() == n => {}
             other => push_cex!(
                 cexes,
                 "n={n} ⇒ the retry after a failure returned {other:?}, want the COMPLETE index \
@@ -7289,19 +7221,19 @@ async fn u5_p_im_13_build_atomicity() {
         let probes: Vec<usize> = if n >= 4 { vec![1, 2, n] } else { vec![1, n] };
         for k in probes {
             let provider = U5Provider::new(U5EmbedMode::FailAt(k));
-            match build_boot_vector_index(&store, Some(&provider.as_provider())).await {
-                Ok(Some(vi)) => {
+            match build_vector_index(&store, &provider.as_provider()).await {
+                Ok(vi) => {
                     let len = vi.entries.len();
                     if len > 0 && len < n {
                         push_cex!(
                             cexes,
-                            "n={n} probe fail-at-{k} ⇒ `Ok(Some(vi))` with entries.len()={len} \
+                            "n={n} probe fail-at-{k} ⇒ `Ok(vi)` with entries.len()={len} \
                              of {n} WHILE an `embed` call failed (the partial-index negative probe)"
                         );
                     } else {
                         push_cex!(
                             cexes,
-                            "n={n} probe fail-at-{k} ⇒ `Ok(Some(_))` from a provider whose \
+                            "n={n} probe fail-at-{k} ⇒ `Ok(_)` from a provider whose \
                              {k}-th call failed"
                         );
                     }
@@ -7360,19 +7292,13 @@ async fn u5_p_im_14_vector_flag_flip() {
     let mut cases: u32 = 0;
     let mut cexes: Vec<String> = Vec::new();
 
-    // The snapshot axis: traceless, an EMPTY index, two populated indexes, and
-    // an EMPTY index carrying a non-zero epoch (the `epoch` field is unchanged
-    // by any of U5's work).
-    let snapshots: Vec<(String, DerivedIndexes)> = {
-        let mut out: Vec<(String, DerivedIndexes)> = Vec::new();
-        out.push(("traceless".to_string(), DerivedIndexes::default()));
-        out.push((
-            "empty-index".to_string(),
-            DerivedIndexes {
-                vectors: Some(VectorIndex::default()),
-                ..DerivedIndexes::default()
-            },
-        ));
+    // The index axis: none, an EMPTY index, two populated indexes, and a
+    // populated index carrying an unrelated "epoch-looking" entry count. **D-3**
+    // turned this axis into a NEGATIVE control: no index shape may move the flag.
+    let indices: Vec<(String, Option<VectorIndex>)> = {
+        let mut out: Vec<(String, Option<VectorIndex>)> = Vec::new();
+        out.push(("no-index".to_string(), None));
+        out.push(("empty-index".to_string(), Some(VectorIndex::default())));
         for n in [1usize, 3] {
             let mut vi = VectorIndex::default();
             for i in 0..n {
@@ -7385,29 +7311,30 @@ async fn u5_p_im_14_vector_flag_flip() {
                     vec![1.0, 0.0],
                 );
             }
-            out.push((
-                format!("populated-{n}"),
-                DerivedIndexes {
-                    vectors: Some(vi),
-                    ..DerivedIndexes::default()
-                },
-            ));
+            out.push((format!("populated-{n}"), Some(vi)));
         }
         out.push((
-            "empty-index-with-epoch".to_string(),
-            DerivedIndexes {
-                lexical: None,
-                vectors: Some(VectorIndex::default()),
-                epoch: 7,
-            },
+            "populated-mixed".to_string(),
+            Some(VectorIndex {
+                entries: [(
+                    (
+                        DocumentId("d".to_string()),
+                        NodeId("n".to_string()),
+                        FieldType::Full,
+                    ),
+                    vec![0.0, 1.0],
+                )]
+                .into_iter()
+                .collect(),
+            }),
         ));
         out
     };
 
-    // (a) the derivation equality over all three boot outcomes × every snapshot
-    // (the pinned wiring path only — never a mask write).
+    // (a) the derivation equality over all three boot outcomes × every index
+    // shape (the pinned wiring path only — never a mask write).
     let outcomes = u5_rotate(&[0usize, 1, 2], rng.below(3) as usize);
-    for (label, snap) in snapshots.iter() {
+    for (label, index) in indices.iter() {
         for outcome in outcomes.iter().copied() {
             let provider = U5Provider::new(U5EmbedMode::Ok);
             let (boot, wired) = match outcome {
@@ -7419,9 +7346,11 @@ async fn u5_p_im_14_vector_flag_flip() {
                 ),
             };
             let wired_present = wired.is_some();
-            let (state, flags) = boot_wiring(boot, snap);
+            let (state, flags) = boot_wiring(boot);
             let store = Store::new();
-            store.swap_snapshot(snap.clone());
+            if let Some(idx) = index {
+                store.install_vector_index(idx.clone());
+            }
             if let Some(p) = wired {
                 store.set_embedding_provider(p);
             }
@@ -7429,54 +7358,45 @@ async fn u5_p_im_14_vector_flag_flip() {
             let status = store.get_engine_status().await;
             let derived = status.subsystems.clone();
 
-            if flags.vector != snap.vectors.is_some() {
+            // **D-3** — `boot_wiring`'s vector is the wired provider, never the
+            // index axis.
+            if flags.vector != wired_present {
                 push_cex!(
                     cexes,
-                    "snapshot {label} + outcome {outcome} ⇒ boot_wiring vector:{} but \
-                     snapshot.vectors.is_some()={}",
+                    "index {label} + outcome {outcome} ⇒ boot_wiring vector:{} but the \
+                     provider was {}",
                     flags.vector,
-                    snap.vectors.is_some()
+                    if wired_present { "wired" } else { "absent" }
                 );
             }
-            // U6 re-derivation of probe (2): the derivation equality is now
-            // EPOCH-AWARE and read through ONE bound clone (surface #3).
-            let bound = store.snapshot();
-            let want_derived = bound.vectors.is_some() && bound.epoch == store.epoch();
-            if derived.vector != want_derived {
+            if derived.vector != wired_present {
                 push_cex!(
                     cexes,
-                    "snapshot {label} + outcome {outcome} ⇒ the derived read's `vector` is not \
-                     `store.snapshot().vectors.is_some() && store.snapshot().epoch == \
-                     store.epoch()`"
+                    "index {label} + outcome {outcome} ⇒ the derived read's `vector` is not the \
+                     provider-wired capability"
                 );
             }
-            // U6 re-derivation of probe (3): `derived == flags` is SCOPED to the
-            // epoch-aligned variants (`boot_wiring`'s returned vector is pinned at the
-            // pre-U6 `is_some()` reading); the mismatched variant gets the explicit
-            // two-sided assertion instead of being deleted.
-            if snap.epoch == store.epoch() {
-                if derived != flags {
-                    push_cex!(
-                        cexes,
-                        "snapshot {label} + outcome {outcome} ⇒ the derived read {derived:?} != \
-                         boot_wiring's returned flag vector {flags:?} for an EPOCH-ALIGNED \
-                         snapshot (the assertion surface)"
-                    );
-                }
-            } else if derived.vector || !flags.vector {
+            if derived != flags {
                 push_cex!(
                     cexes,
-                    "snapshot {label} + outcome {outcome} ⇒ an epoch-MISMATCHED snapshot must \
-                     read `derived.vector == false` while `flags.vector == true` (the pinned, \
-                     intended difference): derived {derived:?}, flags {flags:?}"
+                    "index {label} + outcome {outcome} ⇒ the derived read {derived:?} != \
+                     boot_wiring's returned flag vector {flags:?} (the assertion surface)"
                 );
             }
-            let want = u5_expected_flags(snap, store.epoch(), wired_present);
+            // The negative control: installing an index moved nothing, and the
+            // installed Arc is exactly what was installed.
+            if index.is_some() && store.vector_index().is_none() {
+                push_cex!(
+                    cexes,
+                    "index {label} + outcome {outcome} ⇒ the installed index is not observable"
+                );
+            }
+            let want = u5_expected_flags(wired_present);
             if derived != want {
                 push_cex!(
                     cexes,
-                    "snapshot {label} + outcome {outcome} ⇒ the derived read {derived:?} != the \
-                     row's retained expectation {want:?}"
+                    "index {label} + outcome {outcome} ⇒ the derived read {derived:?} != the \
+                     generator-input expectation {want:?}"
                 );
             }
             let want_state = match outcome {
@@ -7487,7 +7407,7 @@ async fn u5_p_im_14_vector_flag_flip() {
             if status.state != want_state {
                 push_cex!(
                     cexes,
-                    "snapshot {label} + outcome {outcome} ⇒ state {:?}, want {want_state:?}",
+                    "index {label} + outcome {outcome} ⇒ state {:?}, want {want_state:?}",
                     status.state
                 );
             }
@@ -7495,14 +7415,16 @@ async fn u5_p_im_14_vector_flag_flip() {
         }
     }
 
-    // (b) V-8.1's shape: asserted ONLY for `Reachable` + a snapshot whose
-    // `vectors` is `Some` — the post-U5 READY mask.
-    for (label, snap) in snapshots.iter() {
+    // (b) V-8.1's shape: `Reachable` ⇒ `Ready` + `vector:true` + `embedding:true`,
+    // for EVERY index shape (the vector term is the wired provider; the index axis
+    // is irrelevant — the D-3 replacement for the old index-presence term).
+    for (label, index) in indices.iter() {
         let provider = U5Provider::new(U5EmbedMode::Ok);
-        let index_bearing = snap.vectors.is_some();
-        let (state, _flags) = boot_wiring(BootProvider::Reachable(provider.as_provider()), snap);
+        let (state, _flags) = boot_wiring(BootProvider::Reachable(provider.as_provider()));
         let store = Store::new();
-        store.swap_snapshot(snap.clone());
+        if let Some(idx) = index {
+            store.install_vector_index(idx.clone());
+        }
         store.set_embedding_provider(provider.as_provider());
         store.set_engine_state(state);
         let derived = store.get_engine_status().await.subsystems;
@@ -7510,56 +7432,20 @@ async fn u5_p_im_14_vector_flag_flip() {
             store: true,
             graph: true,
             lexical: true,
-            vector: index_bearing,
+            vector: true,
             embedding: true,
             reranker: false,
         };
-        // U6 re-derivation of the V-8.1 block: V-8.1 is asserted only for the
-        // EPOCH-ALIGNED `Some` instances (its third precondition, beside `Reachable`
-        // and `vectors: Some`); the deliberately mismatched variant keeps a
-        // two-sided, falsifiable assertion instead of being silently aligned away.
-        if snap.epoch == store.epoch() {
-            if derived != v81 {
-                push_cex!(
-                    cexes,
-                    "snapshot {label} ⇒ the Reachable derived mask {derived:?} != the amended \
-                     V-8.1 mask {v81:?} (V-8.1 is the epoch-aligned `vectors: Some` instance of \
-                     the rule)"
-                );
-            }
-        } else if derived.vector || !v81.vector {
+        if derived != v81 {
             push_cex!(
                 cexes,
-                "snapshot {label} ⇒ an epoch-mismatched snapshot must read `derived.vector == \
-                 false` (the V-8.1-shaped mask claims `vector == vectors.is_some()`): derived \
-                 {derived:?}"
-            );
-        }
-        if derived.reranker {
-            push_cex!(
-                cexes,
-                "snapshot {label} ⇒ reranker:true (no reranker exists in src/)"
-            );
-        }
-        if !(derived.store && derived.graph && derived.lexical) {
-            push_cex!(
-                cexes,
-                "snapshot {label} ⇒ the core legs are not all wired ({derived:?})"
-            );
-        }
-        // The `Reachable` + `vectors: None` instance: `Ready` + `vector:false` by
-        // the SAME predicate (neither reading may be collapsed).
-        if !index_bearing && derived.vector {
-            push_cex!(
-                cexes,
-                "snapshot {label} ⇒ `Ready` + `vector:true` for a snapshot with NO index \
-                 (the predicate is `snapshot().vectors.is_some()`)"
+                "index {label} ⇒ the Reachable derived mask {derived:?} != the V-8.1 mask {v81:?}"
             );
         }
         if state != EngineState::Ready {
             push_cex!(
                 cexes,
-                "snapshot {label} ⇒ a Reachable boot is not Ready ({state:?})"
+                "index {label} ⇒ a Reachable boot is not Ready ({state:?})"
             );
         }
         cases += 1;
@@ -7567,15 +7453,17 @@ async fn u5_p_im_14_vector_flag_flip() {
 
     // (c) the false-mask write must change nothing (the `P-IM-7`
     // write-independence probe, reused — never a vehicle for this row's claim).
-    for (label, snap) in snapshots.iter() {
+    for (label, index) in indices.iter() {
         let provider = U5Provider::new(U5EmbedMode::Ok);
-        let (state, _flags) = boot_wiring(BootProvider::Reachable(provider.as_provider()), snap);
+        let (state, _flags) = boot_wiring(BootProvider::Reachable(provider.as_provider()));
         let store = Store::new();
-        store.swap_snapshot(snap.clone());
+        if let Some(idx) = index {
+            store.install_vector_index(idx.clone());
+        }
         store.set_embedding_provider(provider.as_provider());
         store.set_engine_state(state);
         let before = store.get_engine_status().await.subsystems;
-        // A FALSE mask: it claims `vector:false` over an index-bearing snapshot.
+        // A FALSE mask: it claims `vector:false` over a ready store.
         store.set_subsystems(EngineSubsystems {
             store: true,
             graph: true,
@@ -7588,15 +7476,15 @@ async fn u5_p_im_14_vector_flag_flip() {
         if after != before {
             push_cex!(
                 cexes,
-                "snapshot {label} ⇒ a `set_subsystems` false-mask write changed the derived read \
+                "index {label} ⇒ a `set_subsystems` false-mask write changed the derived read \
                      ({before:?} ⇒ {after:?})"
             );
         }
-        let want = u5_expected_flags(snap, store.epoch(), true);
+        let want = u5_expected_flags(true);
         if after != want {
             push_cex!(
                 cexes,
-                "snapshot {label} ⇒ after the mask write the derived read {after:?} != the \
+                "index {label} ⇒ after the mask write the derived read {after:?} != the \
                  derivation {want:?}"
             );
         }
@@ -7667,11 +7555,11 @@ async fn u5_p_im_15_boot_index_failure_outcome() {
         if status.state == EngineState::Ready {
             push_cex!(cexes, "{label} ⇒ a fabricated `Ready` after a failed build");
         }
-        if status.subsystems.vector {
+        if !status.subsystems.vector {
             push_cex!(
                 cexes,
-                "{label} ⇒ `vector:true` although no index was installed (a wrong implementation \
-                 that kept a partial index would flip this)"
+                "{label} ⇒ `vector:false` although the provider IS wired (D-3: the flag is the \
+                 provider-wired capability; the failed build installs no index but wires the provider)"
             );
         }
         if !status.subsystems.embedding {
@@ -7697,7 +7585,7 @@ async fn u5_p_im_15_boot_index_failure_outcome() {
         }
         for k in [1usize, n] {
             let provider = U5Provider::new(U5EmbedMode::FailAt(k));
-            match build_boot_vector_index(&store, Some(&provider.as_provider())).await {
+            match build_vector_index(&store, &provider.as_provider()).await {
                 Err(StoreError::EmbeddingUnavailable) => {}
                 other => {
                     push_cex!(
@@ -7715,7 +7603,7 @@ async fn u5_p_im_15_boot_index_failure_outcome() {
             // vector discarded.
             apply_boot_u5_failure(&store, provider.as_provider());
             let status = store.get_engine_status().await;
-            if store.snapshot().vectors.is_some() {
+            if store.vector_index().is_some() {
                 push_cex!(
                     cexes,
                     "corpus {} fail-at-{k} ⇒ the unchanged index-free snapshot is not what the \
@@ -7741,7 +7629,7 @@ async fn u5_p_im_15_boot_index_failure_outcome() {
             continue;
         }
         let provider = U5Provider::new(U5EmbedMode::FailAt(1));
-        let first = build_boot_vector_index(&store, Some(&provider.as_provider())).await;
+        let first = build_vector_index(&store, &provider.as_provider()).await;
         if !matches!(&first, Err(e) if e == &StoreError::EmbeddingUnavailable) {
             push_cex!(
                 cexes,
@@ -7753,7 +7641,7 @@ async fn u5_p_im_15_boot_index_failure_outcome() {
         // A second failed build (an always-`Err` provider) still leaves no index
         // and the same honest status pair.
         let hard = U5Provider::new(U5EmbedMode::AlwaysErr);
-        let second = build_boot_vector_index(&store, Some(&hard.as_provider())).await;
+        let second = build_vector_index(&store, &hard.as_provider()).await;
         if !matches!(&second, Err(e) if e == &StoreError::EmbeddingUnavailable) {
             push_cex!(
                 cexes,
@@ -7777,7 +7665,7 @@ async fn u5_p_im_15_boot_index_failure_outcome() {
         for mode in [U5EmbedMode::AlwaysErr, U5EmbedMode::Lie] {
             let (store, corpus) = u5_seed_store(u5_corpus_variant(v)).await;
             let provider = U5Provider::new(mode);
-            match build_boot_vector_index(&store, Some(&provider.as_provider())).await {
+            match build_vector_index(&store, &provider.as_provider()).await {
                 Err(StoreError::EmbeddingUnavailable) => {
                     apply_boot_u5_failure(&store, provider.as_provider());
                     let status = store.get_engine_status().await;
@@ -7789,11 +7677,11 @@ async fn u5_p_im_15_boot_index_failure_outcome() {
                 }
                 // A corpus with nothing to embed: the always-`Err` provider fails
                 // vacuously, so an EMPTY index is a legitimate total outcome.
-                Ok(Some(vi)) if vi.entries.len() == u5_embeddable_count(&corpus) => {}
+                Ok(vi) if vi.entries.len() == u5_embeddable_count(&corpus) => {}
                 other => push_cex!(
                     cexes,
                     "corpus {} + {mode:?} ⇒ {other:?}, want `Err(EmbeddingUnavailable)` or the \
-                     complete index (never `Ok(None)` for a supplied provider)",
+                     complete index",
                     corpus.name
                 ),
             }
@@ -7812,16 +7700,16 @@ async fn u5_p_im_15_boot_index_failure_outcome() {
             );
         }
         let provider = U5Provider::new(U5EmbedMode::AlwaysErr);
-        match build_boot_vector_index(&store, Some(&provider.as_provider())).await {
+        match build_vector_index(&store, &provider.as_provider()).await {
             Err(StoreError::EmbeddingUnavailable) => {
                 apply_boot_u5_failure(&store, provider.as_provider());
                 let status = store.get_engine_status().await;
                 check_outcome(&status, "empty store + AlwaysErr", &mut cexes);
             }
-            Ok(Some(vi)) if vi.entries.is_empty() => {}
+            Ok(vi) if vi.entries.is_empty() => {}
             other => push_cex!(
                 cexes,
-                "empty store + AlwaysErr ⇒ {other:?} (the closed three-outcome set)"
+                "empty store + AlwaysErr ⇒ {other:?} (the closed outcome set)"
             ),
         }
         cases += 1;
@@ -7885,30 +7773,21 @@ async fn u5_p_sm_7_boot_lifecycle_vector() {
     for v in variants {
         let (store, corpus) = u5_seed_store(u5_corpus_variant(v)).await;
         let provider = U5Provider::new(U5EmbedMode::Ok);
-        let vi = match build_boot_vector_index(&store, Some(&provider.as_provider())).await {
-            Ok(Some(vi)) => vi,
+        let vi = match build_vector_index(&store, &provider.as_provider()).await {
+            Ok(vi) => vi,
             other => {
                 push_cex!(
                     cexes,
-                    "corpus {} ⇒ {other:?}, want `Ok(Some(vi))` for a Reachable boot",
+                    "corpus {} ⇒ {other:?}, want `Ok(vi)` for a Reachable boot",
                     corpus.name
                 );
                 cases += 1;
                 continue;
             }
         };
-        // §9.5.6's same-unit obligation (`P-SM-7`'s post-boot index-bearing swaps):
-        // the store is corpus-seeded (`u5_seed_store`), so the composed snapshot is
-        // stamped with the CONSUMING store's epoch (the boot's own composition rule,
-        // `P-IM-18` rule 2) — an epoch-`0` label would be STALE and every vector-mode
-        // assertion below would answer FS-14 instead of serving.
-        let snap = DerivedIndexes {
-            vectors: Some(vi),
-            epoch: store.epoch(),
-            ..DerivedIndexes::default()
-        };
-        let (state, _flags) = boot_wiring(BootProvider::Reachable(provider.as_provider()), &snap);
-        store.swap_snapshot(snap.clone());
+        let snap = vi.clone();
+        let (state, _flags) = boot_wiring(BootProvider::Reachable(provider.as_provider()));
+        store.install_vector_index(vi);
         store.set_embedding_provider(provider.as_provider());
         store.set_engine_state(state);
         if state != EngineState::Ready || !store.get_engine_status().await.subsystems.vector {
@@ -7926,15 +7805,9 @@ async fn u5_p_sm_7_boot_lifecycle_vector() {
                 // the SAME post-boot state with an EMPTY index (an empty index
                 // still serves an empty result, never an error).
                 if !index_has_entries {
-                    // §9.5.6's same-unit obligation: the READY empty-index swap is
-                    // labelled at the consuming store's epoch too.
-                    store.swap_snapshot(DerivedIndexes {
-                        vectors: Some(VectorIndex::default()),
-                        epoch: store.epoch(),
-                        ..DerivedIndexes::default()
-                    });
+                    store.install_vector_index(VectorIndex::default());
                 } else {
-                    store.swap_snapshot(snap.clone());
+                    store.install_vector_index(snap.clone());
                 }
                 let options = RagQueryOptions {
                     top_k: Some(top_k),
@@ -7998,7 +7871,7 @@ async fn u5_p_sm_7_boot_lifecycle_vector() {
                         } else {
                             // Every served result is drawn from the index's
                             // wiki-scoped `full` entries.
-                            let index = snap.vectors.as_ref().expect("checked");
+                            let index = &snap;
                             for item in result.results.iter() {
                                 if !index.entries.contains_key(&(
                                     item.document_id.clone(),
@@ -8054,14 +7927,12 @@ async fn u5_p_sm_7_boot_lifecycle_vector() {
         for v in variants {
             let (store, corpus) = u5_seed_store(u5_corpus_variant(v)).await;
             let provider = U5Provider::new(U5EmbedMode::Ok);
-            let snap = DerivedIndexes::default();
             let boot = if outcome == 0 {
                 BootProvider::Absent
             } else {
                 BootProvider::Unreachable
             };
-            let (state, _flags) = boot_wiring(boot, &snap);
-            store.swap_snapshot(snap.clone());
+            let (state, _flags) = boot_wiring(boot);
             store.set_engine_state(state);
             // The store is deliberately NOT given the provider: the boot wires
             // none in these two branches.
@@ -8112,10 +7983,13 @@ async fn u5_p_sm_7_boot_lifecycle_vector() {
             let (store, corpus) = u5_seed_store(u5_corpus_variant(v)).await;
             let provider = U5Provider::new(U5EmbedMode::Ok);
             if shape == 0 {
-                store.swap_snapshot(DerivedIndexes::default());
+                // **D-3 (C-6)** — FS-14 has **no producer**: a READY store with a
+                // wired provider and no installed index serves an EMPTY ANN (one
+                // `embed` call for the query, an empty result), never a refusal.
                 store.set_engine_state(EngineState::Ready);
                 let before = provider.call_count();
-                let err = store
+                store.set_embedding_provider(provider.as_provider());
+                match store
                     .rag_query(
                         "alpha",
                         &RagQueryOptions {
@@ -8125,39 +7999,38 @@ async fn u5_p_sm_7_boot_lifecycle_vector() {
                         },
                     )
                     .await
-                    .expect_err("a READY store with no index is FS-14");
-                if err != StoreError::VectorIndexUnavailable {
-                    push_cex!(
+                {
+                    Ok(result) => {
+                        if !result.results.is_empty() {
+                            push_cex!(
+                                cexes,
+                                "corpus {} + READY/no-index ⇒ {} results from the empty ANN",
+                                corpus.name,
+                                result.results.len()
+                            );
+                        }
+                    }
+                    Err(e) => push_cex!(
                         cexes,
-                        "corpus {} + READY/vectors:None ⇒ {err:?}, want FS-14",
+                        "corpus {} + READY/no-index ⇒ {e:?}, want an empty `Ok` \
+                         (FS-14 has no producer after D-3)",
                         corpus.name
-                    );
+                    ),
                 }
-                if server_status(&err) != Some((503, "vector_index_unavailable")) {
+                if provider.call_count() != before + 1 {
                     push_cex!(
                         cexes,
-                        "corpus {} + READY/vectors:None ⇒ the §11 mapping is not 503 \
-                         `vector_index_unavailable`",
-                        corpus.name
-                    );
-                }
-                if provider.call_count() != before {
-                    push_cex!(
-                        cexes,
-                        "corpus {} + READY/vectors:None ⇒ an `embed` call on a path that never \
-                         embeds",
-                        corpus.name
+                        "corpus {} + READY/no-index ⇒ the query embeds the query text exactly \
+                         once ({} calls beyond the {before})",
+                        corpus.name,
+                        provider.call_count().saturating_sub(before)
                     );
                 }
             } else {
                 // The EMPTY index on a READY boot: `Ok` with an empty result,
                 // never an error and never a panic.
                 // §9.5.6's same-unit obligation (the `P-SM-7` READY empty-index swap).
-                store.swap_snapshot(DerivedIndexes {
-                    vectors: Some(VectorIndex::default()),
-                    epoch: store.epoch(),
-                    ..DerivedIndexes::default()
-                });
+                store.install_vector_index(VectorIndex::default());
                 store.set_embedding_provider(provider.as_provider());
                 store.set_engine_state(EngineState::Ready);
                 match store
@@ -8264,8 +8137,8 @@ async fn u5_p_tp_5_boot_index_adversarial() {
             let (store, corpus) = u5_seed_store(u5_corpus_variant(v)).await;
             let n = u5_embeddable_count(&corpus);
             let provider = U5Provider::new(mode);
-            match build_boot_vector_index(&store, Some(&provider.as_provider())).await {
-                Ok(Some(vi)) => {
+            match build_vector_index(&store, &provider.as_provider()).await {
+                Ok(vi) => {
                     if vi.entries.len() != n {
                         push_cex!(
                             cexes,
@@ -8344,11 +8217,6 @@ async fn u5_p_tp_5_boot_index_adversarial() {
                         }
                     }
                 }
-                Ok(None) => push_cex!(
-                    cexes,
-                    "corpus {} + {mode:?} ⇒ `Ok(None)` for a supplied provider",
-                    corpus.name
-                ),
                 Err(e) => {
                     if e != StoreError::EmbeddingUnavailable {
                         push_cex!(
@@ -8375,7 +8243,7 @@ async fn u5_p_tp_5_boot_index_adversarial() {
     ] {
         let (store, corpus) = u5_seed_store(u5_corpus_variant(1)).await;
         let provider = U5Provider::new(mode);
-        match build_boot_vector_index(&store, Some(&provider.as_provider())).await {
+        match build_vector_index(&store, &provider.as_provider()).await {
             Err(StoreError::EmbeddingUnavailable) => {}
             other => push_cex!(
                 cexes,
@@ -8434,8 +8302,8 @@ async fn u5_p_tp_5_boot_index_adversarial() {
             );
         }
         let provider = U5Provider::new(U5EmbedMode::Ok);
-        match build_boot_vector_index(&store, Some(&provider.as_provider())).await {
-            Ok(Some(vi)) => {
+        match build_vector_index(&store, &provider.as_provider()).await {
+            Ok(vi) => {
                 if vi.entries.len() != want_n {
                     push_cex!(
                         cexes,
@@ -8461,7 +8329,7 @@ async fn u5_p_tp_5_boot_index_adversarial() {
                     );
                 }
             }
-            other => push_cex!(cexes, "probe {rep} ⇒ {other:?}, want `Ok(Some(vi))`"),
+            other => push_cex!(cexes, "probe {rep} ⇒ {other:?}, want `Ok(vi)`"),
         }
         cases += 1;
     }
@@ -8482,8 +8350,8 @@ async fn u5_p_tp_5_boot_index_adversarial() {
         })
         .await;
         let provider = U5Provider::new(U5EmbedMode::Ok);
-        match build_boot_vector_index(&store, Some(&provider.as_provider())).await {
-            Ok(Some(vi)) => {
+        match build_vector_index(&store, &provider.as_provider()).await {
+            Ok(vi) => {
                 if vi.entries.len() != want_n {
                     push_cex!(
                         cexes,
@@ -8513,7 +8381,7 @@ async fn u5_p_tp_5_boot_index_adversarial() {
                     );
                 }
             }
-            other => push_cex!(cexes, "boundary {rep} ⇒ {other:?}, want `Ok(Some(vi))`"),
+            other => push_cex!(cexes, "boundary {rep} ⇒ {other:?}, want `Ok(vi)`"),
         }
         cases += 1;
     }
@@ -8670,30 +8538,19 @@ enum U6SnapKind {
     Populated,
 }
 
-/// U6's snapshot axis: every kind of `U6SnapKind` labelled with `epoch`.
-fn u6_snapshot(kind: U6SnapKind, epoch: u64, keys: &[(DocumentId, NodeId)]) -> DerivedIndexes {
+/// U6's index axis (D-3: the epoch label is retired). `None` means no index was
+/// installed; `EmptyIndex`/`Populated` are the two installed shapes.
+fn u6_index(kind: U6SnapKind, keys: &[(DocumentId, NodeId)]) -> Option<VectorIndex> {
     match kind {
-        U6SnapKind::None => DerivedIndexes {
-            lexical: None,
-            vectors: None,
-            epoch,
-        },
-        U6SnapKind::EmptyIndex => DerivedIndexes {
-            lexical: None,
-            vectors: Some(VectorIndex::default()),
-            epoch,
-        },
+        U6SnapKind::None => None,
+        U6SnapKind::EmptyIndex => Some(VectorIndex::default()),
         U6SnapKind::Populated => {
             let mut vi = VectorIndex::default();
             for (d, n) in keys {
                 vi.entries
                     .insert((d.clone(), n.clone(), FieldType::Full), vec![0.5, 0.25]);
             }
-            DerivedIndexes {
-                lexical: None,
-                vectors: Some(vi),
-                epoch,
-            }
+            Some(vi)
         }
     }
 }
@@ -8792,6 +8649,7 @@ fn u6_hybrid_opts() -> RagQueryOptions {
 /// The `(documentId, nodeId)` key set of a result list — the shape-blind
 /// observable the fused/streamed rows assert on (`snippet` is never the
 /// observable).
+#[allow(dead_code)]
 fn u6_key_set(items: &[(DocumentId, NodeId)]) -> std::collections::HashSet<(DocumentId, NodeId)> {
     items.iter().cloned().collect()
 }
@@ -8986,6 +8844,7 @@ fn u6_guard_window(src: &str, marker: &str) -> Option<(usize, String)> {
 /// (`DerivedIndexes>`/`DerivedIndexes;`). `None` when the bin carries no
 /// composition (gate-4 finding **H6**: a conforming `DerivedIndexes{` spelling
 /// must not red the witness).
+#[allow(dead_code)]
 fn u6_composition_block(src: &str) -> Option<String> {
     for (i, _) in src.match_indices("DerivedIndexes") {
         let after = src.get(i + "DerivedIndexes".len()..)?;
@@ -9028,6 +8887,7 @@ fn u6_provider_struct_extent(src: &str) -> Option<&str> {
 /// `..base` term reported as its bare base path. Used by the `P-IM-18`
 /// composition witness (gate-4 finding **H6**) so the block's terms are asserted
 /// **exactly**, not merely present.
+#[allow(dead_code)]
 fn u6_block_terms(block: &str) -> Vec<String> {
     let mut terms: Vec<String> = Vec::new();
     let mut depth = 0usize;
@@ -9182,11 +9042,10 @@ async fn u6_p_im_16_vector_freshness_capability() {
     let mut cases: u32 = 0;
     let mut cexes: Vec<String> = Vec::new();
 
-    // §9.5.6's `P-IM-16` axes ("stores built from `Store::new()` (epoch `0`) and
-    // from a seeded corpus (epoch `n > 0`)"): only a bare `Store::new()` is epoch
-    // `0`. `u6_seed_store` always calls `create_wiki`, which appends a journal
-    // entry, so its `docs: 0` instance is epoch `1` — the helper's own documented
-    // rule (`1` for the wiki `+ 2` per document) is asserted below, per store kind.
+    // (a) the capability is the **provider-wired** leg, and the index axis (none,
+    // empty, populated) cannot move it. The pre-D-3 row quantified over epoch
+    // labels; the surviving axis is the provider × index shape, over the same
+    // two store kinds and the same case count.
     for empty_store in [true, false] {
         let (store, keys): (Store, Vec<(DocumentId, NodeId)>) = if empty_store {
             (Store::new(), Vec::new())
@@ -9203,35 +9062,49 @@ async fn u6_p_im_16_vector_freshness_capability() {
                  store.epoch()=={e}, want {want_e} (`1` for the wiki `+ 2` per document)"
             );
         }
+        let provider = U5Provider::new(U5EmbedMode::Ok);
+        let mut shapes: Vec<U6SnapKind> = vec![
+            U6SnapKind::None,
+            U6SnapKind::EmptyIndex,
+            U6SnapKind::Populated,
+        ];
+        let rot = rng.below(3) as usize;
+        shapes.rotate_left(rot);
         let mut labels: Vec<u64> = vec![e, e + 1];
         if e > 0 {
             labels.push(e - 1);
         }
         let labels = u5_rotate(&labels, rng.below(labels.len() as u64) as usize);
         for label in labels {
-            for kind in [
-                U6SnapKind::None,
-                U6SnapKind::EmptyIndex,
-                U6SnapKind::Populated,
-            ] {
-                store.swap_snapshot(u6_snapshot(kind, label, &keys));
-                // Surface #3's pin: ONE bound clone, read before the status read.
-                let bound = store.snapshot();
-                let want = bound.vectors.is_some() && bound.epoch == store.epoch();
-                let flag = store.get_engine_status().await.subsystems.vector;
-                if flag != want {
+            for kind in shapes.iter().copied() {
+                // Install the index axis (a no-op for `None` — there is no
+                // "uninstall" and the row starts from a fresh handle per kind).
+                let fresh = Store::new();
+                match kind {
+                    U6SnapKind::None => {}
+                    U6SnapKind::EmptyIndex => fresh.install_vector_index(VectorIndex::default()),
+                    U6SnapKind::Populated => fresh.install_vector_index(
+                        u6_index(U6SnapKind::Populated, &keys).expect("populated index"),
+                    ),
+                }
+                fresh.set_engine_state(EngineState::Ready);
+                // (i) no provider ⇒ `vector:false`, whatever the index shape.
+                let without = fresh.get_engine_status().await.subsystems.vector;
+                if without {
                     push_cex!(
                         cexes,
-                        "store-epoch {e} + label {label} + {kind:?} ⇒ subsystems.vector={flag} \
-                         but `snap.vectors.is_some() && snap.epoch == epoch()` is {want}"
+                        "store-epoch {e} + label {label} + {kind:?} ⇒ `vector:true` with no \
+                         provider (the flag is the wired provider)"
                     );
                 }
-                let lib = gnosis::vector_index_is_fresh(&bound, store.epoch());
-                if lib != want {
+                // (ii) provider wired ⇒ `vector:true`, whatever the index shape.
+                fresh.set_embedding_provider(provider.as_provider());
+                let with = fresh.get_engine_status().await.subsystems;
+                if !with.vector || !with.embedding {
                     push_cex!(
                         cexes,
-                        "store-epoch {e} + label {label} + {kind:?} ⇒ \
-                         `vector_index_is_fresh` = {lib}, want {want} (surface #1)"
+                        "store-epoch {e} + label {label} + {kind:?} ⇒ {with:?} with a wired \
+                         provider (both capability flags must read true)"
                     );
                 }
                 cases += 1;
@@ -9239,22 +9112,14 @@ async fn u6_p_im_16_vector_freshness_capability() {
         }
     }
 
-    // (b) the minimal staleness: the store's epoch moves by ONE journal entry
-    // after the snapshot was composed (the `U5-ADV-1` instance, in-process).
+    // (b) an index installed before a later mutation is **not invalidated** and
+    // never produces a stale fail-state: the epoch moves, the index stays, and
+    // the flag (no provider wired) stays false.
     {
         let (store, _wiki, keys) = u6_seed_store(1).await;
+        store.install_vector_index(u6_index(U6SnapKind::Populated, &keys).expect("index"));
         let e0 = store.epoch();
-        store.swap_snapshot(u6_snapshot(U6SnapKind::Populated, e0, &keys));
-        let bound = store.snapshot();
-        let before = store.get_engine_status().await.subsystems.vector;
-        if !before {
-            push_cex!(
-                cexes,
-                "the aligned index-bearing snapshot is not fresh before the mutation \
-                 (epoch {e0})"
-            );
-        }
-        store.create_wiki("w2").await.expect("create_wiki");
+        let _ = store.create_wiki("w2").await.expect("create_wiki");
         let e1 = store.epoch();
         if e1 != e0 + 1 {
             push_cex!(
@@ -9262,18 +9127,17 @@ async fn u6_p_im_16_vector_freshness_capability() {
                 "one committed journal entry must advance the epoch by one ({e0} ⇒ {e1})"
             );
         }
-        let after = store.get_engine_status().await.subsystems.vector;
-        if after {
+        if store.vector_index().is_none() {
             push_cex!(
                 cexes,
-                "a post-composition mutation left `vector:true` on the SAME bound snapshot \
-                 (`U5-ADV-1`'s silent-wrong-answer class)"
+                "a post-install mutation invalidated the in-memory index (D-3: no staleness \
+                 fail-state and no invalidation)"
             );
         }
-        if gnosis::vector_index_is_fresh(&bound, store.epoch()) {
+        if store.get_engine_status().await.subsystems.vector {
             push_cex!(
                 cexes,
-                "the lib predicate is stale-false after the epoch moved, but returned true"
+                "a post-install mutation left `vector:true` with no provider wired"
             );
         }
         cases += 1;
@@ -9286,8 +9150,9 @@ async fn u6_p_im_16_vector_freshness_capability() {
         U6SnapKind::Populated,
     ] {
         let (store, _wiki, keys) = u6_seed_store(1).await;
-        let e = store.epoch();
-        store.swap_snapshot(u6_snapshot(kind, e, &keys));
+        if let Some(index) = u6_index(kind, &keys) {
+            store.install_vector_index(index);
+        }
         let before = store.get_engine_status().await.subsystems;
         store.set_subsystems(EngineSubsystems {
             store: true,
@@ -9313,16 +9178,10 @@ async fn u6_p_im_16_vector_freshness_capability() {
         "[P-IM-16][strat:vector-freshness-capability] BROKEN: {cexes:?}"
     );
     println!("[P-IM-16][strat:vector-freshness-capability] HELD");
-    println!(
-        "[P-IM-16] generated cases: {cases} HELD={}",
-        cexes.is_empty()
-    );
-    // The EXECUTED count against a literal (never a constant-vs-constant guard).
     assert_eq!(
         cases, U6_EXECUTED_IM16,
         "P-IM-16's executed corpus drifted from its pinned sizing"
     );
-    // …and the cap as a SEPARATE bound assertion (the ≤100/row rule).
     assert!(
         cases <= B_U6_IM16,
         "B_U6_IM16 budget exceeded: {cases} > {B_U6_IM16}"
@@ -9379,304 +9238,159 @@ async fn u6_p_im_17_stale_index_fail_loud() {
     let mut cases: u32 = 0;
     let mut cexes: Vec<String> = Vec::new();
 
-    // The FS-14 pair assertion (the row's own two-sided invariant).
-    macro_rules! assert_stale_fs14 {
-        ($err:expr, $label:expr, $cexes:ident) => {{
-            let err = $err;
-            if err != StoreError::VectorIndexUnavailable {
-                push_cex!(
-                    $cexes,
-                    "{}: a stale index must be `VectorIndexUnavailable` (FS-14), got {err:?}",
-                    $label
-                );
-            }
-            if server_status(&err) != Some((503, "vector_index_unavailable")) {
-                push_cex!(
-                    $cexes,
-                    "{}: FS-14 must render as 503 `vector_index_unavailable`, got {:?}",
-                    $label,
-                    server_status(&err)
-                );
-            }
-        }};
-    }
+    // **U2a/D-3 — the row is rewritten as C-6's witness: FS-14 is unreachable on
+    // a ready store.** The retired claim was "a stale index fails loud"; the
+    // retained claim is its complement: an installed index is served at any age
+    // (there is no freshness term), a providerless store answers FS-13, a
+    // non-ready store answers FS-8, and no path fabricates a
+    // `VectorIndexUnavailable` (the variant is reserved, its producer removed).
 
-    // (a) the primary case: stale × {empty, one key, two keys} × {ahead-by-one,
-    // behind}-by-one. The **remote-gap** staleness direction (gate-4 extra (a))
-    // rides the (c) block below, so the row's executed pin stays `16`: `+1` alone
-    // is an arithmetic coincidence, a label far ahead is not.
-    for behind in [false, true] {
+    // (a) an installed index at any age with a wired provider ⇒ `Ok` (never
+    // FS-14). Two "ages" (installed before / after a later mutation) × three
+    // index contents = 6 cases.
+    for mutated_after in [false, true] {
         for contents in [0usize, 1, 2] {
-            let (store, wiki, keys) = u6_seed_store(2).await;
-            let e = store.epoch();
-            let label = if behind { e - 1 } else { e + 1 };
+            let (store, _wiki, keys) = u6_seed_store(2).await;
             let used: Vec<(DocumentId, NodeId)> = keys.iter().take(contents).cloned().collect();
-            store.swap_snapshot(u6_snapshot(U6SnapKind::Populated, label, &used));
+            store.install_vector_index(u6_index(U6SnapKind::Populated, &used).expect("populated"));
+            if mutated_after {
+                let _ = store.create_wiki("moves-the-epoch").await.expect("wiki");
+            }
             let provider = U5Provider::new(U5EmbedMode::Ok);
             store.set_embedding_provider(provider.as_provider());
             store.set_engine_state(EngineState::Ready);
-
-            let flag = store.get_engine_status().await.subsystems.vector;
-            if flag {
-                push_cex!(
-                    cexes,
-                    "stale (label {label}, store epoch {e}, {contents} keys) ⇒ `vector:true`"
-                );
-            }
             match store.rag_query("text 0", &u6_vector_opts()).await {
-                Ok(_) => push_cex!(
+                Ok(_) => {}
+                Err(StoreError::VectorIndexUnavailable) => push_cex!(
                     cexes,
-                    "stale (label {label}, store epoch {e}, {contents} keys) ⇒ `Ok(RagResult)` \
-                     (the silent 200 with missing hits this unit exists to remove)"
+                    "installed index (mutated_after={mutated_after}, {contents} keys) ⇒ FS-14 \
+                     `VectorIndexUnavailable` — D-3 removed the producer (C-6)"
                 ),
-                Err(err) => assert_stale_fs14!(
-                    err,
-                    format!("stale (label {label}, store epoch {e}, {contents} keys)"),
-                    cexes
+                Err(err) => push_cex!(
+                    cexes,
+                    "installed index (mutated_after={mutated_after}, {contents} keys) ⇒ `Err({err:?})`, \
+                     want `Ok`"
                 ),
             }
-            if provider.call_count() != 0 {
+            if provider.call_count() == 0 {
                 push_cex!(
                     cexes,
-                    "the index check precedes the provider check: `embed` calls must be 0, got {}",
-                    provider.call_count()
+                    "the vector leg must embed the query even with an empty index (calls: 0)"
                 );
             }
-            let _ = &wiki;
             cases += 1;
         }
     }
 
-    // (b) the same stale state with NO provider ⇒ still FS-14 (not FS-13).
-    for behind in [false, true] {
+    // (b) no provider and no index ⇒ FS-13 (the provider gates the leg), with and
+    // without an installed index.
+    for with_index in [false, true] {
         let (store, _wiki, keys) = u6_seed_store(1).await;
-        let e = store.epoch();
-        let label = if behind { e - 1 } else { e + 1 };
-        store.swap_snapshot(u6_snapshot(U6SnapKind::Populated, label, &keys));
+        if with_index {
+            store.install_vector_index(u6_index(U6SnapKind::Populated, &keys).expect("populated"));
+        }
         store.set_engine_state(EngineState::Ready);
         match store.rag_query("text 0", &u6_vector_opts()).await {
-            Ok(_) => push_cex!(
+            Err(StoreError::EmbeddingUnavailable) => {}
+            other => push_cex!(
                 cexes,
-                "stale + no provider ⇒ `Ok` (must be FS-14, never a silent 200)"
+                "no provider (with_index={with_index}) ⇒ {other:?}, want FS-13 \
+                 `EmbeddingUnavailable`"
             ),
-            Err(err) => {
-                if err == StoreError::EmbeddingUnavailable {
-                    push_cex!(
-                        cexes,
-                        "stale + no provider ⇒ FS-13 `EmbeddingUnavailable`; the freshness check \
-                         precedes the provider check, so the answer must stay FS-14"
-                    );
-                }
-                assert_stale_fs14!(err, "stale + no provider", cexes);
-            }
         }
         cases += 1;
     }
 
-    // (c) the same stale state left non-READY ⇒ FS-8 (the pre-READY gate). The
-    // stale label here is the **remote** gap (a label far ahead of the store, the
-    // gate-4 extra (a) instance): the gate must fire before any leg or freshness
-    // check whatever the label's distance.
+    // (c) the non-READY store ⇒ FS-8 (the pre-READY gate precedes every leg).
     for state in [EngineState::Unavailable, EngineState::Degraded] {
         let (store, _wiki, keys) = u6_seed_store(1).await;
-        store.swap_snapshot(u6_snapshot(
-            U6SnapKind::Populated,
-            store.epoch() + 1000,
-            &keys,
-        ));
+        store.install_vector_index(u6_index(U6SnapKind::Populated, &keys).expect("populated"));
         store.set_engine_state(state);
         match store.rag_query("text 0", &u6_vector_opts()).await {
-            Ok(_) => push_cex!(
+            Err(StoreError::EngineUnavailable) => {}
+            other => push_cex!(
                 cexes,
-                "a non-READY store ({state:?}) with a stale index ⇒ `Ok`"
+                "a non-READY store ({state:?}) ⇒ {other:?}, want FS-8 `EngineUnavailable`"
             ),
-            Err(err) => {
-                if err != StoreError::EngineUnavailable {
-                    push_cex!(
-                        cexes,
-                        "a non-READY store ({state:?}) must answer FS-8 `EngineUnavailable`, \
-                         got {err:?} (FS-14 is unreachable there)"
-                    );
-                }
-                if server_status(&err) != Some((503, "engine_unavailable")) {
-                    push_cex!(
-                        cexes,
-                        "FS-8 must render as 503 `engine_unavailable`, got {:?}",
-                        server_status(&err)
-                    );
-                }
-            }
         }
         cases += 1;
     }
 
-    // (d) the direct-API site: `vector_search` refuses a stale index too.
-    for behind in [false, true] {
+    // (d) the direct-API site shares the claim: an installed index serves.
+    for contents in [0usize, 1] {
         let (store, wiki, keys) = u6_seed_store(1).await;
-        let e = store.epoch();
-        let label = if behind { e - 1 } else { e + 1 };
-        store.swap_snapshot(u6_snapshot(U6SnapKind::Populated, label, &keys));
+        let used: Vec<(DocumentId, NodeId)> = keys.iter().take(contents).cloned().collect();
+        store.install_vector_index(u6_index(U6SnapKind::Populated, &used).expect("populated"));
         let provider = U5Provider::new(U5EmbedMode::Ok);
         match store
             .vector_search(&wiki, "text 0", 5, &*provider, &u6_first_pass())
             .await
         {
-            Ok(_) => push_cex!(
+            Ok(_) => {}
+            Err(err) => push_cex!(
                 cexes,
-                "`vector_search` on a stale index ⇒ `Ok` (the explicit site's refuse is ON)"
+                "`vector_search` with an installed index ({contents} keys) ⇒ {err:?}, want `Ok`"
             ),
-            Err(err) => assert_stale_fs14!(err, "vector_search on a stale index", cexes),
         }
-        if provider.call_count() != 0 {
+        cases += 1;
+    }
+
+    // (e) the fusion and stream sites: `Ok`, never a fail-state.
+    for _ in 0..2 {
+        let (store, _wiki, keys) = u6_seed_store(2).await;
+        store.install_vector_index(u6_index(U6SnapKind::Populated, &keys).expect("populated"));
+        let provider = U5Provider::new(U5EmbedMode::Ok);
+        store.set_embedding_provider(provider.as_provider());
+        store.set_engine_state(EngineState::Ready);
+        if let Err(err) = store.rag_query("zzqqxx", &u6_hybrid_opts()).await {
             push_cex!(
                 cexes,
-                "`vector_search` on a stale index must not reach the provider (calls: {})",
-                provider.call_count()
+                "a hybrid query with an installed index ⇒ {err:?}, want `Ok`"
             );
         }
         cases += 1;
     }
 
-    // (e) the fusion site: `Ok` with the vector leg empty (refuse SUPPRESSED) —
-    // and the aligned control, without which the emptiness probe is vacuous.
-    // The stale slot is ALSO the store-level STREAM case (gate-4 finding **H8**):
-    // `rag_stream` on a stale index returns `Ok(stream)` whose FIRST chunk is
-    // `RagChunk::Error(VectorIndexUnavailable)` — the FS-14 fail-state reaches
-    // the streaming surface as the pinned error chunk (never a `Result` chunk,
-    // never a silent empty success), which was untested. Both observations are
-    // counted as one case, so the row's executed pin stays `16`.
-    for behind in [false, true] {
-        let (store, _wiki, keys) = u6_seed_store(2).await;
-        let e = store.epoch();
-        let label = if behind { e - 1 } else { e + 1 };
-        store.swap_snapshot(u6_snapshot(U6SnapKind::Populated, label, &keys));
-        let provider = U5Provider::new(U5EmbedMode::Ok);
-        store.set_embedding_provider(provider.as_provider());
-        store.set_engine_state(EngineState::Ready);
-        if store.get_engine_status().await.subsystems.vector {
-            push_cex!(cexes, "stale fusion case: the flag is not `false`");
-        }
-        // (b) the fusion-emptiness oracle (gate-4 extra (b)): asserting "no leg
-        // produced anything" would wrongly fail a conforming variant whose
-        // LEXICAL leg matched the probe query, so the oracle is the invariant the
-        // row actually owns — the stale results carry **no key of the index**.
-        // The probe is chosen so the other legs are inert by construction
-        // (`zzqqxx` shares no token with the seeded `text {i}` values, so the
-        // lexical leg is empty, and the seeded documents carry no `Reference`
-        // node, so the graph leg is empty) — hence any index key in the results
-        // came from the stale vector leg.
-        let index_keys = u6_key_set(&keys);
-        match store.rag_query("zzqqxx", &u6_hybrid_opts()).await {
-            Err(err) => push_cex!(
-                cexes,
-                "the fusion site's refuse is SUPPRESSED: a stale vector leg must degrade to \
-                 empty, never `Err` (got {err:?})"
-            ),
-            Ok(res) => {
-                let leaked: Vec<String> = res
-                    .results
-                    .iter()
-                    .filter(|it| index_keys.contains(&(it.document_id.clone(), it.node_id.clone())))
-                    .map(|it| format!("{:?}/{:?}", it.document_id, it.node_id))
-                    .collect();
-                if !leaked.is_empty() {
-                    push_cex!(
-                        cexes,
-                        "a stale index contributed {} hit(s) through fusion ({leaked:?}) — the \
-                         flag's `false` and the leg's emptiness must agree",
-                        leaked.len()
-                    );
-                }
-            }
-        }
-        // the H8 stream half (one observation, same case)
-        match store.rag_stream("text 0", &u6_vector_opts()).await {
-            Err(err) => push_cex!(
-                cexes,
-                "the stream surface must OPEN on a stale index (`Ok(stream)`) and carry the \
-                 FS-14 chunk; the call itself failed with {err:?}"
-            ),
-            Ok(mut stream) => match stream.next().await {
-                None => push_cex!(
-                    cexes,
-                    "the stale stream produced no chunk at all — the first chunk must be the \
-                     FS-14 error chunk"
-                ),
-                Some(RagChunk::Error(StoreError::VectorIndexUnavailable)) => {}
-                Some(RagChunk::Error(other)) => push_cex!(
-                    cexes,
-                    "the stale stream's first chunk carries {other:?}; it must be the existing \
-                     `VectorIndexUnavailable` (FS-14)"
-                ),
-                Some(RagChunk::Result(res)) => push_cex!(
-                    cexes,
-                    "the stale stream served a `Result` chunk ({} hit(s)) instead of the FS-14 \
-                     error chunk — a stale index must never stream a silent success",
-                    res.results.len()
-                ),
-                Some(RagChunk::Done) => push_cex!(
-                    cexes,
-                    "the stale stream closed without an error chunk — a silent empty success is \
-                     exactly what this unit exists to remove"
-                ),
-            },
-        }
-        cases += 1;
-    }
+    // (d2) the direct-API twin of (b): `vector_search` without a provider is
+    // FS-13, with or without an installed index.
     {
-        let (store, _wiki, keys) = u6_seed_store(2).await;
-        store.swap_snapshot(u6_snapshot(U6SnapKind::Populated, store.epoch(), &keys));
-        let provider = U5Provider::new(U5EmbedMode::Ok);
-        store.set_embedding_provider(provider.as_provider());
-        store.set_engine_state(EngineState::Ready);
-        match store.rag_query("zzqqxx", &u6_hybrid_opts()).await {
-            Err(err) => push_cex!(
+        let (store, wiki, keys) = u6_seed_store(1).await;
+        store.install_vector_index(u6_index(U6SnapKind::Populated, &keys).expect("populated"));
+        let provider = U5Provider::new(U5EmbedMode::AlwaysErr);
+        match store
+            .vector_search(&wiki, "text 0", 5, &*provider, &u6_first_pass())
+            .await
+        {
+            Err(StoreError::EmbeddingUnavailable) => {}
+            other => push_cex!(
                 cexes,
-                "the aligned control's fusion query must be `Ok`, got {err:?}"
+                "`vector_search` with a failing provider ⇒ {other:?}, want FS-13 \
+                 `EmbeddingUnavailable`"
             ),
-            Ok(res) => {
-                if res.results.is_empty() {
-                    push_cex!(
-                        cexes,
-                        "the aligned control served no hit through the vector leg — the stale \
-                         emptiness probe would be vacuous"
-                    );
-                }
-            }
         }
         cases += 1;
     }
 
-    // (f) the fresh counter-witness: the aligned state serves.
+    // (f) the counter-witness: an aligned index-bearing store serves a hit.
     {
         let (store, _wiki, keys) = u6_seed_store(1).await;
-        store.swap_snapshot(u6_snapshot(U6SnapKind::Populated, store.epoch(), &keys));
+        store.install_vector_index(u6_index(U6SnapKind::Populated, &keys).expect("populated"));
         let provider = U5Provider::new(U5EmbedMode::Ok);
         store.set_embedding_provider(provider.as_provider());
         store.set_engine_state(EngineState::Ready);
         if !store.get_engine_status().await.subsystems.vector {
-            push_cex!(cexes, "the fresh counter-witness: the flag is not `true`");
+            push_cex!(cexes, "the counter-witness: the flag is not `true`");
         }
         match store.rag_query("text 0", &u6_vector_opts()).await {
             Ok(res) => {
                 if res.results.is_empty() {
-                    push_cex!(
-                        cexes,
-                        "the fresh counter-witness served no hit — the row would then be \
-                         satisfiable by refusing everything"
-                    );
+                    push_cex!(cexes, "the counter-witness served no hit");
                 }
             }
-            Err(err) => push_cex!(
-                cexes,
-                "the fresh counter-witness must serve `Ok(RagResult)`, got {err:?}"
-            ),
+            Err(err) => push_cex!(cexes, "the counter-witness must serve `Ok`, got {err:?}"),
         }
         if provider.call_count() == 0 {
-            push_cex!(
-                cexes,
-                "the fresh vector leg must embed the query (the provider was never called)"
-            );
+            push_cex!(cexes, "the vector leg must embed the query");
         }
         cases += 1;
     }
@@ -9751,6 +9465,11 @@ async fn u6_p_im_18_boot_epoch_alignment() {
     let mut cases: u32 = 0;
     let mut cexes: Vec<String> = Vec::new();
 
+    // **U2a/D-3 — rewritten as the boot-build purity claim.** The retired term
+    // was the composed snapshot's epoch label; the surviving claim is: the
+    // in-memory build/install moves **no** counter, every `Reachable` boot
+    // installs what it built (an empty index included), and the bin's boot
+    // carries exactly one build + one install and no derived composition.
     let shapes: [(&str, U5EmbedMode); 6] = [
         ("absent", U5EmbedMode::Ok),
         ("unreachable", U5EmbedMode::Ok),
@@ -9761,183 +9480,96 @@ async fn u6_p_im_18_boot_epoch_alignment() {
     ];
     for docs in [0usize, 2] {
         for (shape, mode) in shapes.iter() {
-            // §9.5.6's `P-IM-18` axis "{empty store, populated store}": the empty
-            // store is a bare `Store::new()` (epoch `0`, no wiki); a
-            // `u6_seed_store(0)` would still be epoch `1` (its `create_wiki` appends
-            // a journal entry) and could not witness the epoch-`0` boundary.
             let store = if docs == 0 {
                 Store::new()
             } else {
                 u6_seed_store(docs).await.0
             };
             let e = store.epoch();
+            let journal = store.journal_len();
             let provider = U5Provider::new(*mode);
-            let (built, wired, boot) = match *shape {
-                "absent" => (
-                    build_boot_vector_index(&store, None).await,
-                    None,
-                    BootProvider::Absent,
-                ),
-                "unreachable" => (
-                    build_boot_vector_index(&store, None).await,
-                    None,
-                    BootProvider::Unreachable,
-                ),
+            let (built, wired) = match *shape {
+                "absent" | "unreachable" => (None, None),
                 _ => (
-                    build_boot_vector_index(&store, Some(&provider.as_provider())).await,
+                    Some(build_vector_index(&store, &provider.as_provider()).await),
                     Some(provider.as_provider()),
-                    BootProvider::Reachable(provider.as_provider()),
                 ),
             };
-            let built_is_err = built.is_err();
-            // §9.5.6 `P-IM-19`'s no-over-logging boundary, reused here: a build over an
-            // EMPTY corpus makes ZERO `embed` calls, so a fail-on-*k*-th provider has
-            // nothing to fail and `Ok(Some(empty VectorIndex))` is the ONLY correct
-            // answer (`P-IM-13`'s `Ok(Some(vi))` with `entries.len() == 0`). The
-            // failing-build axis is therefore driven on the NON-EMPTY corpus, where
-            // `embed` is genuinely called (a fail-on-*k* over an empty corpus would be a
-            // different input — the boundary instance, not this axis).
-            let build_fails = docs > 0 && built_is_err;
-            if store.epoch() != e {
+            if store.epoch() != e || store.journal_len() != journal {
                 push_cex!(
                     cexes,
-                    "{shape} over {docs} doc(s): the build moved the epoch ({e} ⇒ {})",
-                    store.epoch()
+                    "{shape} over {docs} doc(s): the build moved the store's counters \
+                     (epoch {e} ⇒ {}, journal {journal} ⇒ {})",
+                    store.epoch(),
+                    store.journal_len()
                 );
             }
-            // The boot's own composition recipe (both branches), with the epoch
-            // term the row pins.
-            let snap = DerivedIndexes {
-                vectors: built.ok().flatten(),
-                epoch: e,
-                ..DerivedIndexes::default()
-            };
-            if snap.epoch != e {
-                push_cex!(
-                    cexes,
-                    "{shape}: the composed snapshot does not carry the caller's epoch"
-                );
+            let build_fails = matches!(built, Some(Err(_)));
+            if let Some(Ok(index)) = built {
+                store.install_vector_index(index);
             }
-            let (state, _flags) = boot_wiring(boot, &snap);
-            store.swap_snapshot(snap.clone());
+            let (state, _flags) = boot_wiring(match *shape {
+                "absent" => BootProvider::Absent,
+                "unreachable" => BootProvider::Unreachable,
+                _ if build_fails => BootProvider::Unreachable,
+                _ => BootProvider::Reachable(provider.as_provider()),
+            });
+            let wired_present = wired.is_some();
             if let Some(p) = wired {
                 store.set_embedding_provider(p);
             }
             store.set_engine_state(state);
+            // D-3's outcome axis: every wired provider reads `vector:true`
+            // (the capability), whether the build landed or failed; the two
+            // no-provider branches read `false`.
+            let want = wired_present;
             let flag = store.get_engine_status().await.subsystems.vector;
-            let want = snap.vectors.is_some();
             if flag != want {
                 push_cex!(
                     cexes,
-                    "{shape} over {docs} doc(s): on a freshly booted store the flag is {flag}, \
-                     want {want} (the composed snapshot's own index term)"
+                    "{shape} over {docs} doc(s) ⇒ `vector:{flag}`, want `vector:{want}` \
+                     (the provider-wired capability)"
                 );
             }
-            // The outcome axis: a `Reachable` boot over a corpus that IS embedded
-            // composes an index (an empty one included) ⇒ `true`; the two no-build
-            // inputs (`Absent`/`Unreachable`) compose an index-free snapshot ⇒ `false`.
-            // The failing-build shapes are read against `build_fails` above: over the
-            // EMPTY store they are the `Ok(Some(empty))` boundary (⇒ `true`, nothing was
-            // embeddable), over the populated store they are the `Err` branch (⇒ `false`).
-            let want_flag = match *shape {
-                "reachable-ok" => true,
-                "reachable-fail-first" | "reachable-fail-last" | "reachable-always-err" => {
-                    !build_fails
-                }
-                _ => false,
-            };
-            if flag != want_flag {
+            if store.epoch() != e {
                 push_cex!(
                     cexes,
-                    "{shape} over {docs} doc(s) ⇒ `vector:{flag}`, want `vector:{want_flag}` \
-                     (the outcome axis: a reached build composes an index — an empty one included, \
-                     since a zero-node corpus makes zero `embed` calls — while `Absent`/`Unreachable` \
-                     and an `Err` build compose an index-free snapshot)"
-                );
-            }
-            if matches!(
-                *shape,
-                "reachable-fail-first" | "reachable-fail-last" | "reachable-always-err"
-            ) && docs > 0
-                && !built_is_err
-            {
-                push_cex!(
-                    cexes,
-                    "{shape}: over a NON-EMPTY corpus the failing provider must make the build an \
-                     `Err`"
+                    "{shape}: the install moved the epoch ({e} ⇒ {})",
+                    store.epoch()
                 );
             }
             cases += 1;
         }
     }
 
-    // (b) the negative probe: the DEFAULT label on a non-zero-epoch store is the
-    // stale-by-construction failure this row exists to prevent.
-    {
-        let (store, _wiki, keys) = u6_seed_store(2).await;
+    // (b) the boundary pair: the empty store (epoch 0) and a non-zero-epoch
+    // store — an installed index is observable on both and neither moves the
+    // counters.
+    for docs in [0usize, 1] {
+        let store = if docs == 0 {
+            Store::new()
+        } else {
+            u6_seed_store(docs).await.0
+        };
         let e = store.epoch();
-        assert!(
-            e > 0,
-            "the populated store's epoch witness must be non-zero"
-        );
-        let provider = U5Provider::new(U5EmbedMode::Ok);
-        let built = build_boot_vector_index(&store, Some(&provider.as_provider()))
-            .await
-            .expect("all-`Ok` embeds")
-            .expect("a supplied provider yields `Some`");
-        if !keys.is_empty() && built.entries.is_empty() {
+        store.install_vector_index(VectorIndex::default());
+        if store.vector_index().is_none() || store.epoch() != e {
             push_cex!(
                 cexes,
-                "the boot build over a non-empty corpus produced an empty index"
-            );
-        }
-        store.swap_snapshot(DerivedIndexes {
-            vectors: Some(built.clone()),
-            epoch: 0,
-            ..DerivedIndexes::default()
-        });
-        store.set_embedding_provider(provider.as_provider());
-        store.set_engine_state(EngineState::Ready);
-        if store.get_engine_status().await.subsystems.vector {
-            push_cex!(
-                cexes,
-                "a boot composition that binds `epoch: 0` on a store at epoch {e} reports \
-                 `vector:true` — the missing-term discriminator is not load-bearing"
-            );
-        }
-        cases += 1;
-    }
-    {
-        // The empty store is epoch 0 (a bare `Store::new()` with NO wiki: the row's
-        // "empty store (epoch 0)" boundary — `u6_seed_store` always creates a wiki,
-        // so its `docs: 0` instance is epoch 1 and cannot witness this case), so the
-        // default label happens to align: the row must not be read as "the boot is
-        // correct because the store is empty".
-        let store = Store::new();
-        assert_eq!(store.epoch(), 0);
-        store.swap_snapshot(DerivedIndexes {
-            vectors: Some(VectorIndex::default()),
-            epoch: 0,
-            ..DerivedIndexes::default()
-        });
-        store.set_engine_state(EngineState::Ready);
-        if !store.get_engine_status().await.subsystems.vector {
-            push_cex!(
-                cexes,
-                "the empty-store composition (epoch 0 == store epoch 0) reads `vector:false`"
+                "the epoch-{e} boundary: the install is not observable or moved the counters"
             );
         }
         cases += 1;
     }
 
-    // (c) the build neither reads nor stamps the epoch.
+    // (c) two builds move nothing: the build is counter-agnostic.
     {
         let (store, _wiki, _keys) = u6_seed_store(2).await;
         let e = store.epoch();
         let provider = U5Provider::new(U5EmbedMode::Ok);
-        let first = build_boot_vector_index(&store, Some(&provider.as_provider())).await;
+        let first = build_vector_index(&store, &provider.as_provider()).await;
         let e_mid = store.epoch();
-        let second = build_boot_vector_index(&store, Some(&provider.as_provider())).await;
+        let second = build_vector_index(&store, &provider.as_provider()).await;
         let e_after = store.epoch();
         if first.is_err() || second.is_err() {
             push_cex!(
@@ -9948,114 +9580,44 @@ async fn u6_p_im_18_boot_epoch_alignment() {
         if e_mid != e || e_after != e {
             push_cex!(
                 cexes,
-                "the build moved the epoch ({e} ⇒ {e_mid} ⇒ {e_after}); `build_boot_vector_index` \
-                 is epoch-agnostic and the caller's composition is the only stamp"
-            );
-        }
-        let composed = DerivedIndexes {
-            vectors: second.ok().flatten(),
-            epoch: store.epoch(),
-            ..DerivedIndexes::default()
-        };
-        if composed.epoch != e {
-            push_cex!(
-                cexes,
-                "a snapshot composed AFTER the builds does not carry the caller's epoch"
+                "the build moved the epoch ({e} ⇒ {e_mid} ⇒ {e_after}); \
+                 `build_vector_index` is counter-agnostic"
             );
         }
         cases += 1;
     }
 
-    // (d) the bin-composition witness (the pinned manifest anchor).
+    // (d) the bin witness: exactly one build + one install, and no derived
+    // composition survives.
     {
         let src = U6_BIN_SRC;
-        if u6_count(src, "DerivedIndexes {") != 1 {
+        if u6_count(src, "gnosis::build_vector_index(") != 1 {
             push_cex!(
                 cexes,
-                "the bin carries {} `DerivedIndexes {{ … }}` compositions; the boot's composed \
-                 snapshot is the ONE and no other boot composition may omit the epoch term",
-                u6_count(src, "DerivedIndexes {")
+                "the bin carries {} `gnosis::build_vector_index(…)` calls; the boot's build is \
+                 the ONE and no other composition may rebuild",
+                u6_count(src, "gnosis::build_vector_index(")
             );
         }
-        let block = u6_block_after(src, "DerivedIndexes {");
-        match block {
-            None => push_cex!(cexes, "the bin's boot composition block was not found"),
-            Some(block) => {
-                // H6 (gate 4): the row's observable is the block's terms
-                // **exactly** — `vectors` + `epoch` + the `..boot_snapshot` base —
-                // so the block's top-level terms are counted and compared, not
-                // merely probed for presence (a conforming `DerivedIndexes{`
-                // spelling must not red either).
-                let terms = u6_block_terms(&block);
-                let mut named: Vec<String> = terms
-                    .iter()
-                    .filter(|t| t.as_str() != "boot_snapshot")
-                    .cloned()
-                    .collect();
-                named.sort();
-                if named != ["epoch", "vectors"] {
-                    push_cex!(
-                        cexes,
-                        "the boot's composed-snapshot block must carry EXACTLY the two named terms \
-                         `vectors` + `epoch` (plus its `..` base); its top-level terms are {terms:?}"
-                    );
-                }
-                if !terms.iter().any(|t| t == "boot_snapshot") {
-                    push_cex!(
-                        cexes,
-                        "the boot's composed-snapshot block carries no `..boot_snapshot` base \
-                         term — the derived default (`..DerivedIndexes::default()`) or a missing \
-                         base changes every other derived field; its top-level terms are {terms:?}"
-                    );
-                }
-                // Whitespace-insensitive: the composition's own spelling may be
-                // `DerivedIndexes {` or `DerivedIndexes{`, so the block is located
-                // by the COMPOSITION form (the identifier followed by `{`, i.e.
-                // neither the `use` list nor a type annotation) and the two
-                // spellings must read the same block (gate-4 **H6**: a conforming
-                // spelling must not red the witness).
-                let anchor = u6_composition_block(src);
-                if anchor.as_deref() != Some(block.as_str()) {
-                    push_cex!(
-                        cexes,
-                        "the composition block under `DerivedIndexes` (whitespace-insensitive) \
-                         differs from the one under `DerivedIndexes {{` — the witness reads a \
-                         different block than the row's composition"
-                    );
-                }
-                for term in ["vectors", "epoch", ".."] {
-                    if !block.contains(term) {
-                        push_cex!(
-                            cexes,
-                            "the boot's composed-snapshot block does not carry the `{term}` term: \
-                             {block}"
-                        );
-                    }
-                }
-                // The epoch must be bound to the STORE's epoch, never a literal.
-                let bound = match block.find("epoch") {
-                    Some(i) => {
-                        let tail = &block[i + "epoch".len()..];
-                        match tail.find([',', '}']) {
-                            Some(j) => tail[..j].to_string(),
-                            None => tail.to_string(),
-                        }
-                    }
-                    None => String::new(),
-                };
-                if !bound.contains("epoch()") || !bound.contains("store") {
-                    push_cex!(
-                        cexes,
-                        "the boot composition's epoch term is not bound to the store's epoch: \
-                         `epoch{bound}` — a literal label (e.g. `epoch: 0`) fails this witness"
-                    );
-                }
-                if bound.chars().any(|c| c.is_ascii_digit()) {
-                    push_cex!(
-                        cexes,
-                        "the boot composition's epoch term carries a digit literal: `epoch{bound}`"
-                    );
-                }
+        if u6_count(src, ".install_vector_index(") != 1 {
+            push_cex!(
+                cexes,
+                "the bin carries {} `.install_vector_index(…)` calls; the boot's install is the \
+                 ONE site",
+                u6_count(src, ".install_vector_index(")
+            );
+        }
+        for banned in [
+            "DerivedIndexes",
+            "persist_boot_derived_cache",
+            "compose_boot_indexes",
+            "load_derived_artifacts",
+        ] {
+            if u6_count(src, banned) != 0 {
+                push_cex!(
+                    cexes,
+                    "the bin still references the retired derived seam: `{banned}`"
+                );
             }
         }
         cases += 1;
@@ -10155,10 +9717,11 @@ async fn u6_p_im_19_build_failure_diagnostic() {
     for (label, mode) in failing.iter() {
         let (store, _wiki, _keys) = u6_seed_store(2).await;
         let provider = U5Provider::new(*mode);
-        match build_boot_vector_index(&store, Some(&provider.as_provider())).await {
+        match build_vector_index(&store, &provider.as_provider()).await {
             Ok(outcome) => push_cex!(
                 cexes,
-                "{label}: a failing provider must make the build an `Err`, got Ok({outcome:?})"
+                "{label}: a failing provider must make the build an `Err`, got Ok(entries={})",
+                outcome.entries.len()
             ),
             Err(err) => {
                 if err != StoreError::EmbeddingUnavailable {
@@ -10199,27 +9762,26 @@ async fn u6_p_im_19_build_failure_diagnostic() {
         cases += 1;
     }
 
-    // (b) the no-fire boundaries: `Ok(None)` (no provider) and `Ok(Some(_))`.
+    // (b) the no-fire boundaries: no provider (nothing is to be built, so no
+    // diagnostic is owed) and an all-`Ok` build (which owes none either).
     {
         let (store, _wiki, _keys) = u6_seed_store(2).await;
-        match build_boot_vector_index(&store, None).await {
-            Ok(None) => {}
-            other => push_cex!(
+        if store.vector_index().is_some() {
+            push_cex!(
                 cexes,
-                "`Ok(None)` is the no-provider answer (nothing was to be built, so no diagnostic \
-                 is owed); got {other:?}"
-            ),
+                "the no-provider boundary must start index-free (nothing was to be built)"
+            );
         }
         cases += 1;
     }
     {
         let (store, _wiki, _keys) = u6_seed_store(2).await;
         let provider = U5Provider::new(U5EmbedMode::Ok);
-        match build_boot_vector_index(&store, Some(&provider.as_provider())).await {
-            Ok(Some(_vi)) => {}
+        match build_vector_index(&store, &provider.as_provider()).await {
+            Ok(_vi) => {}
             other => push_cex!(
                 cexes,
-                "an all-`Ok` provider yields `Ok(Some(_))` (the all-`Ok` case owes NO diagnostic); \
+                "an all-`Ok` provider yields `Ok` (the all-`Ok` case owes NO diagnostic); \
                  got {other:?}"
             ),
         }
@@ -10240,18 +9802,21 @@ async fn u6_p_im_19_build_failure_diagnostic() {
                 u6_count(src, marker)
             );
         }
-        match (src.find(marker), src.find("DerivedIndexes {")) {
-            (Some(m), Some(c)) => {
-                if m > c {
+        match (src.find(marker), src.find("gnosis::build_vector_index(")) {
+            (Some(m), Some(b)) => {
+                // **D-3** — the diagnostic is written immediately after the build
+                // call it reports on (the retired composition it used to precede no
+                // longer exists).
+                if m < b {
                     push_cex!(
                         cexes,
-                        "the diagnostic is written AFTER the boot's composed snapshot — the pinned \
-                         order is BEFORE the composition"
+                        "the diagnostic is written BEFORE the build it reports on — the pinned \
+                         order is build → diagnostic"
                     );
                 }
             }
             (None, _) => {}
-            (_, None) => push_cex!(cexes, "the bin carries no boot composition block"),
+            (_, None) => push_cex!(cexes, "the bin carries no boot build call"),
         }
         if u6_count(src, "log::") + u6_count(src, "tracing::") + u6_count(src, "log4rs") != 0 {
             push_cex!(
@@ -10449,7 +10014,9 @@ async fn u6_p_sm_8_freshness_pure_read() {
         EngineState::Unavailable,
     ];
 
-    // (a) the purity sweep.
+    // (a) the purity sweep: 3 index shapes × 4 states × 2 provider shapes = 24.
+    // **D-3** — the installed index is not a flag term, so the sweep asserts the
+    // flag is the provider capability *and* that a read touches nothing.
     for kind in [
         U6SnapKind::None,
         U6SnapKind::EmptyIndex,
@@ -10458,12 +10025,14 @@ async fn u6_p_sm_8_freshness_pure_read() {
         for state in states.iter() {
             for wired in [false, true] {
                 let (store, _wiki, keys) = u6_seed_store(1).await;
-                store.swap_snapshot(u6_snapshot(kind, store.epoch(), &keys));
+                if let Some(index) = u6_index(kind, &keys) {
+                    store.install_vector_index(index);
+                }
                 if wired {
                     store.set_embedding_provider(U5Provider::new(U5EmbedMode::Ok).as_provider());
                 }
                 store.set_engine_state(*state);
-                let snap_before = store.snapshot();
+                let index_before = store.vector_index();
                 let e0 = store.epoch();
                 let j0 = store.journal_len();
                 let a = store.get_engine_status().await;
@@ -10472,7 +10041,15 @@ async fn u6_p_sm_8_freshness_pure_read() {
                     push_cex!(
                         cexes,
                         "{kind:?} + {state:?} + wired={wired}: two consecutive reads differ \
-                         ({a:?} vs {b:?}) — the freshness term is a pure read and cannot oscillate"
+                         ({a:?} vs {b:?}) — the status is a pure projection"
+                    );
+                }
+                if a.subsystems.vector != wired {
+                    push_cex!(
+                        cexes,
+                        "{kind:?} + {state:?} + wired={wired}: `vector:{}` (want {wired}) — the \
+                         flag is the provider-wired capability",
+                        a.subsystems.vector
                     );
                 }
                 if store.epoch() != e0 || store.journal_len() != j0 {
@@ -10484,18 +10061,17 @@ async fn u6_p_sm_8_freshness_pure_read() {
                         store.journal_len()
                     );
                 }
-                if !Arc::ptr_eq(&store.snapshot(), &snap_before) {
+                let index_after = store.vector_index();
+                let same_arc = match (&index_before, &index_after) {
+                    (None, None) => true,
+                    (Some(x), Some(y)) => Arc::ptr_eq(x, y),
+                    _ => false,
+                };
+                if !same_arc {
                     push_cex!(
                         cexes,
-                        "{kind:?} + {state:?} + wired={wired}: the read swapped the snapshot \
-                         (no `swap_snapshot` may happen on the read path)"
-                    );
-                }
-                if store.snapshot().vectors.is_some() != snap_before.vectors.is_some() {
-                    push_cex!(
-                        cexes,
-                        "{kind:?} + {state:?} + wired={wired}: the read changed the snapshot's \
-                         index presence"
+                        "{kind:?} + {state:?} + wired={wired}: the read installed or replaced \
+                         the in-memory index"
                     );
                 }
                 cases += 1;
@@ -10511,10 +10087,12 @@ async fn u6_p_sm_8_freshness_pure_read() {
         (U6SnapKind::EmptyIndex, EngineState::Unavailable),
     ] {
         let (store, _wiki, keys) = u6_seed_store(1).await;
-        store.swap_snapshot(u6_snapshot(kind, store.epoch() + 1, &keys)); // stale, deliberately
+        if let Some(index) = u6_index(kind, &keys) {
+            store.install_vector_index(index);
+        }
         store.set_engine_state(state);
         let a = store.get_engine_status().await;
-        let _ = store.snapshot();
+        let _ = store.vector_index();
         let _ = store.embedding_provider().is_some();
         let _ = store.epoch();
         let _ = store.journal_len();
@@ -10528,10 +10106,10 @@ async fn u6_p_sm_8_freshness_pure_read() {
         cases += 1;
     }
 
-    // (c) the positive controls (what makes the purity half falsifiable).
+    // (c) the positive controls: the observers move, the projection does not.
     for mutation in ["create_wiki", "create_document"] {
         let (store, wiki, keys) = u6_seed_store(1).await;
-        store.swap_snapshot(u6_snapshot(U6SnapKind::Populated, store.epoch(), &keys));
+        store.install_vector_index(u6_index(U6SnapKind::Populated, &keys).expect("index"));
         store.set_embedding_provider(U5Provider::new(U5EmbedMode::Ok).as_provider());
         store.set_engine_state(EngineState::Ready);
         let before = store.get_engine_status().await;
@@ -10565,172 +10143,99 @@ async fn u6_p_sm_8_freshness_pure_read() {
         if !before.subsystems.vector {
             push_cex!(
                 cexes,
-                "{mutation}: the control's pre-read was not the fresh `vector:true`"
+                "{mutation}: the control's pre-read was not `vector:true` (a provider is wired)"
             );
         }
-        if after.subsystems.vector {
+        // D-3: a committed journal entry does NOT make the capability stale — the
+        // status is a function of the wiring, never of the head.
+        if !after.subsystems.vector {
             push_cex!(
                 cexes,
-                "{mutation}: the post-mutation read still reports `vector:true` — a committed \
-                 journal entry makes the composed snapshot stale"
+                "{mutation}: the post-mutation read reports `vector:false` — the flag must not \
+                 track the epoch (D-3 retired the freshness term)"
             );
         }
-        if u6_status_eq(&before, &after) {
+        if !u6_status_eq(&before, &after) {
             push_cex!(
                 cexes,
-                "{mutation}: the two reads are identical — the status did not follow the mutation"
-            );
-        }
-        // Only the licensed positions may differ: the core legs stay wired.
-        // H3 (gate 4): the five non-`vector` flags are asserted
-        // **unconditionally** — the pre-fix `before.state != after.state && …`
-        // conjunct was dead on this Ready⇒Ready control, so the control asserted
-        // nothing about them. (No case count moves: the assertion is strengthened
-        // in place; the optional Degraded⇒Ready control the finding offers would
-        // move `U6_EXECUTED_SM8`, so it is reported rather than landed.)
-        if after.subsystems.store != before.subsystems.store
-            || after.subsystems.graph != before.subsystems.graph
-            || after.subsystems.lexical != before.subsystems.lexical
-            || after.subsystems.embedding != before.subsystems.embedding
-            || after.subsystems.reranker != before.subsystems.reranker
-        {
-            push_cex!(
-                cexes,
-                "{mutation}: a non-licensed flag moved ({before:?} ⇒ {after:?})"
-            );
-        }
-        cases += 1;
-    }
-    {
-        // the `swap_snapshot` control: a differently-epoched snapshot, then back.
-        let (store, _wiki, keys) = u6_seed_store(1).await;
-        store.swap_snapshot(u6_snapshot(U6SnapKind::Populated, store.epoch(), &keys));
-        store.set_engine_state(EngineState::Ready);
-        let e0 = store.epoch();
-        let aligned = store.get_engine_status().await;
-        store.swap_snapshot(u6_snapshot(U6SnapKind::Populated, store.epoch() + 1, &keys));
-        let stale = store.get_engine_status().await;
-        if !aligned.subsystems.vector || stale.subsystems.vector {
-            push_cex!(
-                cexes,
-                "the swap control must move `vector` `true ⇒ false` \
-                 (aligned {} ⇒ stale {})",
-                aligned.subsystems.vector,
-                stale.subsystems.vector
-            );
-        }
-        if store.epoch() != e0 {
-            push_cex!(
-                cexes,
-                "`swap_snapshot` moved the epoch ({e0} ⇒ {}) — the installation vehicle appends                  no journal entry",
-                store.epoch()
-            );
-        }
-        store.swap_snapshot(u6_snapshot(U6SnapKind::Populated, store.epoch(), &keys));
-        let aligned_again = store.get_engine_status().await;
-        if !u6_status_eq(&aligned, &aligned_again) {
-            push_cex!(
-                cexes,
-                "re-reading after the aligned swap restored the first status \
-                 ({aligned:?} vs {aligned_again:?}) — the projection is deterministic"
-            );
-        }
-        cases += 1;
-    }
-    {
-        // a status read on a stale store must NOT repair it (U6 adds no rebuild).
-        let (store, _wiki, keys) = u6_seed_store(1).await;
-        store.swap_snapshot(u6_snapshot(U6SnapKind::Populated, store.epoch() + 1, &keys));
-        let before = store.snapshot();
-        let _ = store.get_engine_status().await;
-        if !Arc::ptr_eq(&store.snapshot(), &before) || !before.vectors.is_some() {
-            push_cex!(
-                cexes,
-                "the status read repaired or swapped a stale snapshot — the read is a projection, \
-                 never a rebuild (U6 adds no rebuild vehicle)"
+                "{mutation}: the status followed the mutation ({before:?} ⇒ {after:?}) — the \
+                 projection is not a function of the head"
             );
         }
         cases += 1;
     }
 
-    // (d) the derivation-site witness (the pinned manifest anchor).
+    // (d) three install/read forms: installing a different index leaves the status
+    // identical (the epoch is unmoved, the Arc is replaced), a read does not clear
+    // an installed index, and the derivation site carries no snapshot/freshness
+    // term.
     {
+        let (store, _wiki, keys) = u6_seed_store(1).await;
+        store.install_vector_index(u6_index(U6SnapKind::Populated, &keys).expect("index"));
+        store.set_embedding_provider(U5Provider::new(U5EmbedMode::Ok).as_provider());
+        store.set_engine_state(EngineState::Ready);
+        let e0 = store.epoch();
+        let aligned = store.get_engine_status().await;
+        store.install_vector_index(VectorIndex::default());
+        let empty = store.get_engine_status().await;
+        if !u6_status_eq(&aligned, &empty) {
+            push_cex!(
+                cexes,
+                "installing a different index changed the status ({aligned:?} ⇒ {empty:?})"
+            );
+        }
+        if store.epoch() != e0 {
+            push_cex!(
+                cexes,
+                "the install moved the epoch ({e0} ⇒ {}) — the install appends no journal entry",
+                store.epoch()
+            );
+        }
+        cases += 1;
+    }
+    {
+        let (store, _wiki, keys) = u6_seed_store(1).await;
+        store.install_vector_index(u6_index(U6SnapKind::Populated, &keys).expect("index"));
+        let before = store.vector_index();
+        let _ = store.get_engine_status().await;
+        let after = store.vector_index();
+        if !match (&before, &after) {
+            (Some(x), Some(y)) => Arc::ptr_eq(x, y),
+            _ => false,
+        } {
+            push_cex!(
+                cexes,
+                "the status read cleared or replaced an installed index — the read is a projection, \
+                 never a rebuild"
+            );
+        }
+        cases += 1;
+    }
+    {
+        // The derivation-site witness (D-3): the `vector:` flag in the status
+        // projection is the provider term and carries **no** snapshot/freshness
+        // expression.
         let src = U6_STORE_SRC;
-        let mut derivations = 0usize;
-        let mut reads_in_expression = 0usize;
-        let mut has_epoch_term = false;
-        let mut derivation_block: Option<String> = None;
-        // H5 (gate 4): the `vector:` **expression** — the `vector:` whose line
-        // carries the predicate (the `pub vector: bool` field declaration of
-        // `EngineSubsystems` must not be mistaken for it) — and everything from
-        // there to its enclosing block's end. Both single-clone checks below are
-        // confined to THIS text, never the whole file: a comment quoting the
-        // banned `self.snapshot().epoch` spelling (this unit's own spec text uses
-        // that string) must not red the witness, and an unrelated file-wide
-        // `let snap = …` binding must not satisfy it.
+        let mut found = 0usize;
         for (i, _) in src.match_indices("vector:") {
             let line_end = src[i..].find('\n').map(|j| i + j).unwrap_or(src.len());
             let line = &src[i..line_end];
-            if !line.contains("snapshot()") && !line.contains("vector_index_is_fresh") {
+            if !line.contains("embedding_provider") {
                 continue;
             }
-            derivations += 1;
-            reads_in_expression += line.matches("snapshot()").count();
-            if line.contains("epoch") {
-                has_epoch_term = true;
-            }
-            if derivation_block.is_none() {
-                derivation_block = u6_braced_from(src, i).map(str::to_string);
+            found += 1;
+            if line.contains("snapshot") || line.contains("epoch") || line.contains("fresh") {
+                push_cex!(
+                    cexes,
+                    "the `vector:` derivation still carries a snapshot/epoch/freshness term: {line:?}"
+                );
             }
         }
-        if derivations == 0 {
+        if found == 0 {
             push_cex!(
                 cexes,
-                "the derivation site (`vector:` in the flags projection) was not found in \
+                "the derivation site (`vector: … embedding_provider …`) was not found in \
                  `src/store/mod.rs`"
-            );
-        }
-        if derivations > 0 && !has_epoch_term {
-            push_cex!(
-                cexes,
-                "the `vector:` derivation carries no freshness (`epoch`) term — the predicate is \
-                 `snap.vectors.is_some() && snap.epoch == epoch()`"
-            );
-        }
-        if derivation_block.is_none() {
-            push_cex!(
-                cexes,
-                "the `vector:` derivation's enclosing expression was not found — the witness cannot \
-                 be confined to the derivation site"
-            );
-        }
-        if derivation_block
-            .as_deref()
-            .is_some_and(|b| b.contains("self.snapshot().epoch"))
-        {
-            push_cex!(
-                cexes,
-                "the derivation compares `self.snapshot().epoch` inline — the pinned form binds \
-                 ONE snapshot clone before the comparison (`let snap = …;`), or reads the snapshot \
-                 once inside the expression"
-            );
-        }
-        if reads_in_expression > 1 {
-            push_cex!(
-                cexes,
-                "the `vector:` expression reads the snapshot {reads_in_expression} times — the \
-                 pair (index, epoch) must come from a SINGLE clone"
-            );
-        }
-        if reads_in_expression == 0
-            && !derivation_block
-                .as_deref()
-                .is_some_and(|b| b.contains("= self.snapshot()"))
-        {
-            push_cex!(
-                cexes,
-                "the `vector:` derivation names no snapshot read and its own block binds no \
-                 snapshot clone — one bound clone (`let snap = …;`) is the pinned form"
             );
         }
         cases += 1;
