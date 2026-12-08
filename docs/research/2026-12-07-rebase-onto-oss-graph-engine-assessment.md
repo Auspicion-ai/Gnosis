@@ -677,3 +677,10 @@ envelope with a real commit token, status is honest without a provider, and the
 SSE route serves `text/event-stream`. Boundaries: loopback, no transport auth
 yet, no provider, one-shot SSE frame sets. The branch holds 262 tests across
 seven ported landed targets.
+
+### Addendum 28 — phase-4 unit 8: transport auth (2026-12-08)
+
+The host reuses the landed AUTH seam (generate → validate → wrap → hand-over →
+bind). Live: status is exempt (200), every other route is 401 without the boot
+token and 200 with it, and the 401 body is the pinned `unauthenticated` literal.
+Policy authorization remains shell-side.

@@ -19,7 +19,15 @@ use gnosis_relate::{wire_handle_async, RelateStore};
 #[tokio::main]
 async fn main() {
     let store = Arc::new(RelateStore::open_memory(4).expect("adapter open"));
+    // §AUTH — the per-boot transport token: generate → validate → wrap →
+    // hand-over → bind (the landed order). Every route except
+    // `GET /engine/status` requires it; policy authorization stays shell-side.
+    let secret = gnosis::generate_declared_secret().expect("OS CSPRNG");
+    let token = gnosis::try_from_declared_bytes(&secret).expect("32-byte token");
     let app = Router::new().fallback(any(handler)).with_state(store);
+    let app = gnosis::wrap_with_transport_auth(app, token).expect("wrap auth layer");
+    let hand_over = gnosis::try_from_declared_bytes(&secret).expect("32-byte token");
+    gnosis::write_secret_line(&mut std::io::stdout(), &hand_over).expect("write token line");
     let addr = std::env::var("GNOSIS_RELATE_BIND").unwrap_or_else(|_| "127.0.0.1:7391".into());
     let listener = tokio::net::TcpListener::bind(&addr)
         .await

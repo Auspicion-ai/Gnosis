@@ -902,11 +902,22 @@ transport only. Live smoke (loopback, 2026-12-08): `POST /wikis` → 200 with
 wired — the honest read); `GET /rag/stream` → 200 `text/event-stream` with an
 `event: result` frame.
 
-**Boundaries (named):** loopback only; **no transport auth** (the landed
-per-boot token is phase 3); no provider wiring (vector/hybrid need it); the SSE
-routes send the retained frame set — the live tail remains the transport's
-polling loop. The bin is a compile-verified companion, not part of `default-members`
-(the spike crate is standalone), so the main trio is untouched. `graph_integration` (66),
+**Boundaries (named):** loopback only; no provider wiring (vector/hybrid need
+it); the SSE routes send the retained frame set — the live tail remains the
+transport's polling loop. The bin is a compile-verified companion, not part of
+`default-members` (the spike crate is standalone), so the main trio is untouched.
+
+### Phase-4 unit 8 — transport auth on the host
+
+**Landed.** The host now uses the **landed `AUTH` seam** end to end:
+`generate_declared_secret` → `try_from_declared_bytes` → `wrap_with_transport_auth`
+→ `write_secret_line` → bind (the pinned order). Live smoke:
+`GET /engine/status` without a token → **200** (the exempt path);
+`GET /wikis` without a token → **401** with the pinned
+`{"code":"unauthenticated","message":"the transport token was not accepted"}`;
+with the boot token → **200**; with a wrong token → **401**. Policy
+authorization stays shell-side (transport auth proves possession of the spawn
+channel, not identity). `graph_integration` (66),
 `facts_integration` (36), `consistency_integration` (22), `rag_query_integration`
 (34), `retrieval_stack` (19), `agent_memory` (6), the wire/CRUD conformance and
 property targets, and the two concurrency tests after the `Sync` refactor. The
