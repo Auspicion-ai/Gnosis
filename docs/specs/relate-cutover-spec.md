@@ -543,3 +543,41 @@ supervisor proceeds without further checkpoints.
   and the 117 retired targets. The shim cannot be `#[cfg(test)]`: integration
   tests link a lib built without that cfg, so it must stay public until U3.
   U1b must not claim D-3.
+
+## 12. U1b landed (2026-12-08) — the trait surface, and the revised sequencing
+
+**`e77f2ac`** implements `RagStore for PortStore`, additively: the 46 methods the
+facade already carried delegate one-to-one; the four A2 checked operations are new
+on `RelateStore`, each running capture, equality comparison and **every** carrier
+write inside one relate explicit transaction (`begin` … `commit`/`rollback`), with
+the `u64` threaded out of that commit (never re-read from the head). The guard is
+on both authorship components; a differing presentation is `ValidationError` with
+nothing written. New target `tests/relate_ragstore.rs` (6) proves the trait by
+compilation (`fn assert_ragstore<T: RagStore>()`), exercises it through
+`S: RagStore` only, and covers the four guards both ways. `scripts/test-relate.sh`
+now includes the target. Totals: **1,445 passed / 0 failed / 5 ignored**
+(1,439 + 6); clippy/fmt green.
+
+**Revised sequencing (evidence from U1a/U1b).** The crate-root name flip (C-1)
+cannot precede the test retirement/port:
+
+- The legacy `Store` is imported by the 1,172 main targets; flipping the root name
+  reddens them wholesale until U3/U4 re-home them.
+- `gnosis-server`'s feed handler calls `journal_entries_after`, which the adapter
+  does not have (it has `changes_since`), and the U5/U6/M-class blind targets
+  assert the legacy vector/derived semantics that D-3 retires.
+- `PortStore`'s `DerivedIndexes` shim is the M-1…M-6 surface and cannot be
+  `#[cfg(test)]` (integration tests link a lib without that cfg).
+
+**Order in force:** U3 (retire M-1…M-6, `gnosis-store.json`, FS-14 reservation,
+the 117 targets and the shim) → U2 (durability/WAL, one commit per mutation from
+the server's path, fence → 503, persisted floor) → U1c (serve the adapter from
+`gnosis-server`, then the root alias; no dual-write) → U4 (wire goldens, eval
+parity, packaging) → U5 (trackers/docs). This supersedes the U1→U2→U3 order in
+§5; the units and their acceptance criteria are otherwise unchanged.
+
+**Named gaps carried from U1b:** the checked ops' concurrent-conflict mapping is
+`EngineError` today (the `ConflictError`/409 mapping is U2's); `PortStore` has no
+durable constructor and hard-codes `durability:"in-memory"` (U1c/U2); the checked
+ops are not yet reachable from the wire (U1c); per-call token under contention is
+untested.

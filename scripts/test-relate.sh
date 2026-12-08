@@ -40,6 +40,7 @@ TARGETS=(
     relate_parity
     relate_spine
     relate_live_feed
+    relate_ragstore
 )
 
 select=()
