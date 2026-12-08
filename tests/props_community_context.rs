@@ -35,7 +35,7 @@ use std::sync::Arc;
 
 use gnosis::{
     CommunityContext, CommunityId, CreateDocumentRequest, DeclareCommunityOptions, DocumentId,
-    Edge, EdgeKind, Graph, Node, NodeId, NodeKind, RagStore, ReferenceState, Store,
+    Edge, EdgeKind, Graph, LegacyStore, Node, NodeId, NodeKind, RagStore, ReferenceState,
     UpdateDocumentRequest, UpdateFactRequest, WikiId,
 };
 
@@ -130,11 +130,11 @@ fn edge(
     }
 }
 
-async fn new_wiki(store: &Store, name: &str) -> WikiId {
+async fn new_wiki(store: &LegacyStore, name: &str) -> WikiId {
     store.create_wiki(name).await.unwrap().wiki_id
 }
 
-async fn new_doc(store: &Store, w: &WikiId, title: &str) -> gnosis::Document {
+async fn new_doc(store: &LegacyStore, w: &WikiId, title: &str) -> gnosis::Document {
     store
         .create_document(
             w,
@@ -148,7 +148,7 @@ async fn new_doc(store: &Store, w: &WikiId, title: &str) -> gnosis::Document {
         .unwrap()
 }
 
-async fn apply_graph(store: &Store, doc: &gnosis::Document, graph: Graph) {
+async fn apply_graph(store: &LegacyStore, doc: &gnosis::Document, graph: Graph) {
     let cur = store.get_document(&doc.document_id).await.unwrap();
     store
         .update_document(
@@ -185,8 +185,8 @@ fn content_only_graph(doc: &DocumentId, names: &[&str]) -> Graph {
     }
 }
 
-async fn fresh_doc(names: &[&str]) -> (Arc<Store>, WikiId, gnosis::Document) {
-    let store = Arc::new(Store::new());
+async fn fresh_doc(names: &[&str]) -> (Arc<LegacyStore>, WikiId, gnosis::Document) {
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "doc").await;
     apply_graph(&store, &doc, content_only_graph(&doc.document_id, names)).await;
@@ -198,7 +198,7 @@ async fn fresh_doc(names: &[&str]) -> (Arc<Store>, WikiId, gnosis::Document) {
 async fn fresh_two_docs(
     names: &[&str],
     names2: &[&str],
-) -> (Arc<Store>, WikiId, gnosis::Document, gnosis::Document) {
+) -> (Arc<LegacyStore>, WikiId, gnosis::Document, gnosis::Document) {
     let (store, w, doc_a) = fresh_doc(names).await;
     let doc_b = new_doc(&store, &w, "doc-b").await;
     apply_graph(
@@ -242,7 +242,7 @@ fn gen_members(
 /// The crate-faithful member-touching staleness trigger: `update_document`
 /// rewriting a member node (marks the community `Stale`).
 async fn touch_member_via_update_document(
-    store: &Store,
+    store: &LegacyStore,
     doc: &gnosis::Document,
     member: &(DocumentId, NodeId),
 ) {
@@ -260,7 +260,7 @@ async fn touch_member_via_update_document(
 /// The crate-faithful incorporated-fact staleness trigger: `update_fact` on a
 /// fact the community incorporates (marks the community `Stale`).
 async fn touch_member_via_update_fact(
-    store: &Store,
+    store: &LegacyStore,
     w: &WikiId,
     doc: &gnosis::Document,
     fact_key: &str,
@@ -281,7 +281,7 @@ async fn touch_member_via_update_fact(
 
 /// Read a community context, returning `None` on a `StoreError` (the caller
 /// records the error as a counterexample).
-async fn read_ctx(store: &Store, cid: &CommunityId) -> Option<CommunityContext> {
+async fn read_ctx(store: &LegacyStore, cid: &CommunityId) -> Option<CommunityContext> {
     store.get_community_context(cid).await.ok()
 }
 
@@ -986,7 +986,7 @@ async fn p_tp2_faithful_projection() {
 // `update_fact` branch to the two-community isolation shape).
 #[tokio::test]
 async fn neg1_fact_incorporation_isolation() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "facts").await;
     apply_graph(&store, &doc, content_only_graph(&doc.document_id, &["n1"])).await;

@@ -32,7 +32,7 @@ use gnosis::{
 };
 // §9.5.2 U3 additions (probe 6: the `boot_wiring`-vs-derived coupling).
 use gnosis::{
-    boot_wiring, BootProvider, EmbeddingProvider, FieldType, RagStore, Store, VectorIndex,
+    boot_wiring, BootProvider, EmbeddingProvider, FieldType, LegacyStore, RagStore, VectorIndex,
 };
 use std::future::Future;
 use std::pin::Pin;
@@ -753,7 +753,7 @@ fn all_true_subsystems() -> EngineSubsystems {
 /// the **pre-U6 predicate**, superseded in place by U6's freshness term: the
 /// read-time derivation is `snapshot().vectors.is_some() ∧ snapshot().epoch ==
 /// epoch()` (the value does not move for this fixture: `boot_snapshot` is
-/// `DerivedIndexes::default()`-based, epoch `0`, swapped into a `Store::new()`,
+/// `DerivedIndexes::default()`-based, epoch `0`, swapped into a `LegacyStore::new()`,
 /// so `0 == 0` and V-8.1's `vector:true` stays true — **no value, literal byte,
 /// assertion or message moves**).
 fn honest_ready_subsystems() -> EngineSubsystems {
@@ -1188,7 +1188,7 @@ fn v8_health_reports_exact() {
 /// but says nothing about what the STORE actually derives. This test closes that
 /// seam: it applies the pinned wiring path (`boot_wiring`'s returned
 /// `EngineState` + its own snapshot swap, and the provider seam only in the
-/// `Reachable` case — never a `set_subsystems` mask write) to a real `Store` and
+/// `Reachable` case — never a `set_subsystems` mask write) to a real `LegacyStore` and
 /// asserts the store's own `get_engine_status().subsystems` **equals** the
 /// fixture — so a U5 change to the index build (or any flag-derivation
 /// regression) fails HERE, in the same file, instead of leaving the golden
@@ -1248,7 +1248,7 @@ async fn boot_wiring_couples_to_the_derived_read() {
         index: Option<VectorIndex>,
     ) -> EngineSubsystems {
         let (state, _flags) = boot_wiring(provider);
-        let store = Store::new();
+        let store = LegacyStore::new();
         if let Some(index) = index {
             store.install_vector_index(index);
         }

@@ -16,8 +16,8 @@
 //! auditable rather than silent:
 //!
 //! 1. **Isolation at RED time.** This unit's rows call symbols that do not exist
-//!    (`Store::change_cursor`, `Store::retention_floor`,
-//!    `Store::journal_entries_after`, `decode_change_event`, the paged routes), so
+//!    (`LegacyStore::change_cursor`, `LegacyStore::retention_floor`,
+//!    `LegacyStore::journal_entries_after`, `decode_change_event`, the paged routes), so
 //!    the file **fails to compile**. Appending them to the 8.5k-line landed
 //!    property binary would take that binary's 310 + 400 + 127 + 355 executed
 //!    cases offline in the same compile unit; the register's own rows (`P-IM-3`'s
@@ -91,7 +91,7 @@
 //! test supplies it**, so every `floor > 0` instance (the case (ii) refusal of
 //! `P-IM-29`, §3.9's pre-head feed refusal, and `P-IM-26`'s floor dimension) was
 //! **not executable**. The contract has since pinned the seam — §2.1's
-//! `Store::retention_floor_advance` / `Store::cursor_retention`, the closed
+//! `LegacyStore::retention_floor_advance` / `LegacyStore::cursor_retention`, the closed
 //! `CursorRetention` enum and the pure `classify_cursor` (`#[doc(hidden)] pub`,
 //! always test-visible, **never** feature-gated) — so those instances are **live**
 //! and the constant, its increments and its Gaps note are withdrawn here (§5.4:
@@ -111,11 +111,11 @@
 //! also names *"`floor = 0` and an advanced floor"* for the **feed**, and the
 //! amendment makes an advanced floor suppliable only **at the store seam**
 //! (§2.1's negative rule: the seam is **not** a route/query input, and the bin's
-//! `router(store: Arc<Store>)` is `[[bin]]`-private — §2.1's disclosed residual),
+//! `router(store: Arc<LegacyStore>)` is `[[bin]]`-private — §2.1's disclosed residual),
 //! so the **route-side** advanced-floor instance is still not reachable at the
 //! route. It is **executed** at the engine's own frame source instead — the row's
 //! in-process instance asserts §5.2's frame-set observable over
-//! `Store::journal_entries_after(f)` with `f = head / 2`, the exact accessor the
+//! `LegacyStore::journal_entries_after(f)` with `f = head / 2`, the exact accessor the
 //! feed handler frames (`src/bin/gnosis_server.rs:689`) — and the residual
 //! (a route-observable advanced floor) is reported here rather than masked.
 //!
@@ -240,12 +240,12 @@ use gnosis::wire::decode::DecodeError;
 use gnosis::wire::envelope::Envelope;
 use gnosis::wire::sse::{decode_change_event, ChangeEvent};
 // §2.1's floor seam (U4 RED-STAGE AMENDMENT, 2026-09-22 — G1): the two seam items
-// are `#[doc(hidden)] pub` on `Store` (always compiled, never feature-gated), and
+// are `#[doc(hidden)] pub` on `LegacyStore` (always compiled, never feature-gated), and
 // the closed `CursorRetention` enum + the pure `classify_cursor` are re-exported
 // at the crate root (the `boot_wiring` F11 lib-visible-seam precedent).
 use gnosis::{
-    classify_cursor, route_bijection, CreateDocumentRequest, CursorRetention, RagStore, Store,
-    WikiId,
+    classify_cursor, route_bijection, CreateDocumentRequest, CursorRetention, LegacyStore,
+    RagStore, WikiId,
 };
 
 // ---------------------------------------------------------------------------
@@ -872,7 +872,7 @@ async fn p_im_26_cursor_retained_window() {
     // (the §5.4 corpus, walked deterministically from the row seed).
     let lengths: [u32; 8] = [0, 1, 2, 3, 5, 8, 13, 21];
     for (i, n) in lengths.iter().copied().enumerate() {
-        let store = Store::new();
+        let store = LegacyStore::new();
         let c0 = store.change_cursor();
         if c0 != "0" {
             push_cex!(cexes, "fresh store (len {n}) ⇒ cursor {c0:?}, want \"0\"");
@@ -884,7 +884,7 @@ async fn p_im_26_cursor_retained_window() {
                 store.retention_floor()
             );
         }
-        // §6.3: `Store::new()`/`Store::default()` start at floor 0 — the
+        // §6.3: `LegacyStore::new()`/`LegacyStore::default()` start at floor 0 — the
         // pre-amendment assertions over a floor-0 store are unchanged. The seam is
         // total and clamped even at `head == 0`: every raise on a fresh store is
         // clamped to the head, so the floor stays `0`.
@@ -1054,7 +1054,7 @@ async fn p_im_26_cursor_retained_window() {
     // never-decrease halves are live for the remaining 50 steps. `window_steps`
     // counts those live steps and a zero/one count is a counterexample: the
     // instance may never pass by having an empty window.
-    let store = Store::new();
+    let store = LegacyStore::new();
     let mut previous = 0u64;
     let mut window_steps: u32 = 0;
     let mut advanced_floor: Option<u64> = None;
@@ -1774,7 +1774,7 @@ async fn p_im_29_resume_token_classification() {
     //
     // and that pair is asserted **inside every generated instance** below, in the
     // same case (so the row's executed count is unchanged at 65 — §5.3).
-    let lib = Store::new();
+    let lib = LegacyStore::new();
     for k in 0..4u32 {
         lib.create_wiki(&format!("u4-floor-{k}"))
             .await
@@ -1932,9 +1932,9 @@ async fn p_im_29_resume_token_classification() {
                 // instances (`parsed <= floor` with `floor > 0`) are asserted in the
                 // seam half above and in the mandatory-boundary block below, never
                 // skipped. **The refusal's bytes through the bin are OUT OF SCOPE
-                // here**: `router(store: Arc<Store>)` is `[[bin]]`-private
+                // here**: `router(store: Arc<LegacyStore>)` is `[[bin]]`-private
                 // (`src/bin/gnosis_server.rs:291`) and `spawn_server()` boots a store
-                // that builds its own `Store::new()` with `floor == 0`; §4.4 item 11
+                // that builds its own `LegacyStore::new()` with `floor == 0`; §4.4 item 11
                 // forbids the seam from becoming a route/query surface, so the
                 // byte-level instance is parked with `R-L8` on **D-D1** (§2.1's
                 // disclosed residual; §3.9's status/header/keys/`code` are asserted
@@ -2004,7 +2004,7 @@ async fn p_im_29_resume_token_classification() {
     {
         // `cursor == floor` with `floor > 0`: advance to EXACTLY the head — the
         // boundary instance §2.1 names.
-        let boundary = Store::new();
+        let boundary = LegacyStore::new();
         boundary.create_wiki("b0").await.expect("create_wiki");
         boundary.create_wiki("b1").await.expect("create_wiki");
         let c = boundary.epoch();
@@ -2060,7 +2060,7 @@ async fn p_im_29_resume_token_classification() {
         // The carve-out: `"0"` with `floor == 0` is ANSWERED — a fresh,
         // never-synced store's cursor; refusing it would make a first sync
         // impossible.
-        let fresh = Store::new();
+        let fresh = LegacyStore::new();
         let zero_fresh = class_of(&fresh.cursor_retention("0"));
         if zero_fresh != ("ahead", 0, 0) {
             push_cex!(
@@ -2077,7 +2077,7 @@ async fn p_im_29_resume_token_classification() {
         // paged read answers with page 1) — so a refused connection emits no
         // `cursor` frame. **Its HTTP bytes are asserted wherever a refused cursor
         // can be presented; through the bin they cannot** (§2.1's disclosed
-        // residual: the bin's `router(store: Arc<Store>)` is `[[bin]]`-private and
+        // residual: the bin's `router(store: Arc<LegacyStore>)` is `[[bin]]`-private and
         // `spawn_server()` boots its own `floor == 0` store, where no refused token
         // exists) — that byte-level instance is parked on D-D1, not skipped
         // silently, and §4.4 item 11 forbids a route-owned seam.
@@ -2193,7 +2193,7 @@ async fn p_im_29_resume_token_classification() {
 // names *"`floor = 0` and an advanced floor"*. The `floor == 0` half is the live
 // route instance (frame 1 is the `cursor` frame, then `head` change frames). The
 // **advanced-floor** half is executed **in-process at the engine's own frame
-// source**: `Store::journal_entries_after(f)` with `f = retention_floor_advance(head / 2)`,
+// source**: `LegacyStore::journal_entries_after(f)` with `f = retention_floor_advance(head / 2)`,
 // the exact accessor `changes_feed_handler` frames (`src/bin/gnosis_server.rs:689`,
 // `:719`), so the frame cursor set of the retained window `(f, head]` is asserted
 // (`seq > f`, `+1` steps, strictly increasing, `head - f` frames, no hole below the
@@ -2341,7 +2341,7 @@ async fn p_im_30_change_frame_order() {
     //
     // The route-side feed cannot be handed a floor: §2.1's negative rule makes the
     // seam unreachable from the wire (never a route, a query param, a wire value or
-    // an env var) and the bin's `router(store: Arc<Store>)` is `[[bin]]`-private, so
+    // an env var) and the bin's `router(store: Arc<LegacyStore>)` is `[[bin]]`-private, so
     // the live `GET /changes` always frames `journal_entries_after(retention_floor())`
     // on a `floor == 0` store. What IS executable is the engine-side frame set of a
     // floor-advanced store: `changes_feed_handler` builds its `change` frames from
@@ -2352,7 +2352,7 @@ async fn p_im_30_change_frame_order() {
     // bijective onto the committed entries in the range; never a hole below the
     // floor) is asserted on it.
     {
-        let store = Store::new();
+        let store = LegacyStore::new();
         // Six committed entries, then the seam-supplied floor `f = head / 2 = 3`.
         for k in 0..6u32 {
             store
@@ -2447,7 +2447,7 @@ async fn p_im_30_change_frame_order() {
     // *Residual contract finding, reported (not masked):* §5.4's `P-IM-30` corpus
     // names *"`floor = 0` and an advanced floor"* for the **feed**, and the
     // **route-side** advanced-floor instance remains unreachable — the seam is
-    // store-level only (§2.1's negative rule) and `router(store: Arc<Store>)` is
+    // store-level only (§2.1's negative rule) and `router(store: Arc<LegacyStore>)` is
     // `[[bin]]`-private. The instance above discharges the dimension at the
     // engine's own frame source (`journal_entries_after(floor)`, the accessor the
     // handler frames), which is the strongest form this contract makes executable.

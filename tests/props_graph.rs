@@ -36,8 +36,8 @@ use std::sync::Arc;
 
 use gnosis::{
     CreateDocumentRequest, DeclareCommunityOptions, DocumentId, Edge, EdgeKind, GetTriplesFilter,
-    Graph, MergeFactsOptions, Node, NodeId, NodeKind, RagStore, ReferenceState,
-    ResolveEntitiesOptions, ResolveOptions, ResolvedFact, Store, Triple, TripleDirection,
+    Graph, LegacyStore, MergeFactsOptions, Node, NodeId, NodeKind, RagStore, ReferenceState,
+    ResolveEntitiesOptions, ResolveOptions, ResolvedFact, Triple, TripleDirection,
     UpdateDocumentRequest, WikiId,
 };
 
@@ -252,10 +252,10 @@ fn content_only_graph(doc: &DocumentId, names: &[&str]) -> Graph {
         ],
     }
 }
-async fn new_wiki(store: &Store, name: &str) -> WikiId {
+async fn new_wiki(store: &LegacyStore, name: &str) -> WikiId {
     store.create_wiki(name).await.unwrap().wiki_id
 }
-async fn new_doc(store: &Store, w: &WikiId, title: &str) -> gnosis::Document {
+async fn new_doc(store: &LegacyStore, w: &WikiId, title: &str) -> gnosis::Document {
     store
         .create_document(
             w,
@@ -268,7 +268,7 @@ async fn new_doc(store: &Store, w: &WikiId, title: &str) -> gnosis::Document {
         .await
         .unwrap()
 }
-async fn apply_graph(store: &Store, doc: &gnosis::Document, graph: Graph) {
+async fn apply_graph(store: &LegacyStore, doc: &gnosis::Document, graph: Graph) {
     let cur = store.get_document(&doc.document_id).await.unwrap();
     store
         .update_document(
@@ -284,13 +284,13 @@ async fn apply_graph(store: &Store, doc: &gnosis::Document, graph: Graph) {
         .unwrap();
 }
 /// A fresh store + wiki + a content-only document with the given node names.
-async fn fresh_doc(names: &[&str]) -> (Arc<Store>, WikiId, gnosis::Document) {
-    let store = Arc::new(Store::new());
+async fn fresh_doc(names: &[&str]) -> (Arc<LegacyStore>, WikiId, gnosis::Document) {
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = fresh_doc_in(&store, &w, names).await;
     (store, w, doc)
 }
-async fn fresh_doc_in(store: &Store, w: &WikiId, names: &[&str]) -> gnosis::Document {
+async fn fresh_doc_in(store: &LegacyStore, w: &WikiId, names: &[&str]) -> gnosis::Document {
     let doc = new_doc(store, w, "doc").await;
     apply_graph(store, &doc, content_only_graph(&doc.document_id, names)).await;
     doc
@@ -1637,7 +1637,10 @@ async fn p_tp4_community_summary_manual_override() {
 
 /// Read a durable alias→canonical mapping (unwrap: the tests only query aliases
 /// already established by a successful `resolve_entities`).
-async fn aliased(store: &Store, alias: &(DocumentId, NodeId)) -> Option<(DocumentId, NodeId)> {
+async fn aliased(
+    store: &LegacyStore,
+    alias: &(DocumentId, NodeId),
+) -> Option<(DocumentId, NodeId)> {
     store.entity_alias_canonical(alias).await.unwrap()
 }
 

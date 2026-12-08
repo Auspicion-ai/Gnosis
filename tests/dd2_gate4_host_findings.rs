@@ -19,7 +19,7 @@
 //! **H4 (a) is deliberately a source-text witness, and this is its reach limit.**
 //! The arm it fixes is *the snapshot could not be gathered*: on the trim's path
 //! that arm is reached when `gather_shards`' `try_read` finds an **unrelated**
-//! shard held by another writer (`Store.shards` is module-private, so no black-box
+//! shard held by another writer (`LegacyStore.shards` is module-private, so no black-box
 //! test can hold that guard) or when a corpus sidecar's read lock is **poisoned** —
 //! and poisoning one of those locks mid-commit cannot be scoped to the trim's
 //! gather from outside the crate (the same locks are read by the commit path that
@@ -44,8 +44,8 @@
 
 use gnosis::status::health;
 use gnosis::{
-    open_store, CreateDocumentRequest, DocumentId, Graph, ListDocumentsFilter, RagStore, Store,
-    StoreConfig, UpdateDocumentRequest, WikiId,
+    open_store, CreateDocumentRequest, DocumentId, Graph, LegacyStore, ListDocumentsFilter,
+    RagStore, StoreConfig, UpdateDocumentRequest, WikiId,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -126,7 +126,7 @@ fn valid_graph(doc: &DocumentId) -> Graph {
     }
 }
 
-async fn open_and_seed(path: &Path) -> (Store, WikiId, DocumentId) {
+async fn open_and_seed(path: &Path) -> (LegacyStore, WikiId, DocumentId) {
     let store = open_store(&cfg_durable(path)).expect("a fresh durable path opens Ok");
     let wiki = store
         .create_wiki("dd2-g4-wiki")
@@ -149,7 +149,7 @@ async fn open_and_seed(path: &Path) -> (Store, WikiId, DocumentId) {
 }
 
 /// One committed mutation (a graph-carrying revision bump).
-async fn bump(store: &Store, doc: &DocumentId, base: u64) -> Result<(), gnosis::StoreError> {
+async fn bump(store: &LegacyStore, doc: &DocumentId, base: u64) -> Result<(), gnosis::StoreError> {
     store
         .update_document(
             doc,
@@ -164,7 +164,7 @@ async fn bump(store: &Store, doc: &DocumentId, base: u64) -> Result<(), gnosis::
         .map(|_| ())
 }
 
-async fn rev(store: &Store, doc: &DocumentId) -> u64 {
+async fn rev(store: &LegacyStore, doc: &DocumentId) -> u64 {
     store
         .get_document(doc)
         .await
@@ -175,7 +175,7 @@ async fn rev(store: &Store, doc: &DocumentId) -> u64 {
 /// Drive `store` to `epoch() == target` with **one-entry-per-commit** mutations,
 /// asserting the one-entry step as it goes (so a multi-append mutation can never
 /// silently invalidate a derived `head`).
-async fn drive_to_epoch(store: &Store, doc: &DocumentId, target: u64) {
+async fn drive_to_epoch(store: &LegacyStore, doc: &DocumentId, target: u64) {
     let mut guard = 0u32;
     while store.epoch() < target {
         let before = store.epoch();
@@ -194,12 +194,12 @@ async fn drive_to_epoch(store: &Store, doc: &DocumentId, target: u64) {
 }
 
 /// **O-8** — the test-only bound supplier (per-store, no production caller).
-fn arm_bound(store: &Store, bound: u64) -> u64 {
+fn arm_bound(store: &LegacyStore, bound: u64) -> u64 {
     store.trim_bound_advance(bound)
 }
 
 /// **O-10** — the one-shot trim-checkpoint-write failure supplier.
-fn arm_trim_write_failure(store: &Store) {
+fn arm_trim_write_failure(store: &LegacyStore) {
     store.trim_write_fail_advance();
 }
 

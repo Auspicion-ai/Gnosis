@@ -3,7 +3,7 @@
 //! Authority: `docs/specs/relate-cutover-spec.md` §5 U1/U3, §13 (the deferred
 //! U3 tests that needed the relate-backed store) and §15 (U2b's durable
 //! surface). The three witnesses below were owed once `gnosis-server` serves the
-//! adapter (`PortStore`) rather than the legacy `Store`:
+//! adapter (`PortStore`) rather than the legacy `LegacyStore`:
 //!
 //! * [`the_lexical_sidecar_is_rebuilt_at_open`] — the tantivy sidecar is derived;
 //!   a durable open rebuilds it from the graph (no staleness window);

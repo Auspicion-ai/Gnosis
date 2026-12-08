@@ -6,7 +6,7 @@
 //! D-3 replaces the derived-index lifecycle with two statements: **no derived
 //! artifact is ever persisted**, and **`POST /engine/maintenance` rebuilds the
 //! lexical index and nothing else**. The two tests below witness exactly those
-//! statements on the legacy store (which is still the crate-root `Store` until
+//! statements on the legacy store (which is still the crate-root `LegacyStore` until
 //! U1c):
 //!
 //! * [`no_derived_artifact_is_written`] — a durable open + a graph mutation + a
@@ -14,7 +14,7 @@
 //!   `gnosis-store.json` and **nothing else** (in particular no
 //!   `gnosis-derived.json`), and a reopen loads no index;
 //! * [`maintenance_rebuilds_only_the_lexical_sidecar`] — the maintenance effect
-//!   (`Store::rebuild_lexical_index`, the handler's whole body) moves no epoch,
+//!   (`LegacyStore::rebuild_lexical_index`, the handler's whole body) moves no epoch,
 //!   appends no journal entry, replaces no index, changes no status flag and
 //!   writes no artifact; the bin's handler is wired to it and to no vector
 //!   rebuild.
@@ -27,8 +27,8 @@ use std::sync::Arc;
 
 use gnosis::{
     build_vector_index, open_store, CreateDocumentRequest, Document, DocumentId, Edge, EdgeKind,
-    EmbeddingProvider, EngineState, Graph, Node, NodeId, NodeKind, RagStore, Store, StoreConfig,
-    StoreError, UpdateDocumentRequest, WikiId,
+    EmbeddingProvider, EngineState, Graph, LegacyStore, Node, NodeId, NodeKind, RagStore,
+    StoreConfig, StoreError, UpdateDocumentRequest, WikiId,
 };
 
 // ---------------------------------------------------------------------------
@@ -97,7 +97,7 @@ impl EmbeddingProvider for StubProvider {
 
 /// Seed a wiki, a document and one embeddable content node (the graph is the
 /// single source of truth the boot's build derives the index from).
-async fn seed_graph(store: &Store) -> (WikiId, DocumentId) {
+async fn seed_graph(store: &LegacyStore) -> (WikiId, DocumentId) {
     let wiki = store.create_wiki("u2a").await.expect("create_wiki").wiki_id;
     let doc: Document = store
         .create_document(

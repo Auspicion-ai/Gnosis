@@ -24,8 +24,8 @@
 //! | `CommitFailure` | `:1312` |
 //! | `StoreError::PersistenceUnavailable` | `:1313` |
 //! | `From<CommitFailure> for StoreError` | `:1314` |
-//! | `Store::durability` / `Store::durable_write_path` | `:1315`/`:1316` |
-//! | `Store::committed_seq` | `:1317` |
+//! | `LegacyStore::durability` / `LegacyStore::durable_write_path` | `:1315`/`:1316` |
+//! | `LegacyStore::committed_seq` | `:1317` |
 //! | `open_store` | `:1320` |
 //! | `DerivedLoadOutcome` / `DerivedMismatch` | `:1319` |
 //! | `HealthReport.durability` | `:1321`, §2.11 `:768-778` |
@@ -84,8 +84,8 @@ use gnosis::wire::crud::{
 use gnosis::{
     build_vector_index, open_store, request_decode_status, route_bijection, server_status,
     CommitFailure, CreateDocumentRequest, DocState, DocumentId, Edge, EdgeKind, EngineState,
-    EngineStatus, Graph, ListDocumentsFilter, NodeId, OpenError, RagStore, Store, StoreConfig,
-    StoreDurability, StoreError, UpdateDocumentRequest, VectorIndex, WikiId,
+    EngineStatus, Graph, LegacyStore, ListDocumentsFilter, NodeId, OpenError, RagStore,
+    StoreConfig, StoreDurability, StoreError, UpdateDocumentRequest, VectorIndex, WikiId,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -186,7 +186,7 @@ fn set_dir_writable(path: &Path, writable: bool) {
 }
 
 /// Seed one wiki + one document + one update (a graph-carrying revision bump).
-async fn seed_wiki_and_doc(store: &Store, title: &str) -> (WikiId, DocumentId) {
+async fn seed_wiki_and_doc(store: &LegacyStore, title: &str) -> (WikiId, DocumentId) {
     let wiki = store
         .create_wiki("dd1-wiki")
         .await
@@ -252,7 +252,12 @@ fn page_filter() -> ListDocumentsFilter {
     }
 }
 
-async fn bump(store: &Store, doc: &DocumentId, title: &str, base: u64) -> Result<(), StoreError> {
+async fn bump(
+    store: &LegacyStore,
+    doc: &DocumentId,
+    title: &str,
+    base: u64,
+) -> Result<(), StoreError> {
     store
         .update_document(
             doc,
@@ -278,7 +283,7 @@ fn decimal(seq: u64) -> String {
 // ===========================================================================
 
 /// **V-1** (`:1366`), §2.9 (`:677`): the unset knob is in-memory — no path, no
-/// filesystem touch, `durability` reads `"in-memory"`, `Store::new()` is never on
+/// filesystem touch, `durability` reads `"in-memory"`, `LegacyStore::new()` is never on
 /// the durable path.
 #[tokio::test]
 async fn v1_unset_knob_is_in_memory_and_touches_no_filesystem() {
@@ -872,17 +877,17 @@ async fn f6_durability_reads_disabled_after_a_failed_commit() {
     );
 }
 
-/// §2.5's constructor discipline (`:459`): `Store::new()` returns an in-memory
+/// §2.5's constructor discipline (`:459`): `LegacyStore::new()` returns an in-memory
 /// store, never consults configuration and never recovers a corpus.
 #[tokio::test]
 async fn store_new_stays_in_memory_and_never_consults_configuration() {
-    let store = Store::new();
+    let store = LegacyStore::new();
     assert_eq!(store.durability(), StoreDurability::InMemory);
     assert!(store.durable_write_path().is_none());
     assert_eq!(
         store.epoch(),
         0,
-        "§2.5: Store::new() never recovers a corpus"
+        "§2.5: LegacyStore::new() never recovers a corpus"
     );
     assert_eq!(store.journal_len(), 0);
     assert!(matches!(store.store_mode(), gnosis::StoreMode::InMemory));
@@ -1270,7 +1275,7 @@ async fn the_boot_index_install_moves_no_epoch_and_the_flag_is_provider_wired() 
     // The flag is not an index-presence term: a handle with no installed index but
     // a wired provider still reads `vector: true` (the ANN can serve; an empty
     // index answers an empty result — FS-14 has no producer).
-    let fresh = Store::new();
+    let fresh = LegacyStore::new();
     fresh.set_embedding_provider(provider);
     fresh.set_engine_state(EngineState::Ready);
     assert!(fresh.vector_index().is_none());
@@ -1574,7 +1579,7 @@ async fn reserved_errvariants_discipline_negative_probes() {
     // `open` does not read `Ready` off the format: the state comes from the boot
     // wiring)"*. §2.5's in-force sequence applies the branch's `EngineState` AFTER
     // `open_store` (§5.1 item 10), so a lib-level open reads the constructor's
-    // runtime default — which `Store::new()`'s own comment names (`src/store/mod.rs`
+    // runtime default — which `LegacyStore::new()`'s own comment names (`src/store/mod.rs`
     // *"a `UNAVAILABLE` engine (the §4.5 boot wiring transitions it to `READY` once
     // subsystems are up)"*). The contract's probe is therefore the state being the
     // **un-restored** default: a stronger claim, not a weakened one.
@@ -2116,7 +2121,7 @@ async fn v8_durability_reads_the_three_values() {
     let tmp = TempRoot::new("v8");
     let path = tmp.store_path();
 
-    let in_memory = Store::new();
+    let in_memory = LegacyStore::new();
     assert_eq!(
         health(&in_memory.get_engine_status().await).durability,
         "in-memory"
@@ -2193,7 +2198,7 @@ async fn durability_is_never_inferred_from_engine_state() {
 /// six-key serialization is the trip-wire).
 #[tokio::test]
 async fn health_report_gains_one_key_and_subsystems_stays_six() {
-    let store = Store::new();
+    let store = LegacyStore::new();
     let report = health(&store.get_engine_status().await);
     let json = serde_json::to_value(&report).expect("Serialize");
     let obj = json.as_object().expect("object");
@@ -2230,13 +2235,13 @@ async fn health_report_gains_one_key_and_subsystems_stays_six() {
     assert_eq!(obj["durability"].as_str(), Some("in-memory"));
 }
 
-/// §2.11 (`:786`) + **P-IM-23**: `Store::new()`/`Store::default()` are **always
+/// §2.11 (`:786`) + **P-IM-23**: `LegacyStore::new()`/`LegacyStore::default()` are **always
 /// `"in-memory"`** — the in-memory constructor never consults configuration — for
 /// **every ambient configuration** (asserted by value, without reading the
 /// environment: §6.5 forbids an ambient read in this layer's rows).
 #[tokio::test]
 async fn store_new_is_in_memory_for_every_ambient_configuration() {
-    for store in [Store::new(), Store::default()] {
+    for store in [LegacyStore::new(), LegacyStore::default()] {
         assert_eq!(store.durability(), StoreDurability::InMemory);
         assert!(store.durable_write_path().is_none());
         assert_eq!(

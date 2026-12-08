@@ -50,7 +50,7 @@ use gnosis::wire::envelope::{current_schema_version, ID_FORMAT_OPAQUE_STRING_V1}
 use gnosis::wire::status::health;
 use gnosis::{
     boot_wiring, BootProvider, DocumentId, EmbeddingProvider, EngineState, EngineStatus,
-    EngineSubsystems, FieldType, NodeId, RagStore, Store, StoreError, VectorIndex,
+    EngineSubsystems, FieldType, LegacyStore, NodeId, RagStore, StoreError, VectorIndex,
 };
 
 const SERVER_BIN: &str = env!("CARGO_BIN_EXE_gnosis-server");
@@ -94,7 +94,7 @@ const REPORT_KEYS: [&str; 7] = [
 // ---------------------------------------------------------------------------
 
 /// A query-surface provider stub: it exists to make
-/// `Store::embedding_provider().is_some()` true — the **capability predicate**
+/// `LegacyStore::embedding_provider().is_some()` true — the **capability predicate**
 /// §9.5.2 pins for `embedding` ("a query-surface `Arc<dyn EmbeddingProvider>` is
 /// wired for this store"). No scenario asserts an embedding value, so the stub
 /// returns a deterministic vector and a constant probe result.
@@ -147,7 +147,7 @@ fn empty_vector_index() -> VectorIndex {
 /// asserted against a non-empty index too.
 ///
 /// **U6 (§9.5.6, 2026-09-22):** the label is the epoch of the **consuming** store
-/// — every store in this file is a fresh `Store::new()` (epoch `0`) — so the
+/// — every store in this file is a fresh `LegacyStore::new()` (epoch `0`) — so the
 /// previous `epoch: 1` label would make this fixture read as STALE under U6's
 /// freshness term (`snapshot().epoch == epoch()`), turning
 /// `assert_flags_match_predicates` red on a fresh store. The fixture is aligned,
@@ -195,8 +195,8 @@ fn provider_absent_expected() -> EngineSubsystems {
 /// epoch()` — the pre-U6 `is_some()`-only sentence this comment used to state is
 /// superseded in place. The `snapshot()` read is bound ONCE (U6 surface #3: the
 /// pair (index, epoch) is a single clone), and every fixture in this file is
-/// epoch-`0` on a fresh `Store::new()`, so the added term is satisfied by them.
-async fn expected_from_store(s: &Store) -> EngineSubsystems {
+/// epoch-`0` on a fresh `LegacyStore::new()`, so the added term is satisfied by them.
+async fn expected_from_store(s: &LegacyStore) -> EngineSubsystems {
     // **D-3** — `vector` is the provider-wired capability (the relate adapter's
     // own value); the index axis is not a flag term and there is no epoch term.
     core_true_with(
@@ -205,7 +205,7 @@ async fn expected_from_store(s: &Store) -> EngineSubsystems {
     )
 }
 
-async fn assert_flags_match_predicates(s: &Store, label: &str) -> EngineSubsystems {
+async fn assert_flags_match_predicates(s: &LegacyStore, label: &str) -> EngineSubsystems {
     let got = s.get_engine_status().await.subsystems;
     assert_eq!(
         got,
@@ -549,7 +549,7 @@ async fn u3_2_provider_absent_boot_is_not_ready_and_claims_no_dead_capability() 
 
 #[tokio::test]
 async fn u3_3_vector_flag_is_the_provider_wired_capability() {
-    let s = Store::new();
+    let s = LegacyStore::new();
 
     let fresh = assert_flags_match_predicates(&s, "fresh store").await;
     assert_eq!(
@@ -614,7 +614,7 @@ async fn u3_4_flags_track_the_provider_seam_across_the_four_states() {
     ];
     for state in states {
         for wired in [false, true] {
-            let s = Store::new();
+            let s = LegacyStore::new();
             if wired {
                 s.set_embedding_provider(provider());
             }
@@ -665,7 +665,7 @@ async fn u3_4_flags_track_the_provider_seam_across_the_four_states() {
 
 #[tokio::test]
 async fn u3_5_wired_provider_keeps_embedding_true_with_the_degradation_in_state() {
-    let s = Store::new();
+    let s = LegacyStore::new();
     s.set_embedding_provider(provider());
     s.set_engine_state(EngineState::Degraded);
 
@@ -701,7 +701,7 @@ async fn u3_5_wired_provider_keeps_embedding_true_with_the_degradation_in_state(
     // The other half of the pin: with NO provider wired, the DEGRADED state still
     // makes no claim — `Degraded` never implies `embedding:true` (§9.5.2 P-IM-8's
     // pinned `{Degraded, provider:None}` instance = V-8.2).
-    let degraded = Store::new();
+    let degraded = LegacyStore::new();
     degraded.set_engine_state(EngineState::Degraded);
     let status = degraded.get_engine_status().await;
     assert_eq!(
@@ -752,7 +752,7 @@ async fn u3_6_reranker_is_false_in_every_reachable_state() {
     for state in states {
         for wired in [false, true] {
             for (snap_label, snap) in snapshots.clone() {
-                let s = Store::new();
+                let s = LegacyStore::new();
                 if wired {
                     s.set_embedding_provider(provider());
                 }
@@ -877,7 +877,7 @@ async fn u3_8_boot_wiring_vector_equals_the_stores_derived_read() {
             // second remand): apply ONLY the returned state, plus the boot's own
             // wiring — the snapshot swap, and the provider seam only in the
             // Reachable case. NEVER `set_subsystems`.
-            let s = Store::new();
+            let s = LegacyStore::new();
             s.set_engine_state(state);
             if let Some(index) = &snap {
                 s.install_vector_index(index.clone());
@@ -943,7 +943,7 @@ async fn u3_9_repeated_status_read_is_side_effect_free() {
     ];
     for state in states {
         for wired in [false, true] {
-            let s = Store::new();
+            let s = LegacyStore::new();
             if wired {
                 s.set_embedding_provider(provider());
             }
@@ -1153,7 +1153,7 @@ fn u3_10_health_report_is_frozen_shape_and_verbatim_projection() {
 
 #[tokio::test]
 async fn u3_11_injected_mask_does_not_produce_any_flag() {
-    let s = Store::new();
+    let s = LegacyStore::new();
     s.set_engine_state(EngineState::Degraded);
 
     let before = s.get_engine_status().await.subsystems;

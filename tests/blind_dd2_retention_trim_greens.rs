@@ -28,7 +28,7 @@ use std::sync::Arc;
 
 use gnosis::store::durable::{open_store, StoreConfig, StoreDurability};
 use gnosis::store::{
-    classify_cursor, CursorRetention, EmbeddingProvider, RagStore, Store, StoreError,
+    classify_cursor, CursorRetention, EmbeddingProvider, LegacyStore, RagStore, StoreError,
 };
 
 /// A hermetic in-test embedding provider (§6.5's *"the identity is a test-supplied input"*
@@ -98,13 +98,13 @@ impl Drop for TempDir {
 }
 
 /// §2.5 — `open` is the ONLY durable constructor and restores internally.
-fn open(path: &Path) -> Store {
+fn open(path: &Path) -> LegacyStore {
     open_store(&StoreConfig::durable(path)).expect("a fresh temp path opens as a store")
 }
 
 /// A.3's O-8 — the test-only per-store bound supplier. It supplies a *number*; the
 /// production trim still applies it on the commit path (never the seam itself).
-fn with_bound(store: &Store, bound: u64) {
+fn with_bound(store: &LegacyStore, bound: u64) {
     let effective = store.trim_bound_advance(bound);
     assert_eq!(
         effective, bound,
@@ -113,11 +113,11 @@ fn with_bound(store: &Store, bound: u64) {
 }
 
 /// A.3's O-10 — arm the one-shot trim-write failure injection.
-fn arm_trim_write_failure(store: &Store) {
+fn arm_trim_write_failure(store: &LegacyStore) {
     store.trim_write_fail_advance();
 }
 
-async fn wiki(store: &Store, name: &str) {
+async fn wiki(store: &LegacyStore, name: &str) {
     store
         .create_wiki(name)
         .await
@@ -126,7 +126,7 @@ async fn wiki(store: &Store, name: &str) {
 
 /// I3 — the retained window is exactly `(floor, head]`, contiguous from `floor + 1` to
 /// `head` (`journal_entries_after(0)` reads the retained in-memory journal).
-fn retained_seqs(store: &Store) -> Vec<u64> {
+fn retained_seqs(store: &LegacyStore) -> Vec<u64> {
     store
         .journal_entries_after(0)
         .into_iter()
@@ -134,7 +134,7 @@ fn retained_seqs(store: &Store) -> Vec<u64> {
         .collect()
 }
 
-fn assert_window_is_contiguous(store: &Store, cell: &str) {
+fn assert_window_is_contiguous(store: &LegacyStore, cell: &str) {
     let floor = store.retention_floor();
     let head = store.epoch();
     let seqs = retained_seqs(store);
@@ -146,7 +146,7 @@ fn assert_window_is_contiguous(store: &Store, cell: &str) {
     );
 }
 
-fn assert_identities(store: &Store, cell: &str) {
+fn assert_identities(store: &LegacyStore, cell: &str) {
     let floor = store.retention_floor();
     let head = store.epoch();
     let len = store.journal_len();
@@ -164,7 +164,7 @@ fn assert_identities(store: &Store, cell: &str) {
     assert_window_is_contiguous(store, cell);
 }
 
-fn is_refused(store: &Store, token: &str) -> bool {
+fn is_refused(store: &LegacyStore, token: &str) -> bool {
     matches!(
         store.cursor_retention(token),
         CursorRetention::Refused { .. }
@@ -893,7 +893,7 @@ async fn g10_a_failed_commit_write_is_the_persistence_unavailable_class() {
 // ---------------------------------------------------------------------------
 
 /// g11 — §2.15.A A.1 pin 6 (the closed read set stays FIVE; **no sixth read, no new env
-/// var**) · §8A.2 C-1/C-3/C-4 · §6.5 · `P-IM-23` (*"`Store::new()` is always in-memory for
+/// var**) · §8A.2 C-1/C-3/C-4 · §6.5 · `P-IM-23` (*"`LegacyStore::new()` is always in-memory for
 /// EVERY ambient configuration"*).
 ///
 /// The bound is format-internal: an ambient variable of the shape a refused sixth read would
@@ -928,11 +928,11 @@ async fn g11_the_bound_is_not_a_configuration_read_and_ambient_knobs_are_inert()
 
         // P-IM-23: the in-memory constructor never consults configuration.
         assert_eq!(
-            Store::new().durability(),
+            LegacyStore::new().durability(),
             StoreDurability::InMemory,
-            "P-IM-23: Store::new() ⇒ \"in-memory\" for EVERY ambient configuration"
+            "P-IM-23: LegacyStore::new() ⇒ \"in-memory\" for EVERY ambient configuration"
         );
-        assert!(Store::new().durable_write_path().is_none());
+        assert!(LegacyStore::new().durable_write_path().is_none());
 
         // An explicitly configured durable store ignores the ambient store knob too.
         let store = open(probe_dir.path());
@@ -1079,7 +1079,7 @@ struct StateSnapshot {
     epoch: u64,
 }
 
-async fn build_state(store: &Store, bounded: bool) -> StateSnapshot {
+async fn build_state(store: &LegacyStore, bounded: bool) -> StateSnapshot {
     if bounded {
         with_bound(store, SMALL_BOUND);
     }
@@ -1275,7 +1275,7 @@ async fn g13_a_trim_discards_only_covered_log_and_no_authoritative_state() {
 /// key" is a PAIR at the same `epoch()` whose floors differ (the trim's own
 /// terms), since the production trim can only run inside a commit — a trim and the
 /// head's advance are one event, so a single store cannot present "same epoch,
-/// different floor" across a boot. Store A trims (bound supplied through A.3's
+/// different floor" across a boot. LegacyStore A trims (bound supplied through A.3's
 /// O-8), store B does not. Both reopens hold exactly one artifact
 /// (`gnosis-store.json`), no `gnosis-derived.json`, and no loaded index. The
 /// foreign-artifact probe below keeps the assertion non-vacuous: a
@@ -1385,7 +1385,7 @@ async fn g14_a_trim_never_leaves_a_derived_cache_to_invalidate() {
 /// (*"on an in-memory store it is inert"*).
 #[tokio::test]
 async fn g16_an_in_memory_store_is_never_trimmed_and_both_seams_are_inert() {
-    let store = Store::new();
+    let store = LegacyStore::new();
     assert_eq!(store.durability(), StoreDurability::InMemory);
     assert_eq!(store.retention_floor(), 0);
     assert!(store.durable_write_path().is_none());
@@ -1404,7 +1404,7 @@ async fn g16_an_in_memory_store_is_never_trimmed_and_both_seams_are_inert() {
     with_bound(&store, 2);
     assert!(
         store.retention_floor() == 0,
-        "pin 1: `Store::new()` has no journal bound, no checkpoint and no floor"
+        "pin 1: `LegacyStore::new()` has no journal bound, no checkpoint and no floor"
     );
     wiki(&store, "after-the-bound").await;
     assert_eq!(store.epoch(), 9);

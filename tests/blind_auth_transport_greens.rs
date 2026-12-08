@@ -2289,7 +2289,7 @@ fn autg34_live_sse_paths_answer_200_with_the_token() {
     // `docs/specs/sse-response-surface.md` §6.3 R-1/R-1a/R-2, §14 item 7):** the second assertion
     // below is now the POSITIVE exact-media-type form. R-1's chain: this spawn is provider-free
     // (`spawn_live(None)` ⇒ the three provider vars removed), so the boot is not `Ready`, so
-    // `Store::rag_stream`'s readiness gate returns `StoreError::EngineUnavailable`, so
+    // `LegacyStore::rag_stream`'s readiness gate returns `StoreError::EngineUnavailable`, so
     // `rag_stream_handler`'s pre-stream `Err` arm renders the answer — the arm this unit fixes. The
     // probe kept here is R-1a's own path (`GET /rag/stream?query=hello` WITH the boot token and NO
     // `mode` param), whose expected outcome on this spawn is **`503 engine_unavailable`**, and R-2

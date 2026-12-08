@@ -7,7 +7,7 @@
 //!
 //! ## The suite is RED
 //!
-//! Every §4.2 operation on `Store` has an `unimplemented!()` stub body, so every
+//! Every §4.2 operation on `LegacyStore` has an `unimplemented!()` stub body, so every
 //! assertion below fails at runtime until the Implementer lands the real graph
 //! logic. The §4.1 document-store suite (`tests/store_integration.rs`, 50/50)
 //! is intentionally untouched and stays green.
@@ -38,9 +38,9 @@ use std::sync::Arc;
 
 use gnosis::{
     CommunityId, CreateDocumentRequest, DeclareCommunityOptions, DocumentId, Edge, EdgeKind,
-    GetTriplesFilter, Graph, MergeFactsOptions, Node, NodeId, NodeKind, QueryTriplesOptions,
-    RagStore, ReferenceState, ResolveEntitiesOptions, ResolveOptions, Store, StoreError,
-    TripleDirection, TriplePattern, UpdateDocumentRequest, WikiId,
+    GetTriplesFilter, Graph, LegacyStore, MergeFactsOptions, Node, NodeId, NodeKind,
+    QueryTriplesOptions, RagStore, ReferenceState, ResolveEntitiesOptions, ResolveOptions,
+    StoreError, TripleDirection, TriplePattern, UpdateDocumentRequest, WikiId,
 };
 
 // ---------------------------------------------------------------------------
@@ -169,12 +169,12 @@ fn edge(
     }
 }
 
-async fn new_wiki(store: &Store, name: &str) -> WikiId {
+async fn new_wiki(store: &LegacyStore, name: &str) -> WikiId {
     store.create_wiki(name).await.unwrap().wiki_id
 }
 
 /// Create an empty document (rev 0, DRAFT) in `wiki_id`.
-async fn new_doc(store: &Store, w: &WikiId, title: &str) -> gnosis::Document {
+async fn new_doc(store: &LegacyStore, w: &WikiId, title: &str) -> gnosis::Document {
     store
         .create_document(
             w,
@@ -193,7 +193,7 @@ async fn new_doc(store: &Store, w: &WikiId, title: &str) -> gnosis::Document {
 /// validation (§4.1) accepts it. Reading the current revision up-front keeps the
 /// §4.1.4 optimistic-concurrency guard happy even if a prior §4.2 op (e.g.
 /// `addTriple`) bumped the revision.
-async fn apply_graph(store: &Store, doc: &gnosis::Document, graph: Graph) {
+async fn apply_graph(store: &LegacyStore, doc: &gnosis::Document, graph: Graph) {
     let cur = store.get_document(&doc.document_id).await.unwrap();
     store
         .update_document(
@@ -395,7 +395,7 @@ fn ref_hop_overflow_graph(doc: &DocumentId) -> Graph {
 /// edgesFrom returns every edge whose source is `(documentId, nodeId)`.
 #[tokio::test]
 async fn edges_from_returns_outgoing_edges() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "adjacency").await;
     apply_graph(&store, &doc, adjacency_graph(&doc.document_id)).await;
@@ -419,7 +419,7 @@ async fn edges_from_returns_outgoing_edges() {
 /// edgesTo returns every edge whose target is `(documentId, nodeId)`.
 #[tokio::test]
 async fn edges_to_returns_incoming_edges() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "adjacency").await;
     apply_graph(&store, &doc, adjacency_graph(&doc.document_id)).await;
@@ -437,7 +437,7 @@ async fn edges_to_returns_incoming_edges() {
 /// edgesByKind filters outgoing edges by kind.
 #[tokio::test]
 async fn edges_by_kind_filters_by_kind() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "adjacency").await;
     apply_graph(&store, &doc, adjacency_graph(&doc.document_id)).await;
@@ -459,7 +459,7 @@ async fn edges_by_kind_filters_by_kind() {
 /// edgesForDocument returns all edges in the document.
 #[tokio::test]
 async fn edges_for_document_returns_all_edges() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "adjacency").await;
     apply_graph(&store, &doc, adjacency_graph(&doc.document_id)).await;
@@ -472,7 +472,7 @@ async fn edges_for_document_returns_all_edges() {
 /// docHeadForDocument returns the head node (the target of the `doc-head` edge).
 #[tokio::test]
 async fn doc_head_for_document_returns_head_node() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "adjacency").await;
     apply_graph(&store, &doc, adjacency_graph(&doc.document_id)).await;
@@ -486,7 +486,7 @@ async fn doc_head_for_document_returns_head_node() {
 /// edgesFrom on an unknown `documentId` → `DocumentNotFound` (FS-1).
 #[tokio::test]
 async fn edges_from_unknown_document_is_document_not_found() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let err = store
         .edges_from(&did("ghost"), &nid("n1"))
         .await
@@ -498,7 +498,7 @@ async fn edges_from_unknown_document_is_document_not_found() {
 /// `ValidationError` (FS-3).
 #[tokio::test]
 async fn edges_from_invalid_node_is_validation_error() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "adjacency").await;
     apply_graph(&store, &doc, adjacency_graph(&doc.document_id)).await;
@@ -515,7 +515,7 @@ async fn edges_from_invalid_node_is_validation_error() {
 /// edgesTo on an unknown `documentId` → `DocumentNotFound` (FS-1).
 #[tokio::test]
 async fn edges_to_unknown_document_is_document_not_found() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let err = store.edges_to(&did("ghost"), &nid("n1")).await.unwrap_err();
     assert_eq!(err, StoreError::DocumentNotFound, "FS-1");
 }
@@ -523,7 +523,7 @@ async fn edges_to_unknown_document_is_document_not_found() {
 /// edgesTo with an invalid `nodeId` → `ValidationError` (FS-3).
 #[tokio::test]
 async fn edges_to_invalid_node_is_validation_error() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "adjacency").await;
     apply_graph(&store, &doc, adjacency_graph(&doc.document_id)).await;
@@ -540,7 +540,7 @@ async fn edges_to_invalid_node_is_validation_error() {
 /// edgesByKind with an invalid `nodeId` → `ValidationError` (FS-3).
 #[tokio::test]
 async fn edges_by_kind_invalid_node_is_validation_error() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "adjacency").await;
     apply_graph(&store, &doc, adjacency_graph(&doc.document_id)).await;
@@ -557,7 +557,7 @@ async fn edges_by_kind_invalid_node_is_validation_error() {
 /// edgesForDocument on an unknown `documentId` → `DocumentNotFound` (FS-1).
 #[tokio::test]
 async fn edges_for_document_unknown_document_is_document_not_found() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let err = store.edges_for_document(&did("ghost")).await.unwrap_err();
     assert_eq!(err, StoreError::DocumentNotFound, "FS-1");
 }
@@ -565,7 +565,7 @@ async fn edges_for_document_unknown_document_is_document_not_found() {
 /// docHeadForDocument on an unknown `documentId` → `DocumentNotFound` (FS-1).
 #[tokio::test]
 async fn doc_head_unknown_document_is_document_not_found() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let err = store
         .doc_head_for_document(&did("ghost"))
         .await
@@ -577,7 +577,7 @@ async fn doc_head_unknown_document_is_document_not_found() {
 /// created doc has an empty graph) → `InvalidState` (malformed graph).
 #[tokio::test]
 async fn doc_head_without_doc_head_edge_is_invalid_state() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "empty").await; // created with an empty graph, no doc-head
     let err = store
@@ -595,7 +595,7 @@ async fn doc_head_without_doc_head_edge_is_invalid_state() {
 /// and each resolved node's value reflects its target's value.
 #[tokio::test]
 async fn resolve_references_walks_in_dependency_order() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "chain").await;
     apply_graph(&store, &doc, ref_chain_graph(&doc.document_id)).await;
@@ -632,7 +632,7 @@ async fn resolve_references_walks_in_dependency_order() {
 /// share a downstream fact, that fact appears exactly once in the walk.
 #[tokio::test]
 async fn resolve_references_reuses_facts_across_dependents() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "chain").await;
     apply_graph(&store, &doc, ref_chain_graph(&doc.document_id)).await;
@@ -666,7 +666,7 @@ async fn resolve_references_reuses_facts_across_dependents() {
 /// A `reference` cycle → `CycleDetected` (FS-12).
 #[tokio::test]
 async fn resolve_references_cycle_is_cycle_detected() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "cycle").await;
     apply_graph(&store, &doc, ref_cycle_graph(&doc.document_id)).await;
@@ -686,7 +686,7 @@ async fn resolve_references_cycle_is_cycle_detected() {
 /// (FS-11).
 #[tokio::test]
 async fn resolve_references_over_hop_cap_is_hop_limit_exceeded() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "hop").await;
     apply_graph(&store, &doc, ref_hop_overflow_graph(&doc.document_id)).await;
@@ -726,7 +726,7 @@ fn query_opts(w: &WikiId, limit: Option<u64>) -> QueryTriplesOptions {
 /// graph exposes the `Relation` edge (single source of truth, §4.2.7.2).
 #[tokio::test]
 async fn add_triple_stores_relation_edge_in_document() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "triples").await;
     apply_graph(
@@ -773,7 +773,7 @@ async fn add_triple_stores_relation_edge_in_document() {
 /// `getTriples` with direction `out` returns triples where the node is subject.
 #[tokio::test]
 async fn get_triples_out_direction_returns_subjected_triples() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "triples").await;
     apply_graph(
@@ -819,7 +819,7 @@ async fn get_triples_out_direction_returns_subjected_triples() {
 /// `getTriples` with direction `in` returns triples where the node is object.
 #[tokio::test]
 async fn get_triples_in_direction_returns_objected_triples() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "triples").await;
     apply_graph(
@@ -865,7 +865,7 @@ async fn get_triples_in_direction_returns_objected_triples() {
 /// `getTriples` with direction `both` returns all triples touching the node.
 #[tokio::test]
 async fn get_triples_both_direction_returns_all_touching() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "triples").await;
     apply_graph(
@@ -899,7 +899,7 @@ async fn get_triples_both_direction_returns_all_touching() {
 /// `getTriples` filtered by `relationType` returns only matching triples.
 #[tokio::test]
 async fn get_triples_filters_by_relation_type() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "triples").await;
     apply_graph(
@@ -944,7 +944,7 @@ async fn get_triples_filters_by_relation_type() {
 /// `queryTriples` treats any omitted component as a wildcard.
 #[tokio::test]
 async fn query_triples_relation_wildcard_returns_all_matching() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "triples").await;
     apply_graph(
@@ -988,7 +988,7 @@ async fn query_triples_relation_wildcard_returns_all_matching() {
 /// `queryTriples` subject wildcard: subject fixed, relation/object wildcards.
 #[tokio::test]
 async fn query_triples_subject_wildcard_returns_outgoing() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "triples").await;
     apply_graph(
@@ -1034,7 +1034,7 @@ async fn query_triples_subject_wildcard_returns_outgoing() {
 /// `addTriple` with an empty relation → `ValidationError` (FS-3).
 #[tokio::test]
 async fn add_triple_empty_relation_is_validation_error() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "triples").await;
     apply_graph(
@@ -1061,7 +1061,7 @@ async fn add_triple_empty_relation_is_validation_error() {
 /// `addTriple` where the subject document is unknown → `DocumentNotFound` (FS-1).
 #[tokio::test]
 async fn add_triple_unknown_subject_document_is_document_not_found() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "triples").await;
     apply_graph(
@@ -1086,7 +1086,7 @@ async fn add_triple_unknown_subject_document_is_document_not_found() {
 /// `ValidationError` (FS-3).
 #[tokio::test]
 async fn add_triple_invalid_node_is_validation_error() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "triples").await;
     apply_graph(
@@ -1113,7 +1113,7 @@ async fn add_triple_invalid_node_is_validation_error() {
 /// `getTriples` with an invalid node → `ValidationError` (FS-3).
 #[tokio::test]
 async fn get_triples_invalid_node_is_validation_error() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "triples").await;
     apply_graph(&store, &doc, content_only_graph(&doc.document_id, &["n1"])).await;
@@ -1130,7 +1130,7 @@ async fn get_triples_invalid_node_is_validation_error() {
 /// `getTriples` with an empty `relationType` → `ValidationError` (FS-3).
 #[tokio::test]
 async fn get_triples_empty_relation_type_is_validation_error() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "triples").await;
     apply_graph(&store, &doc, content_only_graph(&doc.document_id, &["n1"])).await;
@@ -1153,7 +1153,7 @@ async fn get_triples_empty_relation_type_is_validation_error() {
 /// `queryTriples` on an unknown wiki → `WikiNotFound` (FS-2).
 #[tokio::test]
 async fn query_triples_unknown_wiki_is_wiki_not_found() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let err = store
         .query_triples(&TriplePattern::default(), &query_opts(&wiki("ghost"), None))
         .await
@@ -1164,7 +1164,7 @@ async fn query_triples_unknown_wiki_is_wiki_not_found() {
 /// `queryTriples` with `limit < 1` → `ValidationError` (FS-3).
 #[tokio::test]
 async fn query_triples_limit_zero_is_validation_error() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let err = store
         .query_triples(&TriplePattern::default(), &query_opts(&w, Some(0)))
@@ -1179,7 +1179,7 @@ async fn query_triples_limit_zero_is_validation_error() {
 /// `queryTriples` with `limit > 100` → `ValidationError` (FS-3).
 #[tokio::test]
 async fn query_triples_limit_over_one_hundred_is_validation_error() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let err = store
         .query_triples(&TriplePattern::default(), &query_opts(&w, Some(101)))
@@ -1195,7 +1195,7 @@ async fn query_triples_limit_over_one_hundred_is_validation_error() {
 /// (§4.2.7.5, consistent with §4.4.5 reference-integrity).
 #[tokio::test]
 async fn triples_cascade_when_subject_node_is_removed() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "cascade").await;
     apply_graph(
@@ -1237,7 +1237,7 @@ async fn triples_cascade_when_subject_node_is_removed() {
 /// A triple whose object node is removed cascades the same way.
 #[tokio::test]
 async fn triples_cascade_when_object_node_is_removed() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "cascade").await;
     apply_graph(
@@ -1292,7 +1292,7 @@ fn declare_opts(w: &WikiId, summary: &str) -> DeclareCommunityOptions {
 /// provided summary; `getCommunity` retrieves the identical declaration.
 #[tokio::test]
 async fn declare_community_create_and_get_round_trip() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "comm").await;
     apply_graph(
@@ -1331,7 +1331,7 @@ async fn declare_community_create_and_get_round_trip() {
 /// `listCommunities` returns every community declared in the wiki.
 #[tokio::test]
 async fn list_communities_returns_declared() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "comm").await;
     apply_graph(
@@ -1367,7 +1367,7 @@ async fn list_communities_returns_declared() {
 /// `updateCommunitySummary` updates a declared community's summary.
 #[tokio::test]
 async fn update_community_summary_changes_summary() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "comm").await;
     apply_graph(&store, &doc, content_only_graph(&doc.document_id, &["n1"])).await;
@@ -1394,7 +1394,7 @@ async fn update_community_summary_changes_summary() {
 /// the manual value must persist even across a member-changing operation.
 #[tokio::test]
 async fn community_manual_summary_is_authoritative_and_persists() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "comm").await;
     apply_graph(
@@ -1436,7 +1436,7 @@ async fn community_manual_summary_is_authoritative_and_persists() {
 /// `declareCommunity` with an empty node set → `ValidationError` (FS-3).
 #[tokio::test]
 async fn declare_community_empty_members_is_validation_error() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let err = store
         .declare_community(&[], &declare_opts(&w, "summary"), &a1_authorship())
@@ -1451,7 +1451,7 @@ async fn declare_community_empty_members_is_validation_error() {
 /// `declareCommunity` with an empty summary → `ValidationError` (FS-3).
 #[tokio::test]
 async fn declare_community_empty_summary_is_validation_error() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let err = store
         .declare_community(
@@ -1470,7 +1470,7 @@ async fn declare_community_empty_summary_is_validation_error() {
 /// `getCommunity` on an unknown `communityId` → `CommunityNotFound` (FS-25).
 #[tokio::test]
 async fn get_community_unknown_is_community_not_found() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let err = store
         .get_community(&CommunityId("ghost".into()))
         .await
@@ -1482,7 +1482,7 @@ async fn get_community_unknown_is_community_not_found() {
 /// (FS-25).
 #[tokio::test]
 async fn update_community_summary_unknown_is_community_not_found() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let err = store
         .update_community_summary(&CommunityId("ghost".into()), "x", &a1_authorship())
         .await
@@ -1494,7 +1494,7 @@ async fn update_community_summary_unknown_is_community_not_found() {
 /// the store-wide wiki-scoping contract.
 #[tokio::test]
 async fn list_communities_unknown_wiki_is_wiki_not_found() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let err = store.list_communities(&wiki("ghost")).await.unwrap_err();
     assert_eq!(err, StoreError::WikiNotFound, "FS-2");
 }
@@ -1536,7 +1536,7 @@ fn reference_state_graph(doc: &DocumentId) -> Graph {
 /// `BROKEN` and the resulting document graph reflects it.
 #[tokio::test]
 async fn set_reference_state_marks_each_valid_state() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "ref-state").await;
     apply_graph(&store, &doc, reference_state_graph(&doc.document_id)).await;
@@ -1571,7 +1571,7 @@ async fn set_reference_state_marks_each_valid_state() {
 /// `setReferenceState` with an invalid state string → `ValidationError` (FS-3).
 #[tokio::test]
 async fn set_reference_state_invalid_state_is_validation_error() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "ref-state").await;
     apply_graph(&store, &doc, reference_state_graph(&doc.document_id)).await;
@@ -1616,7 +1616,7 @@ fn entity_graph(doc: &DocumentId) -> Graph {
 /// turns every other entity into an alias / merge target pointing at it.
 #[tokio::test]
 async fn resolve_entities_merges_and_aliases_to_canonical() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "entities").await;
     apply_graph(&store, &doc, entity_graph(&doc.document_id)).await;
@@ -1658,7 +1658,7 @@ async fn resolve_entities_merges_and_aliases_to_canonical() {
 /// aliases the rest to it.
 #[tokio::test]
 async fn resolve_entities_without_canonical_picks_one() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "entities").await;
     apply_graph(&store, &doc, entity_graph(&doc.document_id)).await;
@@ -1689,7 +1689,7 @@ async fn resolve_entities_without_canonical_picks_one() {
 /// `resolveEntities` with an empty entity set → `ValidationError` (FS-3).
 #[tokio::test]
 async fn resolve_entities_empty_entities_is_validation_error() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let err = store
         .resolve_entities(
@@ -1712,7 +1712,7 @@ async fn resolve_entities_empty_entities_is_validation_error() {
 /// `ValidationError` (FS-3).
 #[tokio::test]
 async fn resolve_entities_invalid_canonical_is_validation_error() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "entities").await;
     apply_graph(&store, &doc, entity_graph(&doc.document_id)).await;
@@ -1737,7 +1737,7 @@ async fn resolve_entities_invalid_canonical_is_validation_error() {
 /// (FS-1).
 #[tokio::test]
 async fn resolve_entities_unknown_document_is_document_not_found() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let err = store
         .resolve_entities(
@@ -1758,7 +1758,7 @@ async fn resolve_entities_unknown_document_is_document_not_found() {
 /// §4.3.2).
 #[tokio::test]
 async fn merge_facts_unions_citations_and_keeps_canonical_value() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "facts").await;
     apply_graph(
@@ -1825,7 +1825,7 @@ async fn merge_facts_unions_citations_and_keeps_canonical_value() {
 /// (FS-4).
 #[tokio::test]
 async fn merge_facts_conflicting_values_is_conflict_error() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "facts").await;
     apply_graph(&store, &doc, content_only_graph(&doc.document_id, &["n1"])).await;
@@ -1874,7 +1874,7 @@ async fn merge_facts_conflicting_values_is_conflict_error() {
 /// `mergeFacts` with anempty `factKeys` set → `ValidationError` (FS-3).
 #[tokio::test]
 async fn merge_facts_empty_keys_is_validation_error() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let err = store
         .merge_facts(
@@ -1897,7 +1897,7 @@ async fn merge_facts_empty_keys_is_validation_error() {
 /// `ValidationError` (FS-3).
 #[tokio::test]
 async fn merge_facts_invalid_canonical_key_is_validation_error() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "facts").await;
     apply_graph(&store, &doc, content_only_graph(&doc.document_id, &["n1"])).await;
@@ -1934,13 +1934,13 @@ async fn merge_facts_invalid_canonical_key_is_validation_error() {
 // ---------------------------------------------------------------------------
 
 /// Concurrent graph readers: many tokio tasks read the adjacency of a shared
-/// `Arc<Store>` simultaneously and all see the same graph. Runs on a
+/// `Arc<LegacyStore>` simultaneously and all see the same graph. Runs on a
 /// **multi-thread** runtime and every reader waits on a shared `Barrier` so the
 /// reads genuinely overlap across worker threads (§4.2.5 adjacency surfaces are
-/// `Arc<Store>`-reentrant like the §4.1 store).
+/// `Arc<LegacyStore>`-reentrant like the §4.1 store).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_adjacency_readers_see_same_graph() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "adjacency").await;
     apply_graph(&store, &doc, adjacency_graph(&doc.document_id)).await;
@@ -1996,7 +1996,7 @@ async fn concurrent_adjacency_readers_see_same_graph() {
 /// Implementer fix: `addTriple`'s `Relation` edge carries `Some(relation)`.
 #[tokio::test]
 async fn triple_relation_type_is_recoverable_from_graph_edge() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "triples").await;
     apply_graph(
@@ -2038,7 +2038,7 @@ async fn triple_relation_type_is_recoverable_from_graph_edge() {
 /// the relation edges (true cascade) so no zombie record can resurface.
 #[tokio::test]
 async fn triple_cascade_removes_relation_edge_and_does_not_duplicate_on_readd() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "triples").await;
     apply_graph(
@@ -2114,7 +2114,7 @@ async fn triple_cascade_removes_relation_edge_and_does_not_duplicate_on_readd() 
 /// `getFact` (a plain read of the fact store).
 #[tokio::test]
 async fn merge_facts_persists_merged_fact_to_store() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "facts").await;
     apply_graph(
@@ -2201,7 +2201,7 @@ async fn merge_facts_persists_merged_fact_to_store() {
 /// (journaled); the Implementer fills `entityAliasCanonical` as a read of it.
 #[tokio::test]
 async fn resolve_entities_records_durable_alias_to_canonical_mapping() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "entities").await;
     apply_graph(&store, &doc, entity_graph(&doc.document_id)).await;
@@ -2241,7 +2241,7 @@ async fn resolve_entities_records_durable_alias_to_canonical_mapping() {
 /// regression guard that the optimistic-concurrency fix keeps non-destructive.
 #[tokio::test]
 async fn set_reference_state_preserves_other_edges_and_nodes() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "ref-state").await;
     apply_graph(&store, &doc, reference_state_graph(&doc.document_id)).await;
@@ -2308,7 +2308,7 @@ async fn set_reference_state_preserves_other_edges_and_nodes() {
 /// Implementer fix: `resolve_references` validates `max_hops` ∈ 1..=5 first.
 #[tokio::test]
 async fn resolve_references_zero_max_hops_is_validation_error() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "chain").await;
     apply_graph(&store, &doc, ref_chain_graph(&doc.document_id)).await;
@@ -2331,7 +2331,7 @@ async fn resolve_references_zero_max_hops_is_validation_error() {
 /// Implementer fix: `resolve_references` validates `max_hops` ∈ 1..=5 first.
 #[tokio::test]
 async fn resolve_references_over_five_max_hops_is_validation_error() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "chain").await;
     apply_graph(&store, &doc, ref_chain_graph(&doc.document_id)).await;
@@ -2354,7 +2354,7 @@ async fn resolve_references_over_five_max_hops_is_validation_error() {
 /// `resolve_references` scopes/validates the wiki like the other §4.2 ops.
 #[tokio::test]
 async fn resolve_references_unknown_wiki_is_wiki_not_found() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "chain").await;
     apply_graph(&store, &doc, ref_chain_graph(&doc.document_id)).await;
@@ -2374,7 +2374,7 @@ async fn resolve_references_unknown_wiki_is_wiki_not_found() {
 /// wiki up-front.
 #[tokio::test]
 async fn add_triple_unknown_wiki_is_wiki_not_found() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "triples").await;
     apply_graph(
@@ -2404,7 +2404,7 @@ async fn add_triple_unknown_wiki_is_wiki_not_found() {
 /// returns `Ok([])`. Implementer fix: validate the wiki up-front.
 #[tokio::test]
 async fn get_triples_unknown_wiki_is_wiki_not_found() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "triples").await;
     apply_graph(&store, &doc, content_only_graph(&doc.document_id, &["n1"])).await;
@@ -2439,7 +2439,7 @@ async fn get_triples_unknown_wiki_is_wiki_not_found() {
 /// concurrent edits land without data loss.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_set_reference_state_and_update_document_do_not_lose_updates() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "concurrent").await;
     apply_graph(&store, &doc, reference_state_graph(&doc.document_id)).await;

@@ -12,10 +12,10 @@ use std::sync::Arc;
 use gnosis::relate::RelateStore;
 use gnosis::{
     CreateDocumentRequest, DeclareCommunityOptions, DocState, DocumentId, Edge, EdgeKind,
-    EmbeddingProvider, EngineState, FieldType, FirstPassOptions, Graph, ListDocumentsFilter,
-    ListFactsFilter, Node, NodeId, NodeKind, QueryMode, RagQueryOptions, RagStore, ReferenceState,
-    ResolveEntitiesOptions, ResolveOptions, Store, StoreError, UpdateDocumentRequest, VectorIndex,
-    WikiId,
+    EmbeddingProvider, EngineState, FieldType, FirstPassOptions, Graph, LegacyStore,
+    ListDocumentsFilter, ListFactsFilter, Node, NodeId, NodeKind, QueryMode, RagQueryOptions,
+    RagStore, ReferenceState, ResolveEntitiesOptions, ResolveOptions, StoreError,
+    UpdateDocumentRequest, VectorIndex, WikiId,
 };
 
 const DIM: usize = 4;
@@ -88,8 +88,8 @@ fn edges(doc: &DocumentId, first: &str, last: &str) -> Vec<Edge> {
     ]
 }
 
-async fn seed_gnosis() -> (Store, Fixture) {
-    let store = Store::new();
+async fn seed_gnosis() -> (LegacyStore, Fixture) {
+    let store = LegacyStore::new();
     let w_a = store.create_wiki("geology-a").await.expect("wiki a");
     let d1 = store
         .create_document(
@@ -539,8 +539,8 @@ fn reference_graph(
     Graph { nodes, edges }
 }
 
-async fn seed_ref_gnosis() -> (Store, RefFixture) {
-    let store = Store::new();
+async fn seed_ref_gnosis() -> (LegacyStore, RefFixture) {
+    let store = LegacyStore::new();
     let wiki = store.create_wiki("refs").await.expect("wiki");
     let target = store
         .create_document(
@@ -800,7 +800,7 @@ fn fact_brief(f: &gnosis::Fact) -> FactBrief {
     )
 }
 
-async fn seed_fact_pair() -> (Store, RelateStore, WikiId, DocumentId) {
+async fn seed_fact_pair() -> (LegacyStore, RelateStore, WikiId, DocumentId) {
     let (g, gf) = seed_gnosis().await;
     let (r, _rf) = seed_adapter();
     (g, r, gf.wiki_a, gf.doc_a1)
@@ -1172,7 +1172,7 @@ async fn resolve_references_matches() {
 // Slice 4: communities and entity resolution
 // ---------------------------------------------------------------------------
 
-async fn seed_community_pair() -> (Store, RelateStore, WikiId, DocumentId, DocumentId) {
+async fn seed_community_pair() -> (LegacyStore, RelateStore, WikiId, DocumentId, DocumentId) {
     let (g, gf) = seed_gnosis().await;
     let (r, _rf) = seed_adapter();
     (g, r, gf.wiki_a, gf.doc_a1, gf.doc_a2)

@@ -51,9 +51,9 @@ use std::time::{Duration, Instant};
 use gnosis::store::durable::{open_store, OpenError, StoreConfig, StoreDurability};
 use gnosis::{
     Authority, Authorship, AuthorshipSource, CandidateFact, Community, CreateDocumentRequest,
-    DeclareCommunityOptions, Document, DocumentId, Edge, EdgeKind, Fact, Graph, MergeFactsOptions,
-    Node, NodeId, NodeKind, ProposalOutcome, RagStore, ResolutionResult, ResolveEntitiesOptions,
-    Store, UpdateDocumentRequest, UpdateFactRequest,
+    DeclareCommunityOptions, Document, DocumentId, Edge, EdgeKind, Fact, Graph, LegacyStore,
+    MergeFactsOptions, Node, NodeId, NodeKind, ProposalOutcome, RagStore, ResolutionResult,
+    ResolveEntitiesOptions, UpdateDocumentRequest, UpdateFactRequest,
 };
 
 /// The child-process mode knob for the cross-process restart scenario (`A1 §7.1` note 15).
@@ -2201,7 +2201,7 @@ fn touch(path: &Path) {
 
 /// `create_wiki` → `create_document` → `update_document` with a graph carrying the seeded nodes
 /// (each `value: Some(_)`) plus the **mandatory** one `DocHead` and one `DocEnd` edge.
-async fn seed_graph(store: &Store, doc_id: &DocumentId, nodes: &[NodeId]) {
+async fn seed_graph(store: &LegacyStore, doc_id: &DocumentId, nodes: &[NodeId]) {
     let graph = Graph {
         nodes: nodes
             .iter()
@@ -2225,7 +2225,7 @@ async fn seed_graph(store: &Store, doc_id: &DocumentId, nodes: &[NodeId]) {
 /// The same, plus a `Link` reference edge from the first to the second node — the edge kind the
 /// annotation path `set_reference_state` names (`A1 §4.3` item 4; the reference-edge kind the
 /// consistency register's `P-IM-2` pins).
-async fn seed_graph_with_reference(store: &Store, doc_id: &DocumentId, nodes: &[NodeId]) {
+async fn seed_graph_with_reference(store: &LegacyStore, doc_id: &DocumentId, nodes: &[NodeId]) {
     let mut graph = Graph {
         nodes: nodes
             .iter()
@@ -2271,7 +2271,7 @@ fn doc_edge(doc_id: &DocumentId, nodes: &[NodeId], kind: EdgeKind, cross_wiki: b
     }
 }
 
-async fn apply_graph(store: &Store, doc_id: &DocumentId, graph: Graph) {
+async fn apply_graph(store: &LegacyStore, doc_id: &DocumentId, graph: Graph) {
     let current: Document = store
         .get_document(doc_id)
         .await

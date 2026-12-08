@@ -6,8 +6,8 @@ use gnosis::crud::{
 };
 use gnosis::relate::{wire_handle, RelateStore, WireResponse};
 use gnosis::{
-    CreateDocumentRequest, DocState, Document, DocumentId, Edge, EdgeKind, Envelope, Graph, Node,
-    NodeId, NodeKind, RagStore, Store, UpdateDocumentRequest,
+    CreateDocumentRequest, DocState, Document, DocumentId, Edge, EdgeKind, Envelope, Graph,
+    LegacyStore, Node, NodeId, NodeKind, RagStore, UpdateDocumentRequest,
 };
 
 fn req(method: gnosis::CrudMethod, args: CrudRequestArgs) -> String {
@@ -91,7 +91,7 @@ fn graph(doc: &DocumentId) -> Graph {
 #[tokio::test]
 async fn crud_routes_match_the_landed_store() {
     let r = RelateStore::open_memory(4).expect("adapter");
-    let g = Store::new();
+    let g = LegacyStore::new();
 
     // createWiki
     let gw = g.create_wiki("w").await.expect("g wiki");

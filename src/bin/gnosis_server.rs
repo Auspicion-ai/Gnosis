@@ -33,7 +33,7 @@ use axum::{
 };
 use futures::StreamExt;
 
-use gnosis::relate::{change_frame, cursor_frame, PortStore};
+use gnosis::relate::{change_frame, cursor_frame};
 use gnosis::store::{parse_cursor_token, CursorRetention};
 use gnosis::wire::crud::{
     decode_crud_request, encode_crud_error, encode_crud_response_with_token, is_mutating,
@@ -56,10 +56,10 @@ use gnosis::{
     boot_wiring, classify_cursor, decode_query_request, provider_client, request_decode_status,
     server_status, BootProvider, DeclareCommunityOptions, EmbeddingProvider, EngineState,
     MergeFactsOptions, QueryDecodeError, QueryPath, RagStore, ResolveEntitiesOptions, SseParams,
-    StoreError, WikiId,
+    Store, StoreError, WikiId,
 };
 
-type AppState = Arc<PortStore>;
+type AppState = Arc<Store>;
 
 /// **D-3 (`docs/specs/relate-cutover-spec.md` §4.2 / §13)** — the operator-only
 /// maintenance route: `POST /engine/maintenance`, its own handler, no body, no
@@ -179,7 +179,7 @@ fn sse_decode_error_response(e: QueryDecodeError) -> Response {
 /// authenticates the TRANSPORT (§AUTH: a caller must present the boot's secret
 /// to reach any non-exempt route) and still holds no authority mapping, so the
 /// engine methods are called without a `caller` param.
-async fn dispatch(store: Arc<PortStore>, method: CrudMethod, args: CrudRequestArgs) -> Response {
+async fn dispatch(store: Arc<Store>, method: CrudMethod, args: CrudRequestArgs) -> Response {
     use CrudMethod::*;
     let result: Result<CrudResult, StoreError> = match (method, args) {
         (CreateDocument, CrudRequestArgs::CreateDocument { wiki_id, body, .. }) => {
@@ -713,14 +713,14 @@ async fn list_wiki_edges_handler(
 /// shape (`items`/`total`/`page`/`page_size`/`cursor`/`watermark`).
 ///
 /// **U1c:** the wiki-scoped sets come from the relate adapter's own paged reads
-/// (`PortStore::list_wiki_nodes`/`list_wiki_edges`, ordered by the store's own
+/// (`Store::list_wiki_nodes`/`list_wiki_edges`, ordered by the store's own
 /// identity) rather than the legacy CRUD enumeration; the wire shape and the
 /// bounds/refusal outcomes are unchanged.
 ///
 /// Wire treatment of query params (§2.2's `p2:4411` pin): `page`, `page_size`
 /// and `cursor` are read; **an unknown param is ignored** (never a 400).
 async fn paged_read(
-    store: &PortStore,
+    store: &Store,
     wiki_id: String,
     params: HashMap<String, String>,
     nodes: bool,
@@ -939,7 +939,7 @@ async fn changes_feed_handler(
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-fn router(store: Arc<PortStore>) -> Router {
+fn router(store: Arc<Store>) -> Router {
     Router::new()
         .route("/rag/query", post(rag_query_handler))
         .route("/rag/stream", get(rag_stream_handler))
@@ -1075,7 +1075,7 @@ impl EmbeddingProvider for OllamaProvider {
 /// reachable the boot is still servable (the capability-honest
 /// `Unavailable`/`Degraded` states), but it cannot embed and therefore can never
 /// write a vector, so a pinned fallback width is safe there. The fail-closed
-/// constructor (`PortStore::open_memory_from_provider(None)`) remains the explicit
+/// constructor (`Store::open_memory_from_provider(None)`) remains the explicit
 /// path for a caller that truly requires a provider width.
 const BOOT_FALLBACK_DIM: usize = 4;
 const BOOT_DIMENSION_PROBE: &str = "gnosis";
@@ -1093,7 +1093,7 @@ async fn provider_dimension(provider: &dyn EmbeddingProvider) -> Option<usize> {
 /// invalid path is a **boot failure before the bind** (§2.9's fail-closed rule).
 ///
 /// **U1c:** the value selects the relate adapter's durable constructor
-/// (`PortStore::open_path`); unset selects `open_memory`, which touches no
+/// (`Store::open_path`); unset selects `open_memory`, which touches no
 /// filesystem.
 fn store_path_from_env() -> Option<String> {
     std::env::var("GNOSIS_SERVER_STORE_PATH").ok()
@@ -1145,7 +1145,7 @@ async fn main() {
     // (recover-or-refuse). A failed open — including a refused legacy artifact —
     // is a stderr diagnostic + a non-zero exit BEFORE the loopback bind: no port
     // is listening, so no HTTP status is produced at all (F-7). **U1c:** the
-    // adapter is the only served store; the legacy `Store` stays a test oracle.
+    // adapter is the only served store; the legacy `LegacyStore` stays a test oracle.
     let store = match store_path {
         Some(path) => {
             if legacy_artifact_at(&path) {
@@ -1156,7 +1156,7 @@ async fn main() {
                 );
                 std::process::exit(1);
             }
-            match PortStore::open_path(&path, dim) {
+            match Store::open_path(&path, dim) {
                 Ok(store) => store,
                 Err(e) => {
                     eprintln!("gnosis-server: the durable store could not be opened: {e}");
@@ -1164,7 +1164,7 @@ async fn main() {
                 }
             }
         }
-        None => match PortStore::open_memory(dim) {
+        None => match Store::open_memory(dim) {
             Ok(store) => store,
             Err(e) => {
                 eprintln!("gnosis-server: the store could not be opened: {e}");

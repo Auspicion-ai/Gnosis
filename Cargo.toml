@@ -11,8 +11,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 # tokio async runtime for the query/stream/engine-status API + the embedding provider calls
 tokio = { version = "1", features = ["full"] }
-# sha2 for the content-hash / node-source SHA-256 discipline
-sha2 = "0.10"
 # reqwest for the embedding/LLM provider (Ollama) HTTP calls
 reqwest = { version = "0.12", features = ["json", "stream"] }
 # futures for the SSE stream surface

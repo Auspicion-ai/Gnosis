@@ -28,8 +28,8 @@
 use gnosis::{
     build_vector_index, open_store, CandidateFact, CommunityState, CreateDocumentRequest,
     DeclareCommunityOptions, DocState, Document, DocumentId, Edge, EdgeKind, EmbeddingProvider,
-    GetTriplesFilter, Graph, ListDocumentsFilter, MergeFactsOptions, Node, NodeId, NodeKind,
-    RagStore, ResolveEntitiesOptions, Store, StoreConfig, StoreError, TripleDirection,
+    GetTriplesFilter, Graph, LegacyStore, ListDocumentsFilter, MergeFactsOptions, Node, NodeId,
+    NodeKind, RagStore, ResolveEntitiesOptions, StoreConfig, StoreError, TripleDirection,
     UpdateDocumentRequest, UpdateFactRequest, WikiId,
 };
 use std::path::{Path, PathBuf};
@@ -155,7 +155,7 @@ fn page_filter(page_size: u64) -> ListDocumentsFilter {
     }
 }
 
-async fn mk_wiki(store: &Store, name: &str) -> WikiId {
+async fn mk_wiki(store: &LegacyStore, name: &str) -> WikiId {
     store.create_wiki(name).await.expect("create_wiki").wiki_id
 }
 
@@ -163,7 +163,12 @@ async fn mk_wiki(store: &Store, name: &str) -> WikiId {
 /// arrives through one `update_document` — the tree's own two-step seeding shape.
 /// `nodes` counts the value-bearing nodes; a second, **valueless** node is always
 /// appended (no text to embed; the never-committed-id shape of finding 6).
-async fn mk_doc_with_nodes(store: &Store, wiki: &WikiId, title: &str, nodes: usize) -> Document {
+async fn mk_doc_with_nodes(
+    store: &LegacyStore,
+    wiki: &WikiId,
+    title: &str,
+    nodes: usize,
+) -> Document {
     let created = store
         .create_document(
             wiki,
@@ -274,7 +279,7 @@ impl EmbeddingProvider for FailingProvider {
 }
 
 /// A fresh, graph-bearing document: one value node + one valueless node.
-async fn mk_plain_doc(store: &Store, wiki: &WikiId, title: &str) -> Document {
+async fn mk_plain_doc(store: &LegacyStore, wiki: &WikiId, title: &str) -> Document {
     mk_doc_with_nodes(store, wiki, title, 1).await
 }
 
@@ -283,7 +288,7 @@ async fn mk_plain_doc(store: &Store, wiki: &WikiId, title: &str) -> Document {
 // ===========================================================================
 
 /// **The seam vehicle (H-1/H-4).** `SeamPark::arm(stage)` returns the park, the
-/// hook to install on the store (`Store::commit_seam`) and the channel that reports
+/// hook to install on the store (`LegacyStore::commit_seam`) and the channel that reports
 /// "a commit is parked at `stage`". The **first** commit whose thread has bound
 /// itself parks at that stage until the test releases it; every other firing is a
 /// no-op, so a test can park one committer and let others run.
@@ -292,7 +297,7 @@ async fn mk_plain_doc(store: &Store, wiki: &WikiId, title: &str) -> Document {
 /// critical sections, the parked thread provably holds exactly the locks that point
 /// holds — no sleep, no retry, no scheduling assumption. That is what makes the
 /// re-check's window forceable, and it is the reason it is a test-only seam with no
-/// production caller (`Store::commit_seam`'s own negative rules).
+/// production caller (`LegacyStore::commit_seam`'s own negative rules).
 struct SeamPark {
     stage: &'static str,
     who: std::sync::Mutex<Option<std::thread::ThreadId>>,
@@ -377,7 +382,7 @@ impl SeamPark {
 /// the durable artifact are one ordered event.
 ///
 /// This is the honest concurrent shape, not a serial replay: N OS threads, each
-/// with its own `tokio` runtime and a clone of the **same** `Arc<Store>` on the
+/// with its own `tokio` runtime and a clone of the **same** `Arc<LegacyStore>` on the
 /// same durable directory, released together by a `Barrier` and each running
 /// commits, so the commits run through `durable_write` from genuinely different
 /// threads.
@@ -594,23 +599,22 @@ fn gate4_02_the_boot_builds_the_index_and_installs_it() {
         "D-3: no load/compose/persist step remains on the boot path"
     );
 
-    // The adapter is the one served store, in both durability modes.
+    // The adapter is the one served store, in both durability modes. U4 put the
+    // adapter at the crate-root `Store` name, so the boot names it that way.
     assert_eq!(
-        count(region, "PortStore::open_path("),
+        count(region, "Store::open_path("),
         1,
-        "U1c: one durable adapter constructor on the boot path"
+        "U1c/U4: one durable adapter constructor on the boot path"
     );
     assert_eq!(
-        count(region, "PortStore::open_memory("),
+        count(region, "Store::open_memory("),
         1,
-        "U1c: one in-memory adapter constructor on the boot path"
+        "U1c/U4: one in-memory adapter constructor on the boot path"
     );
 
     // The pinned sequence: probe → open → engine state.
     let probe = region.find("is_available()").expect("the probe");
-    let open = region
-        .find("PortStore::open_path(")
-        .expect("the durable open");
+    let open = region.find("Store::open_path(").expect("the durable open");
     let state = region
         .find("store.set_engine_state(")
         .expect("the engine-state application");
@@ -1888,7 +1892,7 @@ async fn gate4_19_a_failed_update_fact_restores_the_community_states_it_flipped(
 #[cfg(unix)]
 #[tokio::test]
 async fn gate4_20_create_wiki_and_declare_community_release_their_reserved_ids() {
-    async fn successful_tail(store: &Store, wiki: &WikiId) -> (String, String) {
+    async fn successful_tail(store: &LegacyStore, wiki: &WikiId) -> (String, String) {
         let w = store.create_wiki("id-probe").await.expect("wiki");
         let doc = mk_plain_doc(store, wiki, "id-probe-doc").await;
         let member = vec![(doc.document_id.clone(), doc.graph.nodes[0].node_id.clone())];
@@ -1955,7 +1959,7 @@ async fn gate4_20_create_wiki_and_declare_community_release_their_reserved_ids()
 // ===========================================================================
 
 /// The fix pass is store-side: it adds no route, no §11 row and no wire field. The
-/// **D-3** landing adds one in-memory value (`Store::install_vector_index`) and no
+/// **D-3** landing adds one in-memory value (`LegacyStore::install_vector_index`) and no
 /// persisted artifact; the pinned surfaces below are unmoved.
 #[test]
 fn gate4_surface_guard_no_new_route_or_wire_code() {
@@ -1994,13 +1998,25 @@ fn gate4_surface_guard_no_new_route_or_wire_code() {
         0,
         "U1c: the served boot installs no derived index (the adapter ANN is transactional)"
     );
+    // **U4 — the eval vehicle moved onto the adapter.** The relate ANN is
+    // transactional, so the eval seeds each node's full-field embedding with
+    // `set_node_embedding` instead of installing a derived index; the census
+    // claim (the eval owns its own seeding, outside the boot path) is unchanged.
     assert_eq!(
         count(
             include_str!("../src/bin/gnosis_eval.rs"),
             ".install_vector_index("
         ),
+        0,
+        "U4: the eval vehicle installs no derived index (the adapter ANN is transactional)"
+    );
+    assert_eq!(
+        count(
+            include_str!("../src/bin/gnosis_eval.rs"),
+            ".set_node_embedding("
+        ),
         1,
-        "the eval vehicle owns its own install, outside the boot path"
+        "U4: the eval vehicle seeds the adapter's node embeddings itself"
     );
     assert_eq!(
         count(

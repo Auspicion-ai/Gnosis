@@ -62,9 +62,9 @@
 use std::sync::Arc;
 
 use gnosis::{
-    CandidateFact, CreateDocumentRequest, DocState, DocumentId, Edge, EdgeKind, Graph,
+    CandidateFact, CreateDocumentRequest, DocState, DocumentId, Edge, EdgeKind, Graph, LegacyStore,
     ListFactsFilter, Node, NodeId, NodeKind, QueryAuditEntry, QueryAuditFilters, QueryMode,
-    RagStore, Store, StoreError, UpdateFactRequest, WikiId,
+    RagStore, StoreError, UpdateFactRequest, WikiId,
 };
 
 // ---------------------------------------------------------------------------
@@ -194,11 +194,11 @@ fn content_only_graph(doc: &DocumentId, names: &[&str]) -> Graph {
     }
 }
 
-async fn new_wiki(store: &Store, name: &str) -> WikiId {
+async fn new_wiki(store: &LegacyStore, name: &str) -> WikiId {
     store.create_wiki(name).await.unwrap().wiki_id
 }
 
-async fn new_doc(store: &Store, w: &WikiId, title: &str) -> gnosis::Document {
+async fn new_doc(store: &LegacyStore, w: &WikiId, title: &str) -> gnosis::Document {
     store
         .create_document(
             w,
@@ -212,7 +212,7 @@ async fn new_doc(store: &Store, w: &WikiId, title: &str) -> gnosis::Document {
         .unwrap()
 }
 
-async fn apply_graph(store: &Store, doc: &gnosis::Document, graph: Graph) {
+async fn apply_graph(store: &LegacyStore, doc: &gnosis::Document, graph: Graph) {
     let cur = store.get_document(&doc.document_id).await.unwrap();
     store
         .update_document(
@@ -230,7 +230,7 @@ async fn apply_graph(store: &Store, doc: &gnosis::Document, graph: Graph) {
 
 /// Give `doc` a node graph named `names` and return the doc (updated). Facts are
 /// created citing these nodes.
-async fn seed_nodes(store: &Store, doc: &gnosis::Document, names: &[&str]) {
+async fn seed_nodes(store: &LegacyStore, doc: &gnosis::Document, names: &[&str]) {
     apply_graph(store, doc, content_only_graph(&doc.document_id, names)).await;
 }
 
@@ -244,7 +244,7 @@ async fn seed_nodes(store: &Store, doc: &gnosis::Document, names: &[&str]) {
 /// the same key in a different Wiki is a distinct fact.
 #[tokio::test]
 async fn create_fact_stores_fact_with_citations_unique_per_wiki() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w1 = new_wiki(&store, "w1").await;
     let w2 = new_wiki(&store, "w2").await;
     let doc1 = new_doc(&store, &w1, "f").await;
@@ -291,7 +291,7 @@ async fn create_fact_stores_fact_with_citations_unique_per_wiki() {
 /// ("fact requires at least one citation", §4.3.2 minimum-citation invariant).
 #[tokio::test]
 async fn create_fact_empty_citations_is_validation_error() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "f").await;
     seed_nodes(&store, &doc, &["n1"]).await;
@@ -316,7 +316,7 @@ async fn create_fact_empty_citations_is_validation_error() {
 /// key uniqueness).
 #[tokio::test]
 async fn create_fact_duplicate_fact_key_in_wiki_is_conflict_error() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "f").await;
     seed_nodes(&store, &doc, &["n1"]).await;
@@ -348,7 +348,7 @@ async fn create_fact_duplicate_fact_key_in_wiki_is_conflict_error() {
 /// State: `citations` are deduped by first appearance (§4.3.2 grounding set).
 #[tokio::test]
 async fn create_fact_dedups_citations_by_first_appearance() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "f").await;
     seed_nodes(&store, &doc, &["n1", "n2"]).await;
@@ -380,7 +380,7 @@ async fn create_fact_dedups_citations_by_first_appearance() {
 /// State: `getFact` returns the stored fact (§4.3.1 value type round-trip).
 #[tokio::test]
 async fn get_fact_returns_stored_fact() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "f").await;
     seed_nodes(&store, &doc, &["n1"]).await;
@@ -428,7 +428,7 @@ fn list_opts(
 /// pageSize}`.
 #[tokio::test]
 async fn list_facts_paginates() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "facts").await;
     seed_nodes(&store, &doc, &["n1", "n2", "n3", "n4", "n5"]).await;
@@ -464,7 +464,7 @@ async fn list_facts_paginates() {
 /// of the fact's **containing Document** (`DocState`).
 #[tokio::test]
 async fn list_facts_filters_by_document_state() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
 
     // A DRAFT document holding fact `fa`.
@@ -516,7 +516,7 @@ async fn list_facts_filters_by_document_state() {
 /// Fail-state: `page < 1` → `ValidationError` (FS-3).
 #[tokio::test]
 async fn list_facts_page_less_than_one_is_validation_error() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let err = store
         .list_facts(&w, &list_opts(None, Some(0), Some(10)))
@@ -531,7 +531,7 @@ async fn list_facts_page_less_than_one_is_validation_error() {
 /// Fail-state: `pageSize < 1` → `ValidationError` (FS-3).
 #[tokio::test]
 async fn list_facts_page_size_less_than_one_is_validation_error() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let err = store
         .list_facts(&w, &list_opts(None, Some(1), Some(0)))
@@ -546,7 +546,7 @@ async fn list_facts_page_size_less_than_one_is_validation_error() {
 /// Fail-state: `pageSize > 100` → `ValidationError` (FS-3).
 #[tokio::test]
 async fn list_facts_page_size_over_one_hundred_is_validation_error() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let err = store
         .list_facts(&w, &list_opts(None, Some(1), Some(101)))
@@ -561,7 +561,7 @@ async fn list_facts_page_size_over_one_hundred_is_validation_error() {
 /// Fail-state: `listFacts` on an unknown wiki → `WikiNotFound` (FS-2).
 #[tokio::test]
 async fn list_facts_unknown_wiki_is_wiki_not_found() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let err = store
         .list_facts(&wiki("ghost"), &list_opts(None, None, None))
         .await
@@ -577,7 +577,7 @@ async fn list_facts_unknown_wiki_is_wiki_not_found() {
 /// (§4.3.2); a manual update still passes the deterministic gate.
 #[tokio::test]
 async fn update_fact_changes_value_and_citations() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "f").await;
     seed_nodes(&store, &doc, &["n1", "n2"]).await;
@@ -631,7 +631,7 @@ async fn update_fact_changes_value_and_citations() {
 /// ("fact requires at least onecitation", §4.3.2 minimum-citation invariant).
 #[tokio::test]
 async fn update_fact_empty_citations_is_validation_error() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "f").await;
     seed_nodes(&store, &doc, &["n1"]).await;
@@ -667,7 +667,7 @@ async fn update_fact_empty_citations_is_validation_error() {
 /// Fail-state: `updateFact` on an unknown `factKey` → `DocumentNotFound`.
 #[tokio::test]
 async fn update_fact_unknown_fact_is_document_not_found() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "f").await;
     seed_nodes(&store, &doc, &["n1"]).await;
@@ -694,7 +694,7 @@ async fn update_fact_unknown_fact_is_document_not_found() {
 /// committed fact is stored (not just returned) and retrievable via `getFact`.
 #[tokio::test]
 async fn valid_candidate_passes_gate_and_commits() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "cand").await;
     seed_nodes(&store, &doc, &["n1"]).await;
@@ -731,7 +731,7 @@ async fn valid_candidate_passes_gate_and_commits() {
 /// commit — §4.3.2a.2).
 #[tokio::test]
 async fn candidate_empty_value_rejected_with_structured_reason_and_not_committed() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "cand").await;
     seed_nodes(&store, &doc, &["n1"]).await;
@@ -773,7 +773,7 @@ async fn candidate_empty_value_rejected_with_structured_reason_and_not_committed
 /// rejected with the structured reason AND is NOT committed.
 #[tokio::test]
 async fn candidate_missing_fact_key_rejected_with_structured_reason_and_not_committed() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "cand").await;
     seed_nodes(&store, &doc, &["n1"]).await;
@@ -807,7 +807,7 @@ async fn candidate_missing_fact_key_rejected_with_structured_reason_and_not_comm
 /// committed.
 #[tokio::test]
 async fn candidate_empty_citations_rejected_with_structured_reason_and_not_committed() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "cand").await;
     seed_nodes(&store, &doc, &["n1"]).await;
@@ -844,7 +844,7 @@ async fn candidate_empty_citations_rejected_with_structured_reason_and_not_commi
 /// resolve") AND is NOT committed.
 #[tokio::test]
 async fn candidate_dangling_citation_is_validation_error_and_not_committed() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "cand").await;
     seed_nodes(&store, &doc, &["n1"]).await;
@@ -876,7 +876,7 @@ async fn candidate_dangling_citation_is_validation_error_and_not_committed() {
 /// `ConflictError` AND the pre-existing (manual) fact is untouched.
 #[tokio::test]
 async fn candidate_duplicate_fact_key_is_conflict_error_and_not_committed() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "cand").await;
     seed_nodes(&store, &doc, &["n1"]).await;
@@ -928,7 +928,7 @@ async fn candidate_duplicate_fact_key_is_conflict_error_and_not_committed() {
 /// persists.
 #[tokio::test]
 async fn manual_fact_is_authoritative_and_not_overwritten_by_conflicting_candidate() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "cand").await;
     seed_nodes(&store, &doc, &["n1", "n2"]).await;
@@ -998,7 +998,7 @@ async fn get_query_audit_log_returns_audit_entry_shape() {
         requester: "gui-user-42".to_string(),
     };
 
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let log: Vec<QueryAuditEntry> = store
         .get_query_audit_log()
         .await
@@ -1021,7 +1021,7 @@ async fn get_query_audit_log_returns_audit_entry_shape() {
 /// regression guard for the fact-key uniqueness invariant under contention.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_create_fact_unique_key_exactly_one_wins() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "conc").await;
     seed_nodes(&store, &doc, &["n1"]).await;
@@ -1072,7 +1072,7 @@ async fn concurrent_create_fact_unique_key_exactly_one_wins() {
 /// commit under contention).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_candidate_same_key_commits_atomically_exactly_one() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "conc-cand").await;
     seed_nodes(&store, &doc, &["n1"]).await;
@@ -1144,7 +1144,7 @@ async fn concurrent_candidate_same_key_commits_atomically_exactly_one() {
 /// under it).
 #[tokio::test]
 async fn delete_document_is_document_in_use_when_committed_fact_cites_it() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "held").await;
     seed_nodes(&store, &doc, &["n1"]).await;
@@ -1182,7 +1182,7 @@ async fn delete_document_is_document_in_use_when_committed_fact_cites_it() {
 /// Fail-state (H2): `updateFact` with an empty `value` → `ValidationError`.
 #[tokio::test]
 async fn update_fact_empty_value_is_validation_error() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "f").await;
     seed_nodes(&store, &doc, &["n1"]).await;
@@ -1219,7 +1219,7 @@ async fn update_fact_empty_value_is_validation_error() {
 /// Fail-state (H2): `updateFact` with a whitespace-only `value` → `ValidationError`.
 #[tokio::test]
 async fn update_fact_whitespace_value_is_validation_error() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "f").await;
     seed_nodes(&store, &doc, &["n1"]).await;
@@ -1267,7 +1267,7 @@ async fn update_fact_whitespace_value_is_validation_error() {
 /// `ValidationError` (not committed).
 #[tokio::test]
 async fn create_fact_whitespace_value_is_validation_error() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "f").await;
     seed_nodes(&store, &doc, &["n1"]).await;
@@ -1293,7 +1293,7 @@ async fn create_fact_whitespace_value_is_validation_error() {
 /// `ValidationError` (not committed).
 #[tokio::test]
 async fn create_fact_whitespace_fact_key_is_validation_error() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "f").await;
     seed_nodes(&store, &doc, &["n1"]).await;
@@ -1319,7 +1319,7 @@ async fn create_fact_whitespace_fact_key_is_validation_error() {
 /// rejected with a structured reason AND not committed.
 #[tokio::test]
 async fn candidate_whitespace_fact_key_rejected_and_not_committed() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "cand").await;
     seed_nodes(&store, &doc, &["n1"]).await;
@@ -1354,7 +1354,7 @@ async fn candidate_whitespace_fact_key_rejected_and_not_committed() {
 /// rejected with a structured reason AND not committed.
 #[tokio::test]
 async fn candidate_whitespace_value_rejected_and_not_committed() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "cand").await;
     seed_nodes(&store, &doc, &["n1"]).await;
@@ -1399,7 +1399,7 @@ async fn candidate_whitespace_value_rejected_and_not_committed() {
 /// Fail-state (H5): `createFact` on an unknown wiki → `WikiNotFound`.
 #[tokio::test]
 async fn create_fact_unknown_wiki_is_wiki_not_found() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "f").await;
     seed_nodes(&store, &doc, &["n1"]).await;
@@ -1425,7 +1425,7 @@ async fn create_fact_unknown_wiki_is_wiki_not_found() {
 /// Fail-state (H5): `getFact` on an unknown wiki → `WikiNotFound`.
 #[tokio::test]
 async fn get_fact_unknown_wiki_is_wiki_not_found() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let err = store.get_fact(&wiki("ghost"), "license").await.unwrap_err();
     assert_eq!(
         err,
@@ -1437,7 +1437,7 @@ async fn get_fact_unknown_wiki_is_wiki_not_found() {
 /// Fail-state (H5): `updateFact` on an unknown wiki → `WikiNotFound`.
 #[tokio::test]
 async fn update_fact_unknown_wiki_is_wiki_not_found() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "f").await;
     seed_nodes(&store, &doc, &["n1"]).await;
@@ -1464,7 +1464,7 @@ async fn update_fact_unknown_wiki_is_wiki_not_found() {
 /// Fail-state (H5): `proposeCandidateFact` on an unknown wiki → `WikiNotFound`.
 #[tokio::test]
 async fn propose_candidate_fact_unknown_wiki_is_wiki_not_found() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "cand").await;
     seed_nodes(&store, &doc, &["n1"]).await;
@@ -1503,7 +1503,7 @@ async fn propose_candidate_fact_unknown_wiki_is_wiki_not_found() {
 
 #[tokio::test]
 async fn candidate_citing_a_deleted_document_is_not_committed() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "probe").await;
     seed_nodes(&store, &doc, &["n1"]).await;

@@ -41,9 +41,9 @@ use gnosis::wire::status::health;
 use gnosis::{
     build_vector_index, classify_cursor, open_store, request_decode_status, route_bijection,
     server_status, CommitFailure, CreateDocumentRequest, CursorRetention, DocState, Document,
-    DocumentId, EmbeddingProvider, EngineState, Graph, ListDocumentsFilter, Node, NodeId, NodeKind,
-    OpenError, ProviderIdentity, RagStore, ReferenceState, Store, StoreConfig, StoreDurability,
-    StoreError, StoreMode, UpdateDocumentRequest, WikiId,
+    DocumentId, EmbeddingProvider, EngineState, Graph, LegacyStore, ListDocumentsFilter, Node,
+    NodeId, NodeKind, OpenError, ProviderIdentity, RagStore, ReferenceState, StoreConfig,
+    StoreDurability, StoreError, StoreMode, UpdateDocumentRequest, WikiId,
 };
 
 // ---------------------------------------------------------------------------
@@ -177,7 +177,7 @@ fn provider_arc() -> Arc<dyn EmbeddingProvider> {
     Arc::new(FixtureProvider)
 }
 
-async fn new_wiki(store: &Store, name: &str) -> WikiId {
+async fn new_wiki(store: &LegacyStore, name: &str) -> WikiId {
     store
         .create_wiki(name)
         .await
@@ -185,7 +185,7 @@ async fn new_wiki(store: &Store, name: &str) -> WikiId {
         .wiki_id
 }
 
-async fn new_doc(store: &Store, wiki: &WikiId, title: &str) -> DocumentId {
+async fn new_doc(store: &LegacyStore, wiki: &WikiId, title: &str) -> DocumentId {
     store
         .create_document(
             wiki,
@@ -1331,7 +1331,7 @@ async fn dd1g24_unset_knob_is_in_memory_with_no_configured_write_path() {
 #[tokio::test]
 async fn dd1g25_durability_is_three_valued_read_time_and_never_inferred_from_state() {
     let t = TempDir::new("g25");
-    let in_mem = Store::new();
+    let in_mem = LegacyStore::new();
     let cfg = StoreConfig::durable(t.store_path());
     let durable = open_store(&cfg).expect("durable store");
 

@@ -38,8 +38,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gnosis::{
-    CreateDocumentRequest, DocState, DocumentId, Edge, EdgeKind, Graph, ListDocumentsFilter, Node,
-    NodeId, NodeKind, RagStore, ReferenceState, Store, StoreError, UpdateDocumentRequest, WikiId,
+    CreateDocumentRequest, DocState, DocumentId, Edge, EdgeKind, Graph, LegacyStore,
+    ListDocumentsFilter, Node, NodeId, NodeKind, RagStore, ReferenceState, StoreError,
+    UpdateDocumentRequest, WikiId,
 };
 use tokio::sync::Barrier;
 
@@ -313,12 +314,16 @@ fn tags_update(tags: &[&str], base: u64) -> UpdateDocumentRequest {
 }
 
 /// Create a wiki (pre-exists so doc ops on it are unambiguously success).
-async fn new_wiki(store: &Store, name: &str) -> WikiId {
+async fn new_wiki(store: &LegacyStore, name: &str) -> WikiId {
     store.create_wiki(name).await.unwrap().wiki_id
 }
 
 /// Create one document on `w` via the public API.
-async fn create_doc(store: &Store, w: &WikiId, req: CreateDocumentRequest) -> gnosis::Document {
+async fn create_doc(
+    store: &LegacyStore,
+    w: &WikiId,
+    req: CreateDocumentRequest,
+) -> gnosis::Document {
     store
         .create_document(w, req)
         .await
@@ -335,7 +340,7 @@ async fn create_doc(store: &Store, w: &WikiId, req: CreateDocumentRequest) -> gn
 // different wiki than it was created in).
 #[tokio::test]
 async fn p_im_1_create_roundtrip_id() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "P-IM-1-wiki").await;
     let w2 = new_wiki(&store, "P-IM-1-wiki-2").await;
     let mut rng = Rng::seeded(row_seed(0x494D31)); // "P-IM-1"
@@ -472,7 +477,7 @@ async fn p_im_1_create_roundtrip_id() {
 // 0(empty-reject)}, wiki name len {1,99,100,101}. Bounds by `chars().count()`.
 #[tokio::test]
 async fn p_im_2_boundaries() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "P-IM-2-wiki").await;
     let mut rng = Rng::seeded(row_seed(0x494D32)); // "P-IM-2"
     let mut cases: u32 = 0;
@@ -590,7 +595,7 @@ async fn p_im_2_boundaries() {
 // ladder.
 #[tokio::test]
 async fn p_sm_1_create_update_seq() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "P-SM-1-wiki").await;
     let mut rng = Rng::seeded(row_seed(0x534D31)); // "P-SM-1"
     let mut cases: u32 = 0;
@@ -662,12 +667,12 @@ async fn p_sm_1_create_update_seq() {
 // ---------------------------------------------------------------------------
 // P-SM-2 (SM) — strat:revision-race-seqs — exactly-one-winner concurrency.
 // ---------------------------------------------------------------------------
-// Real contention: shared `Arc<Store>`, barrier-released on a multi-thread
+// Real contention: shared `Arc<LegacyStore>`, barrier-released on a multi-thread
 // runtime. Two-way and three-way same-base races, payload-persistence of the
 // winner, and a repeated race re-based on the newly committed revision.
 
 async fn run_race(
-    store: &Arc<Store>,
+    store: &Arc<LegacyStore>,
     id: &DocumentId,
     base: u64,
     payloads: Vec<String>,
@@ -710,7 +715,7 @@ async fn run_race(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn p_sm_2_revision_race_seqs() {
-    let store: Arc<Store> = Arc::new(Store::new());
+    let store: Arc<LegacyStore> = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "P-SM-2-wiki").await;
     let mut rng = Rng::seeded(row_seed(0x534D32)); // "P-SM-2"
     let mut cases: u32 = 0;
@@ -810,7 +815,7 @@ fn legal_transition(a: DocState, b: DocState) -> bool {
 
 #[tokio::test]
 async fn p_sm_3_state_machine_seq() {
-    let store: Arc<Store> = Arc::new(Store::new());
+    let store: Arc<LegacyStore> = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "P-SM-3-wiki").await;
     let mut rng = Rng::seeded(row_seed(0x534D33)); // "P-SM-3"
     let mut cases: u32 = 0;
@@ -829,7 +834,7 @@ async fn p_sm_3_state_machine_seq() {
 
     // Helper: drive a fresh document along a legal prefix, checking each step.
     async fn drive(
-        store: &Arc<Store>,
+        store: &Arc<LegacyStore>,
         w: &WikiId,
         ops: &[DocState], // the sequence of target states to attempt in order
     ) -> (DocState, u32, Vec<String>) {
@@ -984,7 +989,7 @@ fn cex_msg(e: &StoreError, from: DocState, to: DocState) -> Option<String> {
 // and a state/tag *filtered* page set.
 
 async fn collect_pages(
-    store: &Arc<Store>,
+    store: &Arc<LegacyStore>,
     w: &WikiId,
     filter: &ListDocumentsFilter,
     page_size: u64,
@@ -1021,7 +1026,7 @@ async fn collect_pages(
 
 #[tokio::test]
 async fn p_tp_1_pagination_pages() {
-    let store: Arc<Store> = Arc::new(Store::new());
+    let store: Arc<LegacyStore> = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "P-TP-1-wiki").await;
     let mut rng = Rng::seeded(row_seed(0x545031)); // "P-TP-1"
     let mut cases: u32 = 0;
@@ -1155,7 +1160,7 @@ async fn p_tp_1_pagination_pages() {
 
 #[tokio::test]
 async fn p_tp_2_metadata_preserve_update() {
-    let store: Arc<Store> = Arc::new(Store::new());
+    let store: Arc<LegacyStore> = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "P-TP-2-wiki").await;
     let mut rng = Rng::seeded(row_seed(0x545032)); // "P-TP-2"
     let mut cases: u32 = 0;
@@ -1253,7 +1258,7 @@ async fn p_tp_2_metadata_preserve_update() {
 
 #[tokio::test]
 async fn p_tp_3_delete_recreate() {
-    let store: Arc<Store> = Arc::new(Store::new());
+    let store: Arc<LegacyStore> = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "P-TP-3-wiki").await;
     let mut rng = Rng::seeded(row_seed(0x545033)); // "P-TP-3"
     let mut cases: u32 = 0;
@@ -1379,7 +1384,7 @@ async fn p_tp_3_delete_recreate() {
 /// the graph-payload race probe can observe *which* graph persisted.
 #[allow(clippy::type_complexity)]
 async fn run_graph_race(
-    store: &Arc<Store>,
+    store: &Arc<LegacyStore>,
     id: &DocumentId,
     base: u64,
     contenders: Vec<(String, Graph)>,
@@ -1427,7 +1432,7 @@ async fn run_graph_race(
 /// winner's graph nodes persisted while the loser's graph did not leak.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn audit_probe_psm2_race_two_sided_graph_payload() {
-    let store: Arc<Store> = Arc::new(Store::new());
+    let store: Arc<LegacyStore> = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "probe-sm2-wiki").await;
     let d = create_doc(&store, &w, create_req("race-base", None)).await;
     let id = d.document_id.clone();
@@ -1511,7 +1516,7 @@ async fn audit_probe_psm2_race_two_sided_graph_payload() {
 /// on a separate annotation-free doc to pin the genuine `ConflictError`.)
 #[tokio::test]
 async fn audit_probe_psm1_reference_state_reconcile_boundary() {
-    let store: Arc<Store> = Arc::new(Store::new());
+    let store: Arc<LegacyStore> = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "probe-sm1-wiki").await;
 
     // ---- Part A: documented reconcile jump.
@@ -1602,7 +1607,7 @@ async fn audit_probe_psm1_reference_state_reconcile_boundary() {
 /// absent from every page.
 #[tokio::test]
 async fn audit_probe_ptp3_delete_in_use_and_multi_page_walk() {
-    let store: Arc<Store> = Arc::new(Store::new());
+    let store: Arc<LegacyStore> = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "probe-tp3-wiki").await;
 
     let tgt = create_doc(&store, &w, create_req("target", None)).await;
@@ -1716,7 +1721,7 @@ async fn audit_probe_ptp3_delete_in_use_and_multi_page_walk() {
 /// set, unlike `None` which preserves it).
 #[tokio::test]
 async fn audit_probe_ptp2_title_201_on_update_and_tags_clear() {
-    let store: Arc<Store> = Arc::new(Store::new());
+    let store: Arc<LegacyStore> = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "probe-tp2-wiki").await;
     let d = create_doc(
         &store,

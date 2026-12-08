@@ -133,7 +133,7 @@ pub use self::retrieval::{contextual_precision, contextual_recall, mrr_at_k, ndc
 // `build_vector_index` is the in-memory vector-index build the boot runs for a
 // `Reachable` provider (D-3 replaced U5's boot-index build and its derived-cache
 // fallback): its **body** lives in `src/store/`'s module (where
-// `Store.shards`/`StoreShard.docs` are visible, so no accessor or test hook is
+// `LegacyStore.shards`/`StoreShard.docs` are visible, so no accessor or test hook is
 // added) and only its **name** is re-exported here — the F11 lib-seam precedent,
 // exactly as `boot_wiring` is, so the boot's `[[bin]]`-only path stays assertable
 // from `tests/`.
@@ -156,9 +156,25 @@ pub use self::store::{
     QueryAuditEntry, QueryAuditFilters, QueryMode, QueryTriplesOptions, RagChunk, RagParent,
     RagQueryOptions, RagResult, RagResultItem, RagStore, RagStream, RagTrace, ReferenceState,
     Rejection, ResolutionResult, ResolveEntitiesOptions, ResolveOptions, ResolvedFact, Source,
-    Store, StoreError, SubTaskDagOptions, TraceDescriptor, Triple, TripleDirection, TriplePattern,
+    StoreError, SubTaskDagOptions, TraceDescriptor, Triple, TripleDirection, TriplePattern,
     UpdateDocumentRequest, UpdateFactRequest, VectorIndex, Wiki, WikiId,
 };
+
+// The legacy engine is `pub` but **not** part of the documented API: it survives
+// only as the Q-2 differential test oracle (`tests/*` name it explicitly).
+#[doc(hidden)]
+pub use self::store::LegacyStore;
+
+// §5 U4 (`relate-cutover-spec.md`) — **the crate-root flip.** `gnosis::Store` is
+// the relate-backed adapter (`PortStore`); the legacy in-memory/durable engine is
+// retained only as the differential **test oracle** under its own name,
+// `gnosis::LegacyStore` (`#[doc(hidden)]`, Q-2). `PortStore` and `RelateStore`
+// stay reachable through `gnosis::relate`.
+//
+// The witness that the alias really is an `RagStore` implementation lives in
+// `tests/u4_crate_root_witness.rs` (a compile-time bound plus a construction
+// smoke), so no test target has to infer it from the import path alone.
+pub use self::relate::PortStore as Store;
 
 // §7.2 P2 §9.5.6 surface #6 + `(R1)`/`(R2)` — the provider request bound, the
 // knob's pure resolver and the client construction seam, re-exported at the

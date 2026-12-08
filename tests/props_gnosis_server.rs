@@ -171,7 +171,7 @@ use gnosis::{
 use gnosis::status;
 use gnosis::{
     boot_wiring, BootProvider, EmbeddingProvider, EngineState, EngineStatus, EngineSubsystems,
-    FieldType, RagStore, Store, VectorIndex,
+    FieldType, LegacyStore, RagStore, VectorIndex,
 };
 // D-3 (`relate-cutover-spec.md` §13) — the in-memory build replacing U5's
 // derived-cache boot step (`build_boot_vector_index`).
@@ -4326,7 +4326,7 @@ fn u2_layer_budget_discipline() {
 /// value the row itself passed to `swap_snapshot` (probe 3): comparing the
 /// store's read against `s.snapshot()` would be satisfied by ANY seam agreeing
 /// with itself, so the corpus rows assert against the row's OWN retained value.
-fn u3_capability_vector(s: &Store) -> EngineSubsystems {
+fn u3_capability_vector(s: &LegacyStore) -> EngineSubsystems {
     EngineSubsystems {
         store: true,
         graph: true,
@@ -4342,7 +4342,7 @@ fn u3_capability_vector(s: &Store) -> EngineSubsystems {
 /// **Probe 3 (non-independent expectation breaker).** The U3 capability vector
 /// derived from the row's OWN retained inputs — the `DerivedIndexes` value the
 /// row itself built and passed to `swap_snapshot`, plus whether the row itself
-/// wired a provider — **never** from `Store::snapshot()`/`embedding_provider()`.
+/// wired a provider — **never** from `LegacyStore::snapshot()`/`embedding_provider()`.
 ///
 /// The pin (F2 §9.1 capability semantics): `vector` is `true` iff the snapshot
 /// HAS a vector index (`is_some()`, whether or not it holds entries) and
@@ -4453,7 +4453,7 @@ fn u3_index_for(st: U3State) -> Option<VectorIndex> {
 
 /// One corpus state for the `P-IM-7`/`P-IM-8` rows: the two capability axes
 /// (`vector_present`, `provider`) crossed with the four `EngineState`s, built
-/// ONLY from the row-licensed mutators (`Store::new`, `swap_snapshot`,
+/// ONLY from the row-licensed mutators (`LegacyStore::new`, `swap_snapshot`,
 /// `set_embedding_provider`, `set_engine_state`).
 #[derive(Clone, Copy)]
 struct U3State {
@@ -4498,11 +4498,11 @@ impl U3State {
     }
 }
 
-/// Materialize a corpus state into a real `Store` (never via `set_subsystems`),
+/// Materialize a corpus state into a real `LegacyStore` (never via `set_subsystems`),
 /// returning the store together with the `DerivedIndexes` value the state
 /// WIRED (the retained independent expectation — probe 3).
-fn u3_store_with_index(st: U3State) -> (Store, Option<VectorIndex>) {
-    let s = Store::new();
+fn u3_store_with_index(st: U3State) -> (LegacyStore, Option<VectorIndex>) {
+    let s = LegacyStore::new();
     let retained = u3_index_for(st);
     if let Some(index) = &retained {
         s.install_vector_index(index.clone());
@@ -4520,7 +4520,7 @@ fn u3_store_with_index(st: U3State) -> (Store, Option<VectorIndex>) {
 
 /// The store half of `u3_store_with_snapshot` for callers that do not need the
 /// retained snapshot.
-fn u3_store(st: U3State) -> Store {
+fn u3_store(st: U3State) -> LegacyStore {
     u3_store_with_index(st).0
 }
 
@@ -5095,7 +5095,7 @@ async fn u3_p_im_9_boot_flag_honesty() {
         if cexes.len() >= 5 {
             break;
         }
-        let store = Store::new();
+        let store = LegacyStore::new();
         let provider = BootProvider::Absent;
         let (want_state, want_flags) = boot_wiring(boot_provider_clone(&provider));
         let contradictory = EngineSubsystems {
@@ -5237,7 +5237,7 @@ async fn run_boot_case(
 
     // (c) the two-sided assertion: apply ONLY the boot's own wiring (never a
     // mask write) and compare the store's INDEPENDENT derived read with the pair.
-    let store = Store::new();
+    let store = LegacyStore::new();
     if let Some(index) = index {
         store.install_vector_index(index.clone());
     }
@@ -5502,7 +5502,7 @@ async fn u3_p_sm_5_status_pure_read() {
 /// The `P-SM-5` observable for one store: two consecutive status reads are
 /// element-wise identical and the epoch / journal length / snapshot identity are
 /// untouched by the read.
-async fn check_pure_read(store: &Store, label: &str, cexes: &mut Vec<String>) {
+async fn check_pure_read(store: &LegacyStore, label: &str, cexes: &mut Vec<String>) {
     let epoch_before = store.epoch();
     let journal_before = store.journal_len();
     let index_before = store.vector_index();
@@ -6078,8 +6078,8 @@ fn u5_corpus_variant(i: usize) -> U5Corpus {
 /// Seed a corpus through the public `RagStore` surface and return the store plus
 /// the seeded `U5Corpus` (the independent record of what the row seeded: the
 /// embeddable count and the exact expected key set).
-async fn u5_seed_store(mut corpus: U5Corpus) -> (Store, U5Corpus) {
-    let store = Store::new();
+async fn u5_seed_store(mut corpus: U5Corpus) -> (LegacyStore, U5Corpus) {
+    let store = LegacyStore::new();
     let wiki = store.create_wiki("w").await.expect("create_wiki").wiki_id;
     let mut node_idx = 0usize;
     for values in corpus.docs.iter() {
@@ -6335,7 +6335,7 @@ fn u5_failed_build_status() -> EngineStatus {
 /// (the probe DID succeed, so the provider is wired even though the build
 /// failed) → `set_engine_state(boot_wiring(Unreachable, &snap).0)` with the
 /// returned flag vector **discarded** and **no** mask written.
-fn apply_boot_u5_failure(store: &Store, provider: Arc<dyn EmbeddingProvider>) {
+fn apply_boot_u5_failure(store: &LegacyStore, provider: Arc<dyn EmbeddingProvider>) {
     // D-3's landed boot branch: a failed build installs NO index, wires the
     // provider (the probe DID succeed) and applies `boot_wiring(Unreachable)`'s
     // `EngineState` (the returned flag vector is discarded — no mask write).
@@ -6787,7 +6787,7 @@ async fn u5_p_im_11_index_corpus_full_field() {
             }
             // …and the store-level view of the same no-build pair, via the
             // pinned wiring only (never a mask write).
-            let s = Store::new();
+            let s = LegacyStore::new();
             s.set_engine_state(state);
             let derived = s.get_engine_status().await.subsystems;
             if derived != want_flags {
@@ -6877,7 +6877,7 @@ async fn u5_p_im_11_index_corpus_full_field() {
         // The no-build twin: a fresh store, no provider ⇒ no index,
         // `vector:false`, no embedding call.
         let (_, flags) = boot_wiring(BootProvider::Absent);
-        let twin = Store::new();
+        let twin = LegacyStore::new();
         if flags.vector || twin.vector_index().is_some() {
             push_cex!(
                 cexes,
@@ -7347,7 +7347,7 @@ async fn u5_p_im_14_vector_flag_flip() {
             };
             let wired_present = wired.is_some();
             let (state, flags) = boot_wiring(boot);
-            let store = Store::new();
+            let store = LegacyStore::new();
             if let Some(idx) = index {
                 store.install_vector_index(idx.clone());
             }
@@ -7421,7 +7421,7 @@ async fn u5_p_im_14_vector_flag_flip() {
     for (label, index) in indices.iter() {
         let provider = U5Provider::new(U5EmbedMode::Ok);
         let (state, _flags) = boot_wiring(BootProvider::Reachable(provider.as_provider()));
-        let store = Store::new();
+        let store = LegacyStore::new();
         if let Some(idx) = index {
             store.install_vector_index(idx.clone());
         }
@@ -7456,7 +7456,7 @@ async fn u5_p_im_14_vector_flag_flip() {
     for (label, index) in indices.iter() {
         let provider = U5Provider::new(U5EmbedMode::Ok);
         let (state, _flags) = boot_wiring(BootProvider::Reachable(provider.as_provider()));
-        let store = Store::new();
+        let store = LegacyStore::new();
         if let Some(idx) = index {
             store.install_vector_index(idx.clone());
         }
@@ -8560,8 +8560,8 @@ fn u6_index(kind: U6SnapKind, keys: &[(DocumentId, NodeId)]) -> Option<VectorInd
 /// the §9.5.5 corpus-seeding recipe. The store's epoch after seeding is
 /// `1` (the wiki) `+ 2` per document, i.e. **non-zero** whenever a document was
 /// seeded (the row's non-trivial epoch witness).
-async fn u6_seed_store(docs: usize) -> (Store, WikiId, Vec<(DocumentId, NodeId)>) {
-    let store = Store::new();
+async fn u6_seed_store(docs: usize) -> (LegacyStore, WikiId, Vec<(DocumentId, NodeId)>) {
+    let store = LegacyStore::new();
     let wiki = store.create_wiki("w").await.expect("create_wiki").wiki_id;
     let mut keys: Vec<(DocumentId, NodeId)> = Vec::new();
     for i in 0..docs {
@@ -9016,7 +9016,7 @@ fn u6_provider_construction_region(src: &str) -> Option<String> {
 /// * the snapshot's `vectors`: `None` / `Some(empty VectorIndex)` / `Some(populated)`;
 /// * the epoch pair: `snap.epoch == store.epoch()` / `<` (behind) / `>` (ahead);
 ///
-/// on stores built from `Store::new()` (epoch `0`) and from a seeded corpus
+/// on stores built from `LegacyStore::new()` (epoch `0`) and from a seeded corpus
 /// (epoch `n > 0`, via `create_wiki` + `create_document` + `update_document` —
 /// all three append, so the epoch witness is derivable).
 ///
@@ -9047,8 +9047,8 @@ async fn u6_p_im_16_vector_freshness_capability() {
     // labels; the surviving axis is the provider × index shape, over the same
     // two store kinds and the same case count.
     for empty_store in [true, false] {
-        let (store, keys): (Store, Vec<(DocumentId, NodeId)>) = if empty_store {
-            (Store::new(), Vec::new())
+        let (store, keys): (LegacyStore, Vec<(DocumentId, NodeId)>) = if empty_store {
+            (LegacyStore::new(), Vec::new())
         } else {
             let (store, _wiki, keys) = u6_seed_store(2).await;
             (store, keys)
@@ -9079,7 +9079,7 @@ async fn u6_p_im_16_vector_freshness_capability() {
             for kind in shapes.iter().copied() {
                 // Install the index axis (a no-op for `None` — there is no
                 // "uninstall" and the row starts from a fresh handle per kind).
-                let fresh = Store::new();
+                let fresh = LegacyStore::new();
                 match kind {
                     U6SnapKind::None => {}
                     U6SnapKind::EmptyIndex => fresh.install_vector_index(VectorIndex::default()),
@@ -9481,7 +9481,7 @@ async fn u6_p_im_18_boot_epoch_alignment() {
     for docs in [0usize, 2] {
         for (shape, mode) in shapes.iter() {
             let store = if docs == 0 {
-                Store::new()
+                LegacyStore::new()
             } else {
                 u6_seed_store(docs).await.0
             };
@@ -9547,7 +9547,7 @@ async fn u6_p_im_18_boot_epoch_alignment() {
     // counters.
     for docs in [0usize, 1] {
         let store = if docs == 0 {
-            Store::new()
+            LegacyStore::new()
         } else {
             u6_seed_store(docs).await.0
         };
@@ -9671,7 +9671,7 @@ async fn u6_p_im_18_boot_epoch_alignment() {
 /// note; no longer an open conflict filed by this role).** The pre-amendment
 /// cell pinned the marker to a **spawned** `gnosis-server` "whose provider is a
 /// controlled endpoint answering `/api/tags` but failing `/api/embed`". The
-/// landed bin boots an **empty in-memory store** (`Store::new()`) and builds the
+/// landed bin boots an **empty in-memory store** (`LegacyStore::new()`) and builds the
 /// index **before** the bind, so the zero-node corpus makes **zero** `embed`
 /// calls: the build answers `Ok(Some(empty))`, no `Err` exists to diagnose and
 /// no marker can appear on any spawn — the unreachability the battery's `R-L3`

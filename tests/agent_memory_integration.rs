@@ -30,8 +30,8 @@
 use std::sync::Arc;
 
 use gnosis::{
-    CreateDocumentRequest, Document, DocumentId, Edge, EdgeKind, Graph, Node, NodeId, NodeKind,
-    ProfileSummary, RagStore, ReferenceState, Store, StoreError, UpdateDocumentRequest, WikiId,
+    CreateDocumentRequest, Document, DocumentId, Edge, EdgeKind, Graph, LegacyStore, Node, NodeId,
+    NodeKind, ProfileSummary, RagStore, ReferenceState, StoreError, UpdateDocumentRequest, WikiId,
 };
 
 // ---------------------------------------------------------------------------
@@ -101,11 +101,11 @@ fn edge(
     }
 }
 
-async fn new_wiki(store: &Store, name: &str) -> WikiId {
+async fn new_wiki(store: &LegacyStore, name: &str) -> WikiId {
     store.create_wiki(name).await.unwrap().wiki_id
 }
 
-async fn new_doc(store: &Store, w: &WikiId, title: &str) -> Document {
+async fn new_doc(store: &LegacyStore, w: &WikiId, title: &str) -> Document {
     store
         .create_document(
             w,
@@ -119,7 +119,7 @@ async fn new_doc(store: &Store, w: &WikiId, title: &str) -> Document {
         .unwrap()
 }
 
-async fn apply_graph(store: &Store, doc: &Document, graph: Graph) {
+async fn apply_graph(store: &LegacyStore, doc: &Document, graph: Graph) {
     let cur = store.get_document(&doc.document_id).await.unwrap();
     store
         .update_document(
@@ -136,7 +136,7 @@ async fn apply_graph(store: &Store, doc: &Document, graph: Graph) {
 }
 
 /// Give `doc` a single content node named `name`.
-async fn seed_content(store: &Store, doc: &Document, name: &str, value: &str) {
+async fn seed_content(store: &LegacyStore, doc: &Document, name: &str, value: &str) {
     let doc_id = doc.document_id.clone();
     let node = content_node(&doc_id, name, value);
     // A valid Provident graph needs exactly one doc-head + one doc-end edge.
@@ -168,7 +168,7 @@ async fn seed_content(store: &Store, doc: &Document, name: &str, value: &str) {
 /// table: `{wikiId, summary, regeneratedAt, factCount}` with `factCount == N`.
 #[tokio::test]
 async fn get_profile_summary_returns_derived_doc_with_fact_count() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "profile-source").await;
     seed_content(&store, &doc, "n1", "canonical-content").await;
@@ -216,7 +216,7 @@ async fn get_profile_summary_returns_derived_doc_with_fact_count() {
 /// `WikiNotFound`.
 #[tokio::test]
 async fn get_profile_summary_unknown_wiki_is_wiki_not_found() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let err = store
         .get_profile_summary(&wiki("missing"))
         .await
@@ -228,7 +228,7 @@ async fn get_profile_summary_unknown_wiki_is_wiki_not_found() {
 /// advances `factCount` (a projection that never drifts from the facts table).
 #[tokio::test]
 async fn get_profile_summary_regenerates_when_facts_change() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "src").await;
     seed_content(&store, &doc, "n1", "c").await;
@@ -261,7 +261,7 @@ async fn get_profile_summary_regenerates_when_facts_change() {
 /// (not merely that `factCount` is unchanged at 1).
 #[tokio::test]
 async fn profile_surfaces_a_fact_value_change_into_the_summary() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "src").await;
     seed_content(&store, &doc, "n1", "c").await;
@@ -314,7 +314,7 @@ async fn profile_surfaces_a_fact_value_change_into_the_summary() {
 /// relevance"). GREEN via the §4.3 `get_fact`.
 #[tokio::test]
 async fn get_fact_returns_exact_fact_key_matches_only() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "src").await;
     seed_content(&store, &doc, "n1", "c").await;
@@ -342,7 +342,7 @@ async fn get_fact_returns_exact_fact_key_matches_only() {
 /// nodes `{items, total, page, pageSize}`. GREEN via the §4.3 `list_facts`.
 #[tokio::test]
 async fn list_facts_returns_paginated_shape() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "src").await;
     seed_content(&store, &doc, "n1", "c").await;

@@ -41,9 +41,9 @@ use std::sync::Arc;
 use futures::StreamExt;
 use gnosis::{
     rrf_fuse, CreateDocumentRequest, Document, DocumentId, Edge, EdgeKind, EmbeddingProvider,
-    EngineState, ExpandMode, FieldType, Graph, ListDocumentsFilter, MultiQueryOptions, Node,
-    NodeId, NodeKind, QueryMode, RagChunk, RagQueryOptions, RagResult, RagResultItem, RagStore,
-    RagStream, RagTrace, ReferenceState, Store, StoreError, UpdateDocumentRequest, VectorIndex,
+    EngineState, ExpandMode, FieldType, Graph, LegacyStore, ListDocumentsFilter, MultiQueryOptions,
+    Node, NodeId, NodeKind, QueryMode, RagChunk, RagQueryOptions, RagResult, RagResultItem,
+    RagStore, RagStream, RagTrace, ReferenceState, StoreError, UpdateDocumentRequest, VectorIndex,
     WikiId, RRF_K,
 };
 
@@ -167,11 +167,11 @@ fn edge(
     }
 }
 
-async fn new_wiki(store: &Store, name: &str) -> WikiId {
+async fn new_wiki(store: &LegacyStore, name: &str) -> WikiId {
     store.create_wiki(name).await.unwrap().wiki_id
 }
 
-async fn new_doc(store: &Store, w: &WikiId, title: &str) -> Document {
+async fn new_doc(store: &LegacyStore, w: &WikiId, title: &str) -> Document {
     store
         .create_document(
             w,
@@ -185,7 +185,7 @@ async fn new_doc(store: &Store, w: &WikiId, title: &str) -> Document {
         .unwrap()
 }
 
-async fn update_graph(store: &Store, doc: &Document, nodes: Vec<Node>, edges: Vec<Edge>) {
+async fn update_graph(store: &LegacyStore, doc: &Document, nodes: Vec<Node>, edges: Vec<Edge>) {
     let cur = store.get_document(&doc.document_id).await.unwrap();
     let first = nodes[0].node_id.clone();
     let d = doc.document_id.clone();
@@ -225,7 +225,7 @@ async fn update_graph(store: &Store, doc: &Document, nodes: Vec<Node>, edges: Ve
 /// real `(documentId, nodeId)`. (Vector tests MUST seed the vector index under
 /// real docs that belong to the queried wiki — MEDIUM-5 wiki-scoping.)
 async fn new_content_doc(
-    store: &Store,
+    store: &LegacyStore,
     w: &WikiId,
     title: &str,
     node: &str,
@@ -243,7 +243,7 @@ async fn new_content_doc(
 }
 
 /// Seed the immutable vector snapshot with `full`-field entries.
-fn seed_vectors(store: &Store, entries: Vec<((DocumentId, NodeId), Vec<f32>)>) {
+fn seed_vectors(store: &LegacyStore, entries: Vec<((DocumentId, NodeId), Vec<f32>)>) {
     let mut vi = VectorIndex::default();
     for ((d, n), v) in entries {
         vi.entries.insert((d, n, FieldType::Full), v);
@@ -292,13 +292,16 @@ impl EmbeddingProvider for MockProvider {
     }
 }
 
-fn ready(store: &Store) {
+fn ready(store: &LegacyStore) {
     store.set_engine_state(EngineState::Ready);
 }
 
 /// Seed a resolvable `reference`→`fact` pair in `w`, returning
 /// `(fact_doc, fact_node, ref_doc, ref_node)`.
-async fn seed_ref_to_fact(store: &Store, w: &WikiId) -> (DocumentId, NodeId, DocumentId, NodeId) {
+async fn seed_ref_to_fact(
+    store: &LegacyStore,
+    w: &WikiId,
+) -> (DocumentId, NodeId, DocumentId, NodeId) {
     let fdoc = new_doc(store, w, "fact-doc").await;
     let fnid = nid("F");
     update_graph(
@@ -354,7 +357,7 @@ fn all_distinct(keys: &[(DocumentId, NodeId)]) -> bool {
     set.len() == keys.len()
 }
 
-async fn owning_wiki(store: &Store, document_id: &DocumentId) -> WikiId {
+async fn owning_wiki(store: &LegacyStore, document_id: &DocumentId) -> WikiId {
     store.get_document(document_id).await.unwrap().wiki_id
 }
 
@@ -680,7 +683,7 @@ async fn p_sm_1_no_cross_wiki_leak_across_all_modes() {
     ];
 
     for (idx, query) in contents.iter().enumerate() {
-        let store = Arc::new(Store::new());
+        let store = Arc::new(LegacyStore::new());
         ready(&store);
         store.set_embedding_provider(Arc::new(MockProvider::hit(vec![1.0, 0.0])));
         let wa = new_wiki(&store, "A").await;
@@ -769,7 +772,7 @@ async fn p_sm_1_no_cross_wiki_leak_across_all_modes() {
 
     // Crosslink edge: an A reference with a Crosslink to a B fact must never
     // surface the B target in an A-scoped graph/hybrid result.
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     ready(&store);
     store.set_embedding_provider(Arc::new(MockProvider::hit(vec![1.0, 0.0])));
     let wa = new_wiki(&store, "A").await;
@@ -834,7 +837,7 @@ async fn p_sm_2_empty_and_non_indexable_wiki_degrades_gracefully() {
     // (1) Freshly-created empty wiki, flat + graph, across top_k boundaries.
     for top_k in [1u64, 50u64] {
         for mode in [QueryMode::Flat, QueryMode::Graph] {
-            let store = Arc::new(Store::new());
+            let store = Arc::new(LegacyStore::new());
             ready(&store);
             let w = new_wiki(&store, "empty").await;
             let res = store
@@ -873,7 +876,7 @@ async fn p_sm_2_empty_and_non_indexable_wiki_degrades_gracefully() {
     }
 
     // (2) A wiki whose docs share NO token with the query → empty flat results.
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     ready(&store);
     let w = new_wiki(&store, "noise").await;
     for i in 0..3 {
@@ -912,7 +915,7 @@ async fn p_sm_2_empty_and_non_indexable_wiki_degrades_gracefully() {
     // results, the correct per-mode trace, and `blocked_by` = None (this row is
     // scoped to the flat/graph-only deterministic legs; vector/hybrid are the
     // reserved unavailable-provider fail-states and are out of scope).
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     ready(&store);
     let w = new_wiki(&store, "empty-graph").await;
     // Docs exist (created via create_document → empty `Graph`), so this is NOT
@@ -1000,7 +1003,7 @@ async fn p_sm_3_repeat_query_and_stream_are_element_wise_stable() {
     let mut failures: Vec<String> = Vec::new();
 
     // One deterministic multi-wiki multi-document store, all modes.
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     ready(&store);
     store.set_embedding_provider(Arc::new(MockProvider::hit(vec![1.0, 0.0])));
     let w = new_wiki(&store, "W").await;
@@ -1016,7 +1019,7 @@ async fn p_sm_3_repeat_query_and_stream_are_element_wise_stable() {
     seed_vectors(&store, vec![(vdoc.clone(), vec![1.0, 0.0])]);
 
     async fn assert_stable(
-        store: &Arc<Store>,
+        store: &Arc<LegacyStore>,
         w: &WikiId,
         opts: RagQueryOptions,
         failures: &mut Vec<String>,
@@ -1119,7 +1122,7 @@ async fn p_sm_4_dedup_across_fused_legs_and_variants() {
     // One (documentId,nodeId) reachable by vector + lexical legs: a content node
     // whose text contains the query term AND whose `full` vector matches the
     // query. A separate reference→fact chain adds the graph leg / citations.
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     ready(&store);
     store.set_embedding_provider(Arc::new(MockProvider::hit(vec![1.0, 0.0])));
     let w = new_wiki(&store, "W").await;
@@ -1217,7 +1220,7 @@ async fn p_sm_4_dedup_across_fused_legs_and_variants() {
     // resolved reference→fact root — i.e. the same key is in the graph, lexical,
     // and vector result legs. A dedup regression (or a fusion that double-counts)
     // would surface it twice.
-    let store3 = Arc::new(Store::new());
+    let store3 = Arc::new(LegacyStore::new());
     ready(&store3);
     store3.set_embedding_provider(Arc::new(MockProvider::hit(vec![1.0, 0.0])));
     let w3 = new_wiki(&store3, "W3").await;
@@ -1307,7 +1310,7 @@ async fn p_tp_1_single_variant_count_bound() {
     let mut failures: Vec<String> = Vec::new();
 
     // Distinct eligible-item count for a wiki = distinct (doc,node) across its docs.
-    async fn distinct_eligible(store: &Store, w: &WikiId) -> usize {
+    async fn distinct_eligible(store: &LegacyStore, w: &WikiId) -> usize {
         let mut set = std::collections::HashSet::new();
         let docs = store
             .list_documents(
@@ -1330,7 +1333,7 @@ async fn p_tp_1_single_variant_count_bound() {
 
     let configs: [&str; 3] = ["alpha term", "beta entanglement", "gamma retrieval"];
     for (ci, word) in configs.iter().enumerate() {
-        let store = Arc::new(Store::new());
+        let store = Arc::new(LegacyStore::new());
         ready(&store);
         store.set_embedding_provider(Arc::new(MockProvider::hit(vec![1.0, 0.0])));
         let w = new_wiki(&store, "W").await;
@@ -1407,7 +1410,7 @@ async fn p_tp_2_compression_is_a_pure_projection() {
         ("fuse", "fusion"),
     ];
     for (query, on_word) in configs {
-        let store = Arc::new(Store::new());
+        let store = Arc::new(LegacyStore::new());
         ready(&store);
         let w = new_wiki(&store, "W").await;
         // on-topic: high query-token density → kept by Filter.
@@ -1480,7 +1483,7 @@ async fn p_tp_2_compression_is_a_pure_projection() {
     // sub-sequence of the base keys, with the dropped keys ABSENT from `flt`. A
     // regression to a `Filter` no-op would retain `off` (len == base) and cannot
     // green this row.
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     ready(&store);
     let w = new_wiki(&store, "W-strict").await;
     // Dense on-topic snippet: query-token density 1.0 → kept by Filter.

@@ -117,9 +117,9 @@ use gnosis::wire::crud::ENGINE_ENDPOINTS;
 use gnosis::{
     decode_override_request, encode_override_response_with_token, override_result_value,
     route_bijection, server_status, Authority, Authorship, AuthorshipSource, CreateDocumentRequest,
-    DeclareCommunityOptions, DecodeError, DocumentId, Edge, EdgeKind, Graph, MergeFactsOptions,
-    Node, NodeId, NodeKind, OverrideMethod, OverrideRequestArgs, RagStore, ResolveEntitiesOptions,
-    Store, StoreError, UpdateDocumentRequest, WikiId, OVERRIDE_ENDPOINTS,
+    DeclareCommunityOptions, DecodeError, DocumentId, Edge, EdgeKind, Graph, LegacyStore,
+    MergeFactsOptions, Node, NodeId, NodeKind, OverrideMethod, OverrideRequestArgs, RagStore,
+    ResolveEntitiesOptions, StoreError, UpdateDocumentRequest, WikiId, OVERRIDE_ENDPOINTS,
 };
 
 // ---------------------------------------------------------------------------
@@ -319,7 +319,7 @@ fn content_only_graph(doc: &DocumentId, names: &[&str]) -> Graph {
 }
 
 async fn fixture(
-    store: &Store,
+    store: &LegacyStore,
     tag: &str,
     nodes: &[&str],
 ) -> (WikiId, DocumentId, Vec<(DocumentId, NodeId)>) {
@@ -460,11 +460,11 @@ fn assert_token_envelope(envelope: &gnosis::Envelope, route: &str) -> u64 {
 
 /// §5.3 item 2 — the four no-move observables around a refusal, returned as the
 /// pre-call state so a caller can compare it after.
-fn store_state(store: &Store) -> (u64, u64, u64) {
+fn store_state(store: &LegacyStore) -> (u64, u64, u64) {
     (store.epoch(), store.journal_len(), store.committed_seq())
 }
 
-fn assert_nothing_landed(store: &Store, before: (u64, u64, u64), what: &str) {
+fn assert_nothing_landed(store: &LegacyStore, before: (u64, u64, u64), what: &str) {
     assert_eq!(
         store_state(store),
         before,
@@ -1076,7 +1076,7 @@ async fn override_request_decode_refusals_are_invalid_envelope_at_400() {
     // The decode layer holds no store handle at all (§3.2 item 2: "the engine
     // never sees a defaulted provenance"), so the no-store-effect half is
     // asserted against a live store that no refusal may touch.
-    let store = Store::new();
+    let store = LegacyStore::new();
     let before = store_state(&store);
 
     for method in [
@@ -1229,7 +1229,7 @@ fn checked_operations_take_authorship_positionally() {
 /// operation's own commit published.
 #[tokio::test]
 async fn checked_declare_and_summary_return_record_and_own_seq() {
-    let store = Store::new();
+    let store = LegacyStore::new();
     let (w, _doc, members) = fixture(&store, "a2-checked-12", &["n1", "n2"]).await;
 
     let before = store.committed_seq();
@@ -1318,7 +1318,7 @@ async fn checked_declare_and_summary_return_record_and_own_seq() {
 /// form), and the store type stays byte-frozen (tri-field).
 #[tokio::test]
 async fn checked_resolve_returns_result_authorship_and_own_seq() {
-    let store = Store::new();
+    let store = LegacyStore::new();
     let (w, _doc, members) = fixture(&store, "a2-checked-3", &["a", "b", "c"]).await;
     let canonical = members[0].clone();
 
@@ -1417,7 +1417,7 @@ async fn checked_resolve_returns_result_authorship_and_own_seq() {
 /// member, ties by first appearance).
 #[tokio::test]
 async fn checked_merge_returns_fact_with_rc_max_and_own_seq() {
-    let store = Store::new();
+    let store = LegacyStore::new();
     let (w, doc, members) = fixture(&store, "a2-checked-4", &["f1", "f2"]).await;
     let k1 = "fact-one".to_string();
     let k2 = "fact-two".to_string();
@@ -1519,7 +1519,7 @@ async fn checked_merge_returns_fact_with_rc_max_and_own_seq() {
 /// record carries the argument verbatim (pass-through asserted at both ends).
 #[tokio::test]
 async fn guard_route_1_is_vacuous_and_passes_through() {
-    let store = Store::new();
+    let store = LegacyStore::new();
     let (w, _doc, members) = fixture(&store, "a2-guard-1", &["n1"]).await;
 
     // Every rank is accepted, because there is no prior record to compare against
@@ -1553,7 +1553,7 @@ async fn guard_route_1_is_vacuous_and_passes_through() {
 /// landing**, and the pre-call record is byte-identical afterwards.
 #[tokio::test]
 async fn guard_route_2_refuses_a_differing_presentation_with_nothing_landing() {
-    let store = Store::new();
+    let store = LegacyStore::new();
     let (w, _doc, members) = fixture(&store, "a2-guard-2", &["n1", "n2"]).await;
     let (community, _) = store
         .declare_community_checked(&members, &declare_opts(&w, "first"), &human_senior())
@@ -1615,7 +1615,7 @@ async fn guard_route_2_refuses_a_differing_presentation_with_nothing_landing() {
 /// value accepts.
 #[tokio::test]
 async fn guard_route_3_write_once_sequence_and_untouched_aliases() {
-    let store = Store::new();
+    let store = LegacyStore::new();
     let (w, _doc, members) = fixture(&store, "a2-guard-3", &["a", "b", "c", "d"]).await;
     let canonical = members[0].clone();
     let aliases: Vec<(DocumentId, NodeId)> = members[1..].to_vec();
@@ -1749,7 +1749,7 @@ async fn guard_route_3_write_once_sequence_and_untouched_aliases() {
 /// never-resolved member beside the established canonical `a`.
 #[tokio::test]
 async fn refused_resolve_leaves_every_alias_mapping_unmoved() {
-    let store = Store::new();
+    let store = LegacyStore::new();
     let (w, _doc, members) = fixture(&store, "a2-r1a", &["a", "b", "c"]).await;
     let (a, b, c) = (members[0].clone(), members[1].clone(), members[2].clone());
 
@@ -1853,7 +1853,7 @@ async fn refused_resolve_leaves_every_alias_mapping_unmoved() {
 /// == Ok(None)`.
 #[tokio::test]
 async fn refused_resolve_does_not_repoint_a_never_resolved_member() {
-    let store = Store::new();
+    let store = LegacyStore::new();
     let (w, _doc, members) = fixture(&store, "a2-r1b", &["a", "b", "c"]).await;
     let (a, b, c) = (members[0].clone(), members[1].clone(), members[2].clone());
 
@@ -1968,7 +1968,7 @@ async fn refused_resolve_does_not_repoint_a_never_resolved_member() {
 /// FORCES the concurrency the clause is about.
 ///
 /// **The instrument: a hard rendezvous, no sleeps.** One store; **N = 4**
-/// concurrent checked calls, one per route; and a `Store::commit_seam` hook on
+/// concurrent checked calls, one per route; and a `LegacyStore::commit_seam` hook on
 /// the `"guard-held"` stage (`src/store/mod.rs:2540-2560`, the landed
 /// `tests/dd1_gate4_host_findings.rs:1799` precedent) that **parks every caller
 /// at its own commit's entry point** — i.e. after it has derived the `seq` it will
@@ -2034,7 +2034,7 @@ async fn concurrent_checked_calls_return_the_seq_their_own_commit_published() {
     ];
     let parties = ROUTES.len();
 
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let (w, doc, members) = fixture(&store, "a2-r2", &["n0", "n1", "n2", "n3", "n4", "n5"]).await;
     let (m0, m1, m2, m3, m4, m5) = (
         members[0].clone(),
@@ -2228,7 +2228,7 @@ async fn concurrent_checked_calls_return_the_seq_their_own_commit_published() {
 /// than exactly `{System, System}` is refused.
 #[tokio::test]
 async fn guard_route_3_engine_chosen_branch_requires_system_exactly() {
-    let store = Store::new();
+    let store = LegacyStore::new();
     let (w, _doc, members) = fixture(&store, "a2-guard-3n", &["a", "b"]).await;
 
     for differing in [
@@ -2278,7 +2278,7 @@ async fn guard_route_3_engine_chosen_branch_requires_system_exactly() {
 /// stays RESERVED.
 #[tokio::test]
 async fn guard_consults_no_ordering() {
-    let store = Store::new();
+    let store = LegacyStore::new();
     let (w, _doc, members) = fixture(&store, "a2-guard-order", &["n1"]).await;
     let (community, _) = store
         .declare_community_checked(&members, &declare_opts(&w, "s"), &agent_agent())
@@ -2312,7 +2312,7 @@ async fn guard_consults_no_ordering() {
 /// answers the landed refusal, not the guard's 400.
 #[tokio::test]
 async fn guard_order_refusals_precede_the_guard() {
-    let store = Store::new();
+    let store = LegacyStore::new();
     let (w, doc, members) = fixture(&store, "a2-guard-order2", &["f1", "f2"]).await;
     let k1 = "conflict-one".to_string();
     let k2 = "conflict-two".to_string();
@@ -2408,7 +2408,7 @@ async fn guard_order_refusals_precede_the_guard() {
 /// and `updated_at` is **NOT** a discriminator.
 #[tokio::test]
 async fn merge_retry_converges_and_is_not_suppressed() {
-    let store = Store::new();
+    let store = LegacyStore::new();
     let (w, doc, members) = fixture(&store, "a2-retry", &["f1", "f2", "f3"]).await;
     let k1 = "retry-one".to_string();
     let k2 = "retry-two".to_string();
@@ -3412,7 +3412,7 @@ fn override_handlers_do_not_read_committed_seq() {
 /// assertion is the **state** one.
 #[tokio::test]
 async fn guard_refusal_is_validation_error_class_and_leaves_nothing_landed() {
-    let store = Store::new();
+    let store = LegacyStore::new();
     let (w, _doc, members) = fixture(&store, "a2-guard-msg", &["n1"]).await;
     let (community, _) = store
         .declare_community_checked(&members, &declare_opts(&w, "s"), &human_senior())
@@ -3450,7 +3450,7 @@ async fn guard_refusal_is_validation_error_class_and_leaves_nothing_landed() {
 /// * the buckets are pairwise distinct and each is non-empty for its clause;
 /// * their total equals the pinned literal [`A2_SKIPPED_TOTAL`];
 /// * the **durable** bucket is a genuine skip, checked rather than claimed: this
-///   target opens **no** durable store (its cells construct `Store::new()` only),
+///   target opens **no** durable store (its cells construct `LegacyStore::new()` only),
 ///   which is why the durable merge instance is counted here and executed by no
 ///   cell (§13.4 item 5's own worked example).
 #[test]

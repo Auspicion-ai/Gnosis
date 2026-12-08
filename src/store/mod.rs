@@ -18,12 +18,12 @@
 //!   keyed by `(wikiId, documentId)`. Reads take per-shard `read()`; a
 //!   document's mutation (including the §4.1.4 optimistic-concurrency guard)
 //!   takes that shard's `write()`. No global store lock.
-//! - **ARC-SHARED-ENGINE** — the store is shared as `Arc<Store>` (or the engine
+//! - **ARC-SHARED-ENGINE** — the store is shared as `Arc<LegacyStore>` (or the engine
 //!   as `Arc<Gnosis>`) across tokio tasks. The `RagStore` trait methods below
 //!   return `Send` futures so they can be `tokio::spawn`-ed.
 //!
-//! The trait is a **concrete (non-`dyn`) seam**: it is consumed as `Arc<Store>`,
-//! which is exactly what the plan's engine shape (`store: Arc<Store>`) requires.
+//! The trait is a **concrete (non-`dyn`) seam**: it is consumed as `Arc<LegacyStore>`,
+//! which is exactly what the plan's engine shape (`store: Arc<LegacyStore>`) requires.
 
 use durable::CommitFailure;
 use serde::{Deserialize, Serialize};
@@ -1221,7 +1221,7 @@ fn edge_ids_of(graph: &Graph) -> Vec<EdgeIdRef> {
 }
 
 // ---------------------------------------------------------------------------
-// Store errors — mirrors the §4.1.3 / §6 fail-states
+// LegacyStore errors — mirrors the §4.1.3 / §6 fail-states
 // ---------------------------------------------------------------------------
 
 /// The store-level fail-states derived from §4.1.3, §4.1.4 and §6.
@@ -1347,7 +1347,7 @@ impl Error for StoreError {}
 /// shapes and fail-states follow §4.1.3/§4.1.4 exactly.
 ///
 /// The trait is `Send + Sync` and every method returns a `Send` future, so an
-/// implementation can be shared as `Arc<Store>` across tokio tasks
+/// implementation can be shared as `Arc<LegacyStore>` across tokio tasks
 /// (ARC-SHARED-ENGINE) and `tokio::spawn`-ed for concurrent reads/writes.
 pub trait RagStore: Send + Sync {
     /// `createDocument(wikiId, {title, tags?, author?}) → Document`.
@@ -1422,7 +1422,7 @@ pub trait RagStore: Send + Sync {
     // -----------------------------------------------------------------------
     // §4.2 — Knowledge-graph surface (added by the §4.2 TestWriter, GREEN now).
     //
-    // Implemented in `Store`. Exact signatures/return shapes/fail-states follow
+    // Implemented in `LegacyStore`. Exact signatures/return shapes/fail-states follow
     // §4.2.5–§4.2.9.
     // -----------------------------------------------------------------------
 
@@ -1585,7 +1585,7 @@ pub trait RagStore: Send + Sync {
     /// the canonical entity `(docId, nodeId)` for a resolved alias, or `None`
     /// when the alias has no recorded resolution. Added by the TestWriter so the
     /// CRITICAL #2 regression (resolveEntities must *persist*, not just return a
-    /// descriptor) can read the mapping back. GREEN — implemented in `Store`.
+    /// descriptor) can read the mapping back. GREEN — implemented in `LegacyStore`.
     fn entity_alias_canonical(
         &self,
         alias: &(DocumentId, NodeId),
@@ -1631,7 +1631,7 @@ pub trait RagStore: Send + Sync {
     /// journaled — not merely return a descriptor) can read the merge back.
     /// Failures: `ValidationError` (empty/whitespace fact key); `WikiNotFound`
     /// (unknown wiki, FS-2); `DocumentNotFound` (no such fact). GREEN — implemented
-    /// in `Store`.
+    /// in `LegacyStore`.
     fn get_fact(
         &self,
         wiki_id: &WikiId,
@@ -1661,7 +1661,7 @@ pub trait RagStore: Send + Sync {
 
     // -----------------------------------------------------------------------
     // §4.3 — Fact/citation tracking surface (added by the §4.3 TestWriter,
-    // GREEN now; derived from §4.3.1–§4.3.4 and implemented in `Store`).
+    // GREEN now; derived from §4.3.1–§4.3.4 and implemented in `LegacyStore`).
     // -----------------------------------------------------------------------
 
     /// `listFacts(wikiId, {state?, page?, pageSize?}) → {items, total, page,
@@ -1936,7 +1936,7 @@ pub trait RagStore: Send + Sync {
 }
 
 // ---------------------------------------------------------------------------
-// Store implementation — GREEN (the §4.1/§4.2/§4.3/§4.4 behavior is implemented:
+// LegacyStore implementation — GREEN (the §4.1/§4.2/§4.3/§4.4 behavior is implemented:
 // sharded RwLock store, optimistic concurrency under the shard write lock,
 // publish gate, delete integrity gate — including the §4.3 fact-citation check —
 // and the §4.3 fact/citation surface).
@@ -1969,19 +1969,20 @@ impl StoreShard {
     }
 }
 
-/// The authoritative document store (§4.1). Shared as `Arc<Store>` across tokio
+/// The authoritative document store (§4.1). Shared as `Arc<LegacyStore>` across tokio
 /// tasks (ARC-SHARED-ENGINE). A document's shard `write()` guards its mutation
 /// critical section (compare-base-revision → apply → bump, §4.1.4). No global
 /// store lock — reads take per-shard `read()` and proceed concurrently.
 #[derive(Debug)]
-pub struct Store {
+#[doc(hidden)]
+pub struct LegacyStore {
     /// Fixed-size lock-striped document shards.
     shards: Box<[RwLock<StoreShard>]>,
     /// The set of explicitly created wikis (§4.1.2).
     wikis: RwLock<HashMap<WikiId, Wiki>>,
     /// Monotonic id source for new documents/wikis.
     next_id: AtomicU64,
-    /// Store-wide **reference-integrity** lock (DELETE TOCTOU fix, §4.4.5).
+    /// LegacyStore-wide **reference-integrity** lock (DELETE TOCTOU fix, §4.4.5).
     ///
     /// `delete_document` takes it as `write()` for its whole scan+remove so the
     /// reference scan and the removal are atomic against concurrency referrer
@@ -2094,12 +2095,12 @@ pub struct Store {
     /// Today this is only a **host** — it stores the provider but the §4.5
     /// Implementer wires it (reads it) inside `vector_query`/`hybrid_query`/
     /// HyDE routing; no retrieval logic lives here. The `EmbeddingProviderSlot`
-    /// newtype keeps the `#[derive(Debug)]` on `Store` (the trait object itself
+    /// newtype keeps the `#[derive(Debug)]` on `LegacyStore` (the trait object itself
     /// is not `Debug`; the slot prints as an opaque `<injected>` marker).
     #[allow(dead_code)] // stub seam — read by the §4.5 Implementer's vector wire.
     embedding_provider: EmbeddingProviderSlot,
     // -----------------------------------------------------------------------
-    // D-D1 — the durable store's own fields (§2.3–§2.15). `Store::new()` leaves
+    // D-D1 — the durable store's own fields (§2.3–§2.15). `LegacyStore::new()` leaves
     // both empty/healthy, so every in-memory store reads `durability() ==
     // InMemory` and touches no filesystem (§2.9's unset-knob semantics).
     // -----------------------------------------------------------------------
@@ -2117,7 +2118,7 @@ pub struct Store {
     /// **GATE-4 RE-CHECK FIX PASS (H-1)** — the **commit seam** (test-only,
     /// `#[doc(hidden)]`): the deterministic observing point the commit-ordering
     /// finding needs, because no black-box test can force the window. `None` in
-    /// production (and at every `src/` call site); see `Store::commit_seam`.
+    /// production (and at every `src/` call site); see `LegacyStore::commit_seam`.
     commit_seam: CommitSeamSlot,
     // -----------------------------------------------------------------------
     // D-D2 (§2.15.A) — the retention trim's own per-store cells. Both are read
@@ -2137,7 +2138,7 @@ pub struct Store {
 }
 
 /// The commit seam's hook shape (H-1): called with one of the two stage tokens
-/// `Store::commit_seam` documents.
+/// `LegacyStore::commit_seam` documents.
 type CommitSeamHook = Arc<dyn Fn(&'static str) + Send + Sync>;
 
 /// H-2's per-key pre-image record: `(key, the value before this mutation, the value
@@ -2148,7 +2149,7 @@ type AliasTouch = (
     Option<(DocumentId, NodeId)>,
 );
 
-/// Stub seam slot so `Store`'s `#[derive(Debug)]` stays intact while carrying the
+/// Stub seam slot so `LegacyStore`'s `#[derive(Debug)]` stays intact while carrying the
 /// test-only commit seam (a non-`Debug` trait object). Debug prints an opaque
 /// marker — the hook itself is never formatted and is never a store value.
 #[derive(Default)]
@@ -2162,7 +2163,7 @@ impl std::fmt::Debug for CommitSeamSlot {
     }
 }
 
-/// Stub seam slot so `Store`'s `#[derive(Debug)]` stays intact while carrying
+/// Stub seam slot so `LegacyStore`'s `#[derive(Debug)]` stays intact while carrying
 /// `Option<Arc<dyn EmbeddingProvider>>` (a non-`Debug` trait object). Debug
 /// prints an opaque marker — the provider itself is never formatted.
 #[derive(Default)]
@@ -2188,13 +2189,13 @@ struct TripleRecord {
     created_at: String,
 }
 
-impl Store {
+impl LegacyStore {
     /// Create an empty store with a fixed number of shards.
     pub fn new() -> Self {
         let shards = (0..SHARD_COUNT)
             .map(|_| RwLock::new(StoreShard::default()))
             .collect();
-        Store {
+        LegacyStore {
             shards,
             wikis: RwLock::new(HashMap::new()),
             next_id: AtomicU64::new(0),
@@ -2360,9 +2361,9 @@ impl Store {
     ///
     /// Documented as the **wire cursor** (cache invalidation, resync and de-dup
     /// ONLY — never a revision, never point-in-time, never a validation token),
-    /// **distinct in naming/documentation/scope** from [`Store::epoch`] (the
+    /// **distinct in naming/documentation/scope** from [`LegacyStore::epoch`] (the
     /// journal/derived-index counter, also read by U6's freshness predicate) and
-    /// [`Store::journal_len`] (the journal's length). **Value-equality caveat
+    /// [`LegacyStore::journal_len`] (the journal's length). **Value-equality caveat
     /// (§2.1, pinned):** at the same instant this returns the **same value**
     /// `epoch()` does — the distinction is naming/documentation/scope, **not** a
     /// second counter. Total; an out-of-window cursor is not an accessor error
@@ -2394,7 +2395,7 @@ impl Store {
     }
 
     /// U4 §2.1 — **the FLOOR SEAM (test-only, `#[doc(hidden)]`, G1)**: the ONLY
-    /// way a test supplies a floor. Raises [`Store::retention_floor`]
+    /// way a test supplies a floor. Raises [`LegacyStore::retention_floor`]
     /// monotonically **toward** `floor`, **clamped to the head** — the effective
     /// floor is exactly `max(current_floor, min(floor, head))` with
     /// `head == epoch()` — and **returns** the effective floor. A `floor` at or
@@ -2702,7 +2703,7 @@ impl Store {
     ///
     /// The reader hands back a `&Path` borrowed from the store's own record of the
     /// configured path. That record is written **exactly once**, by the durable
-    /// constructor (`configure_durable` is its only writer), and a `Store` is not
+    /// constructor (`configure_durable` is its only writer), and a `LegacyStore` is not
     /// `Sync`-mutated after construction for this field — so the borrow is stable
     /// for the handle's lifetime and no caller can observe a torn value.
     pub fn durable_write_path(&self) -> Option<&std::path::Path> {
@@ -3056,7 +3057,7 @@ impl Store {
     }
 
     /// The declared communities whose member set intersects `locs` — the **exact**
-    /// predicate [`Store::mark_communities_stale`] flips on (§4.4.1a/§4.4.3), kept
+    /// predicate [`LegacyStore::mark_communities_stale`] flips on (§4.4.1a/§4.4.3), kept
     /// as one predicate so the pre-image below can never miss a key the flip
     /// touches (or name one it cannot).
     fn communities_touching(&self, locs: &[(DocumentId, NodeId)]) -> Vec<CommunityId> {
@@ -3480,13 +3481,13 @@ impl Store {
     }
 }
 
-impl Default for Store {
+impl Default for LegacyStore {
     fn default() -> Self {
-        Store::new()
+        LegacyStore::new()
     }
 }
 
-impl RagStore for Store {
+impl RagStore for LegacyStore {
     async fn create_document(
         &self,
         wiki_id: &WikiId,
@@ -3845,7 +3846,7 @@ impl RagStore for Store {
                         return Err(StoreError::UnresolvedReference);
                     }
                 }
-                // 2. Derived target-liveness gate (adversarial #4). Store-supplied
+                // 2. Derived target-liveness gate (adversarial #4). LegacyStore-supplied
                 //    `state` is fabricated input, not ground truth — the true state
                 //    is derived from the target `(documentId, nodeId)` being live
                 //    (exists + not archived) or a committed fact (§4.4.1). Cross-wiki
@@ -4111,7 +4112,7 @@ impl RagStore for Store {
     // -----------------------------------------------------------------------
     // §4.2 — graph surface (GREEN).
     //
-    // Implemented in `Store` (§4.2.5–§4.2.9, GRAPH-OWNS-RELATION-AND-MERGE).
+    // Implemented in `LegacyStore` (§4.2.5–§4.2.9, GRAPH-OWNS-RELATION-AND-MERGE).
     // They must NOT add fields to the frozen `Node`/`Edge` types (§4.1).
     // -----------------------------------------------------------------------
 
@@ -4275,7 +4276,7 @@ impl RagStore for Store {
         self.read_node(&subject.0, &subject.1)?;
         self.read_node(&object.0, &object.1)?;
         let now = iso_now();
-        // Store the triple as a `Relation` edge owned by the subject's graph
+        // LegacyStore the triple as a `Relation` edge owned by the subject's graph
         // (§4.2.7.2). Acquire only the subject shard write lock (the object's
         // node was validated above).
         {
@@ -5893,7 +5894,7 @@ impl RagStore for Store {
     // lexical BM25 + vector legs (§4.5.3/§4.5.3a), provenance traces (§4.3.3),
     // the query-audit recording (§4.3.4), the agent-memory profile summary
     // (§4.5.4), and the SSE stream surface (§4.6.1). Pure helpers live in the
-    // `impl Store` block / module fns below.
+    // `impl LegacyStore` block / module fns below.
     // -----------------------------------------------------------------------
 
     async fn rag_query(
@@ -5902,7 +5903,7 @@ impl RagStore for Store {
         options: &RagQueryOptions,
     ) -> Result<RagResult, StoreError> {
         // §4.6.1. Validate options (FS-3) then honor EngineUnavailable (FS-8).
-        Store::validate_rag_options(query, options)?;
+        LegacyStore::validate_rag_options(query, options)?;
         let mode = options.mode.unwrap_or(QueryMode::Flat);
         // Engine-readiness gate. `EngineUnavailable` when the engine is not
         // `READY` and the mode needs the retrieval subsystems. `graph` mode is a
@@ -6010,7 +6011,7 @@ impl RagStore for Store {
         // mirroring `rag_query`'s mode-aware readiness gate. On success the stream
         // emits the full `RagResult` as a `Result` chunk then `Done`; a fail-state
         // is emitted as an `Error` chunk then the stream closes.
-        Store::validate_rag_options(query, options)?;
+        LegacyStore::validate_rag_options(query, options)?;
         if options.mode.unwrap_or(QueryMode::Flat) != QueryMode::Graph
             && *self.engine_state.read().unwrap() != EngineState::Ready
         {
@@ -6853,7 +6854,7 @@ fn roll_back_alias_touches(
 // the `RagStore` §4.5 surface routes through.
 // ---------------------------------------------------------------------------
 
-impl Store {
+impl LegacyStore {
     /// §4.6.1 / FS-3 — validate the `ragQuery`/`ragStream` options before any
     /// work. Mirrors the §4.6.1 fail-state catalogue for the representable cases.
     fn validate_rag_options(query: &str, options: &RagQueryOptions) -> Result<(), StoreError> {
@@ -7868,14 +7869,14 @@ impl Store {
 // ---------------------------------------------------------------------------
 // D-3 (`docs/specs/relate-cutover-spec.md` §13) — the in-memory vector-index
 // build. The boot calls this for a `Reachable` provider and installs the result
-// through `Store::install_vector_index`; nothing is persisted and nothing is
+// through `LegacyStore::install_vector_index`; nothing is persisted and nothing is
 // validated at the next boot (there is no derived artifact). `P-IM-10`…`P-IM-15`
 // and `P-TP-5` are the retained rows that cover this build; their claims are
 // unchanged except that "no provider ⇒ `Ok(None)`" is now the caller's own shape
 // (a provider is a parameter, never an `Option` inside the build).
 // ---------------------------------------------------------------------------
 //
-// **The body lives in this module** because the corpus walk reads `Store.shards`
+// **The body lives in this module** because the corpus walk reads `LegacyStore.shards`
 // and `StoreShard.docs`, both module-private, so no accessor or test hook is
 // added; only the function's **name** is re-exported from `src/lib.rs`.
 //
@@ -7895,7 +7896,7 @@ impl Store {
 // `binary` field is deliberately **not** built (the coarse first pass degrades to
 // the full field without error).
 pub async fn build_vector_index(
-    store: &Store,
+    store: &LegacyStore,
     provider: &Arc<dyn EmbeddingProvider>,
 ) -> Result<VectorIndex, StoreError> {
     // (2) The corpus: every node of every document in every shard (all wikis, all

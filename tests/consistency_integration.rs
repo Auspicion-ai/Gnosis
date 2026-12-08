@@ -67,8 +67,8 @@ use std::sync::Arc;
 
 use gnosis::{
     CommunityId, ConsistencyReferenceReport, CreateDocumentRequest, DeclareCommunityOptions,
-    DocState, Document, DocumentId, Edge, EdgeKind, Graph, Node, NodeId, NodeKind, RagStore,
-    ReferenceState, Store, StoreError, UpdateDocumentRequest, WikiId,
+    DocState, Document, DocumentId, Edge, EdgeKind, Graph, LegacyStore, Node, NodeId, NodeKind,
+    RagStore, ReferenceState, StoreError, UpdateDocumentRequest, WikiId,
 };
 
 // ---------------------------------------------------------------------------
@@ -161,11 +161,11 @@ fn edge(
     }
 }
 
-async fn new_wiki(store: &Store, name: &str) -> WikiId {
+async fn new_wiki(store: &LegacyStore, name: &str) -> WikiId {
     store.create_wiki(name).await.unwrap().wiki_id
 }
 
-async fn new_doc(store: &Store, w: &WikiId, title: &str) -> Document {
+async fn new_doc(store: &LegacyStore, w: &WikiId, title: &str) -> Document {
     store
         .create_document(
             w,
@@ -179,7 +179,7 @@ async fn new_doc(store: &Store, w: &WikiId, title: &str) -> Document {
         .unwrap()
 }
 
-async fn apply_graph(store: &Store, doc: &Document, graph: Graph) {
+async fn apply_graph(store: &LegacyStore, doc: &Document, graph: Graph) {
     let cur = store.get_document(&doc.document_id).await.unwrap();
     store
         .update_document(
@@ -223,7 +223,7 @@ fn citation_graph(doc: &DocumentId) -> Graph {
 /// Create a fact `fact_key` with value `value` in `src_doc` (grounded in its
 /// `cite` node). Returns the fact's graph location `(document_id, node_id)`.
 async fn seed_fact(
-    store: &Store,
+    store: &LegacyStore,
     w: &WikiId,
     src_doc: &Document,
     fact_key: &str,
@@ -269,7 +269,7 @@ fn find_row<'a>(
 /// "On fact update"). RED — `get_consistency_report`/`community_state` are stubs.
 #[tokio::test]
 async fn fact_update_marks_embeds_stale_links_resolved_and_community_stale() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let w2 = new_wiki(&store, "w2").await;
 
@@ -426,7 +426,7 @@ async fn fact_update_marks_embeds_stale_links_resolved_and_community_stale() {
 /// `embed` to it `STALE` (§4.4.2/§4.4.3). RED — `get_consistency_report` stub.
 #[tokio::test]
 async fn archiving_target_marks_link_broken_and_embed_stale() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
 
     // Target doc with two nodes.
@@ -537,7 +537,7 @@ async fn archiving_target_marks_link_broken_and_embed_stale() {
 /// RED — `community_state` stub.
 #[tokio::test]
 async fn member_node_change_marks_community_stale() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "member-host").await;
 
@@ -628,7 +628,7 @@ async fn member_node_change_marks_community_stale() {
 /// RED — `community_state` stub (and the fail-state is not enforced).
 #[tokio::test]
 async fn community_state_unknown_is_community_not_found() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let err = store
         .community_state(&CommunityId("ghost".into()))
         .await
@@ -646,7 +646,7 @@ async fn community_state_unknown_is_community_not_found() {
 /// stub.
 #[tokio::test]
 async fn consistency_report_lists_every_reference_with_fields() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let w2 = new_wiki(&store, "w2").await;
 
@@ -762,7 +762,7 @@ async fn consistency_report_lists_every_reference_with_fields() {
 /// RED — `get_consistency_report` stub.
 #[tokio::test]
 async fn consistency_report_unknown_wiki_is_wiki_not_found() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let err = store
         .get_consistency_report(&wiki("ghost"))
         .await
@@ -779,7 +779,7 @@ async fn consistency_report_unknown_wiki_is_wiki_not_found() {
 /// stub.
 #[tokio::test]
 async fn resync_embed_updates_snapshot_and_bumps_revision() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let src = new_doc(&store, &w, "source").await;
     let fact_loc = seed_fact(&store, &w, &src, "license", "MIT").await;
@@ -856,7 +856,7 @@ async fn resync_embed_updates_snapshot_and_bumps_revision() {
 /// RED — `re_sync_embed` stub.
 #[tokio::test]
 async fn resync_embed_unknown_document_is_document_not_found() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let err = store
         .re_sync_embed(&did("ghost"), &nid("em"))
         .await
@@ -869,7 +869,7 @@ async fn resync_embed_unknown_document_is_document_not_found() {
 /// and `community_state` stubs.
 #[tokio::test]
 async fn rederive_community_clears_stale_flag() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "host").await;
     let m = content_node(&doc.document_id, "member1", "v1");
@@ -966,7 +966,7 @@ async fn rederive_community_clears_stale_flag() {
 /// RED — `re_derive_community` stub.
 #[tokio::test]
 async fn rederive_community_unknown_is_community_not_found() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let err = store
         .re_derive_community(&CommunityId("ghost".into()))
         .await
@@ -984,7 +984,7 @@ async fn rederive_community_unknown_is_community_not_found() {
 /// RED because `re_sync_embed` is a stub.
 #[tokio::test]
 async fn stale_embed_blocks_publish_until_resynced() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let src = new_doc(&store, &w, "source").await;
     let fact_loc = seed_fact(&store, &w, &src, "license", "MIT").await;
@@ -1050,7 +1050,7 @@ async fn stale_embed_blocks_publish_until_resynced() {
 /// succeeds).
 #[tokio::test]
 async fn stale_community_blocks_publish_until_rederived() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "doc").await;
     let m = content_node(&doc.document_id, "member1", "v1");
@@ -1141,7 +1141,7 @@ async fn stale_community_blocks_publish_until_rederived() {
 /// stub.
 #[tokio::test]
 async fn broken_link_blocks_publish_even_after_resync_of_unrelated_embed() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let src = new_doc(&store, &w, "source").await;
     let fact_loc = seed_fact(&store, &w, &src, "license", "MIT").await;
@@ -1218,7 +1218,7 @@ async fn broken_link_blocks_publish_even_after_resync_of_unrelated_embed() {
 /// state). RED — `re_sync_embed`/`get_consistency_report` stubs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_resync_of_same_embed_is_atomic() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let src = new_doc(&store, &w, "source").await;
     let fact_loc = seed_fact(&store, &w, &src, "license", "MIT").await;
@@ -1314,7 +1314,7 @@ async fn concurrent_resync_of_same_embed_is_atomic() {
 /// from the API surface, so ordering is pinned by the F4 repoint test instead.
 #[tokio::test]
 async fn resync_embed_after_fact_change_carries_new_canonical() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let src = new_doc(&store, &w, "source").await;
     let fact_loc = seed_fact(&store, &w, &src, "f", "A").await;
@@ -1403,7 +1403,7 @@ async fn resync_embed_after_fact_change_carries_new_canonical() {
 /// assertion (repoint → `BROKEN`) fails.
 #[tokio::test]
 async fn repointing_link_restamps_state_from_target_liveness() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
 
     // A live target doc with a real node `n1`.
@@ -1504,7 +1504,7 @@ async fn repointing_link_restamps_state_from_target_liveness() {
 /// (embed) without checking whether the target exists / is live.
 #[tokio::test]
 async fn none_state_reference_edges_derive_from_target_liveness() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
 
     // A target doc with one node, to be archived for the embed half.
@@ -1614,7 +1614,7 @@ async fn none_state_reference_edges_derive_from_target_liveness() {
 /// unconditionally, even a live link that snapshots nothing.
 #[tokio::test]
 async fn crosslink_live_link_with_none_state_is_resolved() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let w2 = new_wiki(&store, "w2").await;
 
@@ -1680,7 +1680,7 @@ async fn crosslink_live_link_with_none_state_is_resolved() {
 /// present at update time misses B, so it stays stale-but-reported-fresh.)
 #[tokio::test]
 async fn propagation_covers_embeds_created_after_fact_update() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let src = new_doc(&store, &w, "source").await;
     let fact_loc = seed_fact(&store, &w, &src, "f", "A").await;
@@ -1802,7 +1802,7 @@ async fn propagation_covers_embeds_created_after_fact_update() {
 /// revisions are NOT bumped.
 #[tokio::test]
 async fn fact_propagation_bumps_referencing_document_revision() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let src = new_doc(&store, &w, "source").await;
     let fact_loc = seed_fact(&store, &w, &src, "f", "A").await;
@@ -1888,7 +1888,7 @@ async fn fact_propagation_bumps_referencing_document_revision() {
 /// fixed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn publish_fact_commit_resync_stress_completes() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let src = new_doc(&store, &w, "source").await;
     let fact_loc = seed_fact(&store, &w, &src, "f", "A").await;
@@ -1998,7 +1998,7 @@ async fn publish_fact_commit_resync_stress_completes() {
 /// propagation and `get_consistency_report` stubs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_fact_update_with_report_reads_are_coherent() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let src = new_doc(&store, &w, "source").await;
     let fact_loc = seed_fact(&store, &w, &src, "license", "MIT").await;

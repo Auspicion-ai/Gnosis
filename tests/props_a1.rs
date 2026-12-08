@@ -97,9 +97,9 @@
 
 use gnosis::{
     open_store, Authority, Authorship, AuthorshipSource, CandidateFact, CommunityState,
-    CreateDocumentRequest, DeclareCommunityOptions, DocumentId, Edge, EdgeKind, Graph,
-    MergeFactsOptions, Node, NodeId, NodeKind, RagStore, ResolveEntitiesOptions, Store,
-    StoreConfig, UpdateFactRequest, WikiId,
+    CreateDocumentRequest, DeclareCommunityOptions, DocumentId, Edge, EdgeKind, Graph, LegacyStore,
+    MergeFactsOptions, Node, NodeId, NodeKind, RagStore, ResolveEntitiesOptions, StoreConfig,
+    UpdateFactRequest, WikiId,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -342,7 +342,7 @@ fn content_only_graph(doc: &DocumentId, names: &[&str]) -> Graph {
     }
 }
 
-async fn apply_graph(store: &Store, doc: &DocumentId, graph: Graph) {
+async fn apply_graph(store: &LegacyStore, doc: &DocumentId, graph: Graph) {
     let cur = store.get_document(doc).await.unwrap();
     store
         .update_document(
@@ -359,7 +359,7 @@ async fn apply_graph(store: &Store, doc: &DocumentId, graph: Graph) {
 }
 
 async fn fixture(
-    store: &Store,
+    store: &LegacyStore,
     tag: &str,
     nodes: &[&str],
 ) -> (WikiId, DocumentId, Vec<(DocumentId, NodeId)>) {
@@ -1276,7 +1276,7 @@ async fn p_im_34_provenance_corpus_round_trip() {
 async fn p_im_35_merge_authority_max() {
     let mut cexes: Vec<String> = Vec::new();
     let mut cases = 0u32;
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let (w, doc, members) = fixture(&store, "merge35", &["n1"]).await;
     let cite = vec![members[0].clone()];
 
@@ -1530,7 +1530,7 @@ async fn p_im_36_accessor_purity_and_system_rule() {
     let mut rng = Rng::seeded(row_seed(A1PIM36));
     let mut cexes: Vec<String> = Vec::new();
     let mut cases = 0u32;
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
 
     // (1) Purity: read-after-read equality, and the read moves no revision and no
     // journal entry across all 25 (source, rank) pairs.
@@ -1743,7 +1743,7 @@ async fn p_im_36_accessor_purity_and_system_rule() {
 async fn p_im_37_non_fabricability() {
     let mut cexes: Vec<String> = Vec::new();
     let mut cases = 0u32;
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let (w, doc, members) = fixture(&store, "nf37", &["n1", "n2"]).await;
     let cite = vec![members[0].clone()];
 
@@ -2086,7 +2086,7 @@ async fn p_sm_10_rederive_preserves_provenance() {
     // zero, so the `mut` is allowed for the platform-conditional half.
     #[allow(unused_mut)]
     let mut skips = 0u32;
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
 
     for (i, rank) in RANKS.iter().enumerate() {
         for shape in 0..5usize {
@@ -2542,7 +2542,7 @@ async fn p_tp_8_reserved_variant_negative_probe() {
 /// trait's `;`-terminated declaration and miss the impl entirely (the under-defended
 /// probe the row's round-3 re-derivation names). Each needle is therefore taken from
 /// the region **after** the trait declaration's closing `;`, which is where
-/// `impl RagStore for Store` begins.
+/// `impl RagStore for LegacyStore` begins.
 const SEVEN_SURFACE_IMPLS: [&str; 7] = [
     "async fn declare_community(",
     "async fn update_community_summary(",
@@ -2562,13 +2562,13 @@ const SANCTIONED_RC_REDUCE: &str = "cand.authority>best.authority";
 /// The impl whose body is the R-C reduce's home (`merge_facts`, §4.2 item 4).
 const RC_REDUCE_SURFACE: &str = "async fn merge_facts(";
 
-/// The byte offset at which `impl RagStore for Store` begins — the sweep's read
+/// The byte offset at which `impl RagStore for LegacyStore` begins — the sweep's read
 /// region (§7.1 `P-TP-8`'s *"the seven impl bodies located by content"*). Taken by
 /// the impl block's own text, never by a line number.
 fn impl_region_start() -> usize {
     let at = STORE_SRC
-        .find("\nimpl RagStore for Store {")
-        .expect("the tree carries `impl RagStore for Store`");
+        .find("\nimpl RagStore for LegacyStore {")
+        .expect("the tree carries `impl RagStore for LegacyStore`");
     at + 1
 }
 
@@ -2761,7 +2761,7 @@ fn authority_comparison_in_refusal_path(src: &str) -> Option<String> {
 /// (`ValidationError` / `ConflictError` / `*NotFound`) — never a rejection
 /// attributable to authority. Returns the first counterexample, or `None`.
 async fn authority_rank_behavioral_negative() -> Option<String> {
-    let store = Store::new();
+    let store = LegacyStore::new();
     let (w, doc, members) = fixture(&store, "tp8beh", &["n1", "n2"]).await;
     let cite = vec![members[0].clone()];
     let mut problem: Option<String> = None;

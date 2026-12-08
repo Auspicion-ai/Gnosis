@@ -99,8 +99,8 @@ use gnosis::wire::error::WireCodeRow;
 use gnosis::{
     decode_override_request, route_bijection, server_status, Authority, Authorship,
     AuthorshipSource, CreateDocumentRequest, DeclareCommunityOptions, DecodeError, DocumentId,
-    Edge, EdgeKind, Envelope, Graph, MergeFactsOptions, Node, NodeId, NodeKind, OverrideMethod,
-    OverrideRequestArgs, RagStore, ResolveEntitiesOptions, Store, StoreError,
+    Edge, EdgeKind, Envelope, Graph, LegacyStore, MergeFactsOptions, Node, NodeId, NodeKind,
+    OverrideMethod, OverrideRequestArgs, RagStore, ResolveEntitiesOptions, StoreError,
     UpdateDocumentRequest, WikiId,
 };
 
@@ -440,7 +440,7 @@ fn content_only_graph(doc: &DocumentId, names: &[&str]) -> Graph {
 }
 
 async fn fixture(
-    store: &Store,
+    store: &LegacyStore,
     tag: &str,
     nodes: &[&str],
 ) -> (WikiId, DocumentId, Vec<(DocumentId, NodeId)>) {
@@ -496,7 +496,7 @@ fn merge_opts(w: &WikiId, canonical_key: &str) -> MergeFactsOptions {
 }
 
 /// The four no-move observables (§5.3 item 2), returned as the pre-call state.
-fn store_state(store: &Store) -> (u64, u64, u64) {
+fn store_state(store: &LegacyStore) -> (u64, u64, u64) {
     (store.epoch(), store.journal_len(), store.committed_seq())
 }
 
@@ -1731,7 +1731,7 @@ async fn p_im_40_authorship_required_and_pinned() {
     let mut cases: u32 = 0;
 
     for route in [Route::Declare, Route::Summary, Route::Resolve, Route::Merge] {
-        let store = Store::new();
+        let store = LegacyStore::new();
         let (w, doc, members) = fixture(&store, &format!("a2p40-{cases}"), &["n1", "n2"]).await;
         let presented = human_senior();
         // Route 2's target record and route 4's members, created BEFORE the call so
@@ -1998,7 +1998,7 @@ async fn p_im_41_equality_guard_no_silent_overwrite() {
     // --- route 1: vacuous, the pass-through is asserted for every presentation.
     for presented in &presentations {
         cases += 1;
-        let store = Store::new();
+        let store = LegacyStore::new();
         let (w, _doc, members) = fixture(&store, &format!("a2p41-r1-{cases}"), &["n1"]).await;
         match store
             .declare_community_checked(&members, &declare_opts(&w, "s"), presented)
@@ -2025,7 +2025,7 @@ async fn p_im_41_equality_guard_no_silent_overwrite() {
     // --- route 2: the record's CURRENT authorship is `would_record`.
     for presented in &presentations {
         cases += 1;
-        let store = Store::new();
+        let store = LegacyStore::new();
         let (w, _doc, members) = fixture(&store, &format!("a2p41-r2-{cases}"), &["n1"]).await;
         // The declared record's authorship — the route-2 `would_record`. Bound here
         // (not re-called in a format capture: Rust captures cannot hold calls).
@@ -2102,7 +2102,7 @@ async fn p_im_41_equality_guard_no_silent_overwrite() {
     // --- route 3, `Some(c)`: `Some(a) ⇒ a`, `None ⇒ presented` (write-once).
     for presented in &presentations {
         cases += 1;
-        let store = Store::new();
+        let store = LegacyStore::new();
         let (w, _doc, members) = fixture(&store, &format!("a2p41-r3-{cases}"), &["a", "b"]).await;
         let canonical = members[0].clone();
         store
@@ -2181,7 +2181,7 @@ async fn p_im_41_equality_guard_no_silent_overwrite() {
     // --- route 4: `would_record` is the R-C `max` over the named members.
     for presented in &presentations {
         cases += 1;
-        let store = Store::new();
+        let store = LegacyStore::new();
         let (w, doc, members) = fixture(&store, &format!("a2p41-r4-{cases}"), &["f1", "f2"]).await;
         for (key, rank, member) in [
             ("k1", agent_agent(), members[0].clone()),
@@ -2241,7 +2241,7 @@ async fn p_im_41_equality_guard_no_silent_overwrite() {
     // --- route 3, the engine-chosen `None` branch: `{System, System}` exactly.
     for presented in &presentations {
         cases += 1;
-        let store = Store::new();
+        let store = LegacyStore::new();
         let (w, _doc, members) = fixture(&store, &format!("a2p41-r3n-{cases}"), &["a", "b"]).await;
         match store
             .resolve_entities_checked(&members, &resolve_opts(&w, None), presented)
@@ -2268,7 +2268,7 @@ async fn p_im_41_equality_guard_no_silent_overwrite() {
     // --- the `{System, System}` acceptance half and the merge `max` refusal.
     cases += 1;
     {
-        let store = Store::new();
+        let store = LegacyStore::new();
         let (w, _doc, members) = fixture(&store, &format!("a2p41-sys-{cases}"), &["a", "b"]).await;
         match store
             .resolve_entities_checked(&members, &resolve_opts(&w, None), &system_au())
@@ -2292,7 +2292,7 @@ async fn p_im_41_equality_guard_no_silent_overwrite() {
     }
     cases += 1;
     {
-        let store = Store::new();
+        let store = LegacyStore::new();
         let (w, doc, members) = fixture(&store, &format!("a2p41-max-{cases}"), &["f1", "f2"]).await;
         for (key, rank, member) in [
             ("k1", agent_agent(), members[0].clone()),
@@ -2321,7 +2321,7 @@ async fn p_im_41_equality_guard_no_silent_overwrite() {
     // presentation ⇒ `ConflictError` 409, never the guard's 400.
     cases += 1;
     {
-        let store = Store::new();
+        let store = LegacyStore::new();
         let (w, doc, members) =
             fixture(&store, &format!("a2p41-order-{cases}"), &["f1", "f2"]).await;
         store
@@ -2373,7 +2373,7 @@ async fn p_im_41_equality_guard_no_silent_overwrite() {
     // last-wins, would accept it.
     cases += 1;
     {
-        let store = Store::new();
+        let store = LegacyStore::new();
         let (w, doc, members) = fixture(&store, &format!("a2p41-tie-{cases}"), &["f1", "f2"]).await;
         let first = au(AuthorshipSource::Agent, Authority::HumanSenior);
         let second = au(AuthorshipSource::Human, Authority::HumanSenior);
@@ -2445,7 +2445,7 @@ async fn p_im_41_equality_guard_no_silent_overwrite() {
     // props-corpus twin of the conformance target's F-1 regression.)
     cases += 1;
     {
-        let store = Store::new();
+        let store = LegacyStore::new();
         let (w, _doc, members) =
             fixture(&store, &format!("a2p41-alias-{cases}"), &["a", "b", "c"]).await;
         let (a, b, c) = (members[0].clone(), members[1].clone(), members[2].clone());
@@ -2510,7 +2510,7 @@ async fn p_im_41_equality_guard_no_silent_overwrite() {
     // call must not move it.
     cases += 1;
     {
-        let store = Store::new();
+        let store = LegacyStore::new();
         let (w, _doc, members) =
             fixture(&store, &format!("a2p41-repoint-{cases}"), &["a", "b", "c"]).await;
         let (a, b, c) = (members[0].clone(), members[1].clone(), members[2].clone());
@@ -2602,7 +2602,7 @@ async fn p_im_42_merge_retry_converges() {
 
     for i in 0..8u32 {
         cases += 1;
-        let store = Store::new();
+        let store = LegacyStore::new();
         let (w, doc, members) = fixture(&store, &format!("a2p42-{i}"), &["f1", "f2", "f3"]).await;
         let k1 = "retry-one".to_string();
         let k2 = "retry-two".to_string();
@@ -2732,7 +2732,7 @@ async fn p_im_42_merge_retry_converges() {
     // it asserts the same convergence/non-suppression observables across the retry.
     cases += 1;
     {
-        let store = Store::new();
+        let store = LegacyStore::new();
         let (w, doc, members) = fixture(&store, &format!("a2p42-tie-{cases}"), &["f1", "f2"]).await;
         let first = au(AuthorshipSource::Agent, Authority::HumanSenior);
         let second = au(AuthorshipSource::Human, Authority::HumanSenior);
@@ -3041,7 +3041,7 @@ async fn p_sm_11_override_exclusions_unmoved() {
     // map are all unmoved.
     cases += 1;
     {
-        let store = Store::new();
+        let store = LegacyStore::new();
         let (w, doc, members) = fixture(&store, &format!("a2psm-1-{cases}"), &["a", "b"]).await;
         let (community, _) = store
             .declare_community_checked(&members, &declare_opts(&w, "s"), &human_senior())

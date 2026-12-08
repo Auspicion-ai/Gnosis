@@ -51,9 +51,9 @@ use futures::StreamExt;
 use gnosis::{
     rrf_fuse, BlockedBy, CreateDocumentRequest, Document, DocumentId, Edge, EdgeKind,
     EmbeddingProvider, EngineState, ExpandMode, FieldType, Graph, GraphTraceStep, HybridTrace,
-    MultiQueryOptions, Node, NodeId, NodeKind, QueryAuditEntry, QueryAuditFilters, QueryMode,
-    RagChunk, RagQueryOptions, RagResult, RagResultItem, RagStore, RagStream, RagTrace,
-    ReferenceState, Source, Store, StoreError, TraceDescriptor, UpdateDocumentRequest, VectorIndex,
+    LegacyStore, MultiQueryOptions, Node, NodeId, NodeKind, QueryAuditEntry, QueryAuditFilters,
+    QueryMode, RagChunk, RagQueryOptions, RagResult, RagResultItem, RagStore, RagStream, RagTrace,
+    ReferenceState, Source, StoreError, TraceDescriptor, UpdateDocumentRequest, VectorIndex,
     WikiId,
 };
 
@@ -143,11 +143,11 @@ fn wellformed_graph(nodes: Vec<Node>, extra_edges: Vec<Edge>) -> Graph {
     Graph { nodes, edges }
 }
 
-async fn new_wiki(store: &Store, name: &str) -> WikiId {
+async fn new_wiki(store: &LegacyStore, name: &str) -> WikiId {
     store.create_wiki(name).await.unwrap().wiki_id
 }
 
-async fn new_doc(store: &Store, w: &WikiId, title: &str) -> Document {
+async fn new_doc(store: &LegacyStore, w: &WikiId, title: &str) -> Document {
     store
         .create_document(
             w,
@@ -161,7 +161,7 @@ async fn new_doc(store: &Store, w: &WikiId, title: &str) -> Document {
         .unwrap()
 }
 
-async fn apply_graph(store: &Store, doc: &Document, graph: Graph) {
+async fn apply_graph(store: &LegacyStore, doc: &Document, graph: Graph) {
     let cur = store.get_document(&doc.document_id).await.unwrap();
     store
         .update_document(
@@ -179,7 +179,10 @@ async fn apply_graph(store: &Store, doc: &Document, graph: Graph) {
 
 /// Seed a `fact` doc (`name`, canonical `value`) plus a `reference` doc that
 /// links to it, returning `(fact_doc_id, fact_node_id, ref_doc_id)`.
-async fn seed_ref_to_fact(store: &Store, w: &WikiId) -> (DocumentId, NodeId, DocumentId, NodeId) {
+async fn seed_ref_to_fact(
+    store: &LegacyStore,
+    w: &WikiId,
+) -> (DocumentId, NodeId, DocumentId, NodeId) {
     let fdoc = new_doc(store, w, "fact-doc").await;
     let fnid = nid("F");
     apply_graph(
@@ -216,7 +219,7 @@ async fn seed_ref_to_fact(store: &Store, w: &WikiId) -> (DocumentId, NodeId, Doc
 
 /// A ready engine: `READY` + all subsystems up (the engine is NOT `READY` by
 /// default in this suite, mirroring the boot state).
-fn ready(store: &Store) {
+fn ready(store: &LegacyStore) {
     store.set_engine_state(EngineState::Ready);
 }
 
@@ -270,7 +273,7 @@ impl EmbeddingProvider for StubProvider {
 /// Seed the in-memory vector index with `full`-field entries (the read-side host
 /// the §4.5 vector legs consume). **D-3** — there is no epoch label and no
 /// persisted snapshot: the install is the whole seam.
-fn seed_vector_index(store: &Store, entries: Vec<((DocumentId, NodeId), Vec<f32>)>) {
+fn seed_vector_index(store: &LegacyStore, entries: Vec<((DocumentId, NodeId), Vec<f32>)>) {
     let mut vi = VectorIndex::default();
     for ((d, n), v) in entries {
         vi.entries.insert((d, n, FieldType::Full), v);
@@ -285,7 +288,7 @@ fn seed_vector_index(store: &Store, entries: Vec<((DocumentId, NodeId), Vec<f32>
 /// Fail-state FS-3: empty `query` → `ValidationError` (§4.6.1).
 #[tokio::test]
 async fn rag_query_empty_query_is_validation_error() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     ready(&store);
     let err = store
         .rag_query("", &RagQueryOptions::default())
@@ -300,7 +303,7 @@ async fn rag_query_empty_query_is_validation_error() {
 /// Fail-state FS-3: `topK < 1` → `ValidationError` (§4.6.1).
 #[tokio::test]
 async fn rag_query_top_k_below_one_is_validation_error() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     ready(&store);
     let err = store
         .rag_query(
@@ -318,7 +321,7 @@ async fn rag_query_top_k_below_one_is_validation_error() {
 /// Fail-state FS-3: `topK > 50` → `ValidationError` (§4.6.1).
 #[tokio::test]
 async fn rag_query_top_k_above_fifty_is_validation_error() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     ready(&store);
     let err = store
         .rag_query(
@@ -337,7 +340,7 @@ async fn rag_query_top_k_above_fifty_is_validation_error() {
 /// `ValidationError`. Two bounds: 0 (too small) and 6 (too large).
 #[tokio::test]
 async fn rag_query_max_hops_out_of_range_is_validation_error() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     ready(&store);
     for hops in [0u64, 6u64] {
         let err = store
@@ -362,7 +365,7 @@ async fn rag_query_max_hops_out_of_range_is_validation_error() {
 /// `link|embed|crosslink` — → `ValidationError`.
 #[tokio::test]
 async fn rag_query_malformed_filters_edge_type_is_validation_error() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     ready(&store);
     let filters = QueryAuditFilters {
         node_kind: None,
@@ -387,7 +390,7 @@ async fn rag_query_malformed_filters_edge_type_is_validation_error() {
 /// `ValidationError`.
 #[tokio::test]
 async fn rag_query_multi_query_n_zero_is_validation_error() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     ready(&store);
     let err = store
         .rag_query(
@@ -413,7 +416,7 @@ async fn rag_query_multi_query_n_zero_is_validation_error() {
 /// test can drive with no seam.
 #[tokio::test]
 async fn rag_query_multi_query_empty_wiki_is_expansion_failed() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     // An empty wiki: created but carrying no documents, so `term_popularity`
     // over `wiki_id: Some(w)` yields zero distinct candidate terms to fan out to.
     let w = new_wiki(&store, "empty").await;
@@ -445,7 +448,7 @@ async fn rag_query_multi_query_empty_wiki_is_expansion_failed() {
 /// calls `rag_query` and maps its `Err` to `RagChunk::Error`, then `Done`.
 #[tokio::test]
 async fn rag_stream_multi_query_empty_wiki_emits_error_chunk() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "empty").await;
     ready(&store);
     let stream = store
@@ -481,7 +484,7 @@ async fn rag_stream_multi_query_empty_wiki_emits_error_chunk() {
 /// integer (`0`) → `ValidationError`.
 #[tokio::test]
 async fn rag_query_binary_candidate_pool_zero_is_validation_error() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     ready(&store);
     let err = store
         .rag_query(
@@ -504,7 +507,7 @@ async fn rag_query_binary_candidate_pool_zero_is_validation_error() {
 /// Fail-state FS-8: `ragQuery` when the engine is not `READY` → `EngineUnavailable`.
 #[tokio::test]
 async fn rag_query_engine_not_ready_is_engine_unavailable() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     // Fresh store → engine `UNAVAILABLE` (boot state; never made `READY`).
     let err = store
         .rag_query("q", &RagQueryOptions::default())
@@ -517,7 +520,7 @@ async fn rag_query_engine_not_ready_is_engine_unavailable() {
 /// `EngineUnavailable` (emitted before any chunk).
 #[tokio::test]
 async fn rag_stream_engine_not_ready_is_engine_unavailable() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let err = match store.rag_stream("q", &RagQueryOptions::default()).await {
         Ok(_) => panic!("expected EngineUnavailable, got a stream"),
         Err(e) => e,
@@ -533,7 +536,7 @@ async fn rag_stream_engine_not_ready_is_engine_unavailable() {
 /// `results` sorted, `engine == 'gnosis'`, and a `flat` `TraceDescriptor` trace.
 #[tokio::test]
 async fn rag_query_flat_mode_returns_top_k_with_flat_trace() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "doc").await;
     apply_graph(
@@ -586,7 +589,7 @@ async fn rag_query_flat_mode_returns_top_k_with_flat_trace() {
 /// hit below is absent.
 #[tokio::test]
 async fn rag_query_vector_mode_returns_vector_leg_hits() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     // A doc whose content does NOT contain the query term — plain lexical
     // retrieval cannot surface it; only the vector leg (via the seeded index +
@@ -645,7 +648,7 @@ async fn rag_query_vector_mode_returns_vector_leg_hits() {
 /// `vector_query` ignores the provider seam and returns an `Ok` lexical result.
 #[tokio::test]
 async fn rag_query_vector_mode_unavailable_provider_is_embedding_unavailable() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     // A real doc in the wiki whose vector index IS built — only the provider
     // being unreachable can fail the query (not the index).
@@ -684,7 +687,7 @@ async fn rag_query_vector_mode_unavailable_provider_is_embedding_unavailable() {
 /// variant is reserved; its producer is removed).
 #[tokio::test]
 async fn rag_query_vector_mode_with_no_installed_index_answers_an_empty_ann() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "vec-source").await;
     apply_graph(
@@ -730,7 +733,7 @@ async fn rag_query_vector_mode_with_no_installed_index_answers_an_empty_ann() {
 /// the graph leg to empty, so only the lexical hit appears.
 #[tokio::test]
 async fn rag_query_hybrid_mode_merges_three_distinct_legs() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
 
     // LEXICAL leg hit — content contains the query term.
@@ -820,7 +823,7 @@ async fn rag_query_hybrid_mode_merges_three_distinct_legs() {
 /// `resolve_references`) and returns the ordered path as the `graph` trace.
 #[tokio::test]
 async fn rag_query_graph_mode_resolves_reference_to_fact() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let (fdoc, fnid, rdoc, rnid) = seed_ref_to_fact(&store, &w).await;
     ready(&store);
@@ -867,7 +870,7 @@ async fn rag_query_graph_mode_resolves_reference_to_fact() {
 /// a target → `HopLimitExceeded`.
 #[tokio::test]
 async fn rag_query_graph_mode_hop_limit_exceeded() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     // Wire a real 6-link reference chain (`chain-0`..`chain-5` → `chain-fact`)
     // into the store with `apply_graph`, so the §4.5.2 walk has a >1-hop path
@@ -941,7 +944,7 @@ async fn rag_query_graph_mode_hop_limit_exceeded() {
 /// path) → `CycleDetected`.
 #[tokio::test]
 async fn rag_query_graph_mode_cycle_detected() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     // Two reference nodes pointing at each other form a cycle.
     let d1 = new_doc(&store, &w, "a").await;
@@ -1002,7 +1005,7 @@ async fn rag_query_graph_mode_cycle_detected() {
 /// `STALE` nodes that blocked the walk — a **valid state, not an error**.
 #[tokio::test]
 async fn rag_query_graph_mode_empty_result_with_blocked_by() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     // A reference node whose target is missing → BROKEN; nothing resolvable.
     let d = new_doc(&store, &w, "broken").await;
@@ -1057,7 +1060,7 @@ async fn rag_query_graph_mode_empty_result_with_blocked_by() {
 /// observable behavior (empty result + blockedBy, no phantom walk / no error).
 #[tokio::test]
 async fn rag_query_graph_mode_derives_blocked_from_missing_target() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     // A reference whose edge carries `state: None` and targets a missing node.
     let d = new_doc(&store, &w, "dangling").await;
@@ -1113,7 +1116,7 @@ async fn rag_query_graph_mode_derives_blocked_from_missing_target() {
 /// blocked, even alongside resolved results.
 #[tokio::test]
 async fn rag_query_graph_mode_blocked_by_only_on_empty_results() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     // Root #1 resolves (reference → fact); root #2 is BROKEN/blocked.
     let (_fdoc, _fnid, rdoc, rnid) = seed_ref_to_fact(&store, &w).await;
@@ -1171,8 +1174,8 @@ async fn rag_query_graph_mode_blocked_by_only_on_empty_results() {
 /// `top_k = 3` (so the `top_k` truncation happens *between* the 5 tied roots and
 /// the boundary is exercised). We make the assertion in two ways:
 ///   (a) **cross-instance determinism** — build the identical corpus across
-///       NUM_STORES independently-created `Store` instances (each fresh
-///       `Store::new()` spins up a NEW HashMap `RandomState`, so each instance
+///       NUM_STORES independently-created `LegacyStore` instances (each fresh
+///       `LegacyStore::new()` spins up a NEW HashMap `RandomState`, so each instance
 ///       simulates a separate run/process with a different unordered iteration
 ///       order). Every instance must return the identical
 ///       `(documentId, nodeId)`-ascending top-3 for both `hybrid` and `graph`.
@@ -1194,7 +1197,7 @@ async fn graph_hybrid_ordering_is_deterministic() {
     // Seed `CHAINS` distinct resolving `reference`→`fact` chains into `store`.
     // Each chain's reference root resolves (a Resolved link to a fact), so all
     // roots tie in the graph leg.
-    async fn seed_chains(store: &Arc<Store>, w: &WikiId) -> Vec<(DocumentId, NodeId)> {
+    async fn seed_chains(store: &Arc<LegacyStore>, w: &WikiId) -> Vec<(DocumentId, NodeId)> {
         let mut roots: Vec<(DocumentId, NodeId)> = Vec::new();
         for _ in 0..CHAINS {
             let (_fdoc, _fnid, rdoc, rnid) = seed_ref_to_fact(store, w).await;
@@ -1204,7 +1207,7 @@ async fn graph_hybrid_ordering_is_deterministic() {
     }
 
     for store_idx in 0..NUM_STORES {
-        let store = Arc::new(Store::new());
+        let store = Arc::new(LegacyStore::new());
         let w = new_wiki(&store, "w").await;
         let roots = seed_chains(&store, &w).await;
         ready(&store);
@@ -1280,7 +1283,7 @@ async fn graph_hybrid_ordering_is_deterministic() {
 /// the cap are returned without one.
 #[tokio::test]
 async fn rag_query_expand_parent_caps_expanded_hits_by_max_parent_context() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     for i in 0..6 {
         let doc = new_doc(&store, &w, &format!("doc-{i}")).await;
@@ -1323,7 +1326,7 @@ async fn rag_query_expand_parent_caps_expanded_hits_by_max_parent_context() {
 /// actually produced carrying `stale: true`.
 #[tokio::test]
 async fn rag_query_stale_embed_parent_carries_stale_flag() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     // A reference node with a REAL Stale embed edge to a fact.
     let fdoc = new_doc(&store, &w, "fact-doc").await;
@@ -1503,7 +1506,7 @@ fn rag_result_trace_is_always_present_and_mode_shaped() {
 /// requester}`. (RED: `rag_query` is a stub, so nothing appends yet.)
 #[tokio::test]
 async fn rag_query_appends_query_audit_entries() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     ready(&store);
 
@@ -1549,7 +1552,7 @@ async fn rag_query_appends_query_audit_entries() {
 /// `RagResult`, then a `type:'done'` chunk, then closes.
 #[tokio::test]
 async fn rag_stream_emits_result_then_done() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     ready(&store);
 
@@ -1580,7 +1583,7 @@ async fn rag_stream_emits_result_then_done() {
 /// the stream closes (not a channel-level error).
 #[tokio::test]
 async fn rag_stream_emits_error_chunk_then_closes() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     // Wire an actual reference cycle (two reference nodes each linking to the
     // other) into the store before streaming, so the §4.5.2 graph walk detects
@@ -1667,7 +1670,7 @@ async fn rag_stream_emits_error_chunk_then_closes() {
 /// F2 §9.1).
 #[tokio::test]
 async fn get_engine_status_ready_when_all_subsystems_up() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     store.set_engine_state(EngineState::Ready);
     let status = store.get_engine_status().await;
     assert_eq!(status.state, EngineState::Ready);
@@ -1706,7 +1709,7 @@ async fn get_engine_status_ready_when_all_subsystems_up() {
 /// unreachability signal. The `set_subsystems` write is dropped.
 #[tokio::test]
 async fn get_engine_status_degraded_when_embedding_provider_down() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     // A genuinely-unavailable provider is WIRED (the seam is `Some`) and the
     // engine state is `Degraded`: the flag reports the wired capability, while
     // `state`/`last_error` carry the unreachability.
@@ -1742,7 +1745,7 @@ async fn get_engine_status_degraded_when_embedding_provider_down() {
 /// `ragQuery` on it → `EngineUnavailable` (§4.6.1, FS-8).
 #[tokio::test]
 async fn get_engine_status_unavailable_blocked_for_rag_query() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     store.set_engine_state(EngineState::Unavailable);
     assert_eq!(
         store.get_engine_status().await.state,
@@ -1773,7 +1776,7 @@ async fn get_engine_status_unavailable_blocked_for_rag_query() {
 async fn concurrent_rag_query_reads_race_a_concurrent_index_rebuild() {
     use tokio::sync::Barrier;
 
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     ready(&store);
     store.set_embedding_provider(Arc::new(StubProvider::hit(vec![1.0, 0.0])));
@@ -1862,7 +1865,7 @@ async fn concurrent_rag_query_reads_race_a_concurrent_index_rebuild() {
 /// in-memory form. This verifies the provided swap vehicle.
 #[tokio::test(flavor = "multi_thread")]
 async fn vector_index_install_is_atomic_under_concurrent_readers() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let mut v0 = VectorIndex::default();
     v0.entries
         .insert((did("d"), nid("n"), FieldType::Full), vec![1.0, 0.0]);

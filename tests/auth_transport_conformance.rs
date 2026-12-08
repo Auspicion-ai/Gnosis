@@ -154,7 +154,7 @@ use gnosis::wire::status::health;
 use gnosis::{
     generate_declared_secret, request_decode_code, request_decode_status, route_bijection,
     server_status, try_from_declared_bytes, wrap_with_transport_auth, write_secret_line, AuthToken,
-    CreateDocumentRequest, RagStore, Store, TransportAuthError,
+    CreateDocumentRequest, LegacyStore, RagStore, TransportAuthError,
 };
 
 /// §5.2 — the code is the **pinned discriminable token**, and §5.3 pins its
@@ -485,7 +485,7 @@ async fn stub() -> Response {
 /// §4.4's steps 1–2: register every `route_bijection()` row on one `axum::Router`,
 /// dispatching on the row's verb. The paths are already in axum's `:param`
 /// syntax, so they register verbatim.
-fn register_rows(mut router: Router<Arc<Store>>, store: Arc<Store>) -> Router {
+fn register_rows(mut router: Router<Arc<LegacyStore>>, store: Arc<LegacyStore>) -> Router {
     for (verb_path, _handler) in route_bijection() {
         let path = path_of(verb_path);
         if path == EXEMPT_PATH {
@@ -508,14 +508,14 @@ fn register_rows(mut router: Router<Arc<Store>>, store: Arc<Store>) -> Router {
 /// The lib-visible half of the bin's own `engine_status_handler`
 /// (`(StatusCode::OK, Json(health(&status)))`): the **real** `HealthReport`
 /// render, so the exempt route's shape is the landed shape (§2.6/§4.5).
-async fn engine_status_handler(State(store): State<Arc<Store>>) -> Response {
+async fn engine_status_handler(State(store): State<Arc<LegacyStore>>) -> Response {
     let status = store.get_engine_status().await;
     let report = health(&status);
     (StatusCode::OK, Json(report)).into_response()
 }
 
 fn test_router() -> Router {
-    register_rows(Router::new(), Arc::new(Store::new()))
+    register_rows(Router::new(), Arc::new(LegacyStore::new()))
 }
 
 /// Serve a router on an ephemeral loopback port and return its address. The bind
@@ -1403,7 +1403,7 @@ async fn layer_covers_every_non_exempt_row_and_the_boot_order_is_five_moves() {
 async fn auth_failure_is_byte_identical_across_the_eleven_presentation_forms() {
     let token = usable_token();
     let token_hex = token_hex(&token);
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let wrapped = must_ok(
         wrap_with_transport_auth(register_rows(Router::new(), store.clone()), token),
         "§4.4 item (6): Ok on a usable token",
@@ -2168,7 +2168,7 @@ async fn auth_secret_lifecycle_frame_encoding_and_triggers() {
     cases += 1;
 
     // ---- the 3 residence sweeps (§7.4; §9.2 (vi)'s LIB-LEVEL half) --------
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let wrapped = must_ok(
         wrap_with_transport_auth(register_rows(Router::new(), store.clone()), token_a),
         "§4.4 item (6): Ok on a usable token",
@@ -2772,7 +2772,7 @@ async fn auth_exempt_status_has_no_content() {
     let mut cases: u32 = 0;
 
     // ---- seed the corpus through the LIB API -----------------------------
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let wiki = store
         .create_wiki("auth-exempt-probe-wiki")
         .await
@@ -2979,7 +2979,7 @@ async fn auth_exempt_status_has_no_content() {
     // seeded through the lib API and asserted ABSENT from the exempt body. It is a
     // `∀`-over-the-corpus on ONE subject (the status body), so §13.1 note 2 prices
     // it as ONE case with its per-needle comparisons as sub-checks.
-    let corpus_store = Store::new();
+    let corpus_store = LegacyStore::new();
     let mut corpus_wiki = corpus_store
         .create_wiki("auth-exempt-generated")
         .await

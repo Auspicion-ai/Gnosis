@@ -46,8 +46,8 @@
 //! The unit's priced surface (§3.1) does not exist, so this target is
 //! **compile-red** over the absent symbols (`open_store`, `StoreConfig`,
 //! `StoreMode`, `OpenError`, `CommitFailure`, `StoreDurability`,
-//! `DerivedLoadOutcome`, `DerivedMismatch`, `Store::durability`,
-//! `Store::durable_write_path`, `Store::committed_seq`,
+//! `DerivedLoadOutcome`, `DerivedMismatch`, `LegacyStore::durability`,
+//! `LegacyStore::durable_write_path`, `LegacyStore::committed_seq`,
 //! `StoreError::PersistenceUnavailable`, `HealthReport.durability`). The
 //! **assert-red** items (behaviour that compiles against the landed tree but fails
 //! the contract) are listed in the report, and every row's **assert-red** half is
@@ -58,8 +58,8 @@ use gnosis::status::health;
 use gnosis::{
     open_store, request_decode_status, server_status, CommitFailure, CommunityState,
     CreateDocumentRequest, DeclareCommunityOptions, Document, DocumentId, Edge, EdgeKind,
-    EngineState, Graph, ListDocumentsFilter, Node, NodeId, NodeKind, OpenError, RagStore,
-    ReferenceState, Store, StoreConfig, StoreError, UpdateDocumentRequest, VectorIndex, WikiId,
+    EngineState, Graph, LegacyStore, ListDocumentsFilter, Node, NodeId, NodeKind, OpenError,
+    RagStore, ReferenceState, StoreConfig, StoreError, UpdateDocumentRequest, VectorIndex, WikiId,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -251,7 +251,7 @@ impl Drop for TempRoot {
 }
 
 /// `StoreConfig::in_memory()` — the adapter spelling this file's rows reach
-/// through `Store::new()`/`Store::default()` (P-IM-23's mode 0). The config
+/// through `LegacyStore::new()`/`LegacyStore::default()` (P-IM-23's mode 0). The config
 /// builder is kept as the pinned constructor's witness even though no row of this
 /// file passes it on, so a rename of `StoreConfig::in_memory()` still reddens here
 /// rather than only in the conformance file.
@@ -332,11 +332,11 @@ fn create_req(title: &str) -> CreateDocumentRequest {
     }
 }
 
-async fn mk_wiki(store: &Store, name: &str) -> WikiId {
+async fn mk_wiki(store: &LegacyStore, name: &str) -> WikiId {
     store.create_wiki(name).await.expect("create_wiki").wiki_id
 }
 
-async fn mk_doc(store: &Store, wiki: &WikiId, title: &str) -> DocumentId {
+async fn mk_doc(store: &LegacyStore, wiki: &WikiId, title: &str) -> DocumentId {
     store
         .create_document(wiki, create_req(title))
         .await
@@ -380,7 +380,12 @@ fn valid_graph(doc: &DocumentId) -> Graph {
     }
 }
 
-async fn bump(store: &Store, doc: &DocumentId, title: &str, base: u64) -> Result<(), StoreError> {
+async fn bump(
+    store: &LegacyStore,
+    doc: &DocumentId,
+    title: &str,
+    base: u64,
+) -> Result<(), StoreError> {
     store
         .update_document(
             doc,
@@ -473,7 +478,12 @@ fn graph_with_content(doc: &DocumentId, n: usize) -> Graph {
 
 /// `create_document` seeds an empty graph, so the body arrives through one
 /// `update_document` (the tree's own two-step seeding shape).
-async fn mk_doc_with_nodes(store: &Store, wiki: &WikiId, title: &str, nodes: usize) -> Document {
+async fn mk_doc_with_nodes(
+    store: &LegacyStore,
+    wiki: &WikiId,
+    title: &str,
+    nodes: usize,
+) -> Document {
     let created = store
         .create_document(wiki, create_req(title))
         .await
@@ -496,7 +506,7 @@ async fn mk_doc_with_nodes(store: &Store, wiki: &WikiId, title: &str, nodes: usi
 /// **snapshot `embed`** edge onto the target, so archiving the target makes the
 /// §4.4.3 propagation append its own journal entry — the **multi-append** path
 /// §6.3 `:1757` obliges the generator to include.
-async fn seed_reference_pair(store: &Store, tag: &str) -> (Document, Document) {
+async fn seed_reference_pair(store: &LegacyStore, tag: &str) -> (Document, Document) {
     let wiki = mk_wiki(store, tag).await;
     let target = mk_doc_with_nodes(store, &wiki, &format!("{tag}-target"), 1).await;
     let referencing = mk_doc_with_nodes(store, &wiki, &format!("{tag}-ref"), 1).await;
@@ -1057,7 +1067,7 @@ fn graph_with_reference(doc: &DocumentId, ref_node: &str, target: &str) -> Graph
 }
 
 /// The observable state `P-IM-20` compares element-wise (§2.2's equality clause).
-async fn collect_state(store: &Store) -> Vec<String> {
+async fn collect_state(store: &LegacyStore) -> Vec<String> {
     let mut out = Vec::new();
     for w in store.list_wikis().await.expect("list_wikis") {
         out.push(format!("wiki:{}:{}", w.wiki_id.0, w.name));
@@ -2245,12 +2255,12 @@ async fn p_im_22_commit_failure_dedicated_outcome() {
 /// **`P-IM-23`** (§6.2 `:1696`). Invariant: `durability` is a **derived,
 /// three-valued, read-time** projection — never stored, never a mask, never
 /// inferred from `state`; `HealthReport`'s top-level key set is exactly the seven
-/// keys; `EngineSubsystems` stays the six `bool`s; `Store::new()`/`default()` are
+/// keys; `EngineSubsystems` stays the six `bool`s; `LegacyStore::new()`/`default()` are
 /// always `"in-memory"`.
 ///
 /// Generator coverage (§6.3 `:1755`): the three modes × `{Ready, Degraded}`;
 /// boundary (a durable store whose FIRST commit fails; a durable store with ZERO
-/// commits ⇒ `"durable"`; `Store::default()` explicitly). Adversarial: **no
+/// commits ⇒ `"durable"`; `LegacyStore::default()` explicitly). Adversarial: **no
 /// generated case sets an environment variable** — the configuration is supplied
 /// through the config value (§6.5), and the "never inferred from `state`" clause
 /// gets a two-store pairwise probe per mode.
@@ -2289,9 +2299,9 @@ async fn p_im_23_durability_derived_value() {
             0 => {
                 // in-memory, regardless of state
                 let store = if rng.yes() {
-                    Store::new()
+                    LegacyStore::new()
                 } else {
-                    Store::default()
+                    LegacyStore::default()
                 };
                 store.set_engine_state(state);
                 let r = health(&store.get_engine_status().await);
@@ -2299,7 +2309,7 @@ async fn p_im_23_durability_derived_value() {
                     push_cex(
                         &mut cexes,
                         format!(
-                            "Store::new()/default() must read in-memory: {}",
+                            "LegacyStore::new()/default() must read in-memory: {}",
                             r.durability
                         ),
                     );
@@ -2477,7 +2487,7 @@ async fn p_im_23_durability_derived_value() {
     }
 
     // The key-set clauses, asserted once (they are structural, not generated).
-    let store = Store::new();
+    let store = LegacyStore::new();
     let json = serde_json::to_value(health(&store.get_engine_status().await)).expect("Serialize");
     let obj = json.as_object().expect("object");
     let mut keys: Vec<&str> = obj.keys().map(|k| k.as_str()).collect();
@@ -2790,7 +2800,7 @@ async fn p_sm_9_durability_pure_read_and_retained_cursor() {
         let tmp = TempRoot::new("psm9");
         let path = tmp.store_path();
         let store = match mode {
-            0 => Store::new(),
+            0 => LegacyStore::new(),
             _ => match open_store(&cfg_durable(&path)) {
                 Ok(s) => s,
                 Err(e) => {
@@ -3372,7 +3382,7 @@ async fn p_tp_7_hostile_open_total() {
     for shape in 0..D1_B_TP7 {
         let tmp = TempRoot::new("ptp7");
         let path = tmp.store_path();
-        let variant_class = |r: &Result<Store, OpenError>| match r {
+        let variant_class = |r: &Result<LegacyStore, OpenError>| match r {
             Ok(_) => "ok",
             Err(OpenError::Io(_)) => "io",
             Err(OpenError::Corrupt(_)) => "corrupt",

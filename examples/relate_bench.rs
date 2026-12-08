@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use gnosis::relate::{RelateEngine, SpikeNode};
 use gnosis::{
-    CreateDocumentRequest, Edge, EdgeKind, Graph, Node, NodeId, NodeKind, RagStore, Store,
+    CreateDocumentRequest, Edge, EdgeKind, Graph, LegacyStore, Node, NodeId, NodeKind, RagStore,
     UpdateDocumentRequest,
 };
 
@@ -97,7 +97,7 @@ fn main() {
     });
 
     // ---- gnosis -----------------------------------------------------------
-    let store = Store::new();
+    let store = LegacyStore::new();
     let gwiki = rt
         .block_on(store.create_wiki("bench"))
         .expect("gnosis wiki");

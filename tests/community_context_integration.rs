@@ -4,7 +4,7 @@
 //! (`docs/specs/f4-community-context-spec.md` §5.1/§5.2/§5.3) plus the F4 PBT
 //! register (`docs/specs/4-2-graph-property-register.md` F4 section). The
 //! `get_community_context` accessor + `CommunityContext` type are **RED-stage
-//! stubs** (the trait method + `Store` impl body are `unimplemented!()`), so
+//! stubs** (the trait method + `LegacyStore` impl body are `unimplemented!()`), so
 //! every assertion below fails at runtime until the Implementer lands the real
 //! pre-joined read.
 //!
@@ -32,8 +32,8 @@ use std::sync::Arc;
 
 use gnosis::{
     CommunityId, CreateDocumentRequest, DeclareCommunityOptions, DocumentId, Edge, EdgeKind, Graph,
-    Node, NodeId, NodeKind, RagStore, ReferenceState, Store, StoreError, UpdateDocumentRequest,
-    WikiId,
+    LegacyStore, Node, NodeId, NodeKind, RagStore, ReferenceState, StoreError,
+    UpdateDocumentRequest, WikiId,
 };
 
 // ---------------------------------------------------------------------------
@@ -119,11 +119,11 @@ fn edge(
     }
 }
 
-async fn new_wiki(store: &Store, name: &str) -> WikiId {
+async fn new_wiki(store: &LegacyStore, name: &str) -> WikiId {
     store.create_wiki(name).await.unwrap().wiki_id
 }
 
-async fn new_doc(store: &Store, w: &WikiId, title: &str) -> gnosis::Document {
+async fn new_doc(store: &LegacyStore, w: &WikiId, title: &str) -> gnosis::Document {
     store
         .create_document(
             w,
@@ -139,7 +139,7 @@ async fn new_doc(store: &Store, w: &WikiId, title: &str) -> gnosis::Document {
 
 /// Apply a graph to `doc` from its **current** revision (keeps the §4.1.4
 /// optimistic-concurrency guard happy).
-async fn apply_graph(store: &Store, doc: &gnosis::Document, graph: Graph) {
+async fn apply_graph(store: &LegacyStore, doc: &gnosis::Document, graph: Graph) {
     let cur = store.get_document(&doc.document_id).await.unwrap();
     store
         .update_document(
@@ -207,8 +207,8 @@ fn declare_opts(w: &WikiId, summary: &str) -> DeclareCommunityOptions {
 }
 
 /// A fresh store + wiki + a doc with `names` content nodes.
-async fn fresh_doc(names: &[&str]) -> (Arc<Store>, WikiId, gnosis::Document) {
-    let store = Arc::new(Store::new());
+async fn fresh_doc(names: &[&str]) -> (Arc<LegacyStore>, WikiId, gnosis::Document) {
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "doc").await;
     apply_graph(&store, &doc, content_only_graph(&doc.document_id, names)).await;
@@ -435,7 +435,7 @@ async fn h6_single_member_community() {
 // ---------------------------------------------------------------------------
 #[tokio::test]
 async fn h7_member_that_is_a_fact_location() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "facts").await;
     apply_graph(&store, &doc, fact_location_graph(&doc.document_id)).await;
@@ -593,7 +593,7 @@ async fn h11_manual_summary_survives_member_change_and_re_derive() {
 // ---------------------------------------------------------------------------
 #[tokio::test]
 async fn f1_unknown_community_is_community_not_found() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let err = store
         .get_community_context(&CommunityId("ghost".into()))
         .await
@@ -611,7 +611,7 @@ async fn f1_unknown_community_is_community_not_found() {
 // ---------------------------------------------------------------------------
 #[tokio::test]
 async fn f2_wiki_not_found_cannot_fire() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     // Declare a community whose `wiki_id` is a wiki that was NEVER created as a
     // wiki. `declare_community` does not validate the wiki exists, so the
     // community record carries a `wiki_id` that is otherwise unknown. The
@@ -675,7 +675,7 @@ async fn neg4_unknown_community_not_found_with_others_present() {
 // ---------------------------------------------------------------------------
 #[tokio::test]
 async fn neg5_ghost_wiki_never_wiki_not_found() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     // A community whose `wiki_id` is a wiki that was NEVER created as a wiki.
     // `declare_community` does not validate the wiki exists, so the community
     // record carries a `wiki_id` that is otherwise unknown. The accessor reads

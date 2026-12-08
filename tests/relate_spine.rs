@@ -5,8 +5,8 @@
 
 use gnosis::relate::{rrf, RelateEngine, SpikeNode};
 use gnosis::{
-    CreateDocumentRequest, DocumentId, Edge, EdgeKind, Graph, Node, NodeId, NodeKind, RagStore,
-    Store, UpdateDocumentRequest,
+    CreateDocumentRequest, DocumentId, Edge, EdgeKind, Graph, LegacyStore, Node, NodeId, NodeKind,
+    RagStore, UpdateDocumentRequest,
 };
 
 fn corpus() -> Vec<SpikeNode> {
@@ -213,7 +213,7 @@ fn commit_sequence_is_monotonic_across_writes() {
 /// landed engine and in relate, one unambiguous query, the same top hit.
 #[tokio::test]
 async fn lexical_top_hit_agrees_with_the_landed_engine() {
-    let store = Store::new();
+    let store = LegacyStore::new();
     let wiki = store.create_wiki("parity").await.expect("wiki");
     let doc = store
         .create_document(

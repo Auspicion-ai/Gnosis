@@ -6,7 +6,7 @@
 //! §3 the semantics, §4 the obligations, §5 the register, §6 the states, §8C the red-stage
 //! amendment), `docs/specs/engine-wire-contract.md` §4.6/§4.7, `docs/specs/p2-gnosis-server.md`
 //! §5.2/§5.6/§5.7/§10 and the battery row `R-L8` — plus the doc-pinned public symbol NAMES
-//! (`Store::change_cursor`/`retention_floor`/`journal_entries_after`/`retention_floor_advance`/
+//! (`LegacyStore::change_cursor`/`retention_floor`/`journal_entries_after`/`retention_floor_advance`/
 //! `cursor_retention`, `CursorRetention`, `classify_cursor`, `gnosis::wire::sse::{decode_change_event,
 //! ChangeEvent}`, `decode_event`, `encode_event`). **No `src/` file was read for any expectation.**
 //!
@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use gnosis::store::{classify_cursor, CursorRetention, RagChunk, Store};
+use gnosis::store::{classify_cursor, CursorRetention, LegacyStore, RagChunk};
 use gnosis::wire::sse::{decode_change_event, decode_event, encode_event, ChangeEvent};
 use gnosis::RagStore;
 
@@ -393,8 +393,8 @@ fn frame_json(data: &str) -> Value {
 // ---------------------------------------------------------------------------------------------
 
 /// A fresh in-memory store with `k` committed journal entries (one `create_wiki` per entry).
-async fn store_with_commits(k: usize) -> Store {
-    let s = Store::new();
+async fn store_with_commits(k: usize) -> LegacyStore {
+    let s = LegacyStore::new();
     for i in 0..k {
         s.create_wiki(&format!("w{i}")).await.expect("create_wiki");
     }
@@ -408,7 +408,7 @@ async fn store_with_commits(k: usize) -> Store {
 #[tokio::test]
 async fn u4g01_cursor_value_is_the_decimal_committed_seq() {
     // §2.1 `change_cursor` row; §3.1 item 1; §6.3 "valid — accessor": "0" fresh, "k" after k commits.
-    let s = Store::new();
+    let s = LegacyStore::new();
     assert_eq!(
         s.change_cursor(),
         "0",
@@ -434,7 +434,7 @@ async fn u4g01_cursor_value_is_the_decimal_committed_seq() {
 async fn u4g02_cursor_step_is_plus_one_and_equals_epoch_and_journal_len() {
     // §2.1 value-equality caveat + §5.2 `P-IM-26`: same value as `epoch()`/`journal_len()` at the
     // same instant on a floor-0 store; `+1` per committed entry within the retained window.
-    let s = Store::new();
+    let s = LegacyStore::new();
     assert_eq!(
         s.retention_floor(),
         0,
@@ -471,7 +471,7 @@ async fn u4g02_cursor_step_is_plus_one_and_equals_epoch_and_journal_len() {
 async fn u4g04_journal_entries_after_returns_the_tail_in_commit_order() {
     // §2.1 `journal_entries_after` row; §6.3: exactly the entries with seq > seq, ascending;
     // empty for seq >= head.
-    let s = Store::new();
+    let s = LegacyStore::new();
     assert!(
         s.journal_entries_after(0).is_empty(),
         "a fresh store has no entries"
@@ -506,7 +506,7 @@ async fn u4g04_journal_entries_after_returns_the_tail_in_commit_order() {
 async fn u4g05_journal_entry_kind_is_the_append_sites_own_op_literal() {
     // §2.1 `JournalEntry` extension (E2) + §3.6: `kind` is the SAME `&'static str` the append site
     // passes as `op` and is a member of the closed 20-token set.
-    let s = Store::new();
+    let s = LegacyStore::new();
     s.create_wiki("w").await.expect("create_wiki");
     let e = &s.journal_entries_after(0)[0];
     assert!(
@@ -633,9 +633,9 @@ async fn u4g08_seam_consequence_1_and_2_cursor_at_and_below_the_floor_are_refuse
 
 #[tokio::test]
 async fn u4g09_seam_consequence_3_zero_at_floor_zero_is_answered() {
-    // §2.1 consequence 3 + §3.2's single carve-out: `Store::new().cursor_retention("0")` ==
+    // §2.1 consequence 3 + §3.2's single carve-out: `LegacyStore::new().cursor_retention("0")` ==
     // `Ahead { cursor: 0 }`.
-    let s = Store::new();
+    let s = LegacyStore::new();
     assert_eq!(s.retention_floor(), 0);
     assert_eq!(
         s.cursor_retention("0"),

@@ -14,7 +14,7 @@
 //! The durable trim and the two test-only seams do not exist, so this target is
 //! **compile-red** over the absent symbols (see the ADAPTER block below, which
 //! centralises every unpinned spelling). The compile-red symbols are:
-//! `Store::trim_bound_advance`-class (O-8) · `Store::trim_write_fail_advance`-class
+//! `LegacyStore::trim_bound_advance`-class (O-8) · `LegacyStore::trim_write_fail_advance`-class
 //! (O-10) · the *behaviour* under test (the commit-path trim itself, which has no
 //! symbol of its own — it is asserted through `retention_floor()`/`journal_len()`
 //! and the cursor reads).
@@ -79,7 +79,7 @@ use gnosis::error::{code_table, from_wire};
 use gnosis::status::health;
 use gnosis::{
     classify_cursor, open_store, server_status, CreateDocumentRequest, CursorRetention, DocumentId,
-    Graph, ListDocumentsFilter, RagStore, Store, StoreConfig, StoreDurability, StoreError,
+    Graph, LegacyStore, ListDocumentsFilter, RagStore, StoreConfig, StoreDurability, StoreError,
     UpdateDocumentRequest, WikiId,
 };
 use std::path::{Path, PathBuf};
@@ -102,7 +102,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// var, no route, no query param, no `StoreError`/§11 code, no bin read form"*, and
 /// **per-store**: *"the seam sets the value for THAT STORE ONLY; the format constant
 /// stays the default for every store the seam was not called on."*
-fn arm_bound(store: &Store, bound: u64) -> u64 {
+fn arm_bound(store: &LegacyStore, bound: u64) -> u64 {
     store.trim_bound_advance(bound)
 }
 
@@ -111,7 +111,7 @@ fn arm_bound(store: &Store, bound: u64) -> u64 {
 /// *"arms an injection that fails exactly the NEXT trim's checkpoint-write attempt,
 /// and it is consumed by that attempt"*; arming it twice is idempotent (it *"re-arms
 /// the same pending injection and arms no second failure"*).
-fn arm_trim_write_failure(store: &Store) {
+fn arm_trim_write_failure(store: &LegacyStore) {
     store.trim_write_fail_advance()
 }
 
@@ -241,7 +241,7 @@ fn valid_graph(doc: &DocumentId) -> Graph {
 /// commits, far below the bound — §5.4.A item 1's no-edit statement for the
 /// landed D-D1 tests rests on exactly this: the production trim cannot fire
 /// below `256` retained entries).
-async fn open_and_seed(path: &Path) -> (Store, WikiId, DocumentId) {
+async fn open_and_seed(path: &Path) -> (LegacyStore, WikiId, DocumentId) {
     let store = open_store(&cfg_durable(path)).expect("a fresh durable path opens Ok");
     let wiki = store
         .create_wiki("dd2-wiki")
@@ -264,7 +264,7 @@ async fn open_and_seed(path: &Path) -> (Store, WikiId, DocumentId) {
 }
 
 /// One committed mutation (a graph-carrying revision bump).
-async fn bump(store: &Store, doc: &DocumentId, base: u64) -> Result<(), StoreError> {
+async fn bump(store: &LegacyStore, doc: &DocumentId, base: u64) -> Result<(), StoreError> {
     store
         .update_document(
             doc,
@@ -279,7 +279,7 @@ async fn bump(store: &Store, doc: &DocumentId, base: u64) -> Result<(), StoreErr
         .map(|_| ())
 }
 
-async fn rev(store: &Store, doc: &DocumentId) -> u64 {
+async fn rev(store: &LegacyStore, doc: &DocumentId) -> u64 {
     store
         .get_document(doc)
         .await
@@ -290,7 +290,7 @@ async fn rev(store: &Store, doc: &DocumentId) -> u64 {
 /// Drive `store` to `epoch() == target` with **one-entry-per-commit** mutations,
 /// asserting the one-entry step as it goes (so a multi-append mutation can never
 /// silently invalidate a derived `head`).
-async fn drive_to_epoch(store: &Store, doc: &DocumentId, target: u64) {
+async fn drive_to_epoch(store: &LegacyStore, doc: &DocumentId, target: u64) {
     let mut guard = 0u32;
     while store.epoch() < target {
         let before = store.epoch();
@@ -311,7 +311,7 @@ async fn drive_to_epoch(store: &Store, doc: &DocumentId, target: u64) {
 /// **O-1's precondition** (§2.15.A A.3): *"a single successful commit runs with
 /// `epoch() > 256` before the commit"* — driven through the **ordinary mutating
 /// API**, on an **untouched** store (`TRIM_MAX` = the format constant).
-async fn over_bound_store(tag: &str) -> (TempRoot, Store, DocumentId, PathBuf) {
+async fn over_bound_store(tag: &str) -> (TempRoot, LegacyStore, DocumentId, PathBuf) {
     let tmp = TempRoot::new(tag);
     let path = tmp.store_path();
     let (store, _, doc) = open_and_seed(&path).await;
@@ -661,7 +661,7 @@ async fn dd2_o8_seam_is_one_shot_and_inert_on_an_in_memory_store() {
     assert!(head_before < store.epoch(), "the two commits landed");
 
     // In-memory inertness.
-    let mem = Store::new();
+    let mem = LegacyStore::new();
     arm_trim_write_failure(&mem);
     let w = mem
         .create_wiki("dd2-mem")

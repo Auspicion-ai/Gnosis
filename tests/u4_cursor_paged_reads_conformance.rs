@@ -33,7 +33,7 @@
 //! | --- | --- | --- |
 //! | S1 | `retention_floor_advance(input)` ⇒ `max(current, min(input, epoch()))`, monotone, clamped to the head, returning the effective floor | `u4_floor_seam_advance_is_monotonic_and_clamped_to_the_head` |
 //! | S2 | the seam moves **no** journal entry (`epoch()`/`journal_len()` unchanged) | `u4_floor_seam_advance_moves_no_journal_entry` |
-//! | S3 | a raise at/below the current floor is a **no-op**; `Store::new()`/`Store::default()` start at floor `0` | `u4_floor_seam_default_and_no_op_raises` |
+//! | S3 | a raise at/below the current floor is a **no-op**; `LegacyStore::new()`/`LegacyStore::default()` start at floor `0` | `u4_floor_seam_default_and_no_op_raises` |
 //! | S4 | the case observable: `cursor_retention(token) == classify_cursor(token, floor)` at every `(token, floor)` | `u4_cursor_retention_is_the_pure_discriminator_at_every_floor` |
 //!
 //! ### §3.2 the three cursor cases + the pinned parse rule (route + lib level)
@@ -122,7 +122,7 @@
 //! case (ii), §3.9's pre-head feed refusal and `P-IM-26`'s floor dimension were
 //! **not executable in-process**. **The contract was amended** (`U4 RED-STAGE
 //! AMENDMENT, 2026-09-22`; §8C records the four gaps as **G1–G4**) and §2.1 now
-//! pins the seam: `Store::retention_floor_advance`, `Store::cursor_retention`, the
+//! pins the seam: `LegacyStore::retention_floor_advance`, `LegacyStore::cursor_retention`, the
 //! closed `CursorRetention` enum and the pure `classify_cursor` — `#[doc(hidden)]
 //! pub`, always compiled, **never** gated behind `u4-pending-impl`, re-exported at
 //! the crate root. **The floor-dependent states are therefore authored as LIVE
@@ -135,9 +135,9 @@
 //! `code`/`message`, `code == "resync_required"`) — and the placement clause that
 //! a refused connection emits **no `cursor` frame** — are asserted **wherever a
 //! refused cursor can be presented to a route**, and through this bin they
-//! **cannot** be: the bin's `router(store: Arc<Store>)` is `[[bin]]`-private
+//! **cannot** be: the bin's `router(store: Arc<LegacyStore>)` is `[[bin]]`-private
 //! (`src/bin/gnosis_server.rs:291`) and `spawn_server()` boots a store that builds
-//! its **own** `Store::new()`, whose floor is `0` and where **no refused token
+//! its **own** `LegacyStore::new()`, whose floor is `0` and where **no refused token
 //! exists** (`"0"` is ANSWERED there, §3.2's carve-out). §4.4 item 11 forbids the
 //! seam from becoming a route surface and §2.1 pins no route-owned seam, so the
 //! byte-level case (ii) instance is **out of scope here** and parked with `R-L8`
@@ -168,7 +168,7 @@
 //! **Remaining finding, reported (not a skip):** `P-IM-30`'s REPEAT instance (a
 //! recovery re-presenting a served `seq`) and its *"advanced floor"* feed instance
 //! stay non-executable in-process — the amendment pinned a **store** seam, not a
-//! recovery seam, and no route accepts a caller-supplied `Arc<Store>` (§2.1's
+//! recovery seam, and no route accepts a caller-supplied `Arc<LegacyStore>` (§2.1's
 //! residual). Both are counted in `tests/props_u4.rs`, never dropped silently.
 //!
 //! **Remaining finding, reported (a possible internal tension, NOT re-adjudicated
@@ -226,13 +226,13 @@ use gnosis::wire::envelope::Envelope;
 // Implementer's choice and is **not** asserted (§2.3).
 use gnosis::wire::sse::{decode_change_event, ChangeEvent};
 // §2.1's floor seam (U4 RED-STAGE AMENDMENT, 2026-09-22 — G1 LANDED): the two
-// seam items are `#[doc(hidden)] pub` on `Store` (always compiled, never
+// seam items are `#[doc(hidden)] pub` on `LegacyStore` (always compiled, never
 // feature-gated), and the closed `CursorRetention` enum + the pure
 // `classify_cursor` are re-exported at the crate root (the `boot_wiring` F11
 // lib-visible-seam precedent).
 use gnosis::{
     classify_cursor, route_bijection, CreateDocumentRequest, CursorRetention, DocumentId, Edge,
-    EdgeKind, Graph, Node, NodeId, NodeKind, RagStore, Store, UpdateDocumentRequest, WikiId,
+    EdgeKind, Graph, LegacyStore, Node, NodeId, NodeKind, RagStore, UpdateDocumentRequest, WikiId,
 };
 
 // ---------------------------------------------------------------------------
@@ -759,7 +759,7 @@ fn expected_class(token: &str, floor: u64) -> (&'static str, u64, u64) {
 /// is `0` on every in-memory store; `journal_entries_after(0)` is empty.
 #[tokio::test]
 async fn u4_accessor_fresh_store_cursor_is_zero() {
-    let store = Store::new();
+    let store = LegacyStore::new();
     assert_eq!(
         store.change_cursor(),
         "0",
@@ -782,7 +782,7 @@ async fn u4_accessor_fresh_store_cursor_is_zero() {
 /// and never decreases, and its parse equals `epoch()`'s value at each step.
 #[tokio::test]
 async fn u4_accessor_steps_by_exactly_one_per_commit() {
-    let store = Store::new();
+    let store = LegacyStore::new();
     let wiki = store.create_wiki("U4").await.expect("create_wiki");
     let mut previous: u64 = store.change_cursor().parse().expect("decimal cursor");
     assert_eq!(previous, 1, "one commit ⇒ cursor 1");
@@ -827,7 +827,7 @@ async fn u4_accessor_steps_by_exactly_one_per_commit() {
 /// yields the same value (no clock, no process identity, no hidden counter).
 #[tokio::test]
 async fn u4_accessor_repeated_reads_are_equal() {
-    let store = Store::new();
+    let store = LegacyStore::new();
     let wiki = store.create_wiki("U4").await.expect("create_wiki");
     store
         .create_document(
@@ -852,7 +852,7 @@ async fn u4_accessor_repeated_reads_are_equal() {
 /// second counter.
 #[tokio::test]
 async fn u4_accessor_equals_epoch_rendering_at_the_same_instant() {
-    let store = Store::new();
+    let store = LegacyStore::new();
     store.create_wiki("U4").await.expect("create_wiki");
     assert_eq!(
         store.change_cursor(),
@@ -869,7 +869,7 @@ async fn u4_accessor_equals_epoch_rendering_at_the_same_instant() {
 /// §2.1 / §6.3 (L5) — `retention_floor()` is `0` on every in-memory store.
 #[tokio::test]
 async fn u4_accessor_retention_floor_is_zero_on_in_memory_store() {
-    let store = Store::new();
+    let store = LegacyStore::new();
     assert_eq!(store.retention_floor(), 0, "before any commit");
     store.create_wiki("U4").await.expect("create_wiki");
     assert_eq!(store.retention_floor(), 0, "after a commit");
@@ -892,7 +892,7 @@ async fn u4_accessor_retention_floor_is_zero_on_in_memory_store() {
 /// regardless, so the step claim is unchanged.
 #[tokio::test]
 async fn u4_accessor_step_one_holds_inside_the_retained_window() {
-    let store = Store::new();
+    let store = LegacyStore::new();
     for step in 0..4u32 {
         let before: u64 = store.change_cursor().parse().expect("decimal cursor");
         assert!(
@@ -918,7 +918,7 @@ async fn u4_accessor_step_one_holds_inside_the_retained_window() {
 /// with `seq > seq`, in commit order (strictly increasing `seq`).
 #[tokio::test]
 async fn u4_accessor_journal_entries_after_is_strictly_after_and_ascending() {
-    let store = Store::new();
+    let store = LegacyStore::new();
     let wiki = store.create_wiki("U4").await.expect("create_wiki");
     for i in 0..3u32 {
         store
@@ -955,7 +955,7 @@ async fn u4_accessor_journal_entries_after_is_strictly_after_and_ascending() {
 /// §2.1 / §6.3 (L8) — an empty vector for `seq >= head`.
 #[tokio::test]
 async fn u4_accessor_journal_entries_after_is_empty_at_or_past_head() {
-    let store = Store::new();
+    let store = LegacyStore::new();
     store.create_wiki("U4").await.expect("create_wiki");
     let head = store.epoch();
     assert!(
@@ -976,7 +976,7 @@ async fn u4_accessor_journal_entries_after_is_empty_at_or_past_head() {
 /// total (the refusal belongs to the route surfaces, §3.9).
 #[tokio::test]
 async fn u4_accessor_is_total_even_past_the_head() {
-    let store = Store::new();
+    let store = LegacyStore::new();
     store.create_wiki("U4").await.expect("create_wiki");
     let cursor = store.change_cursor();
     assert_eq!(
@@ -1008,7 +1008,7 @@ async fn u4_accessor_is_total_even_past_the_head() {
 /// the effective floor.
 #[tokio::test]
 async fn u4_floor_seam_advance_is_monotonic_and_clamped_to_the_head() {
-    let store = Store::new();
+    let store = LegacyStore::new();
     assert_eq!(store.retention_floor(), 0, "a fresh store's floor is 0");
     // On a fresh store the head is 0, so ANY raise is clamped to the head.
     assert_eq!(
@@ -1067,7 +1067,7 @@ async fn u4_floor_seam_advance_is_monotonic_and_clamped_to_the_head() {
 /// the journal's committed entries are untouched.
 #[tokio::test]
 async fn u4_floor_seam_advance_moves_no_journal_entry() {
-    let store = Store::new();
+    let store = LegacyStore::new();
     let mut first_wiki = None;
     for i in 0..3u32 {
         let wiki = store
@@ -1117,19 +1117,23 @@ async fn u4_floor_seam_advance_moves_no_journal_entry() {
     );
 }
 
-/// §2.1 / §6.3 (S3) — the seam is TOTAL: `Store::new()` and `Store::default()`
+/// §2.1 / §6.3 (S3) — the seam is TOTAL: `LegacyStore::new()` and `LegacyStore::default()`
 /// start at floor `0`, a raise below the current floor is a **no-op**, and **no
 /// seam call yields an error type** (the seam adds no `StoreError` variant —
 /// §4.4 item 2, E11).
 #[tokio::test]
 async fn u4_floor_seam_default_and_no_op_raises() {
-    let fresh = Store::new();
-    assert_eq!(fresh.retention_floor(), 0, "Store::new() starts at floor 0");
-    let defaulted = Store::default();
+    let fresh = LegacyStore::new();
+    assert_eq!(
+        fresh.retention_floor(),
+        0,
+        "LegacyStore::new() starts at floor 0"
+    );
+    let defaulted = LegacyStore::default();
     assert_eq!(
         defaulted.retention_floor(),
         0,
-        "Store::default() starts at floor 0"
+        "LegacyStore::default() starts at floor 0"
     );
     assert_eq!(
         defaulted.retention_floor_advance(0),
@@ -1153,7 +1157,7 @@ async fn u4_floor_seam_default_and_no_op_raises() {
 /// the single `"0"`-at-`floor == 0` carve-out + case (ii) at the floor included).
 #[tokio::test]
 async fn u4_cursor_retention_is_the_pure_discriminator_at_every_floor() {
-    let store = Store::new();
+    let store = LegacyStore::new();
     for i in 0..4u32 {
         store
             .create_wiki(&format!("w{i}"))
@@ -1268,7 +1272,7 @@ async fn u4_token_grammar_is_total_in_its_own_corpus() {
     // trip `clippy::absurd_extreme_comparisons`.
     let zero = pinned_parse("0").expect("parseable");
     assert!(zero == 0, "`\"0\"` parses to 0");
-    let floor_zero_store: u64 = Store::new().retention_floor();
+    let floor_zero_store: u64 = LegacyStore::new().retention_floor();
     assert!(
         zero == floor_zero_store,
         "at floor == 0 the predicate `parsed <= floor` holds, so the carve-out \
@@ -1285,9 +1289,9 @@ async fn u4_token_grammar_is_total_in_its_own_corpus() {
 // case-(ii) HTTP rendering (`400`, `application/json` exactly, the key set
 // `code`/`message`, `code == "resync_required"`, pre-head) is pinned by §3.9 and
 // asserted wherever a refused cursor can be **presented to a route**. Through this
-// bin it cannot be: `router(store: Arc<Store>)` is `[[bin]]`-private
+// bin it cannot be: `router(store: Arc<LegacyStore>)` is `[[bin]]`-private
 // (`src/bin/gnosis_server.rs:291`) and `spawn_server()` boots a store that builds
-// its own `Store::new()`, whose floor is `0` — and on a floor-0 store **no refused
+// its own `LegacyStore::new()`, whose floor is `0` — and on a floor-0 store **no refused
 // token exists** (`"0"` is ANSWERED by §3.2's carve-out). §4.4 item 11 forbids the
 // seam from becoming a route surface and §2.1 pins no route-owned seam, so the
 // case-(ii) **bytes** are parked with `R-L8` on **D-D1**; the case-(ii)
@@ -1508,7 +1512,7 @@ async fn u4_case_iii_foreign_and_oversized_tokens_yield_the_first_page() {
 /// first sync impossible (D-D1 §2.15 clause 3's first bullet).
 #[tokio::test]
 async fn u4_carve_out_zero_on_a_fresh_store_is_answered() {
-    let fresh = Store::new();
+    let fresh = LegacyStore::new();
     assert_eq!(fresh.retention_floor(), 0, "nothing has been trimmed");
     assert!(
         matches!(
@@ -1548,7 +1552,7 @@ async fn u4_carve_out_zero_on_a_fresh_store_is_answered() {
 async fn u4_case_ii_trimmed_cursor_is_refused_at_the_seam() {
     // A store the test owns, advanced to EXACTLY its head: the `cursor == floor`
     // boundary instance (§2.1's consequence 1).
-    let store = Store::new();
+    let store = LegacyStore::new();
     store.create_wiki("w0").await.expect("create_wiki");
     store.create_wiki("w1").await.expect("create_wiki");
     let c = store.epoch();
@@ -1602,7 +1606,7 @@ async fn u4_case_ii_trimmed_cursor_is_refused_at_the_seam() {
 /// page merely because it is stale.
 #[tokio::test]
 async fn u4_case_iii_never_yields_the_refusal() {
-    let store = Store::new();
+    let store = LegacyStore::new();
     for i in 0..4u32 {
         store
             .create_wiki(&format!("w{i}"))
@@ -1672,7 +1676,7 @@ async fn u4_case_iii_never_yields_the_refusal() {
 /// note); its `message` is never asserted verbatim (§3.9's G4).
 #[tokio::test]
 async fn u4_pre_head_feed_refusal_is_engine_state() {
-    let store = Store::new();
+    let store = LegacyStore::new();
     store.create_wiki("w0").await.expect("create_wiki");
     let c = store.epoch();
     let floor = store.retention_floor_advance(c);
@@ -1715,7 +1719,7 @@ async fn u4_pre_head_feed_refusal_is_engine_state() {
 /// the boundary instance's negative control, so case (ii) is not vacuous.
 #[tokio::test]
 async fn u4_negative_control_cursor_at_floor_plus_one_is_ahead() {
-    let store = Store::new();
+    let store = LegacyStore::new();
     for i in 0..3u32 {
         store
             .create_wiki(&format!("w{i}"))
@@ -2423,7 +2427,7 @@ fn u4_ragchunk_decoder_rejects_the_change_family() {
 // ===========================================================================
 //
 // **Why this section is wire-observable only.** §3.7 pins the identity's
-// ENCODING but names no encoder symbol: §2.1 pins three `Store::` items and
+// ENCODING but names no encoder symbol: §2.1 pins three `LegacyStore::` items and
 // `decode_change_event`, and nothing else on the identity path. So the identity
 // is asserted over the frames the engine emits (`edgeIds`), never by calling an
 // invented lib function (see G2 in the module head).

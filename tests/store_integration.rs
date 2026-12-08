@@ -6,7 +6,7 @@
 //! and `docs/decisions.md`: SHARDED-RWLOCK-STORE / WRITER-ACTOR-JOURNAL /
 //! ARC-SHARED-ENGINE).
 //!
-//! The suite is **GREEN** against the implemented `Store` in `src/store`
+//! The suite is **GREEN** against the implemented `LegacyStore` in `src/store`
 //! (50/50 passing, verified with the trio). The adversarial findings that this
 //! suite now pins as regressions: out-of-range pagination must not panic,
 //! `crosslink` broken/stale states must block publish, reference state is
@@ -17,8 +17,9 @@
 use std::sync::Arc;
 
 use gnosis::{
-    CreateDocumentRequest, DocState, DocumentId, Edge, EdgeKind, Graph, ListDocumentsFilter, Node,
-    NodeId, NodeKind, RagStore, ReferenceState, Store, StoreError, UpdateDocumentRequest, WikiId,
+    CreateDocumentRequest, DocState, DocumentId, Edge, EdgeKind, Graph, LegacyStore,
+    ListDocumentsFilter, Node, NodeId, NodeKind, RagStore, ReferenceState, StoreError,
+    UpdateDocumentRequest, WikiId,
 };
 
 // ---------------------------------------------------------------------------
@@ -140,7 +141,7 @@ fn update(title: &str, base_revision: u64) -> UpdateDocumentRequest {
 /// spec-correct. §4.1.3: `createDocument`/`listDocuments` on an **unknown**
 /// `wikiId` → `WikiNotFound`, so the wiki MUST pre-exist before create/list.
 /// Every test that expects a doc op to SUCCEED on a wiki calls this first.
-async fn new_wiki(store: &Store, name: &str) -> WikiId {
+async fn new_wiki(store: &LegacyStore, name: &str) -> WikiId {
     store.create_wiki(name).await.unwrap().wiki_id
 }
 
@@ -350,7 +351,7 @@ fn doc_state_legal_transitions() {
 /// wiki, and carries `createdAt`/`updatedAt`.
 #[tokio::test]
 async fn create_document_initial_state_revision_zero_draft() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w1").await;
     let doc = store
         .create_document(&w, make_meta_request("My doc"))
@@ -376,7 +377,7 @@ async fn create_document_initial_state_revision_zero_draft() {
 /// createDocument on an unknown `wikiId` → `WikiNotFound` (FS-2).
 #[tokio::test]
 async fn create_document_unknown_wiki_returns_wiki_not_found() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let err = store
         .create_document(&wiki("unknown"), make_meta_request("x"))
         .await
@@ -389,7 +390,7 @@ async fn create_document_unknown_wiki_returns_wiki_not_found() {
 /// `WikiNotFound` on an unknown wiki).
 #[tokio::test]
 async fn create_document_empty_title_is_validation_error() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let err = store
         .create_document(&w, make_meta_request(""))
@@ -405,7 +406,7 @@ async fn create_document_empty_title_is_validation_error() {
 /// above, the wiki pre-exists so the failure is the validation alone.
 #[tokio::test]
 async fn create_document_overlong_title_is_validation_error() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let long = "x".repeat(201);
     let err = store
@@ -424,7 +425,7 @@ async fn create_document_overlong_title_is_validation_error() {
 /// off-by-one in the validator cannot silently regress it.
 #[tokio::test]
 async fn create_document_title_exactly_200_is_valid() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let title = "x".repeat(200);
     assert_eq!(
@@ -449,7 +450,7 @@ async fn create_document_title_exactly_200_is_valid() {
 /// freshly created one returns `revision = 0`.
 #[tokio::test]
 async fn get_document_returns_document_at_current_revision() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let created = store
         .create_document(&w, make_meta_request("t"))
@@ -464,7 +465,7 @@ async fn get_document_returns_document_at_current_revision() {
 /// getDocument on an unknown `documentId` → `DocumentNotFound` (FS-1).
 #[tokio::test]
 async fn get_document_unknown_id_is_document_not_found() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let err = store
         .get_document(&doc_id("does-not-exist"))
         .await
@@ -481,7 +482,7 @@ async fn get_document_unknown_id_is_document_not_found() {
 /// commit).
 #[tokio::test]
 async fn update_document_bumps_revision_and_applies_changes() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let created = store
         .create_document(&w, make_meta_request("v1"))
@@ -499,7 +500,7 @@ async fn update_document_bumps_revision_and_applies_changes() {
 /// bumps to rev 1, then a caller still holding `base_revision = 0` is rejected.
 #[tokio::test]
 async fn update_document_stale_base_is_conflict_error() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let created = store
         .create_document(&w, make_meta_request("v0"))
@@ -525,7 +526,7 @@ async fn update_document_stale_base_is_conflict_error() {
 /// updateDocument on an unknown `documentId` → `DocumentNotFound` (FS-1).
 #[tokio::test]
 async fn update_document_unknown_id_is_document_not_found() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let err = store
         .update_document(&doc_id("nope"), update("x", 0))
         .await
@@ -537,7 +538,7 @@ async fn update_document_unknown_id_is_document_not_found() {
 /// → `ValidationError` (FS-3).
 #[tokio::test]
 async fn update_document_invalid_graph_is_validation_error() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let created = store
         .create_document(&w, make_meta_request("t"))
@@ -570,7 +571,7 @@ async fn update_document_invalid_graph_is_validation_error() {
 /// the delete returns unit.
 #[tokio::test]
 async fn delete_document_removes_it() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let created = store
         .create_document(&w, make_meta_request("t"))
@@ -584,7 +585,7 @@ async fn delete_document_removes_it() {
 /// deleteDocument on an unknown `documentId` → `DocumentNotFound` (FS-1).
 #[tokio::test]
 async fn delete_document_unknown_id_is_document_not_found() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let err = store.delete_document(&doc_id("nope")).await.unwrap_err();
     assert_eq!(err, StoreError::DocumentNotFound, "FS-1 DocumentNotFound");
 }
@@ -593,7 +594,7 @@ async fn delete_document_unknown_id_is_document_not_found() {
 /// `link`/`embed`/`crosslink` whose target is in it → `DocumentInUse` (FS-5).
 #[tokio::test]
 async fn delete_document_when_referenced_is_document_in_use() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let target = store
         .create_document(&w, make_meta_request("target-doc"))
@@ -638,7 +639,7 @@ async fn delete_document_when_referenced_is_document_in_use() {
 /// data; the gate must still be kind-specific.)
 #[tokio::test]
 async fn delete_document_with_non_reference_edge_to_other_doc_is_allowed() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
 
     // DocChild edge targeting another document → delete target must succeed.
@@ -709,7 +710,7 @@ async fn delete_document_with_non_reference_edge_to_other_doc_is_allowed() {
 /// Happy path: `DRAFT → PUBLISHED`; the returned Document carries the new state.
 #[tokio::test]
 async fn publish_document_transitions_draft_to_published() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let created = store
         .create_document(&w, make_meta_request("t"))
@@ -724,7 +725,7 @@ async fn publish_document_transitions_draft_to_published() {
 /// block the publish gate.
 #[tokio::test]
 async fn publish_document_with_resolved_crosslink_is_allowed() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let req = CreateDocumentRequest {
         title: "t".into(),
@@ -754,7 +755,7 @@ async fn publish_document_with_resolved_crosslink_is_allowed() {
 /// publishDocument on an unknown `documentId` → `DocumentNotFound` (FS-1).
 #[tokio::test]
 async fn publish_document_unknown_id_is_document_not_found() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let err = store.publish_document(&doc_id("nope")).await.unwrap_err();
     assert_eq!(err, StoreError::DocumentNotFound, "FS-1 DocumentNotFound");
 }
@@ -763,7 +764,7 @@ async fn publish_document_unknown_id_is_document_not_found() {
 /// (FS-7 / §4.4.3).
 #[tokio::test]
 async fn publish_document_with_broken_reference_is_unresolved_reference() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let req = CreateDocumentRequest {
         title: "t".into(),
@@ -800,7 +801,7 @@ async fn publish_document_with_broken_reference_is_unresolved_reference() {
 /// (FS-7 / §4.4.3).
 #[tokio::test]
 async fn publish_document_with_stale_embed_is_unresolved_reference() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let created = store
         .create_document(&w, make_meta_request("t"))
@@ -840,7 +841,7 @@ async fn publish_document_with_stale_embed_is_unresolved_reference() {
 /// publishes — this test is **RED** against the current implementation.
 #[tokio::test]
 async fn publish_document_with_broken_crosslink_is_unresolved_reference() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let req = CreateDocumentRequest {
         title: "t".into(),
@@ -879,7 +880,7 @@ async fn publish_document_with_broken_crosslink_is_unresolved_reference() {
 /// implementation.
 #[tokio::test]
 async fn publish_document_with_stale_crosslink_is_unresolved_reference() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let req = CreateDocumentRequest {
         title: "t".into(),
@@ -921,7 +922,7 @@ async fn publish_document_with_stale_crosslink_is_unresolved_reference() {
 /// **RED** — please verify the reported red/green status after running.
 #[tokio::test]
 async fn publish_document_with_resolved_link_to_nonexistent_target_is_unresolved_reference() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let created = store
         .create_document(&w, make_meta_request("t"))
@@ -961,7 +962,7 @@ async fn publish_document_with_resolved_link_to_nonexistent_target_is_unresolved
 /// Happy path: `PUBLISHED → DRAFT` (unpublish).
 #[tokio::test]
 async fn unpublish_document_transitions_published_to_draft() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let created = store
         .create_document(&w, make_meta_request("t"))
@@ -978,7 +979,7 @@ async fn unpublish_document_transitions_published_to_draft() {
 /// unpublishDocument on a document not in `PUBLISHED` → `InvalidState` (FS-6).
 #[tokio::test]
 async fn unpublish_document_not_published_is_invalid_state() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let created = store
         .create_document(&w, make_meta_request("t"))
@@ -998,7 +999,7 @@ async fn unpublish_document_not_published_is_invalid_state() {
 /// unpublishDocument on an unknown `documentId` → `DocumentNotFound` (FS-1).
 #[tokio::test]
 async fn unpublish_document_unknown_id_is_document_not_found() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let err = store.unpublish_document(&doc_id("nope")).await.unwrap_err();
     assert_eq!(err, StoreError::DocumentNotFound, "FS-1 DocumentNotFound");
 }
@@ -1010,7 +1011,7 @@ async fn unpublish_document_unknown_id_is_document_not_found() {
 /// Happy path: `DRAFT → ARCHIVED`.
 #[tokio::test]
 async fn archive_document_transitions_draft_to_archived() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let created = store
         .create_document(&w, make_meta_request("t"))
@@ -1023,7 +1024,7 @@ async fn archive_document_transitions_draft_to_archived() {
 /// Happy path: `PUBLISHED → ARCHIVED`.
 #[tokio::test]
 async fn archive_document_transitions_published_to_archived() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let created = store
         .create_document(&w, make_meta_request("t"))
@@ -1037,7 +1038,7 @@ async fn archive_document_transitions_published_to_archived() {
 /// archiveDocument of an already-`ARCHIVED` document → `InvalidState` (FS-6).
 #[tokio::test]
 async fn archive_document_already_archived_is_invalid_state() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let created = store
         .create_document(&w, make_meta_request("t"))
@@ -1058,7 +1059,7 @@ async fn archive_document_already_archived_is_invalid_state() {
 /// archiveDocument on an unknown `documentId` → `DocumentNotFound` (FS-1).
 #[tokio::test]
 async fn archive_document_unknown_id_is_document_not_found() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let err = store.archive_document(&doc_id("nope")).await.unwrap_err();
     assert_eq!(err, StoreError::DocumentNotFound, "FS-1 DocumentNotFound");
 }
@@ -1071,7 +1072,7 @@ async fn archive_document_unknown_id_is_document_not_found() {
 /// shape with all documents in the wiki.
 #[tokio::test]
 async fn list_documents_returns_page_shape() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     store
         .create_document(&w, make_meta_request("a"))
@@ -1097,7 +1098,7 @@ async fn list_documents_returns_page_shape() {
 /// `listDocuments` on an unknown `wikiId` → `WikiNotFound` (FS-2).
 #[tokio::test]
 async fn list_documents_unknown_wiki_is_wiki_not_found() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let filter = ListDocumentsFilter {
         page: Some(1),
         page_size: Some(10),
@@ -1115,7 +1116,7 @@ async fn list_documents_unknown_wiki_is_wiki_not_found() {
 /// unambiguously the pagination validation, not `WikiNotFound`.
 #[tokio::test]
 async fn list_documents_page_less_than_one_is_validation_error() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let filter = ListDocumentsFilter {
         page: Some(0),
@@ -1130,7 +1131,7 @@ async fn list_documents_page_less_than_one_is_validation_error() {
 /// `pageSize < 1` → `ValidationError` (FS-3).
 #[tokio::test]
 async fn list_documents_page_size_less_than_one_is_validation_error() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let filter = ListDocumentsFilter {
         page: Some(1),
@@ -1148,7 +1149,7 @@ async fn list_documents_page_size_less_than_one_is_validation_error() {
 /// `pageSize > 100` → `ValidationError` (FS-3).
 #[tokio::test]
 async fn list_documents_page_size_over_one_hundred_is_validation_error() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let filter = ListDocumentsFilter {
         page: Some(1),
@@ -1166,7 +1167,7 @@ async fn list_documents_page_size_over_one_hundred_is_validation_error() {
 /// `state` filter returns only documents in that state.
 #[tokio::test]
 async fn list_documents_filters_by_state() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let published = store
         .create_document(&w, make_meta_request("pub"))
@@ -1189,7 +1190,7 @@ async fn list_documents_filters_by_state() {
 /// `tag` filter returns only documents carrying that tag (others excluded).
 #[tokio::test]
 async fn list_documents_filters_by_tag() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let tagged = store
         .create_document(&w, make_meta_request("a"))
@@ -1224,7 +1225,7 @@ async fn list_documents_filters_by_tag() {
 /// wiki with no documents yet.
 #[tokio::test]
 async fn list_documents_on_empty_wiki_returns_empty_page() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let filter = ListDocumentsFilter {
         page: Some(1),
@@ -1245,7 +1246,7 @@ async fn list_documents_on_empty_wiki_returns_empty_page() {
 /// **panics** — this test is RED against the current implementation.
 #[tokio::test]
 async fn list_documents_page_beyond_range_returns_empty_items() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     store
         .create_document(&w, make_meta_request("a"))
@@ -1276,7 +1277,7 @@ async fn list_documents_page_beyond_range_returns_empty_items() {
 /// and must return empty `items` — the extreme bound of the out-of-range case.
 #[tokio::test]
 async fn list_documents_page_u64_max_returns_empty_items() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     store
         .create_document(&w, make_meta_request("a"))
@@ -1307,7 +1308,7 @@ async fn list_documents_page_u64_max_returns_empty_items() {
 /// createWiki happy path: returns a Wiki with the given name.
 #[tokio::test]
 async fn create_wiki_returns_wiki() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = store.create_wiki("My Wiki").await.unwrap();
     assert_eq!(w.name, "My Wiki");
 }
@@ -1315,7 +1316,7 @@ async fn create_wiki_returns_wiki() {
 /// createWiki with an empty name → `ValidationError` (FS-3).
 #[tokio::test]
 async fn create_wiki_empty_name_is_validation_error() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let err = store.create_wiki("").await.unwrap_err();
     assert!(
         matches!(err, StoreError::ValidationError(_)),
@@ -1326,7 +1327,7 @@ async fn create_wiki_empty_name_is_validation_error() {
 /// createWiki with a name > 100 chars → `ValidationError` (FS-3).
 #[tokio::test]
 async fn create_wiki_overlong_name_is_validation_error() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let err = store.create_wiki(&"x".repeat(101)).await.unwrap_err();
     assert!(
         matches!(err, StoreError::ValidationError(_)),
@@ -1339,7 +1340,7 @@ async fn create_wiki_overlong_name_is_validation_error() {
 /// boundary on the same side the sibling test leaves untested.
 #[tokio::test]
 async fn create_wiki_name_exactly_100_is_valid() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let name = "x".repeat(100);
     assert_eq!(name.chars().count(), 100, "test premise: exactly 100 chars");
     let wiki = store
@@ -1352,7 +1353,7 @@ async fn create_wiki_name_exactly_100_is_valid() {
 /// getWiki happy path returns the named wiki.
 #[tokio::test]
 async fn get_wiki_returns_wiki() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let created = store.create_wiki("w").await.unwrap();
     let got = store.get_wiki(&created.wiki_id).await.unwrap();
     assert_eq!(got.name, "w");
@@ -1361,7 +1362,7 @@ async fn get_wiki_returns_wiki() {
 /// getWiki on an unknown `wikiId` → `WikiNotFound` (FS-2).
 #[tokio::test]
 async fn get_wiki_unknown_id_is_wiki_not_found() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let err = store.get_wiki(&wiki("nope")).await.unwrap_err();
     assert_eq!(err, StoreError::WikiNotFound, "FS-2 WikiNotFound");
 }
@@ -1369,7 +1370,7 @@ async fn get_wiki_unknown_id_is_wiki_not_found() {
 /// listWikis returns all wikis.
 #[tokio::test]
 async fn list_wikis_returns_all_wikis() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     store.create_wiki("wiki-a").await.unwrap();
     store.create_wiki("wiki-b").await.unwrap();
     let all = store.list_wikis().await.unwrap();
@@ -1380,7 +1381,7 @@ async fn list_wikis_returns_all_wikis() {
 // Concurrency contract (SHARDED-RWLOCK-STORE / ARC-SHARED-ENGINE)
 // ---------------------------------------------------------------------------
 
-/// Concurrent readers: many tokio tasks `getDocument` a shared `Arc<Store>`
+/// Concurrent readers: many tokio tasks `getDocument` a shared `Arc<LegacyStore>`
 /// simultaneously; every read succeeds and sees the same `revision`/`state`.
 ///
 /// **Hardened (adversarial finding: the old version ran on the single-threaded
@@ -1393,7 +1394,7 @@ async fn list_wikis_returns_all_wikis() {
 /// revision) must be exposed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_readers_all_get_document() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let created = store
         .create_document(&w, make_meta_request("shared"))
@@ -1445,7 +1446,7 @@ async fn concurrent_readers_all_get_document() {
 /// is sound, exactly one wins and the other is `ConflictError`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_update_same_base_exactly_one_succeeds() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let created = store
         .create_document(&w, make_meta_request("v0"))

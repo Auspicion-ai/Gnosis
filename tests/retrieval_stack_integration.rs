@@ -40,8 +40,8 @@ use std::sync::Arc;
 
 use gnosis::{
     CompressionMode, CreateDocumentRequest, Document, DocumentId, Edge, EdgeKind,
-    EmbeddingProvider, FieldType, FirstPassOptions, Graph, MultiQueryOptions, Node, NodeId,
-    NodeKind, QueryAuditFilters, QueryMode, RagQueryOptions, RagResult, RagStore, Store,
+    EmbeddingProvider, FieldType, FirstPassOptions, Graph, LegacyStore, MultiQueryOptions, Node,
+    NodeId, NodeKind, QueryAuditFilters, QueryMode, RagQueryOptions, RagResult, RagStore,
     StoreError, UpdateDocumentRequest, VectorIndex, WikiId,
 };
 
@@ -75,11 +75,11 @@ fn edge(kind: EdgeKind, from: (DocumentId, NodeId), to: (DocumentId, NodeId)) ->
     }
 }
 
-async fn new_wiki(store: &Store, name: &str) -> WikiId {
+async fn new_wiki(store: &LegacyStore, name: &str) -> WikiId {
     store.create_wiki(name).await.unwrap().wiki_id
 }
 
-async fn new_doc(store: &Store, w: &WikiId, title: &str) -> Document {
+async fn new_doc(store: &LegacyStore, w: &WikiId, title: &str) -> Document {
     store
         .create_document(
             w,
@@ -93,7 +93,7 @@ async fn new_doc(store: &Store, w: &WikiId, title: &str) -> Document {
         .unwrap()
 }
 
-async fn update_graph(store: &Store, doc: &Document, nodes: Vec<Node>, edges: Vec<Edge>) {
+async fn update_graph(store: &LegacyStore, doc: &Document, nodes: Vec<Node>, edges: Vec<Edge>) {
     let cur = store.get_document(&doc.document_id).await.unwrap();
     let first = nodes[0].node_id.clone();
     let d = doc.document_id.clone();
@@ -128,7 +128,7 @@ async fn update_graph(store: &Store, doc: &Document, nodes: Vec<Node>, edges: Ve
 }
 
 /// Seed a seed vector snapshot (`full`, optionally `binary`) into the store.
-fn seed_vectors(store: &Store, entries: Vec<((DocumentId, NodeId), Vec<f32>)>) {
+fn seed_vectors(store: &LegacyStore, entries: Vec<((DocumentId, NodeId), Vec<f32>)>) {
     let mut vi = VectorIndex::default();
     for ((d, n), v) in entries {
         vi.entries.insert((d, n, FieldType::Full), v);
@@ -145,7 +145,7 @@ fn seed_vectors(store: &Store, entries: Vec<((DocumentId, NodeId), Vec<f32>)>) {
 /// real documents that belong to the queried wiki — synthetic ids that map to no
 /// document would break once `vector_search` is wiki-scoped (MEDIUM-5).
 async fn new_content_doc(
-    store: &Store,
+    store: &LegacyStore,
     w: &WikiId,
     title: &str,
     node: &str,
@@ -282,7 +282,7 @@ impl EmbeddingProvider for WiremockEmbeddingProvider {
 /// node text. A query for a stored factKey finds it.
 #[tokio::test]
 async fn bm25_search_returns_exact_matches_over_fact_key_and_text() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "The Quantum Engine").await;
     update_graph(
@@ -306,7 +306,7 @@ async fn bm25_search_returns_exact_matches_over_fact_key_and_text() {
 /// `LexicalIndexUnavailable`.
 #[tokio::test]
 async fn bm25_search_lexical_index_not_built_is_unavailable() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     // Fresh store → no lexical snapshot built.
     let err = store.bm25_search(&w, "any", 5).await.unwrap_err();
@@ -322,7 +322,7 @@ async fn bm25_search_lexical_index_not_built_is_unavailable() {
 /// are seeded under REAL docs that belong to the queried wiki (MEDIUM-5).
 #[tokio::test]
 async fn vector_search_returns_top_k_by_cosine_similarity() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let (d1, n1) = new_content_doc(&store, &w, "d1", "a1", "alpha").await;
     let (d2, n2) = new_content_doc(&store, &w, "d2", "b1", "beta").await;
@@ -351,7 +351,7 @@ async fn vector_search_returns_top_k_by_cosine_similarity() {
 /// `EmbeddingUnavailable`. (Vector seeded under a real doc in the queried wiki.)
 #[tokio::test]
 async fn vector_search_embedding_provider_unreachable_is_unavailable() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let (d1, n1) = new_content_doc(&store, &w, "d1", "n1", "alpha").await;
     seed_vectors(&store, vec![((d1, n1), vec![1.0, 0.0])]);
@@ -372,7 +372,7 @@ async fn vector_search_embedding_provider_unreachable_is_unavailable() {
 /// index) and asserts the new, honest outcome.
 #[tokio::test]
 async fn vector_search_with_no_installed_index_answers_an_empty_ann() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     // A real doc so the wiki "has documents", but NO vector index is installed.
     let _ = new_content_doc(&store, &w, "d0", "n0", "alpha").await;
@@ -395,7 +395,7 @@ async fn vector_search_with_no_installed_index_answers_an_empty_ann() {
 /// `binaryCandidatePool` (default 10× topK).
 #[tokio::test]
 async fn vector_search_binary_first_pass_narrows_pool_then_full_cosine() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     // Seed a multi-field vector index: full + binary for two real docs in `w`.
     let (d1, n1) = new_content_doc(&store, &w, "d1", "a1", "alpha").await;
@@ -432,7 +432,7 @@ async fn vector_search_binary_first_pass_narrows_pool_then_full_cosine() {
 /// built **degrades to the `full`-field search** (not an error).
 #[tokio::test]
 async fn vector_search_binary_first_pass_degrades_to_full_when_binary_unbuilt() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     // Only `full` fields are built (binary is optional/additive) — seeded under
     // a real doc in `w`.
@@ -465,7 +465,7 @@ async fn vector_search_binary_first_pass_degrades_to_full_when_binary_unbuilt() 
 async fn binary_candidate_pool_none_default_caps_pool_at_tenx_topk() {
     use gnosis::RagResult;
 
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let top_k = 2u64;
     // DEFAULT_CAP (20) = 10× topK (topK = 2). Seed DEFAULT_CAP candidates ranked
@@ -578,7 +578,7 @@ async fn binary_candidate_pool_none_default_caps_pool_at_tenx_topk() {
 /// `ValidationError`.
 #[tokio::test]
 async fn vector_search_binary_candidate_pool_zero_is_validation_error() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let (d1, n1) = new_content_doc(&store, &w, "d1", "a1", "alpha").await;
     seed_vectors(&store, vec![((d1, n1), vec![1.0, 0.0])]);
@@ -613,7 +613,7 @@ async fn wiremock_http_embedding_provider_serves_the_vector_seam() {
         http: reqwest::Client::new(),
     };
 
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let (d1, n1) = new_content_doc(&store, &w, "d1", "a1", "alpha").await;
     seed_vectors(&store, vec![((d1, n1), vec![1.0, 0.0])]);
@@ -639,7 +639,7 @@ async fn wiremock_http_embedding_provider_404_is_embedding_unavailable() {
         base: server.uri(),
         http: reqwest::Client::new(),
     };
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let (d1, n1) = new_content_doc(&store, &w, "d1", "a1", "alpha").await;
     seed_vectors(&store, vec![((d1, n1), vec![1.0, 0.0])]);
@@ -665,7 +665,7 @@ async fn wiremock_http_embedding_provider_404_is_embedding_unavailable() {
 /// wiki-A vectors.
 #[tokio::test]
 async fn vector_search_does_not_leak_vectors_across_wikis() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let wa = new_wiki(&store, "A").await;
     let wb = new_wiki(&store, "B").await;
     // A real doc in wiki A with a seeded vector; wiki B owns no vectors at all.
@@ -697,7 +697,7 @@ async fn vector_search_does_not_leak_vectors_across_wikis() {
 /// superset).
 #[tokio::test]
 async fn multi_query_fan_out_is_not_ignored() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     // Three related docs: single-shot recall for "quantum" only reaches d1; a
     // 3-variant fan-out (e.g. quantum / entanglement / coherence) reaches all.
@@ -760,7 +760,7 @@ async fn multi_query_fan_out_is_not_ignored() {
 /// Filter result is byte-for-byte identical to the None result.
 #[tokio::test]
 async fn compression_filter_changes_the_snippet_set() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     // d1: a tight, on-topic snippet. d2: a low-relevance context whose query
     // token is diluted by filler — a query-aware binary filter keeps d1 and
@@ -813,7 +813,7 @@ async fn compression_filter_changes_the_snippet_set() {
 /// State: compression `extract` mode (fact-value extraction) is Phase 2.
 #[tokio::test]
 async fn compression_extract_mode_runs() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     store.set_engine_state(gnosis::EngineState::Ready);
     let _ = store
@@ -832,7 +832,7 @@ async fn compression_extract_mode_runs() {
 /// State: compression `graph` mode (sub-structure compression) is Phase 3.
 #[tokio::test]
 async fn compression_graph_mode_runs() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     store.set_engine_state(gnosis::EngineState::Ready);
     let _ = store
@@ -861,7 +861,7 @@ async fn compression_graph_mode_runs() {
 async fn hyde_opt_in_routes_hypothetical_through_vector_leg() {
     use gnosis::RagResultItem;
 
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     // The doc whose `full` vector equals the *hypothetical* vector — reachable
     // ONLY if the hypothetical text is embedded. (Its content does not contain
@@ -958,7 +958,7 @@ async fn hyde_opt_in_routes_hypothetical_through_vector_leg() {
 /// considers (here, only `content` nodes via `nodeKind`).
 #[tokio::test]
 async fn rag_query_filters_restrict_retrieved_nodes_by_node_kind() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "doc").await;
     update_graph(

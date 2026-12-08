@@ -40,9 +40,8 @@
 use std::sync::Arc;
 
 use gnosis::{
-    CandidateFact, CreateDocumentRequest, DocState, DocumentId, Edge, EdgeKind, Graph,
-    ListFactsFilter, Node, NodeId, NodeKind, RagStore, Store, StoreError, UpdateFactRequest,
-    WikiId,
+    CandidateFact, CreateDocumentRequest, DocState, DocumentId, Edge, EdgeKind, Graph, LegacyStore,
+    ListFactsFilter, Node, NodeId, NodeKind, RagStore, StoreError, UpdateFactRequest, WikiId,
 };
 
 // ---------------------------------------------------------------------------
@@ -180,10 +179,10 @@ fn content_only_graph(doc: &DocumentId, names: &[&str]) -> Graph {
         ],
     }
 }
-async fn new_wiki(store: &Store, name: &str) -> WikiId {
+async fn new_wiki(store: &LegacyStore, name: &str) -> WikiId {
     store.create_wiki(name).await.unwrap().wiki_id
 }
-async fn new_doc(store: &Store, w: &WikiId, title: &str) -> gnosis::Document {
+async fn new_doc(store: &LegacyStore, w: &WikiId, title: &str) -> gnosis::Document {
     store
         .create_document(
             w,
@@ -196,7 +195,7 @@ async fn new_doc(store: &Store, w: &WikiId, title: &str) -> gnosis::Document {
         .await
         .unwrap()
 }
-async fn apply_graph(store: &Store, doc: &gnosis::Document, graph: Graph) {
+async fn apply_graph(store: &LegacyStore, doc: &gnosis::Document, graph: Graph) {
     let cur = store.get_document(&doc.document_id).await.unwrap();
     store
         .update_document(
@@ -212,7 +211,7 @@ async fn apply_graph(store: &Store, doc: &gnosis::Document, graph: Graph) {
         .unwrap();
 }
 /// Give `doc` a node graph named `names`. Facts cite these nodes.
-async fn seed_nodes(store: &Store, doc: &gnosis::Document, names: &[&str]) {
+async fn seed_nodes(store: &LegacyStore, doc: &gnosis::Document, names: &[&str]) {
     apply_graph(store, doc, content_only_graph(&doc.document_id, names)).await;
 }
 
@@ -235,7 +234,7 @@ fn list_opts(page: Option<u64>, page_size: Option<u64>) -> ListFactsFilter {
 /// `list_facts(A, default)` intent — P-TP-2 establishes the default filter
 /// enumerates the whole set; default `page_size` is 20, so a page-walk at
 /// `page_size=100` is required to see facts beyond the first page window).
-async fn all_facts(store: &Store, w: &WikiId) -> Vec<gnosis::Fact> {
+async fn all_facts(store: &LegacyStore, w: &WikiId) -> Vec<gnosis::Fact> {
     let mut out: Vec<gnosis::Fact> = Vec::new();
     let mut page = 1u64;
     loop {
@@ -277,7 +276,7 @@ const ROW_SM1_BUDGET: u64 = 50;
 
 #[tokio::test]
 async fn p_sm1_wiki_cross() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let a = new_wiki(&store, "A").await;
     let b = new_wiki(&store, "B").await;
     let doca = new_doc(&store, &a, "da").await;
@@ -465,7 +464,7 @@ const ROW_SM2_BUDGET: u64 = 50;
 
 #[tokio::test]
 async fn p_sm2_dedup_keys() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "W").await;
     let doc = new_doc(&store, &w, "d").await;
     seed_nodes(&store, &doc, &["n1", "n2"]).await;
@@ -642,7 +641,7 @@ const ROW_SM3_BUDGET: u64 = 60;
 
 #[tokio::test]
 async fn p_sm3_ground_cites() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "W").await;
     let doc = new_doc(&store, &w, "d").await;
     seed_nodes(&store, &doc, &["n1", "n2", "n3", "n4", "n5"]).await;
@@ -889,7 +888,7 @@ const ROW_SM4_BUDGET: u64 = 30;
 
 #[tokio::test]
 async fn p_sm4_del_cited() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "W").await;
 
     let mut rng = SplitMix64::new(0xD1B54A32D192ED03 ^ ROW_SM4_TAG);
@@ -1057,7 +1056,7 @@ const ROW_SM5_BUDGET: u64 = 30;
 
 #[tokio::test]
 async fn p_sm5_ghost_wiki() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "real").await;
     let doc = new_doc(&store, &w, "d").await;
     seed_nodes(&store, &doc, &["n1"]).await;
@@ -1219,7 +1218,7 @@ const ROW_IM1_BUDGET: u64 = 60;
 
 #[tokio::test]
 async fn p_im1_blank_inputs() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "W").await;
     let doc = new_doc(&store, &w, "d").await;
     seed_nodes(&store, &doc, &["n1"]).await;
@@ -1434,7 +1433,7 @@ const ROW_TP1_BUDGET: u64 = 60;
 
 #[tokio::test]
 async fn p_tp1_upd_idem() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "W").await;
     let doc = new_doc(&store, &w, "d").await;
     seed_nodes(&store, &doc, &["n1", "n2", "n3", "n4"]).await;
@@ -1598,7 +1597,7 @@ const ROW_TP2_BUDGET: u64 = 60;
 
 #[tokio::test]
 async fn p_tp2_page_walk() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "W").await;
     let doc = new_doc(&store, &w, "d").await;
     seed_nodes(&store, &doc, &["n1", "n2", "n3", "n4", "n5", "n6"]).await;
@@ -1785,7 +1784,7 @@ async fn p_tp2_page_walk() {
 /// unchanged (value, citations, updated_at).
 #[tokio::test]
 async fn audit_update_dangling_citation() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "W").await;
     let doc = new_doc(&store, &w, "d").await;
     seed_nodes(&store, &doc, &["n1"]).await;
@@ -1841,7 +1840,7 @@ async fn audit_update_dangling_citation() {
 /// the persisted fact is unchanged.
 #[tokio::test]
 async fn audit_update_empty_citations() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "W").await;
     let doc = new_doc(&store, &w, "d").await;
     seed_nodes(&store, &doc, &["n1"]).await;
@@ -1891,7 +1890,7 @@ async fn audit_update_empty_citations() {
 /// resolve" and `get_fact(key)` is `Err` (nothing committed).
 #[tokio::test]
 async fn audit_propose_dangling_negative_leg() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "W").await;
     let doc = new_doc(&store, &w, "d").await;
     seed_nodes(&store, &doc, &["n1"]).await;
@@ -1924,7 +1923,7 @@ async fn audit_propose_dangling_negative_leg() {
 /// normalization.
 #[tokio::test]
 async fn audit_non_blank_lossless_round_trip() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "W").await;
     let doc = new_doc(&store, &w, "d").await;
     seed_nodes(&store, &doc, &["n1"]).await;
@@ -1977,7 +1976,7 @@ async fn audit_non_blank_lossless_round_trip() {
 /// each count == 1 (pins exact-bytes HashMap uniqueness).
 #[tokio::test]
 async fn audit_unicode_distinctness_pin() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "W").await;
     let doc = new_doc(&store, &w, "d").await;
     seed_nodes(&store, &doc, &["n1"]).await;
@@ -2037,7 +2036,7 @@ async fn audit_unicode_distinctness_pin() {
 /// item sets (documents the Draft filter that no row currently exercises).
 #[tokio::test]
 async fn audit_state_filter_determinism() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let w = new_wiki(&store, "W").await;
 
     // DRAFT document holding two facts.

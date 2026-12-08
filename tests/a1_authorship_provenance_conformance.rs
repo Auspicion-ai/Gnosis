@@ -44,7 +44,7 @@
 //! third resolution commit a different value on that same key inside the parked
 //! window, and asserts the pre-image is **not** restored. **Its red is measured, not
 //! claimed:** with `if false && …` at the authorship rollback's compare-and-set
-//! guard in `resolve_entities` (`impl RagStore for Store`; the comparison inside
+//! guard in `resolve_entities` (`impl RagStore for LegacyStore`; the comparison inside
 //! the `if let Err(failure) = self.commit_locked("resolve_entities", …)` block —
 //! `src/store/mod.rs:4922` at this writing, a **pass-time** anchor: the construct,
 //! resolved by content never by position, is the target) it fails
@@ -125,7 +125,7 @@
 //! discipline) and **no test reads an environment variable**; the suite behaves
 //! identically with and without `GNOSIS_SERVER_OLLAMA_URL` /
 //! `GNOSIS_SERVER_OLLAMA_TIMEOUT_MS` / `GNOSIS_SERVER_STORE_PATH`, and the unset
-//! store path keeps today's in-memory behaviour (`Store::new()` /
+//! store path keeps today's in-memory behaviour (`LegacyStore::new()` /
 //! `StoreConfig::in_memory()`).
 //!
 //! ## The consumer appendix, as asserted here (`engine-wire-contract.md` §14.3)
@@ -161,9 +161,9 @@
 
 use gnosis::{
     open_store, Authority, Authorship, AuthorshipSource, CandidateFact, CreateDocumentRequest,
-    DeclareCommunityOptions, DocumentId, Edge, EdgeKind, Graph, ListFactsFilter, MergeFactsOptions,
-    Node, NodeId, NodeKind, OpenError, RagStore, ResolveEntitiesOptions, Store, StoreConfig,
-    StoreError, UpdateFactRequest, WikiId,
+    DeclareCommunityOptions, DocumentId, Edge, EdgeKind, Graph, LegacyStore, ListFactsFilter,
+    MergeFactsOptions, Node, NodeId, NodeKind, OpenError, RagStore, ResolveEntitiesOptions,
+    StoreConfig, StoreError, UpdateFactRequest, WikiId,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -262,7 +262,7 @@ fn content_only_graph(doc: &DocumentId, names: &[&str]) -> Graph {
     }
 }
 
-async fn apply_graph(store: &Store, doc: &DocumentId, graph: Graph) {
+async fn apply_graph(store: &LegacyStore, doc: &DocumentId, graph: Graph) {
     let cur = store.get_document(doc).await.unwrap();
     store
         .update_document(
@@ -280,7 +280,7 @@ async fn apply_graph(store: &Store, doc: &DocumentId, graph: Graph) {
 
 /// A wiki + a document + `nodes` content nodes; returns `(wiki, doc, members)`.
 async fn fixture(
-    store: &Store,
+    store: &LegacyStore,
     tag: &str,
     nodes: &[&str],
 ) -> (WikiId, DocumentId, Vec<(DocumentId, NodeId)>) {
@@ -347,7 +347,7 @@ fn cfg_durable(path: &Path) -> StoreConfig {
 /// and are read back through the surfaces §2.1's table names.
 #[tokio::test]
 async fn a1_s1_carrier_shapes_round_trip_in_process() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let (w, _doc, members) = fixture(&store, "shape", &["n1", "n2"]).await;
 
     // S-1 — `Community.authorship`.
@@ -429,7 +429,7 @@ async fn a1_s1_carrier_shapes_round_trip_in_process() {
 /// (§3 note 4: no clamping, no upgrading, no engine-chosen rank).
 #[tokio::test]
 async fn a1_s4_all_seven_surfaces_record_verbatim() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let (w, doc, members) = fixture(&store, "seven", &["n1", "n2"]).await;
     let ranks = [
         system(),
@@ -556,7 +556,7 @@ async fn a1_s4_all_seven_surfaces_record_verbatim() {
 /// fact; the reject path's `Rejection` shape gains no `authorship` field.
 #[tokio::test]
 async fn a1_f6_rejected_candidate_records_nothing() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let (w, _doc, members) = fixture(&store, "reject", &["n1"]).await;
 
     let outcome = store
@@ -596,7 +596,7 @@ async fn a1_f6_rejected_candidate_records_nothing() {
 /// records nothing (so no provenance is minted by a failed write).
 #[tokio::test]
 async fn a1_f7_empty_citations_refuse_and_record_nothing() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let (w, doc, _members) = fixture(&store, "nocite", &["n1"]).await;
 
     let err = store
@@ -627,7 +627,7 @@ async fn a1_f7_empty_citations_refuse_and_record_nothing() {
 /// currently an alias (the REMOVE pin, §2.5 item 2, §12 item 12).
 #[tokio::test]
 async fn a1_s7_s8_accessor_canonical_key_and_alias_state() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let (w, _doc, members) = fixture(&store, "alias", &["e1", "e2"]).await;
     let e1 = members[0].clone();
     let e2 = members[1].clone();
@@ -705,7 +705,7 @@ async fn a1_s7_s8_accessor_canonical_key_and_alias_state() {
 /// entry is destroyed.
 #[tokio::test]
 async fn a1_s19_s20_remove_pin_is_per_key_and_spares_unrelated_canonicals() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let (w_a, _doc_a, members_a) = fixture(&store, "spare-a", &["e1", "e2"]).await;
     let (w_b, _doc_b, members_b) = fixture(&store, "spare-b", &["f1", "f2"]).await;
     let e1 = members_a[0].clone();
@@ -781,7 +781,7 @@ async fn a1_s19_s20_remove_pin_is_per_key_and_spares_unrelated_canonicals() {
 /// presented value verbatim.
 #[tokio::test]
 async fn a1_s9_s10_engine_chosen_canonical_records_system() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let (w, _doc, members) = fixture(&store, "sysrule", &["c1", "c2"]).await;
 
     // The caller presents the TOP rank; the engine chose the canonical, so the
@@ -1125,7 +1125,7 @@ async fn a1_f3b_per_key_remove_x_rollback_keeps_a_disjoint_concurrent_commit() {
 /// is invisible there.
 ///
 /// **The falsification instrument, named for the supervisor:** the authorship
-/// rollback's compare-and-set in `resolve_entities` (`impl RagStore for Store`;
+/// rollback's compare-and-set in `resolve_entities` (`impl RagStore for LegacyStore`;
 /// the comparison guard inside the
 /// `if let Err(failure) = self.commit_locked("resolve_entities", …)` block) —
 /// `if authorship_map.get(&key) != installed.as_ref() { continue; }`,
@@ -1269,7 +1269,7 @@ async fn a1_f3_cas_isolated_failed_rollback_skips_a_key_a_concurrent_commit_repl
 /// lower-authority caller cannot downgrade.
 #[tokio::test]
 async fn a1_s11_merge_carries_whole_authorship_of_highest_authority_member() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let (w, doc, members) = fixture(&store, "merge", &["n1"]).await;
     let cite = vec![members[0].clone()];
 
@@ -1355,7 +1355,7 @@ async fn a1_s11_merge_carries_whole_authorship_of_highest_authority_member() {
 /// their order (never of map iteration order).
 #[tokio::test]
 async fn a1_s12_tie_break_is_first_appearance_in_fact_keys() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let (w, doc, members) = fixture(&store, "tie", &["n1"]).await;
     let cite = vec![members[0].clone()];
 
@@ -1421,7 +1421,7 @@ async fn a1_s12_tie_break_is_first_appearance_in_fact_keys() {
 /// §4.2 item 6's *"`authorship` joins the record"* clause.
 #[tokio::test]
 async fn a1_f4_conflicting_merge_refuses_before_any_write() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let (w, doc, members) = fixture(&store, "f4", &["n1"]).await;
     let cite = vec![members[0].clone()];
 
@@ -1605,7 +1605,7 @@ async fn a1_f5_failed_update_fact_keeps_pre_image_provenance() {
 /// verbatim across a `STALE → Fresh` flip.
 #[tokio::test]
 async fn a1_s15_re_derive_preserves_provenance_and_takes_no_parameter() {
-    let store = Arc::new(Store::new());
+    let store = Arc::new(LegacyStore::new());
     let (w, doc, members) = fixture(&store, "rederive", &["n1", "n2"]).await;
     let c = store
         .declare_community(&members, &declare_opts(&w, "manual"), &human_senior())
@@ -2101,7 +2101,7 @@ fn set_dir_writable(path: &Path, writable: bool) {
 // retry, no scheduling assumption, no wall-clock dependence**.
 // ===========================================================================
 
-/// `Store::commit_seam`'s parking hook (`src/store/mod.rs`'s `fire_commit_seam`
+/// `LegacyStore::commit_seam`'s parking hook (`src/store/mod.rs`'s `fire_commit_seam`
 /// at "guard-held", the committed mutation's own critical-section entry).
 #[cfg(unix)]
 struct SeamPark {

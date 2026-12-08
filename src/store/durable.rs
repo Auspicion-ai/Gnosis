@@ -24,12 +24,12 @@
 //! retired.** There is no `gnosis-derived.json`, no validation key, no
 //! load/persist/compose/install chain and no `DerivedLoadOutcome`: the vector
 //! index is an **in-memory** value rebuilt from the restored graph at open
-//! (`build_vector_index` + `Store::install_vector_index`) and never written
+//! (`build_vector_index` + `LegacyStore::install_vector_index`) and never written
 //! beside the authoritative artifact.
 //!
 //! ## The commit discipline (§2.4.1, §2.8)
 //!
-//! `Store::durable_commit` is called from inside the mutation's existing
+//! `LegacyStore::durable_commit` is called from inside the mutation's existing
 //! critical section, **after** the `journal` edge and as the **leaf** edge of the
 //! documented order (`reference_lock → shard → sidecar → journal → durability`):
 //! it takes no lock the store does not already take, and it adds no second
@@ -54,7 +54,7 @@ use std::sync::atomic::Ordering;
 
 use super::{
     iso_now, AppendScope, Authorship, Community, CommunityId, CommunityState, Document, DocumentId,
-    EdgeIdRef, JournalEntry, NodeId, Store, StoreError, Wiki, WikiId,
+    EdgeIdRef, JournalEntry, LegacyStore, NodeId, StoreError, Wiki, WikiId,
 };
 
 // ---------------------------------------------------------------------------
@@ -384,7 +384,7 @@ impl EdgeIdRecord {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Corpus {
     /// Every document, grouped by shard (the shard partition is a runtime
-    /// storage detail, so the load re-shards by `Store::shard_for`).
+    /// storage detail, so the load re-shards by `LegacyStore::shard_for`).
     shards: Vec<Vec<Document>>,
     wikis: Vec<Wiki>,
     /// §2.7's persisted allocation counter (the half that protects a
@@ -559,7 +559,7 @@ struct Snapshot {
 /// is read with `try_read`, so a concurrent writer is reported rather than
 /// blocked on while this thread holds a shard lock.
 fn gather_shards(
-    store: &Store,
+    store: &LegacyStore,
     locked: Option<(usize, &super::StoreShard)>,
 ) -> Result<Vec<Vec<Document>>, CommitFailure> {
     let mut shards: Vec<Vec<Document>> = Vec::with_capacity(store.shards.len());
@@ -584,7 +584,7 @@ fn gather_shards(
     Ok(shards)
 }
 
-impl Store {
+impl LegacyStore {
     /// The store directory configured for this handle, if durable.
     pub(super) fn durable_dir(&self) -> Option<PathBuf> {
         let guard = self.durable_path.read().ok()?;
@@ -748,12 +748,12 @@ fn edge_kind_from_wire(token: &str) -> Option<super::EdgeKind> {
 }
 
 // ---------------------------------------------------------------------------
-// The commit + floor-advance entry points on `Store`
+// The commit + floor-advance entry points on `LegacyStore`
 // ---------------------------------------------------------------------------
 
-impl Store {
+impl LegacyStore {
     /// §2.4.1 — **the durable write inside the mutation's critical section**. The
-    /// caller (`Store::append_journal`) holds the `journal` write lock and has
+    /// caller (`LegacyStore::append_journal`) holds the `journal` write lock and has
     /// staged nothing yet; this method derives the commit's `seq` **here**, in
     /// that critical section, and writes the snapshot those bytes describe,
     /// temp → `fsync` → `rename`. **On success only** does it install the entry
@@ -854,7 +854,7 @@ impl Store {
     /// **D-D2 (§2.15.A A.2's "when it runs" bullet, MUST-FIX 1).** This remains the
     /// **test-only floor seam's** vehicle (A.3's O-9) and it adds **no second trim
     /// vehicle**: the trim's target-application body is lifted into
-    /// [`Store::durable_floor_advance_no_lock`] so the **commit path** can apply a
+    /// [`LegacyStore::durable_floor_advance_no_lock`] so the **commit path** can apply a
     /// target under the journal write guard it already holds (re-taking the journal
     /// lock there is the deadlock class the clause forbids). This method takes its
     /// own journal lock and delegates to that body with no caller-held shard guard;
@@ -870,7 +870,7 @@ impl Store {
     /// commit's trim would itself target (`min(input, epoch())`): with the trim
     /// body taken only on a floor **move**, the stale entry at `seq == floor` would
     /// outlive the advance and falsify §2.15 clause 1a pin 2/3 (see
-    /// [`Store::journal_over_window`]).
+    /// [`LegacyStore::journal_over_window`]).
     pub(super) fn durable_floor_advance(&self, input: u64) -> u64 {
         let current = self.retention_floor();
         let target = current.max(input.min(self.epoch()));
@@ -920,7 +920,7 @@ impl Store {
     /// discipline):** the **journal arrives as the argument** and this method
     /// **takes no lock at all** — a trim that re-acquired the journal lock is the
     /// deadlock class A.2 forbids. `locked` is the caller's **already-held** shard
-    /// guard (the same term [`Store::durable_write`] takes), handed over so the
+    /// guard (the same term [`LegacyStore::durable_write`] takes), handed over so the
     /// checkpoint's corpus gather reads the mutation's own shard through the guard
     /// already held instead of reporting this very thread as a concurrent writer
     /// ([`gather_shards`]'s discipline). It is **not** a public API item, **not** a
@@ -1030,9 +1030,9 @@ impl Store {
 /// state → restore. One call, one store; the restore happens **internally** (no
 /// `restore_into` seam, no partial construction) and no derived outcome is
 /// reported (D-3: the vector index is an in-memory rebuild, not a load).
-pub fn open_store(config: &StoreConfig) -> Result<Store, OpenError> {
+pub fn open_store(config: &StoreConfig) -> Result<LegacyStore, OpenError> {
     match config.store_mode() {
-        StoreMode::InMemory => Ok(Store::new()),
+        StoreMode::InMemory => Ok(LegacyStore::new()),
         StoreMode::Durable { path } => {
             if let Some(reason) = blank_path_reason(&path.to_string_lossy()) {
                 return Err(OpenError::ConfigInvalid(reason));
@@ -1044,10 +1044,10 @@ pub fn open_store(config: &StoreConfig) -> Result<Store, OpenError> {
             let store = match fs::read(store_file(&path)) {
                 Ok(bytes) => {
                     let corpus = load_corpus(&bytes)?;
-                    Store::from_corpus(corpus)?
+                    LegacyStore::from_corpus(corpus)?
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    let store = Store::new();
+                    let store = LegacyStore::new();
                     // §2.3's one permitted fail-open case: an absent path is
                     // first boot — a valid artifact with `epoch = 0`, an empty
                     // journal and no documents is written now.
@@ -1076,7 +1076,7 @@ pub fn open_store(config: &StoreConfig) -> Result<Store, OpenError> {
             // **D-3** — `open_store` loads and installs **nothing** derived: the
             // vector index is an in-memory value the boot builds from the restored
             // graph after this call (`build_vector_index` →
-            // `Store::install_vector_index`), and there is no cache to validate.
+            // `LegacyStore::install_vector_index`), and there is no cache to validate.
             Ok(store)
         }
     }
@@ -1144,11 +1144,11 @@ fn load_corpus(bytes: &[u8]) -> Result<Corpus, OpenError> {
     Ok(corpus)
 }
 
-impl Store {
+impl LegacyStore {
     /// §2.5's constructor discipline — construct the handle **from the recovered
     /// state**, reading it into the private fields at construction time.
-    fn from_corpus(corpus: Corpus) -> Result<Store, OpenError> {
-        let store = Store::new();
+    fn from_corpus(corpus: Corpus) -> Result<LegacyStore, OpenError> {
+        let store = LegacyStore::new();
         // §2.7 — the counter is restored from the **maximum of** the persisted
         // allocation counter and the highest numeric id among the restored
         // documents and wikis (the persisted half protects a burned number), so

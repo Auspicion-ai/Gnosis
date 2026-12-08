@@ -6,7 +6,7 @@ use std::pin::Pin;
 use gnosis::crud::{encode_crud_request, CrudRequestArgs};
 use gnosis::relate::{wire_handle, wire_handle_async, RelateStore};
 use gnosis::{
-    CrudMethod, Edge, EdgeKind, EmbeddingProvider, Graph, Node, NodeId, NodeKind, Store,
+    CrudMethod, Edge, EdgeKind, EmbeddingProvider, Graph, LegacyStore, Node, NodeId, NodeKind,
     StoreError, UpdateDocumentRequest,
 };
 
@@ -239,6 +239,6 @@ async fn rag_query_sse_status_maintenance_and_override() {
 
 // Keep the landed store import used so the file also type-checks the trait path.
 #[allow(dead_code)]
-fn _landed() -> Store {
-    Store::new()
+fn _landed() -> LegacyStore {
+    LegacyStore::new()
 }
