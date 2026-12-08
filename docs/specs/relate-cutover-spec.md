@@ -496,3 +496,21 @@ the user has authorized that unit's code, the supervisor runs red → green →
 adversarial → blind-greens → live-scenario → proofreader → doc review → trio →
 tracker close-out → PBT without further checkpoints. **This record authorizes no
 code.**
+
+## 10. Decisions (2026-12-08) — conditions 4 and 5 discharged
+
+The user answered the five open questions on 2026-12-08; each answer takes the
+record's recommended option:
+
+| id | decision | effect |
+|---|---|---|
+| Q-1 | **Refuse** a directory holding only the legacy `gnosis-store.json` (diagnostic, no import). | C-2 is the open's contract; U1's refusal test is the witness. |
+| Q-2 | The legacy in-memory `Store` survives as a **test-only parity oracle until U4**, then retires. | It is never linked into a served binary after U1. |
+| Q-3 | **Retire `crates/gnosis-relate`; move its code into `gnosis`.** No `[workspace]` is added to the root manifest. | C-1's same-name `Store` is the packaging target; the adapter's tests become `tests/relate_*` targets. |
+| Q-4 | **Reserve FS-14** (`VectorIndexUnavailable`): the §11 row and variant stay, documented unreachable. | C-6; no fallback index (no second source of truth). |
+| Q-5 | **Pin both knobs**: embedding dimension from the provider at boot (fail-closed when a fresh store has no provider); retention fixed at **256**. | The shell's closed five-read configuration set does not grow; C-7 holds. |
+
+**Verdict in force:** the gate-1 APPROVE-WITH-CONDITIONS stands with conditions
+4 and 5 now DISCHARGED. Conditions 1–3 are U2/U3 acceptance criteria. Per
+AGENTS.md's autonomy rule, the cutover units U1–U5 are authorized for code; the
+supervisor proceeds without further checkpoints.
