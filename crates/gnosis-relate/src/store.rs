@@ -8,7 +8,7 @@
 //! Not here yet (phase 2): facts/citations, communities, entity resolution,
 //! authorship, triples, `resolve_references`, the wire layer, durability modes.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use gnosis::{
     Alias, Authority, Authorship, AuthorshipSource, BlockedBy, CandidateFact, Community,
@@ -38,6 +38,10 @@ type GraphQueryOutcome = (
 pub struct RelateStore {
     engine: RelateEngine,
     durable: bool,
+    /// Per-document revisions produced by `set_reference_state` (state
+    /// annotations), so a concurrent `update_document` with a base that differs
+    /// only by annotations reconciles instead of conflicting.
+    annotations: std::sync::Mutex<HashMap<String, HashSet<u64>>>,
 }
 
 impl RelateStore {
@@ -45,6 +49,7 @@ impl RelateStore {
         Ok(Self {
             engine: RelateEngine::open_memory(dim)?,
             durable: false,
+            annotations: std::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -52,6 +57,7 @@ impl RelateStore {
         Ok(Self {
             engine: RelateEngine::open_path(path, dim)?,
             durable: true,
+            annotations: std::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -171,6 +177,20 @@ impl RelateStore {
         title: Option<&str>,
         tags: Option<&[String]>,
     ) -> SpikeResult<Document> {
+        self.retry_on_conflict(|| {
+            self.try_update_document_meta(document_id, graph, vectors, base_revision, title, tags)
+        })
+    }
+
+    fn try_update_document_meta(
+        &self,
+        document_id: &DocumentId,
+        graph: &Graph,
+        vectors: &[(NodeId, Vec<f32>)],
+        base_revision: u64,
+        title: Option<&str>,
+        tags: Option<&[String]>,
+    ) -> SpikeResult<Document> {
         let mut c = self.engine.connection()?;
         let mut p = BTreeMap::new();
         p.insert(
@@ -186,9 +206,47 @@ impl RelateStore {
             return Err(SpikeError::Store(StoreError::DocumentNotFound));
         }
         let revision = as_i64(&head.rows[0][0]).unwrap_or(-1);
-        if revision != base_revision as i64 {
+        let reconcile = if revision != base_revision as i64 {
+            let anns = self.annotations.lock().unwrap();
+            match anns.get(&document_id.0) {
+                Some(set) => (base_revision + 1..=revision.max(0) as u64).all(|r| set.contains(&r)),
+                None => false,
+            }
+        } else {
+            false
+        };
+        if revision != base_revision as i64 && !reconcile {
             return Err(SpikeError::Store(StoreError::ConflictError));
         }
+        let reconciled_states: HashMap<
+            (DocumentId, NodeId, DocumentId, NodeId, EdgeKind),
+            ReferenceState,
+        > = if reconcile {
+            match self.get_document(document_id)? {
+                Some(current) => current
+                    .graph
+                    .edges
+                    .iter()
+                    .filter_map(|e| {
+                        e.state.map(|s| {
+                            (
+                                (
+                                    e.source.0.clone(),
+                                    e.source.1.clone(),
+                                    e.target.0.clone(),
+                                    e.target.1.clone(),
+                                    e.kind,
+                                ),
+                                s,
+                            )
+                        })
+                    })
+                    .collect(),
+                None => HashMap::new(),
+            }
+        } else {
+            HashMap::new()
+        };
         // §4.1.3: exactly one doc-head and one doc-end.
         let heads = graph
             .edges
@@ -219,7 +277,16 @@ impl RelateStore {
         // landed rule (`derive_unstated_reference_states`).
         let mut edge_rows: Vec<Value> = Vec::new();
         for (ord, edge) in graph.edges.iter().enumerate() {
-            let state = self.derive_edge_state(edge, document_id, &node_map)?;
+            let mut state = self.derive_edge_state(edge, document_id, &node_map)?;
+            if let Some(s) = reconciled_states.get(&(
+                edge.source.0.clone(),
+                edge.source.1.clone(),
+                edge.target.0.clone(),
+                edge.target.1.clone(),
+                edge.kind,
+            )) {
+                state = Some(*s);
+            }
             let mut m = BTreeMap::new();
             m.insert("id".to_string(), Value::String(edge_id(edge).into()));
             m.insert(
@@ -359,6 +426,23 @@ impl RelateStore {
                     pw,
                 )?;
             }
+            let mut pk = p.clone();
+            pk.insert(
+                "nodes".to_string(),
+                Value::List(
+                    graph
+                        .nodes
+                        .iter()
+                        .map(|n| Value::String(n.node_id.0.as_str().into()))
+                        .collect::<Vec<_>>()
+                        .into(),
+                ),
+            );
+            c.query_with_params(
+                "UNWIND $nodes AS nid MERGE (k:Known {key: $doc + '\u{1f}' + nid}) \
+                 SET k.doc_id = $doc, k.node_id = nid",
+                pk,
+            )?;
             if !edge_rows.is_empty() {
                 let mut pe = p.clone();
                 pe.insert("wiki".to_string(), Value::String(wiki_id.as_str().into()));
@@ -572,6 +656,9 @@ impl RelateStore {
     // ------------------------------------------------------------------
 
     pub fn edges_for_document(&self, document_id: &DocumentId) -> SpikeResult<Vec<Edge>> {
+        if !self.doc_exists(document_id)? {
+            return Err(SpikeError::Store(StoreError::DocumentNotFound));
+        }
         self.query_edges(
             "MATCH (e:Edge {doc_id: $doc}) RETURN e.src_doc AS sd, e.src_node AS sn, \
              e.tgt_doc AS td, e.tgt_node AS tn, e.kind AS kind, e.state AS state, \
@@ -581,6 +668,14 @@ impl RelateStore {
     }
 
     pub fn edges_from(&self, document_id: &DocumentId, node_id: &NodeId) -> SpikeResult<Vec<Edge>> {
+        if !self.doc_exists(document_id)? {
+            return Err(SpikeError::Store(StoreError::DocumentNotFound));
+        }
+        if !self.node_exists(document_id, node_id)? {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "node does not exist in document".into(),
+            )));
+        }
         self.query_edges(
             "MATCH (e:Edge {doc_id: $doc, src_node: $node}) \
              RETURN e.src_doc AS sd, e.src_node AS sn, e.tgt_doc AS td, e.tgt_node AS tn, \
@@ -591,6 +686,14 @@ impl RelateStore {
     }
 
     pub fn edges_to(&self, document_id: &DocumentId, node_id: &NodeId) -> SpikeResult<Vec<Edge>> {
+        if !self.doc_exists(document_id)? {
+            return Err(SpikeError::Store(StoreError::DocumentNotFound));
+        }
+        if !self.node_exists(document_id, node_id)? {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "node does not exist in document".into(),
+            )));
+        }
         self.query_edges(
             "MATCH (e:Edge {tgt_doc: $doc, tgt_node: $node}) \
              RETURN e.src_doc AS sd, e.src_node AS sn, e.tgt_doc AS td, e.tgt_node AS tn, \
@@ -606,6 +709,14 @@ impl RelateStore {
         node_id: &NodeId,
         kind: EdgeKind,
     ) -> SpikeResult<Vec<Edge>> {
+        if !self.doc_exists(document_id)? {
+            return Err(SpikeError::Store(StoreError::DocumentNotFound));
+        }
+        if !self.node_exists(document_id, node_id)? {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "node does not exist in document".into(),
+            )));
+        }
         self.query_edges(
             "MATCH (e:Edge {doc_id: $doc, src_node: $node, kind: $kind}) \
              RETURN e.src_doc AS sd, e.src_node AS sn, e.tgt_doc AS td, e.tgt_node AS tn, \
@@ -620,6 +731,9 @@ impl RelateStore {
     }
 
     pub fn doc_head_for_document(&self, document_id: &DocumentId) -> SpikeResult<Node> {
+        if !self.doc_exists(document_id)? {
+            return Err(SpikeError::Store(StoreError::DocumentNotFound));
+        }
         let mut c = self.engine.connection()?;
         let mut p = BTreeMap::new();
         p.insert(
@@ -856,6 +970,8 @@ impl RelateStore {
             p.clone(),
         )?;
         self.engine
+            .write(&mut c, "MATCH (k:Known {doc_id: $doc}) DELETE k", p.clone())?;
+        self.engine
             .write(&mut c, "MATCH (d:Doc {doc_id: $doc}) DELETE d", p)?;
         self.engine.replace_lexical_doc("", &document_id.0, &[])?;
         Ok(())
@@ -863,6 +979,16 @@ impl RelateStore {
 
     /// §4.4.2 — a targeted reference-state edit (`FRESH`/`STALE`/`RESOLVED`/`BROKEN`).
     pub fn set_reference_state(
+        &self,
+        document_id: &DocumentId,
+        source: &NodeId,
+        target: &NodeId,
+        state: &str,
+    ) -> SpikeResult<Edge> {
+        self.retry_on_conflict(|| self.try_set_reference_state(document_id, source, target, state))
+    }
+
+    fn try_set_reference_state(
         &self,
         document_id: &DocumentId,
         source: &NodeId,
@@ -893,11 +1019,22 @@ impl RelateStore {
         )?;
         let mut pn = p.clone();
         pn.insert("now".to_string(), Value::String(now().as_str().into()));
-        self.engine.write(
+        let bumped = self.engine.write(
             &mut c,
-            "MATCH (d:Doc {doc_id: $doc}) SET d.revision = d.revision + 1, d.updated_at = $now",
+            "MATCH (d:Doc {doc_id: $doc}) SET d.revision = d.revision + 1, d.updated_at = $now \
+             RETURN d.revision AS rev",
             pn,
         )?;
+        if let Some(row) = bumped.rows.first() {
+            if let Some(rev) = as_i64(&row[0]) {
+                self.annotations
+                    .lock()
+                    .unwrap()
+                    .entry(document_id.0.clone())
+                    .or_default()
+                    .insert(rev.max(0) as u64);
+            }
+        }
         let edges = self.edges_from(document_id, source)?;
         let edge = edges
             .into_iter()
@@ -1673,8 +1810,13 @@ impl RelateStore {
                 "relation must be non-empty".into(),
             )));
         }
-        if !self.node_exists(&subject.0, &subject.1)? || !self.node_exists(&object.0, &object.1)? {
+        if !self.doc_exists(&subject.0)? || !self.doc_exists(&object.0)? {
             return Err(SpikeError::Store(StoreError::DocumentNotFound));
+        }
+        if !self.node_exists(&subject.0, &subject.1)? || !self.node_exists(&object.0, &object.1)? {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "node does not exist in document".into(),
+            )));
         }
         let now = now();
         let mut c = self.engine.connection()?;
@@ -1757,7 +1899,7 @@ impl RelateStore {
         options: &GetTriplesFilter,
     ) -> SpikeResult<Vec<Triple>> {
         self.require_wiki(&options.wiki_id)?;
-        if !self.node_exists(&node.0, &node.1)? {
+        if !self.node_exists(&node.0, &node.1)? && !self.known_exists(&node.0, &node.1)? {
             return Err(SpikeError::Store(StoreError::ValidationError(
                 "node does not exist in document".into(),
             )));
@@ -1814,6 +1956,13 @@ impl RelateStore {
         options: &QueryTriplesOptions,
     ) -> SpikeResult<Vec<Triple>> {
         self.require_wiki(&options.wiki_id)?;
+        if let Some(limit) = options.limit {
+            if !(1..=100).contains(&limit) {
+                return Err(SpikeError::Store(StoreError::ValidationError(
+                    "limit must be in 1..=100".into(),
+                )));
+            }
+        }
         let mut out = self.query_triple_rows(
             "MATCH (e:Edge {wiki_id: $wiki, kind: 'Relation'}) \
              RETURN e.src_doc AS sd, e.src_node AS sn, e.tgt_doc AS td, e.tgt_node AS tn, \
@@ -3076,6 +3225,29 @@ impl RelateStore {
             return Err(SpikeError::Store(StoreError::WikiNotFound));
         }
         Ok(())
+    }
+
+    fn known_exists(&self, doc: &DocumentId, node: &NodeId) -> SpikeResult<bool> {
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert(
+            "key".to_string(),
+            Value::String(loc_key(doc, node).as_str().into()),
+        );
+        let r = self
+            .engine
+            .write(&mut c, "MATCH (k:Known {key: $key}) RETURN 1 AS ok", p)?;
+        Ok(!r.rows.is_empty())
+    }
+
+    fn doc_exists(&self, doc: &DocumentId) -> SpikeResult<bool> {
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert("doc".to_string(), Value::String(doc.0.as_str().into()));
+        let r = self
+            .engine
+            .write(&mut c, "MATCH (d:Doc {doc_id: $doc}) RETURN 1 AS ok", p)?;
+        Ok(!r.rows.is_empty())
     }
 
     fn node_exists(&self, doc: &DocumentId, node: &NodeId) -> SpikeResult<bool> {

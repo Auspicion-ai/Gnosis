@@ -643,3 +643,12 @@ adapter. Five more real bugs surfaced and were fixed: target-archive propagation
 the community-staleness publish gate, a missing transactional re-sync, the
 report's unknown-wiki error, and conflict retries under the fact/publish/re-sync
 stress. The branch runs **146 tests** in total; graph/rag/retrieval targets remain.
+
+### Addendum 24 — phase-4 unit 4: the graph target (2026-12-07)
+
+The graph target (66/66) now runs on the adapter; the branch holds **212 tests**.
+Four more bugs surfaced and were fixed: accessor error classes (unknown document
+vs invalid node), `query_triples` limit validation, `:Known` markers so a removed
+node yields empty triples, and state-annotation reconciliation for a concurrent
+`set_reference_state` + `update_document`. Five landed targets are ported; the
+rag/retrieval targets (which seed the landed's in-memory index) remain.

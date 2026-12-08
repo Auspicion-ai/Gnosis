@@ -827,7 +827,32 @@ conflict-retry) in the facade; `tests/consistency_integration.rs` **22/22** and
    surfaced raw write-write conflicts as `EngineError`; both now retry a bounded
    number of times and resolve coherently.
 
-**Remaining targets (≈120 tests):** `graph_integration` (66),
+### Phase-4 unit 4 — the graph target
+
+**Landed.** The graph target (`tests/graph_integration.rs`, **66/66**) over the
+facade, with the edge/triple/community/entity/resolution wrappers. The oracle
+found four more real bugs, all fixed:
+
+1. **Accessor error classes were conflated** — `edges_*`, `add_triple`,
+   `get_triples` and `doc_head_for_document` returned empty/`DocumentNotFound`
+   where the landed returns `DocumentNotFound` for an unknown **document** and
+   `ValidationError` for an invalid **node**; `doc_head` on an unknown document
+   now reports `DocumentNotFound`.
+2. **`query_triples` did not validate `limit`** — the contract's 1..=100 is
+   enforced (the earlier "the code does not validate" reading was wrong; the
+   landed target proves it).
+3. **A removed-but-once-existing node** — `get_triples` on it must return an
+   empty set, not `ValidationError`. The adapter now keeps `:Known` node markers
+   (never deleted by a graph replace), matching the landed `known_nodes`.
+4. **Concurrent `set_reference_state` + `update_document`** — an update whose
+   base differs only by state-annotation revisions now **reconciles** (recording
+   the annotated revisions and preserving the stamped edge states) instead of
+   returning `ConflictError`; a genuine content conflict still conflicts.
+
+**Remaining targets (≈55 tests):** `rag_query_integration` (34),
+`retrieval_stack` (19 — its tests seed the landed's in-memory `VectorIndex`
+directly, so it needs either an adapter-side index shim or a rewrite), and the
+wire conformance/property targets. `graph_integration` (66),
 `facts_integration` (36), `consistency_integration` (22), `rag_query_integration`
 (34), `retrieval_stack` (19), `agent_memory` (6), the wire/CRUD conformance and
 property targets, and the two concurrency tests after the `Sync` refactor. The

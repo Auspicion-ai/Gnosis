@@ -5,10 +5,11 @@
 
 use gnosis::{
     Authorship, CandidateFact, Community, CommunityId, CommunityState, ConsistencyReferenceReport,
-    CreateDocumentRequest, DeclareCommunityOptions, Document, DocumentId, DocumentList, Fact,
-    FactList, ListDocumentsFilter, ListFactsFilter, MergeFactsOptions, ProfileSummary,
-    ProposalOutcome, QueryAuditEntry, StoreError, UpdateDocumentRequest, UpdateFactRequest, Wiki,
-    WikiId,
+    CreateDocumentRequest, DeclareCommunityOptions, Document, DocumentId, DocumentList, Edge,
+    EdgeKind, Fact, FactList, GetTriplesFilter, ListDocumentsFilter, ListFactsFilter,
+    MergeFactsOptions, Node, NodeId, ProfileSummary, ProposalOutcome, QueryAuditEntry,
+    QueryTriplesOptions, ResolutionResult, ResolveEntitiesOptions, ResolveOptions, ResolvedFact,
+    StoreError, Triple, TriplePattern, UpdateDocumentRequest, UpdateFactRequest, Wiki, WikiId,
 };
 
 use crate::{RelateStore, SpikeError};
@@ -219,6 +220,146 @@ impl PortStore {
         wiki_id: &WikiId,
     ) -> Result<ProfileSummary, StoreError> {
         self.inner.get_profile_summary(wiki_id).map_err(store_error)
+    }
+
+    pub async fn edges_for_document(
+        &self,
+        document_id: &DocumentId,
+    ) -> Result<Vec<Edge>, StoreError> {
+        self.inner
+            .edges_for_document(document_id)
+            .map_err(store_error)
+    }
+
+    pub async fn edges_from(
+        &self,
+        document_id: &DocumentId,
+        node_id: &NodeId,
+    ) -> Result<Vec<Edge>, StoreError> {
+        self.inner
+            .edges_from(document_id, node_id)
+            .map_err(store_error)
+    }
+
+    pub async fn edges_to(
+        &self,
+        document_id: &DocumentId,
+        node_id: &NodeId,
+    ) -> Result<Vec<Edge>, StoreError> {
+        self.inner
+            .edges_to(document_id, node_id)
+            .map_err(store_error)
+    }
+
+    pub async fn edges_by_kind(
+        &self,
+        document_id: &DocumentId,
+        node_id: &NodeId,
+        kind: EdgeKind,
+    ) -> Result<Vec<Edge>, StoreError> {
+        self.inner
+            .edges_by_kind(document_id, node_id, kind)
+            .map_err(store_error)
+    }
+
+    pub async fn doc_head_for_document(
+        &self,
+        document_id: &DocumentId,
+    ) -> Result<Node, StoreError> {
+        self.inner
+            .doc_head_for_document(document_id)
+            .map_err(store_error)
+    }
+
+    pub async fn set_reference_state(
+        &self,
+        document_id: &DocumentId,
+        source: &NodeId,
+        target: &NodeId,
+        state: &str,
+    ) -> Result<Edge, StoreError> {
+        self.inner
+            .set_reference_state(document_id, source, target, state)
+            .map_err(store_error)
+    }
+
+    pub async fn add_triple(
+        &self,
+        subject: &(DocumentId, NodeId),
+        relation: &str,
+        object: &(DocumentId, NodeId),
+        wiki_id: &WikiId,
+    ) -> Result<Triple, StoreError> {
+        self.inner
+            .add_triple(subject, relation, object, wiki_id)
+            .map_err(store_error)
+    }
+
+    pub async fn get_triples(
+        &self,
+        node: &(DocumentId, NodeId),
+        options: &GetTriplesFilter,
+    ) -> Result<Vec<Triple>, StoreError> {
+        self.inner.get_triples(node, options).map_err(store_error)
+    }
+
+    pub async fn query_triples(
+        &self,
+        pattern: &TriplePattern,
+        options: &QueryTriplesOptions,
+    ) -> Result<Vec<Triple>, StoreError> {
+        self.inner
+            .query_triples(pattern, options)
+            .map_err(store_error)
+    }
+
+    pub async fn resolve_entities(
+        &self,
+        entity_ids: &[(DocumentId, NodeId)],
+        options: &ResolveEntitiesOptions,
+        authorship: &Authorship,
+    ) -> Result<ResolutionResult, StoreError> {
+        self.inner
+            .resolve_entities(entity_ids, options, authorship)
+            .map_err(store_error)
+    }
+
+    pub async fn entity_alias_canonical(
+        &self,
+        entity: &(DocumentId, NodeId),
+    ) -> Result<Option<(DocumentId, NodeId)>, StoreError> {
+        self.inner
+            .entity_alias_canonical(entity)
+            .map_err(store_error)
+    }
+
+    pub async fn resolve_references(
+        &self,
+        roots: &[(DocumentId, NodeId)],
+        options: &ResolveOptions,
+    ) -> Result<Vec<ResolvedFact>, StoreError> {
+        self.inner
+            .resolve_references(roots, options)
+            .map_err(store_error)
+    }
+
+    pub async fn get_community(&self, community_id: &CommunityId) -> Result<Community, StoreError> {
+        self.inner.get_community(community_id).map_err(store_error)
+    }
+
+    pub async fn list_communities(&self, wiki_id: &WikiId) -> Result<Vec<Community>, StoreError> {
+        self.inner.list_communities(wiki_id).map_err(store_error)
+    }
+
+    pub async fn update_community_summary(
+        &self,
+        community_id: &CommunityId,
+        summary: &str,
+        authorship: &Authorship,
+    ) -> Result<Community, StoreError> {
+        self.inner
+            .update_community_summary(community_id, summary, authorship)
+            .map_err(store_error)
     }
 
     pub async fn get_query_audit_log(&self) -> Result<Vec<QueryAuditEntry>, StoreError> {
