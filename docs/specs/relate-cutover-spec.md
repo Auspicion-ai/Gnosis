@@ -581,3 +581,43 @@ parity, packaging) → U5 (trackers/docs). This supersedes the U1→U2→U3 orde
 durable constructor and hard-codes `durability:"in-memory"` (U1c/U2); the checked
 ops are not yet reachable from the wire (U1c); per-call token under contention is
 untested.
+
+## 13. U3 landed (2026-12-08) — the ledger retirements, and the deferred durable seam
+
+**`666342f`** retires exactly the ledger's **117** attributes: the eight U5/U6/
+install-seam targets (113) plus `props_dd1::P-IM-25`, `a1_s18`,
+`blind_dd1::dd1g15` + `dd1g18` (4). Retained targets lost only those cases;
+`props_a2`'s census literals moved (22=13+9 → 20=12+8) and `props_dd1`'s register
+dropped to 335/1,527/7 rows to match.
+
+**Adapter/production half of D-3 landed:** `PortStore` loses `snapshot`,
+`swap_snapshot`, `vectors_indexed` and the `DerivedIndexes` field; `bm25_search`
+delegates to the tantivy sidecar (FS-15 empty-corpus guard kept), `vector_search`
+to the transactional ANN; the two snapshot-swap concurrency tests were rewritten
+to the transactional-ANN claim without losing assertions. FS-14 is **reserved**:
+the variant and §11 row stay, the adapter no longer produces it, and
+`subsystems.vector` is the relate capability (provider-wired ⇒ the ANN leg can
+serve), with witnesses in both ported targets.
+
+**Measured:** full suite **1,328 passed / 0 failed / 5 ignored** (1,445 − 117,
+exactly), `scripts/test-relate.sh` **273 / 0 / 5** (267 + U1b's six), clippy/fmt
+green.
+
+**Deferred to U2 (recorded tension):** the spec's §4.2 deletion list conflicts
+with its own retention ledger. Deleting `DerivedIndexes`/`DerivedMismatch`/
+`DerivedLoadOutcome`/`load_derived_artifacts`/`compose_boot_indexes`/`persist_*`/
+`build_boot_vector_index`/`vector_index_is_fresh` is load-bearing for **retained**
+rows: 232 `open_store(` sites (the enum is in the signature), `props_dd1`
+P-IM-20…24, `blind_dd1` g16/g17/g19, `blind_dd2` g14, and 16
+`props_gnosis_server` u5/u6 rows. Removing them now would exceed the ledger and
+strip U2's own register. **In force:** U2 removes the durable derived seam
+(`gnosis-derived.json`, the M-1…M-6 classes, the boot load→compose→install→persist
+chain) and rewrites those retained rows (changing `open_store`'s signature);
+U1c then serves the adapter from `gnosis-server` (taking the legacy oracle's
+`DerivedIndexes`/`build_boot_vector_index`/`vector_index_is_fresh` with it); the
+relate WAL/token/fence semantics land on the served path. The U3 acceptance
+tests that need the relate-backed crate-root `Store`
+(`no_derived_artifact_is_written`, `the_lexical_sidecar_is_rebuilt_at_open`,
+`a_stale_sidecar_costs_a_rebuild_not_a_refused_boot`,
+`maintenance_rebuilds_only_the_lexical_sidecar`,
+`a_mutation_is_visible_to_the_ann_leg_immediately`) move to U2/U1c accordingly.
