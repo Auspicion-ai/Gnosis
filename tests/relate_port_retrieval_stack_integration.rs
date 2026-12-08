@@ -8,16 +8,16 @@
 //!
 //! Every state and fail-state below is derived from the canonical behavior
 //! contract alone (`docs/specs/gnosis.md` §4.5.3, §4.5.3a, §4.6.1, and §6) plus
-//! the concurrency contract (IMMUTABLE-DERIVED-SNAPSHOT — the BM25 + multi-field
-//! vector indexes live in the immutable `DerivedIndexes` snapshot, keyed by
-//! `(documentId, nodeId, fieldType)`).
+//! the concurrency contract. **U3/D-3 update:** the adapter's vectors are written
+//! to the graph and indexed transactionally by relate's ANN (there is no
+//! `DerivedIndexes` snapshot to install or swap); the seeding helper below uses
+//! the engine's real `set_node_embedding` write.
 //!
 //! ## RED set (this suite)
 //!
 //! `bm25_search`, `vector_search` and `rag_query` are COMPILING STUBS
-//! (`unimplemented!()` → panic), so every behavior test here is RED. The
-//! immutable-snapshot seeding (`swap_snapshot`) is the provided concurrency
-//! vehicle and is not itself red — it is the test setup.
+//! (`unimplemented!()` → panic), so every behavior test here is RED. The vector
+//! seeding is the test setup (real graph embeddings, post-U3).
 //!
 //! ## TestWriter contract decisions (for the Implementer to match exactly)
 //!
@@ -45,10 +45,10 @@ use std::sync::Arc;
 
 use gnosis::relate::PortStore as Store;
 use gnosis::{
-    CompressionMode, CreateDocumentRequest, DerivedIndexes, Document, DocumentId, Edge, EdgeKind,
-    EmbeddingProvider, FieldType, FirstPassOptions, Graph, MultiQueryOptions, Node, NodeId,
-    NodeKind, QueryAuditFilters, QueryMode, RagQueryOptions, RagResult, StoreError,
-    UpdateDocumentRequest, VectorIndex, WikiId,
+    CompressionMode, CreateDocumentRequest, Document, DocumentId, Edge, EdgeKind,
+    EmbeddingProvider, FirstPassOptions, Graph, MultiQueryOptions, Node, NodeId, NodeKind,
+    QueryAuditFilters, QueryMode, RagQueryOptions, RagResult, StoreError, UpdateDocumentRequest,
+    WikiId,
 };
 
 // ---------------------------------------------------------------------------
@@ -133,21 +133,15 @@ async fn update_graph(store: &Store, doc: &Document, nodes: Vec<Node>, edges: Ve
         .unwrap();
 }
 
-/// Seed a seed vector snapshot (`full`, optionally `binary`) into the store.
+/// Seed each node's **real** full-field embedding on the adapter's graph (the
+/// transactional ANN indexes it immediately — U3 removed the phase-4
+/// `swap_snapshot` shim; D-3 has no derived snapshot to install).
 fn seed_vectors(store: &Store, entries: Vec<((DocumentId, NodeId), Vec<f32>)>) {
-    let mut vi = VectorIndex::default();
     for ((d, n), v) in entries {
-        vi.entries.insert((d, n, FieldType::Full), v);
+        store
+            .set_node_embedding(&d, &n, &v)
+            .expect("seed the node's embedding");
     }
-    // §9.5.6's same-unit obligation: this helper's shared read-side fixture is
-    // aligned to the epoch of the store each call site consumes (every call site
-    // runs after corpus seeding, so `epoch: 1` would be STALE under U6's
-    // predicate — and `vector_search`'s refuse is ON at that site).
-    store.swap_snapshot(DerivedIndexes {
-        lexical: None,
-        vectors: Some(vi),
-        epoch: store.epoch(),
-    });
 }
 
 /// Create a real document in `w` with a single content node and return its
@@ -209,7 +203,7 @@ impl EmbeddingProvider for MockProvider {
             if emit {
                 Err(StoreError::EmbeddingUnavailable)
             } else {
-                Ok(vec![1.0, 0.0, 0.0])
+                Ok(vec![1.0, 0.0])
             }
         })
     }
@@ -376,23 +370,35 @@ async fn vector_search_embedding_provider_unreachable_is_unavailable() {
     assert_eq!(err, StoreError::EmbeddingUnavailable);
 }
 
-/// Fail-state FS-14: a vector leg whose vector index is not built →
-/// `VectorIndexUnavailable`.
+/// **FS-14 is reserved/unreachable on a ready store (C-6, D-3).** A vector leg
+/// over a wiki whose docs carry **no embeddings** answers an empty `Ok` — the
+/// relate ANN always exists (transactional), so there is no "index not built"
+/// cause left to refuse. The §11 row and the `StoreError` variant stay for the
+/// wire contract; nothing in the adapter produces them.
 #[tokio::test]
-async fn vector_search_vector_index_not_built_is_unavailable() {
+async fn fs14_is_unreachable_on_a_ready_store() {
     let store = Arc::new(Store::new());
     let w = new_wiki(&store, "w").await;
-    // A real doc so the wiki "has documents", but NO vector index is seeded.
+    // A real doc so the wiki "has documents", but NO node carries an embedding.
     let _ = new_content_doc(&store, &w, "d0", "n0", "alpha").await;
     let fp = FirstPassOptions {
         binary_first_pass: false,
         binary_candidate_pool: 0,
     };
-    let err = store
+    let hits = store
         .vector_search(&w, "q", 5, &MockProvider::ok(), &fp)
         .await
-        .unwrap_err();
-    assert_eq!(err, StoreError::VectorIndexUnavailable);
+        .expect("a ready store's vector leg is an empty Ok, never FS-14");
+    assert!(
+        hits.is_empty(),
+        "no embeddings ⇒ no ANN hits, and no VectorIndexUnavailable"
+    );
+    // And the wire variant is still the reserved §11 row.
+    assert_eq!(
+        gnosis::server_status(&StoreError::VectorIndexUnavailable),
+        Some((503, "vector_index_unavailable")),
+        "the variant and its §11 row stay (reserved, no producer)"
+    );
 }
 
 /// State (§4.5.3a.3): coarse-to-fine — `binaryFirstPass` uses the `binary` field
@@ -402,27 +408,18 @@ async fn vector_search_vector_index_not_built_is_unavailable() {
 async fn vector_search_binary_first_pass_narrows_pool_then_full_cosine() {
     let store = Arc::new(Store::new());
     let w = new_wiki(&store, "w").await;
-    // Seed a multi-field vector index: full + binary for two real docs in `w`.
+    // Seed the two real docs' full-field embeddings. The adapter's substrate has
+    // no `binary` field, so `binaryFirstPass` degrades to the full search (the
+    // contract's documented degradation) — the ranking below is the full cosine.
     let (d1, n1) = new_content_doc(&store, &w, "d1", "a1", "alpha").await;
     let (d2, n2) = new_content_doc(&store, &w, "d2", "b1", "beta").await;
-    let mut vi = VectorIndex::default();
-    vi.entries
-        .insert((d1.clone(), n1.clone(), FieldType::Full), vec![1.0, 0.0]);
-    vi.entries
-        .insert((d1.clone(), n1.clone(), FieldType::Binary), vec![1.0, 0.0]);
-    vi.entries
-        .insert((d2.clone(), n2.clone(), FieldType::Full), vec![0.0, 1.0]);
-    vi.entries
-        .insert((d2.clone(), n2, FieldType::Binary), vec![0.0, 1.0]);
-    // §9.5.6's same-unit obligation (this file's three INLINE index-bearing
-    // snapshots): each label is aligned to the epoch of the store that consumes it
-    // — an epoch-`1` label on a store already past epoch `1` is STALE, and the
-    // named `vector_search`/`mode=Vector` consumers below would answer FS-14.
-    store.swap_snapshot(DerivedIndexes {
-        lexical: None,
-        vectors: Some(vi),
-        epoch: store.epoch(),
-    });
+    seed_vectors(
+        &store,
+        vec![
+            ((d1.clone(), n1.clone()), vec![1.0, 0.0]),
+            ((d2, n2), vec![0.0, 1.0]),
+        ],
+    );
 
     let fp = FirstPassOptions {
         binary_first_pass: true,
@@ -486,7 +483,7 @@ async fn binary_candidate_pool_none_default_caps_pool_at_tenx_topk() {
     const DEFAULT_CAP: usize = 20;
     const WORSE: usize = 2;
 
-    let mut vi = VectorIndex::default();
+    let mut entries: Vec<((DocumentId, NodeId), Vec<f32>)> = Vec::new();
     for i in 0..DEFAULT_CAP {
         let (d, n) = new_content_doc(
             &store,
@@ -496,15 +493,9 @@ async fn binary_candidate_pool_none_default_caps_pool_at_tenx_topk() {
             "unrelated",
         )
         .await;
-        vi.entries
-            .insert((d.clone(), n.clone(), FieldType::Full), vec![0.0, 1.0]);
-        // Hamming 0 vs the binary code of the query vector [1,0,0] → top-ranked,
-        // filling the 10×topK pool with the coarser (non-best) candidates.
-        vi.entries
-            .insert((d.clone(), n.clone(), FieldType::Binary), vec![1.0, 0.0]);
+        entries.push(((d, n), vec![0.0, 1.0]));
     }
-    // The TRUE full-cosine best hit (its `full` vector IS the query vector), but
-    // its binary code (Hamming 1) ranks it 21st — beyond the default 10×topK cap.
+    // The TRUE full-cosine best hit (its `full` vector IS the query vector).
     let mut best_hit: Option<(DocumentId, NodeId)> = None;
     for i in 0..WORSE {
         let (d, n) = new_content_doc(
@@ -516,27 +507,14 @@ async fn binary_candidate_pool_none_default_caps_pool_at_tenx_topk() {
         )
         .await;
         if i == 0 {
-            vi.entries
-                .insert((d.clone(), n.clone(), FieldType::Full), vec![1.0, 0.0]);
-            best_hit = Some((d.clone(), n.clone()));
+            entries.push(((d.clone(), n.clone()), vec![1.0, 0.0]));
+            best_hit = Some((d, n));
         } else {
-            vi.entries
-                .insert((d.clone(), n.clone(), FieldType::Full), vec![0.0, 1.0]);
+            entries.push(((d, n), vec![0.0, 1.0]));
         }
-        // Hamming 1 vs the query binary code → outranked, beyond the 10×topK cap.
-        vi.entries
-            .insert((d.clone(), n.clone(), FieldType::Binary), vec![1.0, 1.0]);
     }
+    seed_vectors(&store, entries);
     let (best_doc, best_node) = best_hit.expect("seeded the full-cosine best");
-    // §9.5.6's same-unit obligation (this file's three INLINE index-bearing
-    // snapshots): each label is aligned to the epoch of the store that consumes it
-    // — an epoch-`1` label on a store already past epoch `1` is STALE, and the
-    // named `vector_search`/`mode=Vector` consumers below would answer FS-14.
-    store.swap_snapshot(DerivedIndexes {
-        lexical: None,
-        vectors: Some(vi),
-        epoch: store.epoch(),
-    });
     store.set_embedding_provider(Arc::new(MockProvider::ok()));
     store.set_engine_state(gnosis::EngineState::Ready);
 
@@ -889,26 +867,15 @@ async fn hyde_opt_in_routes_hypothetical_through_vector_leg() {
     let (o2, b1) = new_content_doc(&store, &w, "d-o2", "b1", "unrelated-2").await;
     let (o3, c1) = new_content_doc(&store, &w, "d-o3", "c1", "unrelated-3").await;
 
-    let mut vi = VectorIndex::default();
-    vi.entries.insert(
-        (hypo_doc.clone(), hypo_node.clone(), FieldType::Full),
-        vec![1.0, 0.0],
+    seed_vectors(
+        &store,
+        vec![
+            ((hypo_doc.clone(), hypo_node.clone()), vec![1.0, 0.0]),
+            ((o1, a1), vec![0.0, 1.0]),
+            ((o2, b1), vec![0.0, 1.0]),
+            ((o3, c1), vec![0.0, 1.0]),
+        ],
     );
-    vi.entries
-        .insert((o1.clone(), a1.clone(), FieldType::Full), vec![0.0, 1.0]);
-    vi.entries
-        .insert((o2.clone(), b1.clone(), FieldType::Full), vec![0.0, 1.0]);
-    vi.entries
-        .insert((o3.clone(), c1.clone(), FieldType::Full), vec![0.0, 1.0]);
-    // §9.5.6's same-unit obligation (this file's three INLINE index-bearing
-    // snapshots): each label is aligned to the epoch of the store that consumes it
-    // — an epoch-`1` label on a store already past epoch `1` is STALE, and the
-    // named `vector_search`/`mode=Vector` consumers below would answer FS-14.
-    store.swap_snapshot(DerivedIndexes {
-        lexical: None,
-        vectors: Some(vi),
-        epoch: store.epoch(),
-    });
 
     // Prove the provider is text-sensitive (different text → different vector);
     // otherwise the `hyde:false` exclusion below would be vacuous.

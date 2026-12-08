@@ -161,12 +161,10 @@
 
 use gnosis::{
     open_store, Authority, Authorship, AuthorshipSource, CandidateFact, CreateDocumentRequest,
-    DeclareCommunityOptions, DerivedIndexes, DerivedLoadOutcome, DocumentId, Edge, EdgeKind,
-    FieldType, Graph, ListFactsFilter, MergeFactsOptions, Node, NodeId, NodeKind, OpenError,
-    RagStore, ResolveEntitiesOptions, Store, StoreConfig, StoreError, UpdateFactRequest,
-    VectorIndex, WikiId,
+    DeclareCommunityOptions, DocumentId, Edge, EdgeKind, Graph, ListFactsFilter, MergeFactsOptions,
+    Node, NodeId, NodeKind, OpenError, RagStore, ResolveEntitiesOptions, Store, StoreConfig,
+    StoreError, UpdateFactRequest, WikiId,
 };
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -339,14 +337,6 @@ fn list_facts_opts() -> ListFactsFilter {
 /// A durable config on `path` (the landed D-D1 seam; the §5 rows' own fixture).
 fn cfg_durable(path: &Path) -> StoreConfig {
     StoreConfig::durable(path)
-}
-
-/// A durable config on `path` **with a configured provider identity**: the shape
-/// under which the derived cache is validated-and-loadable-or-rebuilt (§2.12's
-/// M-3 key term), which is what §5.1 item 3's cache obligations need — with no
-/// identity the boot's cache leg is `Absent` and the artifact is never consulted.
-fn cfg_durable_with_identity(path: &Path) -> StoreConfig {
-    StoreConfig::durable(path).with_provider_identity("a1-test", "a1-derived-probe")
 }
 
 // ===========================================================================
@@ -1932,105 +1922,6 @@ async fn a1_f2b_null_valued_authorship_key_fails_closed_and_mints_nothing() {
     }
 }
 
-/// **S-18 — §5.1 item 3, BOTH of its obligations.**
-///
-/// (a) **the derived cache is NOT a carrier**: `authorship` is authoritative state
-/// and belongs to the authoritative artifact alone, so the derived artifact's
-/// payload carries **no** `authorship` key. The probe is non-vacuous because the
-/// derived artifact is really written by the landed production writer
-/// (`Store::persist_boot_derived_cache`) over a really-built index, while the
-/// authoritative artifact really carries the provenance.
-/// (b) a **corrupted derived artifact costs a rebuild, never a boot refusal**: with
-/// the cache present but junk, `open_store` still succeeds (reporting the rebuild
-/// class) and the store is usable.
-#[tokio::test]
-async fn a1_s18_derived_cache_is_not_a_carrier_and_costs_a_rebuild() {
-    let tmp = TempRoot::new("a1-s18");
-    let path = tmp.store_path();
-    // A provider identity is configured because a derived artifact is only ever
-    // written — and only ever *consulted* — against one (§2.12's M-3 key term). An
-    // unconfigured boot's `Absent` leg would leave the cache unread, which would
-    // make (a) vacuous and (b) a claim about a file nobody looks at.
-    let cfg = cfg_durable_with_identity(&path);
-
-    let fact_au = {
-        let (store, _) = open_store(&cfg).expect("S-18: first boot");
-        let (w, doc, members) = fixture(&store, "derived", &["n1"]).await;
-        // The AUTHORITATIVE carriers carry provenance: the precondition that makes
-        // (a) a negative about the cache rather than an absence on both sides.
-        store
-            .declare_community(&members, &declare_opts(&w, "derived"), &human_senior())
-            .await
-            .unwrap();
-        let f = store
-            .create_fact(&w, &doc, "k", "v", &[members[0].clone()], &off_diagonal())
-            .await
-            .unwrap();
-        // The derived artifact, written by the production writer over a genuinely
-        // built index (§2.12: a `vectors: None` snapshot is deliberately never
-        // persisted, so an index is installed first).
-        let mut entries: HashMap<(DocumentId, NodeId, FieldType), Vec<f32>> = HashMap::new();
-        entries.insert((doc.clone(), nid("n1"), FieldType::Full), vec![0.0, 1.0]);
-        store.swap_snapshot(DerivedIndexes {
-            lexical: None,
-            vectors: Some(VectorIndex { entries }),
-            epoch: store.epoch(),
-        });
-        store.persist_boot_derived_cache();
-        f.authorship
-    };
-
-    // (a) the derived cache is NOT a carrier (§5.1 item 3).
-    let derived_path = path.join("gnosis-derived.json");
-    let derived_bytes = std::fs::read(&derived_path).unwrap_or_else(|e| {
-        panic!("S-18: the boot's derived cache is written at {derived_path:?}: {e}")
-    });
-    let derived_body = json_body(&derived_bytes);
-    assert!(
-        derived_body["vectors"]
-            .as_array()
-            .is_some_and(|rows| !rows.is_empty()),
-        "S-18: the persisted derived payload really carries a non-empty index — an empty \
-         payload could not witness the omission"
-    );
-    assert_eq!(
-        count_authorship_keys(&derived_body),
-        0,
-        "S-18: the derived payload carries NO `authorship` key — the derived cache is not a \
-         carrier (§5.1 item 3)"
-    );
-    let (authoritative_path, authoritative_bytes) = read_artifact(&path);
-    assert!(
-        count_authorship_keys(&json_body(&authoritative_bytes)) > 0,
-        "S-18: the AUTHORITATIVE artifact carries the provenance ({})",
-        authoritative_path.display()
-    );
-
-    // (b) junk at the derived path costs a REBUILD, never a boot refusal (§5.1
-    // item 3's M-1 ⇒ rebuild class).
-    std::fs::write(&derived_path, b"{ not an artifact at all").expect("corrupt the derived cache");
-    let (reopened, outcome) =
-        open_store(&cfg).expect("S-18: a cache mismatch costs a REBUILD, never a boot refusal");
-    match outcome {
-        DerivedLoadOutcome::Rebuilt { class } => {
-            println!("[S-18] the corrupted cache's rebuild class: {class:?}");
-        }
-        other => panic!(
-            "S-18: a corrupt derived artifact must take the rebuild path (§5.1 item 3), not {other:?}"
-        ),
-    }
-    assert!(
-        reopened.list_wikis().await.is_ok(),
-        "S-18: the store opened and is usable — the corruption cost a rebuild, not the boot"
-    );
-    let w = reopened.list_wikis().await.unwrap()[0].wiki_id.clone();
-    assert_eq!(
-        reopened.get_fact(&w, "k").await.unwrap().authorship,
-        fact_au,
-        "S-18: the authoritative record and its provenance are intact after the cache corruption"
-    );
-}
-
 /// **S-17 (first boot)** — §5.1 item 4: the absent-path branch writes a fresh v2
 /// artifact whose `entity_authorship` term is the honest empty, and the values
 /// it will ever hold come from the parameter (§5.3 item 3).
@@ -2136,23 +2027,6 @@ fn json_body(bytes: &[u8]) -> serde_json::Value {
         .position(|b| *b == b'\n')
         .expect("the artifact header is newline-terminated");
     serde_json::from_slice(&bytes[nl + 1..]).expect("the artifact body parses as JSON")
-}
-
-/// How many `"authorship"` keys a parsed artifact body carries anywhere (§5.1
-/// item 3's two-artifact contrast: the authoritative payload carries them, the
-/// derived cache's payload carries none).
-fn count_authorship_keys(value: &serde_json::Value) -> usize {
-    match value {
-        serde_json::Value::Object(map) => {
-            let mut n = map.contains_key("authorship") as usize;
-            for (_, v) in map.iter() {
-                n += count_authorship_keys(v);
-            }
-            n
-        }
-        serde_json::Value::Array(items) => items.iter().map(count_authorship_keys).sum(),
-        _ => 0,
-    }
 }
 
 /// Drop every `"authorship"` key from a parsed artifact body (the hand-edit of

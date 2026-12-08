@@ -2085,10 +2085,8 @@ fn spawned_server_helpers_remove_or_set_the_store_path_knob() {
             "tests/blind_u3_status_honesty_greens.rs",
             include_str!("blind_u3_status_honesty_greens.rs"),
         ),
-        (
-            "tests/blind_u5_boot_vector_index_greens.rs",
-            include_str!("blind_u5_boot_vector_index_greens.rs"),
-        ),
+        // `tests/blind_u5_boot_vector_index_greens.rs` was RETIRED by U3 (D-3), so
+        // its spawned-server helper is no longer an input to this census.
     ];
     for (name, text) in helpers {
         assert!(

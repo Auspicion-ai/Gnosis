@@ -55,12 +55,11 @@ use std::sync::{Arc, Barrier};
 use futures::StreamExt;
 use gnosis::relate::PortStore as Store;
 use gnosis::{
-    rrf_fuse, BlockedBy, CreateDocumentRequest, DerivedIndexes, Document, DocumentId, Edge,
-    EdgeKind, EmbeddingProvider, EngineState, ExpandMode, FieldType, Graph, GraphTraceStep,
+    rrf_fuse, BlockedBy, CreateDocumentRequest, Document, DocumentId, Edge, EdgeKind,
+    EmbeddingProvider, EngineState, ExpandMode, FirstPassOptions, Graph, GraphTraceStep,
     HybridTrace, MultiQueryOptions, Node, NodeId, NodeKind, QueryAuditEntry, QueryAuditFilters,
     QueryMode, RagChunk, RagQueryOptions, RagResult, RagResultItem, RagStream, RagTrace,
-    ReferenceState, Source, StoreError, TraceDescriptor, UpdateDocumentRequest, VectorIndex,
-    WikiId,
+    ReferenceState, Source, StoreError, TraceDescriptor, UpdateDocumentRequest, WikiId,
 };
 
 // ---------------------------------------------------------------------------
@@ -273,22 +272,15 @@ impl EmbeddingProvider for StubProvider {
     }
 }
 
-/// Seed the immutable vector snapshot with `full`-field entries (the read-side
-/// host the §4.5 vector legs consume).
+/// Seed each node's **real** full-field embedding on the adapter's graph — the
+/// transactional ANN indexes it immediately (U3 removed the phase-4
+/// `swap_snapshot` shim; D-3 has no derived snapshot to install).
 fn seed_vector_index(store: &Store, entries: Vec<((DocumentId, NodeId), Vec<f32>)>) {
-    let mut vi = VectorIndex::default();
     for ((d, n), v) in entries {
-        vi.entries.insert((d, n, FieldType::Full), v);
+        store
+            .set_node_embedding(&d, &n, &v)
+            .expect("seed the node's embedding");
     }
-    // §9.5.6's same-unit obligation: the helper's label is aligned to the epoch of
-    // the store that CONSUMES it (all three call sites run on a store that has
-    // seeded a wiki and documents, epoch `>= 3`), so a hard-coded `1` would be a
-    // STALE label under U6's predicate.
-    store.swap_snapshot(DerivedIndexes {
-        lexical: None,
-        vectors: Some(vi),
-        epoch: store.epoch(),
-    });
 }
 
 // ---------------------------------------------------------------------------
@@ -693,12 +685,12 @@ async fn rag_query_vector_mode_unavailable_provider_is_embedding_unavailable() {
     assert_eq!(err, StoreError::EmbeddingUnavailable);
 }
 
-/// Fail-state FS-14 reachable from the **`ragQuery` surface**: vector mode when
-/// the vector index is **not built** → `VectorIndexUnavailable` (§4.6.1 / HIGH-3).
-/// RED today: `rag_query`'s `vector_query` never consults the vector index and
-/// returns an `Ok` (possibly empty) lexical result instead of the fail-state.
+/// **FS-14 is reserved/unreachable on a ready store (C-6, D-3).** Vector mode on
+/// a wiki whose docs carry **no embeddings** answers an empty `Ok`: the relate ANN
+/// always exists (transactional), so the retired "index not built" cause cannot
+/// arise. The variant and its §11 row stay for the wire contract.
 #[tokio::test]
-async fn rag_query_vector_mode_index_not_built_is_vector_index_unavailable() {
+async fn fs14_is_unreachable_on_a_ready_store() {
     let store = Arc::new(Store::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "vec-source").await;
@@ -708,11 +700,11 @@ async fn rag_query_vector_mode_index_not_built_is_vector_index_unavailable() {
         wellformed_graph(vec![content_node(&doc.document_id, "v1", "alpha")], vec![]),
     )
     .await;
-    // No vector index is seeded (snapshot vectors == None).
+    // No node carries an embedding, but the store is READY with a provider wired.
     store.set_embedding_provider(Arc::new(StubProvider::hit(vec![1.0, 0.0])));
     ready(&store);
 
-    let err = store
+    let res = store
         .rag_query(
             "alpha",
             &RagQueryOptions {
@@ -723,8 +715,16 @@ async fn rag_query_vector_mode_index_not_built_is_vector_index_unavailable() {
             },
         )
         .await
-        .unwrap_err();
-    assert_eq!(err, StoreError::VectorIndexUnavailable);
+        .expect("a ready store's vector leg is an empty Ok, never FS-14");
+    assert!(
+        res.results.is_empty(),
+        "no embeddings ⇒ no ANN hits, and no VectorIndexUnavailable"
+    );
+    assert_eq!(
+        gnosis::server_status(&StoreError::VectorIndexUnavailable),
+        Some((503, "vector_index_unavailable")),
+        "the variant and its §11 row stay (reserved, no producer)"
+    );
 }
 
 /// State: `hybrid` mode merges the graph + vector + lexical legs by RRF, and the
@@ -1705,8 +1705,9 @@ async fn get_engine_status_ready_when_all_subsystems_up() {
 /// provider is wired**, so it could not detect a regression in the
 /// DEGRADED/`embedding` derivation. This test now wires a genuinely-unavailable
 /// provider (a local test provider whose `is_available()` is `false`) and
-/// asserts the full honest vector for a no-index snapshot: `store/graph/lexical
-/// == true`, `vector == false`, `reranker == false`, **`embedding == true`**
+/// asserts the full honest vector for the adapter: `store/graph/lexical ==
+/// true`, **`vector == true`** (a wired provider can serve the always-present
+/// ANN), `reranker == false`, **`embedding == true`**
 /// (the flag is the WIRED capability, §5.8 / §9.5.2 `P-IM-8` — a wired-then-
 /// unreachable provider keeps the claim), plus `last_error.is_some()` as the
 /// unreachability signal. The `set_subsystems` write is dropped.
@@ -1725,8 +1726,9 @@ async fn get_engine_status_degraded_when_embedding_provider_down() {
         "core store/graph/lexical still work while a non-core subsystem is down"
     );
     assert!(
-        !status.subsystems.vector,
-        "no index is built for a fresh store ⇒ the derived vector flag is false"
+        status.subsystems.vector,
+        "the relate capability: the transactional ANN always exists, so a wired provider \
+         can serve the vector leg even with no node embedded (FS-14 is reserved)"
     );
     assert!(
         status.subsystems.embedding,
@@ -1761,21 +1763,17 @@ async fn get_engine_status_unavailable_blocked_for_rag_query() {
 }
 
 // ---------------------------------------------------------------------------
-// Concurrency (IMMUTABLE-DERIVED-SNAPSHOT / ARC-SHARED-ENGINE)
+// Concurrency (ARC-SHARED-ENGINE — the adapter's transactional ANN)
 // ---------------------------------------------------------------------------
 
 /// Genuinely-contending `#[tokio::test(flavor = "multi_thread")]` + `Barrier`:
-/// multiple concurrent **vector-mode** `ragQuery` reads (the read side) race a
-/// concurrent index rebuild (the immutable-snapshot swap). Each reader must
-/// actually read the immutable vector snapshot and return the seeded vector-leg
-/// hit (a coherent per-reader result) — flat-over-empty reads (the old vacuous
-/// form) return nothing and fail the assertion.
-///
-/// RED today: `rag_query(mode: vector)` ignores the injected provider + seeded
-/// index and returns a lexical (empty) list, so the readers surface no
-/// vector-leg hit (a panic in the reader task → a join error).
+/// multiple concurrent **vector-mode** `ragQuery` reads race a concurrent
+/// embedding write (the adapter's real ANN write). Each reader must return the
+/// embedded node — a coherent per-reader result. U3/D-3 removed the
+/// immutable-snapshot swap this test used to exercise; relate indexes the write
+/// inside its own transaction, so there is no torn intermediate state.
 #[tokio::test(flavor = "multi_thread")]
-async fn concurrent_rag_query_reads_race_a_concurrent_index_rebuild() {
+async fn concurrent_rag_query_reads_race_a_concurrent_embedding_write() {
     use tokio::sync::Barrier;
 
     let store = Arc::new(Store::new());
@@ -1783,8 +1781,7 @@ async fn concurrent_rag_query_reads_race_a_concurrent_index_rebuild() {
     ready(&store);
     store.set_embedding_provider(Arc::new(StubProvider::hit(vec![1.0, 0.0])));
 
-    // Seed a real doc in the wiki whose content does NOT lexically match the
-    // query, then host its vector in the immutable snapshot (the read-side).
+    // A real doc in the wiki whose content does NOT lexically match the query.
     let doc = new_doc(&store, &w, "vec-source").await;
     apply_graph(
         &store,
@@ -1795,24 +1792,12 @@ async fn concurrent_rag_query_reads_race_a_concurrent_index_rebuild() {
         ),
     )
     .await;
-    let mut v0 = VectorIndex::default();
-    v0.entries.insert(
-        (doc.document_id.clone(), nid("v1"), FieldType::Full),
-        vec![1.0, 0.0],
-    );
-    // §9.5.6's same-unit obligation (the concurrent-swap site): every snapshot this
-    // test installs must carry the store's epoch — under the amended predicate an
-    // epoch-`1` label on this (epoch `>= 3`) store is STALE, so all 8 vector-mode
-    // readers would answer FS-14 and their `.expect(… Ok(RagResult))` would panic.
-    // `swap_snapshot` appends no journal entry, so the epoch does not move here.
-    store.swap_snapshot(DerivedIndexes {
-        lexical: None,
-        vectors: Some(v0),
-        epoch: store.epoch(),
-    });
-    let vkey = (doc.document_id.clone(), nid("v1"), FieldType::Full);
+    store
+        .set_node_embedding(&doc.document_id, &nid("v1"), &[1.0, 0.0])
+        .expect("seed the node's embedding");
+    let vkey = (doc.document_id.clone(), nid("v1"));
 
-    let barrier = Arc::new(Barrier::new(9)); // 8 readers + 1 rebuild writer
+    let barrier = Arc::new(Barrier::new(9)); // 8 readers + 1 writer
     let mut readers = Vec::new();
     for _ in 0..8 {
         let s = store.clone();
@@ -1833,63 +1818,54 @@ async fn concurrent_rag_query_reads_race_a_concurrent_index_rebuild() {
                 )
                 .await
                 .expect("concurrent vector rag_query must return Ok(RagResult)");
-            // The reader MUST have read the immutable vector snapshot and return
-            // the seeded vector-leg hit (a coherent per-reader result).
             assert!(
                 res.results
                     .iter()
                     .any(|r| r.document_id == target.0 && r.node_id == target.1),
-                "reader must return the vector-leg hit from the immutable snapshot"
+                "reader must return the vector-leg hit from the transactional ANN"
             );
         }));
     }
-    // The concurrent index rebuild: swap a fresh snapshot on the epoch feed.
     let wstore = store.clone();
     let wb = barrier.clone();
-    let rebuild = tokio::spawn(async move {
+    let wdoc = doc.document_id.clone();
+    let writer = tokio::spawn(async move {
         wb.wait().await;
-        // §9.5.6's same-unit obligation: the writer re-installs the SAME aligned
-        // epoch (`swap_snapshot` moves no epoch), so the rebuild stays visible to the
-        // vector-mode readers without ever labelling a stale snapshot. The loop
-        // count (ten swaps) is the test's own pressure, not an epoch ladder.
-        for _swap in 1..=10u64 {
-            let mut v1 = VectorIndex::default();
-            v1.entries.insert(vkey.clone(), vec![1.0, 0.0]);
-            wstore.swap_snapshot(DerivedIndexes {
-                lexical: None,
-                vectors: Some(v1),
-                epoch: wstore.epoch(),
-            });
+        // The writer re-applies the same embedding: relate commits it atomically,
+        // so a reader sees either the previous consistent index or the new one.
+        for _ in 1..=10u64 {
+            wstore
+                .set_node_embedding(&wdoc, &nid("v1"), &[1.0, 0.0])
+                .expect("concurrent embedding write");
         }
     });
 
-    // The 8 readers + 1 rebuild self-synchronize on the barrier, then the
-    // readers issue genuinely-concurrent vector-mode `ragQuery` reads against
-    // the immutable snapshot while the rebuild swipes the index. Both the
-    // rebuild (independent) and the reader joins are collected; a reader that
-    // read no vector-leg hit panics inside its task, surfacing as a join error.
-    let _ = rebuild.await;
+    let _ = writer.await;
     for r in readers {
         r.await
             .expect("concurrent reader task must not crash on join");
     }
 }
 
-/// The immutable-snapshot swap is atomic under concurrent readers: N OS threads
-/// read a never-torn snapshot (epoch and its vector always agree) while a
-/// writer `swap_snapshot`s new indexes — the concurrency contract
-/// (IMMUTABLE-DERIVED-SNAPSHOT). This verifies the provided swap vehicle.
+/// The ANN read path is coherent under concurrent embedding writes: N OS threads
+/// issue `vector_search` reads while a writer flips one node's embedding between
+/// two valid vectors. Every read is an `Ok` that still contains the embedded node
+/// — never a torn state and never FS-14 (the transactional-ANN replacement for
+/// the retired immutable-snapshot swap vehicle).
 #[tokio::test(flavor = "multi_thread")]
-async fn derived_snapshot_swap_is_atomic_under_concurrent_readers() {
+async fn ann_reads_are_coherent_under_concurrent_embedding_writes() {
     let store = Arc::new(Store::new());
-    let mut v0 = VectorIndex::default();
-    v0.entries
-        .insert((did("d"), nid("n"), FieldType::Full), vec![1.0, 0.0]);
-    store.swap_snapshot(DerivedIndexes {
-        lexical: None,
-        vectors: Some(v0),
-        epoch: 1,
-    });
+    let w = new_wiki(&store, "w").await;
+    let doc = new_doc(&store, &w, "d").await;
+    apply_graph(
+        &store,
+        &doc,
+        wellformed_graph(vec![content_node(&doc.document_id, "n", "alpha")], vec![]),
+    )
+    .await;
+    store
+        .set_node_embedding(&doc.document_id, &nid("n"), &[1.0, 0.0])
+        .expect("seed the node's embedding");
 
     const READERS: usize = 8;
     // 8 reader threads + 1 writer thread self-synchronize on this gate.
@@ -1898,54 +1874,51 @@ async fn derived_snapshot_swap_is_atomic_under_concurrent_readers() {
     for i in 0..READERS {
         let s = store.clone();
         let b = gate.clone();
-        let key = (did("d"), nid("n"), FieldType::Full); // fresh per reader
+        let wid = w.clone();
+        let key = (doc.document_id.clone(), nid("n"));
         readers.push(std::thread::spawn(move || {
             b.wait();
-            for _ in 0..2000 {
-                let snap = s.snapshot();
-                let full = snap
-                    .vectors
-                    .as_ref()
-                    .and_then(|v| v.entries.get(&key).cloned());
-                // A reader never observes a torn snapshot: epoch 1 ↔ [1.0,0.0],
-                // epoch 2 ↔ [9.9,9.9] — always the complete, internally-consistent image.
-                match snap.epoch {
-                    1 => assert_eq!(
-                        full,
-                        Some(vec![1.0, 0.0]),
-                        "reader {i} saw epoch-1 torn vector"
-                    ),
-                    2 => assert_eq!(
-                        full,
-                        Some(vec![9.9, 9.9]),
-                        "reader {i} saw epoch-2 torn vector"
-                    ),
-                    e => panic!("reader {i} saw unexpected epoch {e}"),
-                }
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("reader runtime");
+            let fp = FirstPassOptions {
+                binary_first_pass: false,
+                binary_candidate_pool: 0,
+            };
+            for _ in 0..50 {
+                let hits = rt
+                    .block_on(s.vector_search(
+                        &wid,
+                        "q",
+                        5,
+                        &StubProvider::hit(vec![1.0, 0.0]),
+                        &fp,
+                    ))
+                    .unwrap_or_else(|e| {
+                        panic!("reader {i}: a coherent ANN read is an Ok, got {e:?}")
+                    });
+                assert!(
+                    hits.iter()
+                        .any(|h| h.document_id == key.0 && h.node_id == key.1),
+                    "reader {i} lost the embedded node"
+                );
             }
         }));
     }
     let ws = store.clone();
     let wb = gate.clone();
+    let wdoc = doc.document_id.clone();
     let writer = std::thread::spawn(move || {
         wb.wait();
-        for _ in 0..5 {
-            let mut v2 = VectorIndex::default();
-            v2.entries
-                .insert((did("d"), nid("n"), FieldType::Full), vec![9.9, 9.9]);
-            ws.swap_snapshot(DerivedIndexes {
-                lexical: None,
-                vectors: Some(v2),
-                epoch: 2,
-            });
-            let mut v1 = VectorIndex::default();
-            v1.entries
-                .insert((did("d"), nid("n"), FieldType::Full), vec![1.0, 0.0]);
-            ws.swap_snapshot(DerivedIndexes {
-                lexical: None,
-                vectors: Some(v1),
-                epoch: 1,
-            });
+        for k in 0..10 {
+            let v = if k % 2 == 0 {
+                vec![9.9, 9.9]
+            } else {
+                vec![1.0, 0.0]
+            };
+            ws.set_node_embedding(&wdoc, &nid("n"), &v)
+                .expect("concurrent embedding write");
         }
     });
     // All 9 participate on the gate, then proceed; the test thread just joins.

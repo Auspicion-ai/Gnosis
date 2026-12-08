@@ -655,7 +655,7 @@ fn scoped_test_files() -> Vec<PathBuf> {
     // targets, and the count does NOT move.** The sweep's scope is *"the pre-`A2`
     // file set"*, and that set is fixed by NAME here: a later unit's targets are
     // **new files**, not additions to the pre-`A2` corpus, so registering them is
-    // what keeps this probe measuring the corpus it documents (`22 sites = 13 + 9`).
+    // what keeps this probe measuring the corpus it documents (post-U3: `20 = 12 + 8`).
     // Left unregistered the sweep reads `23 = 13 + 10`: `AUTH`'s conformance target
     // legitimately carries both a `route_bijection()` row-count assertion and an
     // `ENGINE_ENDPOINTS` count assertion, and
@@ -677,6 +677,9 @@ fn scoped_test_files() -> Vec<PathBuf> {
         // their own (the census's second machine-asserted home is
         // `tests/props_u5_index_availability.rs`'s), so leaving them unregistered
         // would read `13 + n`. Exactly the `AUTH` precedent above.
+        // **U3 (2026-12-08):** both files were RETIRED with D-3; the names stay in
+        // the pre-`A2` scope definition as the dated record (a missing file simply
+        // contributes no site).
         "props_u5_index_availability.rs",
         "blind_u5_index_availability_greens.rs",
     ];
@@ -3283,16 +3286,18 @@ async fn p_sm_11_override_exclusions_unmoved() {
 /// marker pins the **scope** (the pre-`A2` file set) and the census pins the
 /// **figure**; §13.1's row body still prints the round-2 `20` (its dated record),
 /// and the round-5 `R5-MF-1` correction re-states the in-force expectation as the
-/// **census itself, `22 = 13 + 9`**, because the `20` was that marker's dated
-/// record. This row asserts **`22 = 13 + 9`** — the in-force figure — and reports
-/// both terms in its verdict line so a reviewer can re-derive either.
+/// **census itself**. **U3 (2026-12-08)** retired `props_u5_index_availability` and
+/// `blind_u5_index_availability_greens` (D-3), each of which carried one census
+/// site, so the in-force figure is now **`20 = 12 + 8`** (`22 − 2`); the row
+/// asserts that figure and reports both terms in its verdict line so a reviewer
+/// can re-derive either.
 ///
 /// **The fourth coupled edit (`U5-INDEX-AVAILABILITY`, `docs/specs/u5-index-availability.md`
 /// §8.2, 2026-09-27):** the step-4 fallback's **receiver restriction** — a listed receiver is
 /// admitted only while its enclosing fn's code reads no other table
 /// ([`is_foreign_table_subject`]) — is what keeps the six pre-`A2` `code_table()` catalogue
 /// assertions out of the census. Without it the classifier measures `19 + 9 = 28` over 51 files
-/// against this row's pinned `13 + 9 = 22`, because those six sites carry the listed receiver
+/// against this row's pinned figure (post-U3 `12 + 8 = 20`), because those six sites carry the listed receiver
 /// `table` and the route count's own literal `22`. The restriction is exercised here on
 /// synthetic fn bodies, so its removal reddens this row instead of passing silently.
 #[test]
@@ -3465,15 +3470,16 @@ fn p_tp_9_count_census_and_reservation_probe() {
             }
         }
     }
-    // The census figure: `22 = 13 + 9`. The probe's own file is excluded by name,
-    // so this assertion cannot count itself.
-    let expected_class1 = 13usize;
-    let expected_class2 = 9usize;
+    // The census figure: `20 = 12 + 8` (post-U3; `22 = 13 + 9` before the two
+    // `U5-INDEX-AVAILABILITY` targets were retired by D-3). The probe's own file is
+    // excluded by name, so this assertion cannot count itself.
+    let expected_class1 = 12usize;
+    let expected_class2 = 8usize;
     if class1.len() != expected_class1 {
         push_cex!(
             cexes,
             "§4.2/§4.1: the sweep matched {} class-1 (`route_bijection()`-derived) sites over \
-             the pre-A2 file set, expected 13",
+             the pre-A2 file set, expected 12",
             class1.len()
         );
     }
@@ -3481,21 +3487,21 @@ fn p_tp_9_count_census_and_reservation_probe() {
         push_cex!(
             cexes,
             "§4.3/§4.1: the sweep matched {} class-2 (`ENGINE_ENDPOINTS`-sourced) sites over \
-             the pre-A2 file set, expected 9",
+             the pre-A2 file set, expected 8",
             class2.len()
         );
     }
     if sites.len() != expected_class1 + expected_class2 {
         push_cex!(
             cexes,
-            "§4.1/§15: the census is 22 sites (13 + 9) in force; the sweep matched {} \
-             (a 23rd/10th site must FAIL this probe rather than pass silently)",
+            "§4.1/§15: the census is 20 sites (12 + 8) in force; the sweep matched {} \
+             (a 21st/9th site must FAIL this probe rather than pass silently)",
             sites.len()
         );
     }
     println!(
         "[{id}][{strat}] census sweep: {} sites = {} class-1 + {} class-2 over {} files \
-         (in-force expectation 22 = 13 + 9)",
+         (in-force expectation 20 = 12 + 8 post-U3)",
         sites.len(),
         class1.len(),
         class2.len(),

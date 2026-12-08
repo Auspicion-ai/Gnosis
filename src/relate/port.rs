@@ -7,14 +7,13 @@ use std::sync::{Arc, Mutex};
 
 use crate::{
     Authorship, CandidateFact, Community, CommunityContext, CommunityId, CommunityState,
-    ConsistencyReferenceReport, CreateDocumentRequest, DeclareCommunityOptions, DerivedIndexes,
-    Document, DocumentId, DocumentList, Edge, EdgeKind, EmbeddingProvider, EngineState,
-    EngineStatus, EngineSubsystems, Fact, FactList, FieldType, FirstPassOptions, GetTriplesFilter,
-    ListDocumentsFilter, ListFactsFilter, MergeFactsOptions, Node, NodeId, ProfileSummary,
-    ProposalOutcome, QueryAuditEntry, QueryTriplesOptions, RagQueryOptions, RagResult,
-    RagResultItem, RagStore, RagStream, ResolutionResult, ResolveEntitiesOptions, ResolveOptions,
-    ResolvedFact, Source, StoreError, Triple, TriplePattern, UpdateDocumentRequest,
-    UpdateFactRequest, Wiki, WikiId,
+    ConsistencyReferenceReport, CreateDocumentRequest, DeclareCommunityOptions, Document,
+    DocumentId, DocumentList, Edge, EdgeKind, EmbeddingProvider, EngineState, EngineStatus,
+    EngineSubsystems, Fact, FactList, FirstPassOptions, GetTriplesFilter, ListDocumentsFilter,
+    ListFactsFilter, MergeFactsOptions, Node, NodeId, ProfileSummary, ProposalOutcome,
+    QueryAuditEntry, QueryTriplesOptions, RagQueryOptions, RagResult, RagResultItem, RagStore,
+    RagStream, ResolutionResult, ResolveEntitiesOptions, ResolveOptions, ResolvedFact, StoreError,
+    Triple, TriplePattern, UpdateDocumentRequest, UpdateFactRequest, Wiki, WikiId,
 };
 
 use crate::relate::{RelateStore, SpikeError};
@@ -24,8 +23,6 @@ pub struct PortStore {
     inner: RelateStore,
     provider: Mutex<Option<Arc<dyn EmbeddingProvider>>>,
     state: Mutex<EngineState>,
-    snapshot: Mutex<DerivedIndexes>,
-    vectors_indexed: Mutex<bool>,
 }
 
 impl Default for PortStore {
@@ -40,8 +37,6 @@ impl PortStore {
             inner: RelateStore::open_memory(2).expect("adapter open"),
             provider: Mutex::new(None),
             state: Mutex::new(EngineState::Unavailable),
-            snapshot: Mutex::new(DerivedIndexes::default()),
-            vectors_indexed: Mutex::new(false),
         }
     }
 
@@ -387,26 +382,22 @@ impl PortStore {
         self.inner.last_token().unwrap_or(0)
     }
 
-    /// The landed tests seed the in-memory `VectorIndex` directly; the adapter's
-    /// index is transactional, so applying the entries as node embeddings is the
-    /// faithful translation.
-    /// The immutable derived snapshot (the landed tests assert that a swap
-    /// publishes a new `Arc` and in-flight readers keep the old one).
-    pub fn snapshot(&self) -> Arc<DerivedIndexes> {
-        Arc::new(self.snapshot.lock().unwrap().clone())
-    }
-
-    pub fn swap_snapshot(&self, snapshot: DerivedIndexes) {
-        *self.snapshot.lock().unwrap() = snapshot.clone();
-        *self.vectors_indexed.lock().unwrap() = snapshot.vectors.is_some();
-        if let Some(index) = snapshot.vectors {
-            for ((doc, node, field), vec) in index.entries {
-                if field != FieldType::Full {
-                    continue;
-                }
-                let _ = self.inner.set_node_embedding(&doc, &node, &vec);
-            }
-        }
+    /// The adapter's **real** embedding write (§4.5.3a): set one node's full-field
+    /// embedding on the graph. The relate ANN index is transactional, so the
+    /// vector leg sees the write immediately — there is no derived snapshot to
+    /// install, swap or validate (D-3, `relate-cutover-spec.md` §4.2). U3 removed
+    /// the phase-4 facade's `snapshot`/`swap_snapshot`/`vectors_indexed` shim; this
+    /// forwards to the engine's own write so a ported fixture can seed vectors the
+    /// way the boot's build does.
+    pub fn set_node_embedding(
+        &self,
+        document_id: &DocumentId,
+        node_id: &crate::NodeId,
+        vector: &[f32],
+    ) -> Result<(), StoreError> {
+        self.inner
+            .set_node_embedding(document_id, node_id, vector)
+            .map_err(store_error)
     }
 
     pub async fn bm25_search(
@@ -415,7 +406,10 @@ impl PortStore {
         query: &str,
         top_k: u64,
     ) -> Result<Vec<RagResultItem>, StoreError> {
-        // The landed leg is "not built" on a wiki with no documents.
+        // FS-15: a wiki with nothing to index is an unbuilt lexical leg. The
+        // adapter's tantivy sidecar exists from open, so the empty-corpus case is
+        // the one honest "nothing is indexed" state; every other read delegates to
+        // the sidecar's real BM25 leg.
         let docs = self
             .inner
             .list_documents(wiki_id, &ListDocumentsFilter::default())
@@ -428,10 +422,13 @@ impl PortStore {
             .map_err(store_error)
     }
 
-    /// The landed's `vector_search` seam reads its in-memory `VectorIndex`; the
-    /// shim scores the seeded snapshot directly (the adapter's transactional ANN
-    /// serves `rag_query`). Binary first-pass is honoured when binary codes were
-    /// seeded.
+    /// The **real** dense leg: validate the coarse-to-fine options, embed the
+    /// query through the provider seam, and delegate to relate's transactional ANN
+    /// (cosine, wiki-prefiltered). `binaryFirstPass` has no binary field in the
+    /// adapter's substrate, so it degrades to the full-field search (the contract's
+    /// documented degradation, `relate-cutover-spec.md` §7 R-9/§4.2) — never an
+    /// error and never a `VectorIndexUnavailable`: the ANN always exists (C-6/FS-14
+    /// reserved), so an empty corpus is an empty `Ok`.
     pub async fn vector_search(
         &self,
         wiki_id: &WikiId,
@@ -440,107 +437,15 @@ impl PortStore {
         provider: &dyn EmbeddingProvider,
         first_pass: &FirstPassOptions,
     ) -> Result<Vec<RagResultItem>, StoreError> {
-        let snap = self.snapshot();
-        let index = snap
-            .vectors
-            .as_ref()
-            .ok_or(StoreError::VectorIndexUnavailable)?;
         if first_pass.binary_first_pass && first_pass.binary_candidate_pool == 0 {
             return Err(StoreError::ValidationError(
                 "binaryCandidatePool must be a positive integer".into(),
             ));
         }
         let q = provider.embed(query).await?;
-        let mut full: Vec<((DocumentId, NodeId), Vec<f32>)> = index
-            .entries
-            .iter()
-            .filter(|((_, _, f), _)| *f == FieldType::Full)
-            .map(|(k, v)| ((k.0.clone(), k.1.clone()), v.clone()))
-            .collect();
-        // Wiki scope: keep only nodes whose document belongs to the wiki.
-        let mut doc_wiki: std::collections::HashMap<DocumentId, bool> = Default::default();
-        full.retain(|((d, _), _)| {
-            *doc_wiki.entry(d.clone()).or_insert_with(|| {
-                self.inner
-                    .get_document(d)
-                    .map(|doc| doc.map(|x| x.wiki_id == *wiki_id).unwrap_or(false))
-                    .unwrap_or(false)
-            })
-        });
-        if first_pass.binary_first_pass {
-            let binary: Vec<((DocumentId, NodeId), Vec<f32>)> = index
-                .entries
-                .iter()
-                .filter(|((_, _, f), _)| *f == FieldType::Binary)
-                .map(|(k, v)| ((k.0.clone(), k.1.clone()), v.clone()))
-                .collect();
-            if !binary.is_empty() {
-                let qb: Vec<bool> = q.iter().map(|x| *x >= 0.0).collect();
-                let mut ranked: Vec<((DocumentId, NodeId), usize)> = binary
-                    .iter()
-                    .map(|((d, n), v)| {
-                        let h = v
-                            .iter()
-                            .zip(&qb)
-                            .filter(|(a, b)| (**a > 0.0) != **b)
-                            .count();
-                        ((d.clone(), n.clone()), h)
-                    })
-                    .collect();
-                ranked.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-                ranked.truncate(first_pass.binary_candidate_pool as usize);
-                let pool: std::collections::HashSet<(DocumentId, NodeId)> =
-                    ranked.into_iter().map(|(k, _)| k).collect();
-                full.retain(|(k, _)| pool.contains(k));
-            }
-        }
-        let mut scored: Vec<((DocumentId, NodeId), f64)> = full
-            .into_iter()
-            .map(|(k, v)| {
-                let dot: f32 = q.iter().zip(&v).map(|(a, b)| a * b).sum();
-                let na: f32 = q.iter().map(|a| a * a).sum::<f32>().sqrt();
-                let nb: f32 = v.iter().map(|b| b * b).sum::<f32>().sqrt();
-                let cos = if na == 0.0 || nb == 0.0 {
-                    0.0
-                } else {
-                    (dot / (na * nb)) as f64
-                };
-                (k, cos)
-            })
-            .collect();
-        scored.sort_by(|a, b| {
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.0.cmp(&b.0))
-        });
-        scored.truncate(top_k as usize);
-        Ok(scored
-            .into_iter()
-            .map(|((d, n), score)| {
-                let snippet = self
-                    .inner
-                    .get_document(&d)
-                    .ok()
-                    .flatten()
-                    .and_then(|doc| {
-                        doc.graph
-                            .nodes
-                            .iter()
-                            .find(|x| x.node_id == n)
-                            .and_then(|x| x.value.clone())
-                    })
-                    .unwrap_or_default();
-                RagResultItem {
-                    document_id: d,
-                    node_id: n,
-                    score,
-                    snippet,
-                    source: Source::Local,
-                    parent: None,
-                    stale: None,
-                }
-            })
-            .collect())
+        self.inner
+            .vector(wiki_id, &q, top_k as usize)
+            .map_err(store_error)
     }
 
     pub async fn rag_query(
@@ -553,9 +458,6 @@ impl PortStore {
             && state != EngineState::Ready
         {
             return Err(StoreError::EngineUnavailable);
-        }
-        if options.mode == Some(crate::QueryMode::Vector) && self.snapshot().vectors.is_none() {
-            return Err(StoreError::VectorIndexUnavailable);
         }
         let provider = self.provider.lock().unwrap().clone();
         let out = self
@@ -595,7 +497,11 @@ impl PortStore {
                 store: true,
                 graph: true,
                 lexical: true,
-                vector: *self.vectors_indexed.lock().unwrap(),
+                // The relate capability: the transactional ANN always exists, so
+                // the vector leg can serve **iff** a provider is wired to embed the
+                // query. FS-14 (`VectorIndexUnavailable`) is reserved/unreachable
+                // on a ready store (C-6); no derived index is required.
+                vector: embedding,
                 embedding,
                 reranker: false,
             },

@@ -828,24 +828,6 @@ async fn dd1g14_cursor_classes_at_under_floor_and_the_zero_carveout() {
 // 3. THE DERIVED-INDEX LOAD (M-classes, the role split, the epoch alignment)
 // ---------------------------------------------------------------------------
 
-/// §2.12 **M-4** + §5.8(i)'s E-9 marker + §3.4 F-10: no persisted artifact ⇒
-/// `Ok(Rebuilt{M4})` (a fresh store is a rebuild, never `Absent`, never an `Err`).
-#[tokio::test]
-async fn dd1g15_m4_fresh_store_rebuilds() {
-    let t = TempDir::new("g15");
-    let path = t.store_path();
-    let cfg = StoreConfig::durable(&path).with_provider_identity("ollama", "nomic-embed-text");
-    let (store, _) = open_store(&cfg).expect("fresh store");
-    let outcome = load_derived_artifacts(&store, &cfg).expect("a cache outcome is never an Err");
-    assert_eq!(
-        outcome,
-        DerivedLoadOutcome::Rebuilt {
-            class: DerivedMismatch::M4
-        },
-        "M-4: no persisted artifact ⇒ Rebuilt{{M-4}}"
-    );
-}
-
 /// §2.12 **M-3**'s `Absent` column + §5.8(i): with **no identity configured** the key's
 /// third term is absent, so nothing can be validated — the outcome is `Absent` and nothing
 /// is installed (`vectors: None`).
@@ -946,81 +928,6 @@ async fn dd1g17_matching_key_is_loaded_and_a_perturbed_key_rebuilds() {
         },
         "M-2: the artifact's epoch ≠ the restored store's epoch ⇒ rebuild"
     );
-}
-
-/// §2.12's **M-5 role split** (`P-TP-7`'s fold addition, §2.3): a corrupt *cache* costs a
-/// rebuild and **never** fails the boot, while a corrupt *store artifact* refuses it.
-///
-/// The derived artifact is located **without depending on any file name** (G-4): it is the
-/// file(s) the boot's own writer changed between two byte-snapshots of the directory.
-#[tokio::test]
-async fn dd1g18_m5_role_split_cache_corruption_vs_store_corruption() {
-    let t = TempDir::new("g18");
-    let path = t.store_path();
-    let cfg = StoreConfig::durable(&path).with_provider_identity("ollama", "model-a");
-    let store;
-    {
-        let (s, _) = open_store(&cfg).expect("fresh store");
-        let wiki = new_wiki(&s, "w").await;
-        let doc = new_doc(&s, &wiki, "t").await;
-        let current = s.get_document(&doc).await.expect("doc");
-        let graph = reference_bearing_graph(&doc, &current.graph);
-        s.update_document(
-            &doc,
-            UpdateDocumentRequest {
-                base_revision: current.revision,
-                graph,
-                title: None,
-                tags: None,
-            },
-        )
-        .await
-        .expect("seed");
-        let provider = provider_arc();
-        let vectors = build_boot_vector_index(&s, Some(&provider))
-            .await
-            .expect("build");
-        s.swap_snapshot(DerivedIndexes {
-            lexical: s.snapshot().lexical.clone(),
-            vectors,
-            epoch: s.epoch(),
-        });
-        store = s;
-    }
-
-    let before = snapshot_bytes(&path);
-    store.persist_boot_derived_cache();
-    let after = snapshot_bytes(&path);
-    let derived: Vec<String> = after
-        .iter()
-        .filter(|(name, bytes)| !before.iter().any(|(n2, b2)| n2 == name && b2 == bytes))
-        .map(|(name, _)| name.clone())
-        .collect();
-    assert!(
-        !derived.is_empty(),
-        "the boot's writer must persist a derived artifact (R-STAGE-1's caller-supplied fixture)"
-    );
-
-    // (a) corrupt ONLY the derived artifact ⇒ rebuild, never an Err, never a refused boot.
-    for name in &derived {
-        std::fs::write(path.join(name), b"\x00corrupt-cache\x00").expect("corrupt cache");
-    }
-    assert_eq!(
-        load_derived_artifacts(&store, &cfg).expect("M-5: a corrupt cache is never an Err"),
-        DerivedLoadOutcome::Rebuilt {
-            class: DerivedMismatch::M5
-        },
-        "M-5: structurally invalid/partial cache ⇒ rebuild"
-    );
-
-    // (b) corrupt the STORE artifact too ⇒ the boot fails closed (§2.3/F-1).
-    corrupt_all_files(&path);
-    match open_store(&cfg) {
-        Err(OpenError::Corrupt(_)) => {}
-        other => {
-            panic!("§2.12 M-5's role split: a corrupt STORE artifact ⇒ Err(Corrupt), got {other:?}")
-        }
-    }
 }
 
 /// `P-IM-25`/b + §2.8 + §3.3 **V-6**: whichever path ran, the installed snapshot's `epoch`

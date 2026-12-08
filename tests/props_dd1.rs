@@ -2,8 +2,9 @@
 //! (`tests/props_dd1.rs`).
 //!
 //! Implements **every** row of the contract's typed register
-//! `docs/specs/durable-store-spec.md` **§6.2** (8 rows: `P-IM-20`…`P-IM-25`,
-//! `P-SM-9`, `P-TP-7`) as **one `#[test]` per row**, each backed by a tiny
+//! `docs/specs/durable-store-spec.md` **§6.2** (7 rows after **U3 retired
+//! `P-IM-25`** with D-3: `P-IM-20`…`P-IM-24`, `P-SM-9`, `P-TP-7`) as **one
+//! `#[test]` per row**, each backed by a tiny
 //! deterministic harness (`Xoshiro256**` seeded by `SplitMix64`) — no third-party
 //! PBT crate, dependencies unchanged (the `tests/props_wire.rs` / `props_u4.rs`
 //! house form).
@@ -13,25 +14,26 @@
 //! * **Seed pin** (`:1820`): one master seed for the whole tree,
 //!   `SEED = 0x9E37_79B9_7F4A_7C15`, mixed per row through
 //!   `row_seed(tag) = splitmix64(SEED ^ tag)`.
-//! * **The eight tag constants are pinned exactly** (§6.1's table, `:1673-1682`):
+//! * **The tag constants are pinned exactly** (§6.1's table, `:1673-1682`;
+//!   `U7PIM25` **retired with `P-IM-25`** by U3, 2026-12-08):
 //!   `U7PIM20` `0x5537_5049_4D32_3030` · `U7PIM21` `0x5537_5049_4D32_3131` ·
 //!   `U7PIM22` `0x5537_5049_4D32_3232` · `U7PIM23` `0x5537_5049_4D32_3333` ·
-//!   `U7PIM24` `0x5537_5049_4D32_3434` · `U7PIM25` `0x5537_5049_4D32_3535` ·
-//!   `U7PSM9` `0x5537_5053_4D39` · `U7PTP7` `0x5537_5054_5037`.
-//! * **Attempt caps** (`:1826`): `P-IM-20` **35** / `P-IM-21` **60** / `P-IM-22`
-//!   **55** / `P-IM-23` **45** / `P-IM-24` **40** / `P-IM-25` **65** /
-//!   `P-SM-9` **65** / `P-TP-7` **35** = **`Σ caps = 400 ≤ 400`** ✔ (every row
+//!   `U7PIM24` `0x5537_5049_4D32_3434` · `U7PSM9` `0x5537_5053_4D39` · `U7PTP7` `0x5537_5054_5037`.
+//! * **Attempt caps** (`:1826`; `P-IM-25`'s 65 **retired** by U3, 2026-12-08):
+//!   `P-IM-20` **35** / `P-IM-21` **60** / `P-IM-22` **55** / `P-IM-23` **45** /
+//!   `P-IM-24` **40** / `P-SM-9` **65** / `P-TP-7` **35** = **`Σ caps = 335 ≤ 400`** ✔ (every row
 //!   ≤ 100). A cap is a **maximum, never an expected count** (`:1835`).
 //!   **D-D2's two owed moves** (`docs/specs/durable-store-spec.md` §2.15.A A.4
 //!   item 2 / §5.1 item 17 / §5.4.A item 1): `D1_B_IM20` **`40 ⇒ 35`**,
 //!   `D1_B_IM21` **`55 ⇒ 60`** — the other six unmoved, the sum still `400`, the
-//!   binary total still `1592`. The pre-move set is the dated record.
+//!   binary total now `335 + 1192 = 1527` after the retirement. The pre-move set is
+//!   the dated record.
 //! * **stop-after-5** (`:1967`): a row aborts on its 5th **distinct**
 //!   counterexample and reports at most 5; a broken row fails the test.
 //! * **Held/broken reporting** (`:1969`): one line per row in the pinned form
 //!   `[<Property-id>][<Strategy-id>] HELD` (or `BROKEN: <≤5 counterexamples>`),
 //!   **plus** the count line `[<Property-id>] generated cases: N HELD=true|false`;
-//!   the three **compound** rows (`P-IM-21`, `P-IM-25`, `P-SM-9`, §6.6 item 1)
+//!   the two **compound** rows (`P-IM-21`, `P-SM-9`, §6.6 item 1)
 //!   emit **one verdict line per half**, with the half in the `Property-id` field
 //!   and the **row's own** `strat:` id (`§6.6 :2062`).
 //! * **Hermeticity** (§6.5, `:2011`): no row reads the ambient environment; the
@@ -54,16 +56,14 @@
 use gnosis::error::{code_table, from_wire};
 use gnosis::status::health;
 use gnosis::{
-    compose_boot_indexes, load_derived_artifacts, open_store, request_decode_status, server_status,
-    CommitFailure, CommunityState, CreateDocumentRequest, DeclareCommunityOptions, DerivedIndexes,
-    DerivedLoadOutcome, DerivedMismatch, Document, DocumentId, Edge, EdgeKind, EmbeddingProvider,
-    EngineState, FieldType, Graph, ListDocumentsFilter, Node, NodeId, NodeKind, OpenError,
-    RagStore, ReferenceState, Store, StoreConfig, StoreError, UpdateDocumentRequest, VectorIndex,
-    WikiId,
+    open_store, request_decode_status, server_status, CommitFailure, CommunityState,
+    CreateDocumentRequest, DeclareCommunityOptions, DerivedIndexes, DerivedLoadOutcome,
+    DerivedMismatch, Document, DocumentId, Edge, EdgeKind, EngineState, FieldType, Graph,
+    ListDocumentsFilter, Node, NodeId, NodeKind, OpenError, RagStore, ReferenceState, Store,
+    StoreConfig, StoreError, UpdateDocumentRequest, VectorIndex, WikiId,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -155,17 +155,16 @@ impl Rng {
     }
 }
 
-// --- the eight pinned tags (§6.1's table, verbatim) ---
+// --- the pinned tags (§6.1's table, verbatim; `U7PIM25` retired with `P-IM-25`) ---
 const U7PIM20: u64 = 0x5537_5049_4D32_3030;
 const U7PIM21: u64 = 0x5537_5049_4D32_3131;
 const U7PIM22: u64 = 0x5537_5049_4D32_3232;
 const U7PIM23: u64 = 0x5537_5049_4D32_3333;
 const U7PIM24: u64 = 0x5537_5049_4D32_3434;
-const U7PIM25: u64 = 0x5537_5049_4D32_3535;
 const U7PSM9: u64 = 0x5537_5053_4D39;
 const U7PTP7: u64 = 0x5537_5054_5037;
 
-// --- the eight pinned caps (§6.4's split: 35+60+55+45+40+65+65+35 = 400) ---
+// --- the pinned caps (§6.4's split, post-U3: 35+60+55+45+40+65+35 = 335) ---
 //
 // **D-D2's two owed moves** (`docs/specs/durable-store-spec.md` §2.15.A A.4 item 2,
 // §5.1 item 17, §5.4.A item 1): `D1_B_IM20` **`40 ⇒ 35`** (recovery-totality headroom
@@ -181,7 +180,6 @@ const D1_B_IM21: u32 = 60;
 const D1_B_IM22: u32 = 55;
 const D1_B_IM23: u32 = 45;
 const D1_B_IM24: u32 = 40;
-const D1_B_IM25: u32 = 65;
 const D1_B_SM9: u32 = 65;
 const D1_B_TP7: u32 = 35;
 
@@ -449,58 +447,6 @@ fn all_store_errors() -> Vec<StoreError> {
 // reading the directory the format itself wrote).
 // ===========================================================================
 
-/// A deterministic `EmbeddingProvider` fixture (§6.4's *"existing deterministic
-/// provider fixture"*): it counts its `embed` calls, and `fail` makes every call
-/// answer `EmbeddingUnavailable` (the U6 shape a boot reaches only when it
-/// **rebuilds**). A validated load never reaches it — that is the witness.
-#[derive(Clone, Default)]
-struct ProbeProvider {
-    calls: Arc<AtomicU64>,
-    fail: bool,
-}
-
-impl ProbeProvider {
-    fn failing() -> ProbeProvider {
-        ProbeProvider {
-            calls: Arc::new(AtomicU64::new(0)),
-            fail: true,
-        }
-    }
-
-    fn counting() -> ProbeProvider {
-        ProbeProvider {
-            calls: Arc::new(AtomicU64::new(0)),
-            fail: false,
-        }
-    }
-
-    fn calls(&self) -> u64 {
-        self.calls.load(Ordering::SeqCst)
-    }
-}
-
-impl EmbeddingProvider for ProbeProvider {
-    fn embed(
-        &self,
-        text: &str,
-    ) -> Pin<Box<dyn std::future::Future<Output = Result<Vec<f32>, StoreError>> + Send + '_>> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        let fail = self.fail;
-        let v: Vec<f32> = text.bytes().map(|b| b as f32).collect();
-        Box::pin(async move {
-            if fail {
-                Err(StoreError::EmbeddingUnavailable)
-            } else {
-                Ok(v)
-            }
-        })
-    }
-
-    fn is_available(&self) -> Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
-        Box::pin(async { true })
-    }
-}
-
 /// A valid graph carrying `n` value-bearing content nodes (so a **rebuild** has
 /// text to embed) plus the two structural edges the engine's validity gate needs.
 fn graph_with_content(doc: &DocumentId, n: usize) -> Graph {
@@ -651,35 +597,19 @@ fn header_version_digit(bytes: &[u8]) -> usize {
     i
 }
 
-/// The artifact's own body removed key, for the M-6 shape (a **matched key** whose
-/// payload cannot be loaded): the body is parsed as the JSON the format wrote and
-/// its payload key is dropped — no byte layout is invented.
-fn without_payload_key(bytes: &[u8]) -> Vec<u8> {
-    let text = String::from_utf8(bytes.to_vec()).expect("the artifact is UTF-8 JSON");
-    let open = text.find('{').expect("the artifact carries a JSON body");
-    let mut value: serde_json::Value =
-        serde_json::from_str(&text[open..]).expect("the artifact's body is JSON");
-    let removed = value
-        .as_object_mut()
-        .expect("the artifact's body is a JSON object")
-        .remove("vectors");
-    assert!(
-        removed.is_some(),
-        "the artifact the format wrote carries its own payload key"
-    );
-    let mut out = text.as_bytes()[..open].to_vec();
-    out.extend_from_slice(&serde_json::to_vec(&value).expect("re-serialize"));
-    out
-}
-
 // ===========================================================================
 // Budget discipline (§6.4) — the U2/U3/U5/U6 precedent.
 // ===========================================================================
 
-/// §6.4's arithmetic, pinned: `Σ caps = 400 ≤ 400`, every row ≤ 100, the caps are
-/// the spec's own list, the binary total is a **sum** (`1592`), and the register's
-/// ledger closes at `3 re-derived + 4 amended + 1 unchanged = 8` (§6.2's ledger,
-/// §6.6 item 4).
+/// §6.4's arithmetic, pinned post-U3: `Σ caps = 335 ≤ 400`, every row ≤ 100, the
+/// caps are the spec's own list minus the retired row, the binary total is a
+/// **sum** (`1527`), and the register's ledger closes at
+/// `2 re-derived + 4 amended + 1 unchanged = 7` (§6.2's ledger, §6.6 item 4).
+///
+/// **U3 (2026-12-08)** retired `P-IM-25` with D-3 (the derived-cache contract),
+/// so its 65-case cap leaves the layer, the tag set shrinks to seven, and the
+/// binary total drops by the same 65 (`1592 ⇒ 1527`). Every remaining constant
+/// and every remaining assertion is unchanged.
 #[test]
 fn d1_layer_budget_discipline() {
     let caps = [
@@ -688,17 +618,20 @@ fn d1_layer_budget_discipline() {
         ("P-IM-22", D1_B_IM22),
         ("P-IM-23", D1_B_IM23),
         ("P-IM-24", D1_B_IM24),
-        ("P-IM-25", D1_B_IM25),
         ("P-SM-9", D1_B_SM9),
         ("P-TP-7", D1_B_TP7),
     ];
-    assert_eq!(caps.len(), 8, "§6.1: the register is 8 rows ≤ 8");
+    assert_eq!(
+        caps.len(),
+        7,
+        "§6.1: the register is 7 rows ≤ 8 (P-IM-25 retired)"
+    );
     let sum: u32 = caps.iter().map(|(_, c)| *c).sum();
     assert_eq!(
-        sum, 400,
-        "§6.4/§2.15.A A.4 item 2: the pinned caps are 35/60/55/45/40/65/65+35... i.e. \
-         35+60+55+45+40+65+65+35 = 400 ≤ 400 (D-D2's two owed moves: D1_B_IM20 40 ⇒ 35, \
-         D1_B_IM21 55 ⇒ 60; every other constant unmoved)"
+        sum, 335,
+        "§6.4/§2.15.A A.4 item 2: the pinned caps are 35/60/55/45/40/65/35... i.e. \
+         35+60+55+45+40+65+35 = 335 ≤ 400 (D-D2's two owed moves: D1_B_IM20 40 ⇒ 35, \
+         D1_B_IM21 55 ⇒ 60; P-IM-25's 65 retired by U3; every other constant unmoved)"
     );
     for (id, cap) in caps {
         assert!(
@@ -706,41 +639,39 @@ fn d1_layer_budget_discipline() {
             "§6.4: every row ≤ 100 cases (violated by {id}: {cap})"
         );
     }
-    // **D-D2's two owed moves, pinned element-wise** (§2.15.A A.4 item 2's *"the two
-    // moved constants are exactly the two named above"*, with the six unmoved ones
-    // named in the same cell). Asserted as an exact set so a later edit cannot move
-    // one without moving its counterpart's arithmetic.
+    // **D-D2's two owed moves + U3's retirement, pinned element-wise** (§2.15.A
+    // A.4 item 2's *"the two moved constants are exactly the two named above"*,
+    // with the unmoved ones named in the same cell). Asserted as an exact set so a
+    // later edit cannot move one without moving its counterpart's arithmetic.
     assert_eq!(
-        [D1_B_IM20, D1_B_IM21, D1_B_IM22, D1_B_IM23, D1_B_IM24, D1_B_IM25, D1_B_SM9, D1_B_TP7],
-        [35, 60, 55, 45, 40, 65, 65, 35],
-        "§2.15.A A.4 item 2 / §5.1 item 17: the POST-MOVE (post-D-D2) set is \
-         35/60/55/45/40/65/65/35 — `P-IM-20` `40 ⇒ 35` and `P-IM-21` `55 ⇒ 60` are this \
-         unit's owed TestWriter edits, and `D1_B_IM22`/`D1_B_IM23`/`D1_B_IM24`/`D1_B_IM25`/\
-         `D1_B_SM9`/`D1_B_TP7` are unmoved"
+        [D1_B_IM20, D1_B_IM21, D1_B_IM22, D1_B_IM23, D1_B_IM24, D1_B_SM9, D1_B_TP7],
+        [35, 60, 55, 45, 40, 65, 35],
+        "§2.15.A A.4 item 2 / §5.1 item 17 / U3: the POST-RETIREMENT set is \
+         35/60/55/45/40/65/35 — `P-IM-20` `40 ⇒ 35` and `P-IM-21` `55 ⇒ 60` are D-D2's \
+         owed TestWriter edits, `D1_B_IM25` is retired with `P-IM-25` by U3, and \
+         `D1_B_IM22`/`D1_B_IM23`/`D1_B_IM24`/`D1_B_SM9`/`D1_B_TP7` are unmoved"
     );
     assert_eq!(
         sum + D1_BINARY_TOTAL_OTHER_TERMS,
-        1592,
-        "§6.4: the binary total is 400 + 400 + 127 + 355 + 310 = 1592 — a SUM, not a violation \
-         of the per-unit scope pin"
+        1527,
+        "§6.4: the binary total is 335 + 400 + 127 + 355 + 310 = 1527 (1592 − 65, the \
+         retired row's cap) — a SUM, not a violation of the per-unit scope pin"
     );
 
     // The register's own ledger arithmetic (§6.2's DECISION-FOLD ledger).
-    let re_derived = 3; // P-IM-22, P-IM-25, P-SM-9
+    let re_derived = 2; // P-IM-22, P-SM-9
     let amended = 4; // P-IM-20, P-IM-21, P-IM-23, P-TP-7
     let unchanged = 1; // P-IM-24
     assert_eq!(
         re_derived + amended + unchanged,
-        8,
-        "§6.2/§6.6: 3 re-derived + 4 amended + 1 unchanged = 8"
+        7,
+        "§6.2/§6.6: 2 re-derived + 4 amended + 1 unchanged = 7 (P-IM-25 retired by U3)"
     );
 
-    // The eight tags are pairwise distinct and share no stream (§6.4's seed pin).
-    let tags = [
-        U7PIM20, U7PIM21, U7PIM22, U7PIM23, U7PIM24, U7PIM25, U7PSM9, U7PTP7,
-    ];
+    // The seven tags are pairwise distinct and share no stream (§6.4's seed pin).
+    let tags = [U7PIM20, U7PIM21, U7PIM22, U7PIM23, U7PIM24, U7PSM9, U7PTP7];
     let seeds: std::collections::HashSet<u64> = tags.iter().map(|t| row_seed(*t)).collect();
-    assert_eq!(seeds.len(), 8, "§6.4: no two rows share a stream");
+    assert_eq!(seeds.len(), 7, "§6.4: no two rows share a stream");
 }
 
 // ===========================================================================
@@ -2839,854 +2770,6 @@ async fn p_im_24_id_no_reuse_across_restore() {
         verdict("P-IM-24", "strat:id-no-reuse-across-restore", &cexes)
     );
     assert!(cases <= D1_B_IM24, "D1_B_IM24 budget exceeded: {cases}");
-}
-
-// ===========================================================================
-// P-IM-25 — strat:derived-validated-load-epoch-aligned (cap 65; compound /a + /b)
-// ===========================================================================
-
-/// **`P-IM-25/a`** — the mismatch-matrix half, and **`P-IM-25/b`** — the
-/// epoch-alignment half (§6.6 item 1 `:2039`).
-///
-/// **EVERY class of §2.12's table now EXECUTES**, through the lib-visible load
-/// seam `load_derived_artifacts` (§3.1; §5.8(i)'s E-9 remedy, §6.3
-/// `:1774-1788`). The gate's previously-declared **G-2/G-4 reason** for the gap
-/// was wrong for this layer, and the fixture below shows why: the persisted
-/// artifact is produced by the store's **own** production writer
-/// (`persist_boot_derived_cache`) and the file it lands in is **discovered** by
-/// diffing the store directory's own listing — so no byte layout is invented and
-/// no file name is hard-coded (G-4 forbids a *consumer* depending on either; the
-/// engine's own layer asserts the implementation's own format, the way
-/// `dd1_durable_store_conformance` already does). G-2 (the retention bound's
-/// numeric value) is not needed at all: the fixture commits its own `seq` values.
-///
-/// Each case first asserts the fixture's artifact **validates** (`Loaded`) and
-/// then perturbs **one key term at a time** (§6.3 `:1779`):
-///
-/// | class | the perturbation, through the store's own config/artifact |
-/// | --- | --- |
-/// | **Loaded** | nothing — every validation-key term matches |
-/// | **M-1** | the artifact's own header version digit raised past `1` |
-/// | **M-2** | one more commit after the cache was written (`epoch` moved) |
-/// | **M-3** | a different `with_provider_identity` on the same path/epoch |
-/// | **M-4** | no persisted artifact at all (the fresh-store `e = 0` case included) |
-/// | **M-5** | the artifact the format wrote: a partially-written (truncated) payload, and garbage over the whole file |
-/// | **M-6** | a **matched key** whose payload cannot be loaded (its own payload key removed) |
-///
-/// plus **M-3's `Absent` column** (no provider configured ⇒ nothing installable)
-/// and the independence probes: a changed identity at a matching epoch ⇒ rebuild,
-/// and a matching identity at a stale epoch ⇒ the loud `vector: false`.
-///
-/// **`/b` is path-DISCRIMINATING** (the gate's finding 12): the path the seam
-/// reported decides the probe — a `Loaded` report installs the persisted payload
-/// through a provider whose `embed` **always fails and is never called**, while a
-/// `Rebuilt{class}` report reaches the **counting** provider (and installs
-/// nothing where the rebuild cannot run). The two halves no longer run the same
-/// `swap_snapshot` body twice.
-/// **GATE-4 (the PBT audit's gap):** `trim_bound_advance` had **no call site** in
-/// this row, so no generated case ever loaded a **trimmed** store. A named instance
-/// is added inside the cap (`64 generated + 1 = 65 executed`): a store whose floor a
-/// **production** trim advanced, reopened with a **matching** configured identity ⇒
-/// `Loaded` (A.4 item 6(b) — the trim moves `journal_len()`, never `epoch()`, so the
-/// validation key is unchanged), its installed payload the persisted one and **no
-/// embed call**; then the **same** trimmed path with a **mismatched** identity ⇒
-/// `Rebuilt{M-3}`.
-#[tokio::test]
-async fn p_im_25_derived_validated_load_epoch_aligned() {
-    let mut rng = Rng::seeded(row_seed(U7PIM25));
-    let (mut cases, mut a_cexes, mut b_cexes): (u32, Vec<String>, Vec<String>) =
-        (0, Vec::new(), Vec::new());
-    // The per-class execution tally, so "the class EXECUTED" is reported as a
-    // count rather than asserted: `[0]=Absent(no provider), 1=Loaded, 2..=7=M-1…M-6`.
-    let mut classes = [0u32; 8];
-
-    // Budget discipline (§6.4 `:1843`): the NAMED shape after this loop (A.4 6(b)'s
-    // **production-trimmed** store reopened with a matching identity ⇒ `Loaded`, and
-    // a mismatched identity ⇒ its M-class — the PBT audit's `P-IM-25` gap) is a
-    // generated case too and is counted, so the loop runs `cap − 1` times and the
-    // row's printed total stays exactly `D1_B_IM25` (65): the count **moves inside
-    // the cap** (`65 generated` ⇒ `64 generated + 1 named instance = 65 executed`).
-    // No assertion of this row moves.
-    for i in 0..(D1_B_IM25 - 1) {
-        let tmp = TempRoot::new("pim25");
-        let path = tmp.store_path();
-        // The slot cycle: `0` = M-3's `Absent` column (no provider configured),
-        // `1` = Loaded, `2..=7` = M-1…M-6 in §2.12's own table order.
-        let slot = i % 8;
-        let model = if rng.yes() {
-            "nomic-embed-text"
-        } else {
-            "other-model"
-        };
-        let cfg = cfg_durable_ollama(&path, model);
-
-        if slot == 0 {
-            // --- M-3's `Absent` column: no identity configured ⇒ nothing installable ---
-            let (store, outcome) = match open_store(&cfg_durable(&path)) {
-                Ok(v) => v,
-                Err(e) => {
-                    push_cex(
-                        &mut a_cexes,
-                        format!("open on an absent path must be first boot: {e:?}"),
-                    );
-                    cases += 1;
-                    continue;
-                }
-            };
-            if outcome != DerivedLoadOutcome::Absent {
-                push_cex(
-                    &mut a_cexes,
-                    format!(
-                        "a boot with no provider configured must report Absent, got {outcome:?}"
-                    ),
-                );
-            }
-            let w = mk_wiki(&store, "pim25").await;
-            let _d = mk_doc_with_nodes(&store, &w, "pim25", 1).await;
-            if store.epoch() == 0 {
-                push_cex(
-                    &mut a_cexes,
-                    "the corpus must have committed for the load half".into(),
-                );
-            }
-            if store.snapshot().vectors.is_some() {
-                push_cex(
-                    &mut a_cexes,
-                    "M-3's Absent column: no identity ⇒ no artifact can be validated ⇒ vectors: None"
-                        .into(),
-                );
-            }
-            // The rebuild cannot run either (no provider): the honest state stays
-            // `vectors: None ⇒ vector: false` (U5/U6's pinned FS-14).
-            match compose_boot_indexes(&store, None).await {
-                Ok(None) => {}
-                other => push_cex(
-                    &mut b_cexes,
-                    format!("with no provider nothing is installable, got {other:?}"),
-                ),
-            }
-            if store.get_engine_status().await.subsystems.vector {
-                push_cex(
-                    &mut b_cexes,
-                    "no index installed ⇒ vector: false (the loud, honest FS-14)".into(),
-                );
-            }
-            if store.get_engine_status().await.state == EngineState::Ready {
-                push_cex(
-                    &mut b_cexes,
-                    "§2.12: a fresh open does not read Ready off the format".into(),
-                );
-            }
-            cases += 1;
-            classes[slot as usize] += 1;
-            if a_cexes.len() >= 5 && b_cexes.len() >= 5 {
-                break;
-            }
-            continue;
-        }
-
-        // --- every configured-provider case ---
-        let (mut store, outcome) = match open_store(&cfg) {
-            Ok(v) => v,
-            Err(e) => {
-                push_cex(
-                    &mut a_cexes,
-                    format!("open on an absent path must be first boot: {e:?}"),
-                );
-                cases += 1;
-                continue;
-            }
-        };
-        // A fresh path holds no persisted artifact: **M-4**, at the boot's own report.
-        if outcome
-            != (DerivedLoadOutcome::Rebuilt {
-                class: DerivedMismatch::M4,
-            })
-        {
-            push_cex(
-                &mut a_cexes,
-                format!("M-4 (no persisted artifact) must be Rebuilt{{M-4}}, got {outcome:?}"),
-            );
-        }
-        let w = mk_wiki(&store, "pim25").await;
-        let doc = mk_doc_with_nodes(&store, &w, "pim25", 1).await;
-        let d = doc.document_id.clone();
-        let e = store.epoch();
-        if e == 0 {
-            push_cex(
-                &mut a_cexes,
-                "the corpus must have committed (epoch > 0) for this case".into(),
-            );
-        }
-
-        if slot == 6 {
-            // --- M-4: the absence itself, and the accepted one-time rebuild cost ---
-            if load_derived_artifacts(&store, &cfg)
-                != Ok(DerivedLoadOutcome::Rebuilt {
-                    class: DerivedMismatch::M4,
-                })
-            {
-                push_cex(
-                    &mut a_cexes,
-                    "M-4 on a non-fresh store where the artifact was expected: Rebuilt{M-4}".into(),
-                );
-            }
-            let probe = ProbeProvider::counting();
-            let p: Arc<dyn EmbeddingProvider> = Arc::new(probe.clone());
-            match compose_boot_indexes(&store, Some(&p)).await {
-                Ok(Some(_)) => {
-                    if probe.calls() == 0 {
-                        push_cex(
-                            &mut b_cexes,
-                            "M-4's rebuild is a real rebuild: it embeds the corpus".into(),
-                        );
-                    }
-                    if store.snapshot().epoch != store.epoch() {
-                        push_cex(
-                            &mut b_cexes,
-                            format!(
-                                "the rebuilt path must align the epoch: {} != {}",
-                                store.snapshot().epoch,
-                                store.epoch()
-                            ),
-                        );
-                    }
-                    if store.get_engine_status().await.subsystems.vector
-                        != store.snapshot().vectors.is_some()
-                    {
-                        push_cex(
-                            &mut b_cexes,
-                            "U6's term must hold element-wise on the rebuilt path".into(),
-                        );
-                    }
-                }
-                other => push_cex(
-                    &mut b_cexes,
-                    format!("M-4's rebuild runs under a configured provider: {other:?}"),
-                ),
-            }
-        } else {
-            // Every other class starts from an artifact the format itself wrote.
-            let (artifact, good) = seed_persisted_cache(&store, &path, &d);
-            // The fixture is a genuinely MATCHING cache, so the perturbation below
-            // is the discriminating cause of the class that follows.
-            if load_derived_artifacts(&store, &cfg) != Ok(DerivedLoadOutcome::Loaded) {
-                push_cex(
-                    &mut a_cexes,
-                    "the artifact the format wrote must validate as Loaded".into(),
-                );
-            }
-
-            match slot {
-                1 => {
-                    // --- Loaded: the fast path, and it makes NO embed call ---
-                    let probe = ProbeProvider::failing();
-                    let p: Arc<dyn EmbeddingProvider> = Arc::new(probe.clone());
-                    match compose_boot_indexes(&store, Some(&p)).await {
-                        Ok(Some(_)) => {
-                            if probe.calls() != 0 {
-                                push_cex(
-                                    &mut b_cexes,
-                                    format!(
-                                        "§2.8: a validated load replaces re-embedding the corpus — \
-                                         {} embed call(s) were made",
-                                        probe.calls()
-                                    ),
-                                );
-                            }
-                            if store.snapshot().epoch != store.epoch() {
-                                push_cex(
-                                    &mut b_cexes,
-                                    "the loaded path must align the epoch (§2.8's re-stamp)".into(),
-                                );
-                            }
-                            if !store.get_engine_status().await.subsystems.vector {
-                                push_cex(
-                                    &mut b_cexes,
-                                    "the installed loaded index must read `vector: true`".into(),
-                                );
-                            }
-                            // The keyed-cache equivalence (V-6): the payload the
-                            // boot installed IS the persisted one.
-                            let key = (d.clone(), NodeId("n0".into()), FieldType::Full);
-                            if store
-                                .snapshot()
-                                .vectors
-                                .as_ref()
-                                .and_then(|v| v.entries.get(&key))
-                                != Some(&vec![1.0, 2.0])
-                            {
-                                push_cex(
-                                    &mut b_cexes,
-                                    "the loaded index carries the persisted payload".into(),
-                                );
-                            }
-                        }
-                        other => push_cex(
-                            &mut b_cexes,
-                            format!("the LOADED path must compose the persisted index: {other:?}"),
-                        ),
-                    }
-                }
-                2 => {
-                    // --- M-1: the artifact's own format version ---
-                    let at = header_version_digit(&good);
-                    let mut bumped = good.clone();
-                    bumped[at] = b'7';
-                    std::fs::write(&artifact, &bumped).expect("write");
-                    if load_derived_artifacts(&store, &cfg)
-                        != Ok(DerivedLoadOutcome::Rebuilt {
-                            class: DerivedMismatch::M1,
-                        })
-                    {
-                        push_cex(
-                            &mut a_cexes,
-                            "M-1: a future format version of the CACHE is a rebuild".into(),
-                        );
-                    }
-                    // A boot handle (nothing installed) shows the fail-soft path: a
-                    // rebuild that CANNOT run leaves no index at all — never a
-                    // partial install, never a refused boot.
-                    match open_store(&cfg) {
-                        Ok((boot, boot_outcome)) => {
-                            if boot_outcome
-                                != (DerivedLoadOutcome::Rebuilt {
-                                    class: DerivedMismatch::M1,
-                                })
-                            {
-                                push_cex(
-                                    &mut a_cexes,
-                                    format!("the boot's own M-1 report: {boot_outcome:?}"),
-                                );
-                            }
-                            if boot.epoch() != e {
-                                push_cex(
-                                    &mut a_cexes,
-                                    "the authoritative state is intact under a cache mismatch"
-                                        .into(),
-                                );
-                            }
-                            let probe = ProbeProvider::failing();
-                            let p: Arc<dyn EmbeddingProvider> = Arc::new(probe.clone());
-                            match compose_boot_indexes(&boot, Some(&p)).await {
-                                Err(StoreError::EmbeddingUnavailable) => {}
-                                other => push_cex(
-                                    &mut b_cexes,
-                                    format!("M-1's rebuild failure propagates: {other:?}"),
-                                ),
-                            }
-                            if boot.snapshot().vectors.is_some() {
-                                push_cex(
-                                    &mut b_cexes,
-                                    "M-1: never a partial install (nothing is installed)".into(),
-                                );
-                            }
-                            if boot.get_engine_status().await.subsystems.vector {
-                                push_cex(
-                                    &mut b_cexes,
-                                    "M-1: `vector: false` is the loud, honest state".into(),
-                                );
-                            }
-                        }
-                        Err(e) => push_cex(
-                            &mut a_cexes,
-                            format!("a cache mismatch is NEVER a refused boot: {e:?}"),
-                        ),
-                    }
-                }
-                3 => {
-                    // --- M-2: the corpus identity (`epoch`), moved by one commit ---
-                    let rev = store.get_document(&d).await.expect("doc").revision;
-                    // (The extra commit keeps the document's content node, so the
-                    // rebuild below still has text to embed — the corpus is what
-                    // makes the rebuild witnesses discriminating.)
-                    store
-                        .update_document(
-                            &d,
-                            UpdateDocumentRequest {
-                                base_revision: rev,
-                                graph: graph_with_content(&d, 1),
-                                title: Some("m2".into()),
-                                tags: None,
-                            },
-                        )
-                        .await
-                        .expect("commit");
-                    if store.epoch() <= e {
-                        push_cex(&mut a_cexes, "the M-2 fixture must move the epoch".into());
-                    }
-                    if load_derived_artifacts(&store, &cfg)
-                        != Ok(DerivedLoadOutcome::Rebuilt {
-                            class: DerivedMismatch::M2,
-                        })
-                    {
-                        push_cex(
-                            &mut a_cexes,
-                            "M-2: an artifact whose epoch is behind the store is a rebuild".into(),
-                        );
-                    }
-                    // The loud backstop (§2.12's M-2 row): the snapshot installed when
-                    // the epoch matched now reads `vector: false` — the same predicate
-                    // a stale serve would have to defeat.
-                    if store.get_engine_status().await.subsystems.vector {
-                        push_cex(
-                            &mut b_cexes,
-                            "M-2's backstop: a stale epoch reads vector: false (U6's predicate)"
-                                .into(),
-                        );
-                    }
-                    let probe = ProbeProvider::counting();
-                    let p: Arc<dyn EmbeddingProvider> = Arc::new(probe.clone());
-                    match compose_boot_indexes(&store, Some(&p)).await {
-                        Ok(Some(_)) => {
-                            if probe.calls() == 0 {
-                                push_cex(
-                                    &mut b_cexes,
-                                    "M-2's rebuild re-embeds the current corpus".into(),
-                                );
-                            }
-                            if store.snapshot().epoch != store.epoch() {
-                                push_cex(
-                                    &mut b_cexes,
-                                    "the rebuilt path must align the epoch".into(),
-                                );
-                            }
-                        }
-                        other => push_cex(
-                            &mut b_cexes,
-                            format!("M-2's rebuild runs under a configured provider: {other:?}"),
-                        ),
-                    }
-                }
-                4 => {
-                    // --- M-3: the configured provider/model identity term ---
-                    if load_derived_artifacts(&store, &cfg) != Ok(DerivedLoadOutcome::Loaded) {
-                        push_cex(
-                            &mut a_cexes,
-                            "M-3's counter-probe: the SAME configured identity validates the \
-                             artifact at the same epoch"
-                                .into(),
-                        );
-                    }
-                    let other = cfg_durable_ollama(&path, "another-model");
-                    if load_derived_artifacts(&store, &other)
-                        != Ok(DerivedLoadOutcome::Rebuilt {
-                            class: DerivedMismatch::M3,
-                        })
-                    {
-                        push_cex(
-                            &mut a_cexes,
-                            "M-3: a changed configured model is the mismatch (epoch unchanged)"
-                                .into(),
-                        );
-                    }
-                    // The boot's own report of the same perturbation: the same path,
-                    // re-opened — the first handle is released first, because two
-                    // concurrent openers of one store path are out of contract
-                    // (§8A.4 G-3).
-                    let first = std::mem::replace(&mut store, Store::new());
-                    drop(first);
-                    match open_store(&other) {
-                        Ok((store_b, outcome_b)) => {
-                            if outcome_b
-                                != (DerivedLoadOutcome::Rebuilt {
-                                    class: DerivedMismatch::M3,
-                                })
-                            {
-                                push_cex(
-                                    &mut a_cexes,
-                                    format!("the boot's own M-3 report: {outcome_b:?}"),
-                                );
-                            }
-                            let probe = ProbeProvider::counting();
-                            let p: Arc<dyn EmbeddingProvider> = Arc::new(probe.clone());
-                            match compose_boot_indexes(&store_b, Some(&p)).await {
-                                Ok(Some(_)) => {
-                                    if probe.calls() == 0 {
-                                        push_cex(
-                                            &mut b_cexes,
-                                            "M-3's mismatch path REBUILDS (it embeds the corpus)"
-                                                .into(),
-                                        );
-                                    }
-                                    if store_b.snapshot().epoch != store_b.epoch() {
-                                        push_cex(
-                                            &mut b_cexes,
-                                            "the epoch alignment holds on the M-3 rebuilt path too"
-                                                .into(),
-                                        );
-                                    }
-                                }
-                                other => push_cex(
-                                    &mut b_cexes,
-                                    format!(
-                                        "M-3's rebuild runs under a configured provider: {other:?}"
-                                    ),
-                                ),
-                            }
-                            store = store_b;
-                        }
-                        Err(e) => push_cex(
-                            &mut a_cexes,
-                            format!("a cache mismatch is NEVER a refused boot: {e:?}"),
-                        ),
-                    }
-                }
-                5 => {
-                    // --- M-5: structurally invalid / partially written ---
-                    std::fs::write(&artifact, &good[..good.len() - 1]).expect("truncate");
-                    if load_derived_artifacts(&store, &cfg)
-                        != Ok(DerivedLoadOutcome::Rebuilt {
-                            class: DerivedMismatch::M5,
-                        })
-                    {
-                        push_cex(
-                            &mut a_cexes,
-                            "M-5: a truncated (partially written) cache is a rebuild".into(),
-                        );
-                    }
-                    std::fs::write(&artifact, b"\x00\x01 not-a-derived-artifact").expect("garbage");
-                    if load_derived_artifacts(&store, &cfg)
-                        != Ok(DerivedLoadOutcome::Rebuilt {
-                            class: DerivedMismatch::M5,
-                        })
-                    {
-                        push_cex(
-                            &mut a_cexes,
-                            "M-5: an unparseable cache is a rebuild, never a refusal".into(),
-                        );
-                    }
-                    // The role split (§2.12's M-5 row, §2.3): a corrupt CACHE costs a
-                    // rebuild — the boot opens, and no index is ever installed from it.
-                    match open_store(&cfg) {
-                        Ok((boot, boot_outcome)) => {
-                            if boot.epoch() != e {
-                                push_cex(
-                                    &mut a_cexes,
-                                    "the authoritative state is intact under a corrupt cache"
-                                        .into(),
-                                );
-                            }
-                            if boot_outcome
-                                != (DerivedLoadOutcome::Rebuilt {
-                                    class: DerivedMismatch::M5,
-                                })
-                            {
-                                push_cex(
-                                    &mut a_cexes,
-                                    format!("the boot's own M-5 report: {boot_outcome:?}"),
-                                );
-                            }
-                            if boot.snapshot().vectors.is_some() {
-                                push_cex(
-                                    &mut b_cexes,
-                                    "M-5: never a partial install, never a stale serve".into(),
-                                );
-                            }
-                        }
-                        Err(e2) => push_cex(
-                            &mut a_cexes,
-                            format!(
-                                "§2.12's role split: a corrupt CACHE never refuses the boot: {e2:?}"
-                            ),
-                        ),
-                    }
-                }
-                _ => {
-                    // --- M-6: a MATCHED key whose payload cannot be loaded ---
-                    let broken = without_payload_key(&good);
-                    std::fs::write(&artifact, &broken).expect("write");
-                    if load_derived_artifacts(&store, &cfg)
-                        != Ok(DerivedLoadOutcome::Rebuilt {
-                            class: DerivedMismatch::M6,
-                        })
-                    {
-                        push_cex(
-                            &mut a_cexes,
-                            "M-6: every key term matches and the load itself fails ⇒ Rebuilt{M-6}"
-                                .into(),
-                        );
-                    }
-                    // The store is intact — only the cache was lost.
-                    match open_store(&cfg) {
-                        Ok((boot, boot_outcome)) => {
-                            if boot.epoch() != e {
-                                push_cex(
-                                    &mut a_cexes,
-                                    "M-6: the STORE is intact (only the cache was lost)".into(),
-                                );
-                            }
-                            if boot_outcome
-                                != (DerivedLoadOutcome::Rebuilt {
-                                    class: DerivedMismatch::M6,
-                                })
-                            {
-                                push_cex(
-                                    &mut a_cexes,
-                                    format!("the boot's own M-6 report: {boot_outcome:?}"),
-                                );
-                            }
-                            if boot.snapshot().vectors.is_some() {
-                                push_cex(
-                                    &mut b_cexes,
-                                    "M-6: nothing is installed off an unreadable payload".into(),
-                                );
-                            }
-                            if boot.get_engine_status().await.subsystems.vector {
-                                push_cex(
-                                    &mut b_cexes,
-                                    "M-6: the honest state is `vector: false`".into(),
-                                );
-                            }
-                        }
-                        Err(e2) => push_cex(
-                            &mut a_cexes,
-                            format!("a cache mismatch is NEVER a refused boot: {e2:?}"),
-                        ),
-                    }
-                }
-            }
-        }
-
-        // --- shared /b: U6's runtime predicate is untouched, and `state` is not
-        // restored off the format ---
-        let prev = (*store.snapshot()).clone();
-        store.swap_snapshot(DerivedIndexes {
-            lexical: None,
-            vectors: Some(VectorIndex::default()),
-            epoch: store.epoch().saturating_sub(1),
-        });
-        if store.get_engine_status().await.subsystems.vector {
-            push_cex(
-                &mut b_cexes,
-                "U6's runtime predicate is unchanged (epoch-only): a mismatched epoch must read \
-                 vector: false"
-                    .into(),
-            );
-        }
-        store.swap_snapshot(prev);
-        if store.get_engine_status().await.state == EngineState::Ready {
-            push_cex(
-                &mut b_cexes,
-                "§2.12: `state` is not restored from disk — a fresh open does not read Ready off \
-                 the format"
-                    .into(),
-            );
-        }
-
-        cases += 1;
-        classes[slot as usize] += 1;
-        if a_cexes.len() >= 5 && b_cexes.len() >= 5 {
-            break;
-        }
-    }
-    // -----------------------------------------------------------------------
-    // NAMED SHAPE — **a PRODUCTION-TRIMMED store reopened with a matching
-    // configured identity ⇒ `Loaded`**, and a **mismatched** identity ⇒ its M-class
-    // (§6.3's D-D2 note (b), A.4 item 6(b): *"the derived artifact must still take
-    // the `Loaded` path with an unchanged key — the trim moves `journal_len()`, never
-    // `epoch()`"*). The audit's `P-IM-25` gap: `trim_bound_advance` had no call site
-    // in this row, so no case generated a trimmed store at all.
-    // -----------------------------------------------------------------------
-    {
-        const B: u64 = 3;
-        let tmp = TempRoot::new("pim25trim");
-        let path = tmp.store_path();
-        let cfg = cfg_durable_ollama(&path, "nomic-embed-text");
-        match open_store(&cfg) {
-            Ok((store, outcome)) => {
-                if outcome
-                    != (DerivedLoadOutcome::Rebuilt {
-                        class: DerivedMismatch::M4,
-                    })
-                {
-                    push_cex(
-                        &mut a_cexes,
-                        format!("a fresh path is M-4 at the boot, got {outcome:?}"),
-                    );
-                }
-                let w = mk_wiki(&store, "pim25trim").await;
-                let doc = mk_doc_with_nodes(&store, &w, "pim25trim", 1).await;
-                let d = doc.document_id.clone();
-                // THE PRODUCTION TRIM: the commit path crosses a seam-supplied bound.
-                store.trim_bound_advance(B);
-                let mut guard = 0u32;
-                while (guard == 0 || store.journal_len() <= B) && u64::from(guard) < B + 6 {
-                    let r = store.get_document(&d).await.expect("doc").revision;
-                    if store
-                        .update_document(
-                            &d,
-                            UpdateDocumentRequest {
-                                base_revision: r,
-                                graph: graph_with_content(&d, 1),
-                                title: Some("pim25-trim".into()),
-                                tags: None,
-                            },
-                        )
-                        .await
-                        .is_err()
-                    {
-                        push_cex(&mut a_cexes, "the production-trim driver must land".into());
-                        break;
-                    }
-                    guard += 1;
-                }
-                if store.retention_floor() == 0 {
-                    push_cex(
-                        &mut a_cexes,
-                        "the PRODUCTION trim must advance the floor before the reopen (the commit \
-                         path, never the seam)"
-                            .into(),
-                    );
-                }
-                let trimmed_floor = store.retention_floor();
-                let trimmed_epoch = store.epoch();
-                // The persisted artifact, written by the store's OWN production writer.
-                let (_artifact, _bytes) = seed_persisted_cache(&store, &path, &d);
-                // (1) a MATCHING configured identity ⇒ `Loaded` (A.4 6(b)).
-                match open_store(&cfg) {
-                    Ok((s2, outcome2)) => {
-                        if outcome2 != DerivedLoadOutcome::Loaded {
-                            push_cex(
-                                &mut a_cexes,
-                                format!(
-                                    "A.4 item 6(b): a production-trimmed store reopened with a \
-                                     matching identity must report Loaded, got {outcome2:?} \
-                                     (floor {trimmed_floor}, epoch {trimmed_epoch})"
-                                ),
-                            );
-                        }
-                        if s2.retention_floor() != trimmed_floor || s2.epoch() != trimmed_epoch {
-                            push_cex(
-                                &mut a_cexes,
-                                format!(
-                                    "the trimmed store restores verbatim: floor {} head {} vs \
-                                     {} / {}",
-                                    s2.retention_floor(),
-                                    s2.epoch(),
-                                    trimmed_floor,
-                                    trimmed_epoch
-                                ),
-                            );
-                        }
-                        let probe = ProbeProvider::failing();
-                        let p: Arc<dyn EmbeddingProvider> = Arc::new(probe.clone());
-                        match compose_boot_indexes(&s2, Some(&p)).await {
-                            Ok(Some(_)) => {
-                                if probe.calls() != 0 {
-                                    push_cex(
-                                        &mut a_cexes,
-                                        format!(
-                                            "a validated load makes NO embed call (the trimmed \
-                                             store takes the same fast path), got {}",
-                                            probe.calls()
-                                        ),
-                                    );
-                                }
-                                if s2.snapshot().epoch != s2.epoch() {
-                                    push_cex(
-                                        &mut a_cexes,
-                                        "the loaded path re-stamps the snapshot's epoch".into(),
-                                    );
-                                }
-                                let key = (d.clone(), NodeId("n0".into()), FieldType::Full);
-                                if s2
-                                    .snapshot()
-                                    .vectors
-                                    .as_ref()
-                                    .and_then(|v| v.entries.get(&key))
-                                    != Some(&vec![1.0, 2.0])
-                                {
-                                    push_cex(
-                                        &mut a_cexes,
-                                        "the payload the trimmed store loaded IS the persisted one \
-                                         (the key is unchanged by a trim)"
-                                            .into(),
-                                    );
-                                }
-                            }
-                            other => push_cex(
-                                &mut a_cexes,
-                                format!("the Loaded path installs the persisted index: {other:?}"),
-                            ),
-                        }
-                    }
-                    Err(e) => push_cex(
-                        &mut a_cexes,
-                        format!("the matching-identity reopen must be Ok: {e:?}"),
-                    ),
-                }
-                // (2) a MISMATCHED identity ⇒ its M-class (M-3, the identity term).
-                match open_store(&cfg_durable_ollama(&path, "other-model")) {
-                    Ok((_, outcome3)) => {
-                        if outcome3
-                            != (DerivedLoadOutcome::Rebuilt {
-                                class: DerivedMismatch::M3,
-                            })
-                        {
-                            push_cex(
-                                &mut a_cexes,
-                                format!(
-                                    "a mismatched identity on the trimmed store is M-3, got \
-                                     {outcome3:?}"
-                                ),
-                            );
-                        }
-                    }
-                    Err(e) => push_cex(
-                        &mut a_cexes,
-                        format!("the mismatched-identity reopen must be Ok: {e:?}"),
-                    ),
-                }
-            }
-            Err(e) => push_cex(
-                &mut a_cexes,
-                format!("the trimmed-store shape must open: {e:?}"),
-            ),
-        }
-        // The named instance's two classes are counted too, so the printed tally
-        // describes every instance the row executed (`[1]` = Loaded, `[4]` = M-3).
-        classes[1] += 1;
-        classes[4] += 1;
-        cases += 1;
-    }
-
-    println!(
-        "[P-IM-25] executed classes: Absent={} Loaded={} M-1={} M-2={} M-3={} M-4={} M-5={} M-6={}",
-        classes[0],
-        classes[1],
-        classes[2],
-        classes[3],
-        classes[4],
-        classes[5],
-        classes[6],
-        classes[7]
-    );
-    println!(
-        "{}",
-        half_verdict(
-            "P-IM-25",
-            "a",
-            "strat:derived-validated-load-epoch-aligned",
-            &a_cexes
-        )
-    );
-    println!(
-        "{}",
-        half_verdict(
-            "P-IM-25",
-            "b",
-            "strat:derived-validated-load-epoch-aligned",
-            &b_cexes
-        )
-    );
-    let held = a_cexes.is_empty() && b_cexes.is_empty();
-    println!("[P-IM-25] generated cases: {cases} HELD={held} (a: {cases}, b: {cases})");
-    assert!(
-        a_cexes.is_empty() && b_cexes.is_empty(),
-        "P-IM-25/a or /b BROKEN: a={a_cexes:?} b={b_cexes:?}"
-    );
-    assert!(cases <= D1_B_IM25, "D1_B_IM25 budget exceeded: {cases}");
 }
 
 // ===========================================================================
