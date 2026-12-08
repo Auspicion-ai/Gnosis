@@ -50,11 +50,43 @@ pub struct RelateStore {
     /// cheap wake check for an open subscription, never a substitute for the
     /// tail read that advances its cursor.
     change_epoch: std::sync::atomic::AtomicU64,
+    /// U2b (C-3): serializes change-aware mutations so the predicted commit
+    /// sequence stamped into the `:Change` row is the transaction's own
+    /// bookmark (the served path is one writer).
+    change_lock: std::sync::Mutex<()>,
+    /// A per-store unique id for a change row, so a post-commit mismatch can
+    /// repair **the** row it wrote (never another writer's).
+    change_uid: std::sync::atomic::AtomicU64,
+    /// One-shot test seam: fail the next explicit commit with relate's
+    /// `Error::Storage`, so the fenced-handle / 503 path is reachable
+    /// deterministically without a filesystem race.
+    fail_next_commit: std::sync::atomic::AtomicBool,
     /// The transport sets this when a NON-CORE subsystem (the embedding
     /// provider) is configured but unreachable: the landed `Degraded` state,
     /// distinct from `Unavailable` (nothing configured).
     status_degraded: std::sync::atomic::AtomicBool,
 }
+
+/// The metadata a `:Change` row carries (the landed frame's fields).
+#[derive(Debug, Clone)]
+struct ChangeSpec {
+    kind: String,
+    wiki_id: Option<String>,
+    node_ids: Vec<String>,
+    edge_ids: Vec<String>,
+}
+
+/// One change-aware mutation's stamping inputs: the row spec, its unique id,
+/// and the predicted commit sequence (the transaction's own bookmark, C-3).
+#[derive(Debug, Clone)]
+struct ChangeReq {
+    spec: ChangeSpec,
+    uid: u64,
+    predicted: u64,
+}
+
+/// The default retention window (the landed durable format's constant).
+const DEFAULT_CHANGE_RETENTION: u64 = 256;
 
 /// One retained change row, rendered as the landed 7-key `change` frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,15 +101,22 @@ pub struct ChangeRow {
 
 impl RelateStore {
     pub fn open_memory(dim: usize) -> SpikeResult<Self> {
-        Ok(Self {
+        let store = Self {
             engine: RelateEngine::open_memory(dim)?,
             durable: false,
             annotations: std::sync::Mutex::new(HashMap::new()),
-            change_retention: std::sync::atomic::AtomicU64::new(0),
+            change_retention: std::sync::atomic::AtomicU64::new(DEFAULT_CHANGE_RETENTION),
             change_floor: std::sync::atomic::AtomicU64::new(0),
             change_epoch: std::sync::atomic::AtomicU64::new(0),
+            change_lock: std::sync::Mutex::new(()),
+            change_uid: std::sync::atomic::AtomicU64::new(1),
+            fail_next_commit: std::sync::atomic::AtomicBool::new(false),
             status_degraded: std::sync::atomic::AtomicBool::new(false),
-        })
+        };
+        // Learn the live write epoch (schema-init commits have already consumed
+        // relate sequences) before any change-aware mutation predicts one.
+        store.engine.probe_sequence()?;
+        Ok(store)
     }
 
     pub fn open_path(path: &str, dim: usize) -> SpikeResult<Self> {
@@ -85,14 +124,19 @@ impl RelateStore {
             engine: RelateEngine::open_path(path, dim)?,
             durable: true,
             annotations: std::sync::Mutex::new(HashMap::new()),
-            change_retention: std::sync::atomic::AtomicU64::new(0),
+            change_retention: std::sync::atomic::AtomicU64::new(DEFAULT_CHANGE_RETENTION),
             change_floor: std::sync::atomic::AtomicU64::new(0),
             change_epoch: std::sync::atomic::AtomicU64::new(0),
+            change_lock: std::sync::Mutex::new(()),
+            change_uid: std::sync::atomic::AtomicU64::new(1),
+            fail_next_commit: std::sync::atomic::AtomicBool::new(false),
             status_degraded: std::sync::atomic::AtomicBool::new(false),
         };
+        // Learn the live write epoch before predicting the first change seq.
+        store.engine.probe_sequence()?;
         // Restore the persisted retention floor and the change head, so a
         // reopened durable store refuses a pre-floor cursor and a subscription
-        // resumes from the right epoch.
+        // resumes from the right epoch; the token is initialized from the head.
         store.restore_change_meta()?;
         Ok(store)
     }
@@ -109,21 +153,255 @@ impl RelateStore {
                     .store(floor.max(0) as u64, std::sync::atomic::Ordering::Release);
             }
         }
+        // The change head is the max of the persisted head and the retained
+        // rows' own max: a row trimmed away must not rewind the cursor.
+        let mut head: u64 = 0;
+        if let Ok(r) = self.engine.write(
+            &mut c,
+            "MATCH (m:Meta {name: 'head'}) RETURN m.seq AS seq",
+            BTreeMap::new(),
+        ) {
+            if let Some(seq) = r.rows.first().and_then(|row| as_i64(&row[0])) {
+                head = head.max(seq.max(0) as u64);
+            }
+        }
         if let Ok(r) = self.engine.write(
             &mut c,
             "MATCH (h:Change) RETURN coalesce(max(h.seq), 0) AS seq",
             BTreeMap::new(),
         ) {
             if let Some(seq) = r.rows.first().and_then(|row| as_i64(&row[0])) {
-                self.change_epoch
-                    .store(seq.max(0) as u64, std::sync::atomic::Ordering::Release);
+                head = head.max(seq.max(0) as u64);
             }
         }
+        self.change_epoch
+            .store(head, std::sync::atomic::Ordering::Release);
+        self.engine.record_token(head);
         Ok(())
     }
 
     pub fn engine(&self) -> &RelateEngine {
         &self.engine
+    }
+
+    // ------------------------------------------------------------------
+    // U2b — change rows, one-commit mutations, durability axis
+    // ------------------------------------------------------------------
+
+    /// The three-valued `durability` projection (D-2/§2.11): the fenced-handle
+    /// latch wins over the durable/in-memory construction.
+    pub fn durability_axis(&self) -> &'static str {
+        if self.engine.durability_disabled() {
+            "disabled"
+        } else if self.durable {
+            "durable"
+        } else {
+            "in-memory"
+        }
+    }
+
+    /// The retained-change bound in force (0 = unbounded).
+    pub fn change_retention(&self) -> u64 {
+        self.change_retention
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// One-shot test seam: fail the **next** explicit commit with relate's
+    /// `Error::Storage` (the fenced-handle class). `#[doc(hidden)] pub` and no
+    /// production caller, so the 503 mapping is reachable deterministically.
+    #[doc(hidden)]
+    pub fn fail_next_commit_for_test(&self) {
+        self.fail_next_commit
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn next_change_req(&self, spec: ChangeSpec) -> ChangeReq {
+        ChangeReq {
+            spec,
+            uid: self
+                .change_uid
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            predicted: self.engine.next_seq(),
+        }
+    }
+
+    /// Commit an explicit transaction, latching the fenced-handle state on a
+    /// relate `Storage` failure. The one-shot test seam fails *before* the
+    /// commit and rolls the transaction back, so a failed commit moves nothing.
+    fn commit(&self, c: &mut relate::Connection) -> SpikeResult<Option<String>> {
+        if self
+            .fail_next_commit
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            let _ = c.rollback();
+            self.engine.fence();
+            return Err(SpikeError::Relate(relate::Error::Storage(
+                "injected commit failure (U2b test seam)".into(),
+            )));
+        }
+        match c.commit() {
+            Ok(bookmark) => Ok(bookmark),
+            Err(e) => {
+                if matches!(e, relate::Error::Storage(_)) {
+                    self.engine.fence();
+                }
+                Err(SpikeError::Relate(e))
+            }
+        }
+    }
+
+    /// Write the `:Change` row **and** the persisted head inside the caller's
+    /// open transaction (C-3). The row's `seq` is the transaction's predicted
+    /// commit bookmark.
+    fn write_change_on(&self, c: &mut relate::Connection, req: &ChangeReq) -> SpikeResult<()> {
+        let mut p = BTreeMap::new();
+        p.insert("uid".to_string(), Value::Int(req.uid as i64));
+        p.insert("seq".to_string(), Value::Int(req.predicted as i64));
+        p.insert(
+            "kind".to_string(),
+            Value::String(req.spec.kind.clone().into()),
+        );
+        p.insert("at".to_string(), Value::String(now().as_str().into()));
+        p.insert(
+            "wiki_id".to_string(),
+            match &req.spec.wiki_id {
+                Some(w) => Value::String(w.as_str().into()),
+                None => Value::Null,
+            },
+        );
+        p.insert(
+            "node_ids".to_string(),
+            Value::String(
+                serde_json::to_string(&req.spec.node_ids)
+                    .unwrap_or_else(|_| "[]".into())
+                    .into(),
+            ),
+        );
+        p.insert(
+            "edge_ids".to_string(),
+            Value::String(
+                serde_json::to_string(&req.spec.edge_ids)
+                    .unwrap_or_else(|_| "[]".into())
+                    .into(),
+            ),
+        );
+        self.engine.write(
+            c,
+            "CREATE (:Change {uid: $uid, seq: $seq, kind: $kind, at: $at, \
+             wiki_id: $wiki_id, node_ids: $node_ids, edge_ids: $edge_ids})",
+            p,
+        )?;
+        let mut ph = BTreeMap::new();
+        ph.insert("seq".to_string(), Value::Int(req.predicted as i64));
+        self.engine
+            .write(c, "MERGE (m:Meta {name: 'head'}) SET m.seq = $seq", ph)?;
+        Ok(())
+    }
+
+    /// Apply the retention bound inside the caller's open transaction: at most
+    /// one DELETE and one floor write, in the **same commit** as the mutation
+    /// (so no trim commit can move the relate sequence out from under the next
+    /// prediction). Returns the advanced floor, if any.
+    fn trim_changes_on(&self, c: &mut relate::Connection, head: u64) -> SpikeResult<Option<u64>> {
+        let bound = self
+            .change_retention
+            .load(std::sync::atomic::Ordering::Acquire);
+        if bound == 0 {
+            return Ok(None);
+        }
+        let rows = self.engine.write(
+            c,
+            "MATCH (h:Change) RETURN h.seq AS seq ORDER BY seq",
+            BTreeMap::new(),
+        )?;
+        let seqs: Vec<i64> = rows.rows.iter().filter_map(|r| as_i64(&r[0])).collect();
+        if seqs.len() as u64 <= bound {
+            return Ok(None);
+        }
+        let drop_n = seqs.len() - bound as usize;
+        let cut = seqs[drop_n - 1].max(0) as u64;
+        let mut p = BTreeMap::new();
+        p.insert("cut".to_string(), Value::Int(cut as i64));
+        self.engine
+            .write(c, "MATCH (h:Change) WHERE h.seq <= $cut DELETE h", p)?;
+        let mut pm = BTreeMap::new();
+        pm.insert("floor".to_string(), Value::Int(cut as i64));
+        self.engine.write(
+            c,
+            "MERGE (m:Meta {name: 'change_floor'}) SET m.floor = $floor",
+            pm,
+        )?;
+        let _ = head;
+        Ok(Some(cut))
+    }
+
+    /// Repair a change row whose predicted sequence differed from the commit
+    /// bookmark (only possible with an interleaved external writer). The token
+    /// and the cursor stay equal: the row and the persisted head are moved to
+    /// the actual bookmark.
+    fn repair_change(&self, req: &ChangeReq, actual: u64) -> SpikeResult<()> {
+        let mut c = self.engine.connection()?;
+        c.begin()?;
+        let outcome = (|| -> SpikeResult<()> {
+            let mut p = BTreeMap::new();
+            p.insert("uid".to_string(), Value::Int(req.uid as i64));
+            p.insert("seq".to_string(), Value::Int(actual as i64));
+            self.engine
+                .write(&mut c, "MATCH (h:Change {uid: $uid}) SET h.seq = $seq", p)?;
+            let mut ph = BTreeMap::new();
+            ph.insert("seq".to_string(), Value::Int(actual as i64));
+            self.engine
+                .write(&mut c, "MERGE (m:Meta {name: 'head'}) SET m.seq = $seq", ph)?;
+            Ok(())
+        })();
+        match outcome {
+            Ok(()) => {
+                let bookmark = self.commit(&mut c)?;
+                self.engine.record_bookmark(bookmark);
+                Ok(())
+            }
+            Err(e) => {
+                let _ = c.rollback();
+                Err(e)
+            }
+        }
+    }
+
+    /// Finish a change-aware commit: record the bookmark, repair on a mismatch,
+    /// advance the floor/head atomics, and return the token (the commit's own
+    /// bookmark, which is the row's `seq`).
+    fn finish_change(
+        &self,
+        req: &ChangeReq,
+        bookmark: Option<String>,
+        cut: Option<u64>,
+    ) -> SpikeResult<u64> {
+        let actual = bookmark.as_deref().and_then(RelateEngine::commit_seq_of);
+        self.engine.record_bookmark(bookmark);
+        let seq = actual.unwrap_or(req.predicted);
+        if seq != req.predicted {
+            self.repair_change(req, seq)?;
+        }
+        if let Some(cut) = cut {
+            self.change_floor
+                .store(cut, std::sync::atomic::Ordering::Release);
+        }
+        self.change_epoch
+            .store(seq, std::sync::atomic::Ordering::Release);
+        Ok(seq)
+    }
+
+    /// The wiki that owns a document, if it exists (a read; commits nothing).
+    fn doc_wiki_of(&self, doc: &DocumentId) -> SpikeResult<Option<String>> {
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert("doc".to_string(), Value::String(doc.0.as_str().into()));
+        let r = self.engine.write(
+            &mut c,
+            "MATCH (d:Doc {doc_id: $doc}) RETURN d.wiki_id AS wiki",
+            p,
+        )?;
+        Ok(r.rows.first().and_then(|row| as_str(&row[0])))
     }
 
     // ------------------------------------------------------------------
@@ -161,16 +439,76 @@ impl RelateStore {
     }
 
     pub fn create_wiki(&self, name: &str) -> SpikeResult<Wiki> {
+        let (wiki, _) = self.create_wiki_inner(name, None)?;
+        Ok(wiki)
+    }
+
+    /// U2b (C-3): `createWiki` with the `:Change` row inside the same commit.
+    pub fn create_wiki_changed(&self, name: &str) -> SpikeResult<(Wiki, u64)> {
+        let _guard = self.change_lock.lock().unwrap();
+        let req = self.next_change_req(ChangeSpec {
+            kind: "create_wiki".to_string(),
+            wiki_id: None,
+            node_ids: Vec::new(),
+            edge_ids: Vec::new(),
+        });
+        self.create_wiki_inner(name, Some(req))
+    }
+
+    fn create_wiki_inner(&self, name: &str, change: Option<ChangeReq>) -> SpikeResult<(Wiki, u64)> {
         if name.is_empty() || name.chars().count() > 100 {
             return Err(SpikeError::Store(StoreError::ValidationError(
                 "wiki name must be non-empty and at most 100 chars".into(),
             )));
         }
-        let (id, _) = self.engine.create_wiki(name)?;
-        Ok(Wiki {
-            wiki_id: WikiId(id),
-            name: name.to_string(),
-        })
+        let mut c = self.engine.connection()?;
+        c.begin()?;
+        let outcome = (|| -> SpikeResult<String> {
+            let n = self.engine.next_id_on(&mut c, "id")?;
+            let wiki_id = format!("wiki-{n}");
+            let mut p = BTreeMap::new();
+            p.insert("id".to_string(), Value::String(wiki_id.as_str().into()));
+            p.insert("name".to_string(), Value::String(name.into()));
+            self.engine.write(
+                &mut c,
+                "CREATE (w:Wiki {wiki_id: $id, name: $name}) RETURN w.wiki_id AS id",
+                p,
+            )?;
+            Ok(wiki_id)
+        })();
+        let wiki_id = match outcome {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = c.rollback();
+                return Err(e);
+            }
+        };
+        let mut req = change;
+        if let Some(r) = req.as_mut() {
+            r.spec.wiki_id = Some(wiki_id.clone());
+        }
+        if let Some(r) = req.as_ref() {
+            self.write_change_on(&mut c, r)?;
+        }
+        let cut = match req.as_ref() {
+            Some(r) => self.trim_changes_on(&mut c, r.predicted)?,
+            None => None,
+        };
+        let bookmark = self.commit(&mut c)?;
+        let seq = match req.as_ref() {
+            Some(r) => self.finish_change(r, bookmark, cut)?,
+            None => {
+                self.engine.record_bookmark(bookmark);
+                0
+            }
+        };
+        Ok((
+            Wiki {
+                wiki_id: WikiId(wiki_id),
+                name: name.to_string(),
+            },
+            seq,
+        ))
     }
 
     pub fn create_document(
@@ -180,39 +518,113 @@ impl RelateStore {
         tags: &[String],
         author: Option<&str>,
     ) -> SpikeResult<Document> {
+        let (doc, _) = self.create_document_inner(wiki_id, title, tags, author, None)?;
+        Ok(doc)
+    }
+
+    /// U2b (C-3): `createDocument` with the `:Change` row inside the same commit.
+    pub fn create_document_changed(
+        &self,
+        wiki_id: &WikiId,
+        title: &str,
+        tags: &[String],
+        author: Option<&str>,
+    ) -> SpikeResult<(Document, u64)> {
+        let _guard = self.change_lock.lock().unwrap();
+        let req = self.next_change_req(ChangeSpec {
+            kind: "create_document".to_string(),
+            wiki_id: Some(wiki_id.0.clone()),
+            node_ids: Vec::new(),
+            edge_ids: Vec::new(),
+        });
+        self.create_document_inner(wiki_id, title, tags, author, Some(req))
+    }
+
+    fn create_document_inner(
+        &self,
+        wiki_id: &WikiId,
+        title: &str,
+        tags: &[String],
+        author: Option<&str>,
+        change: Option<ChangeReq>,
+    ) -> SpikeResult<(Document, u64)> {
         self.require_wiki(wiki_id)?;
         if title.is_empty() || title.chars().count() > 200 {
             return Err(SpikeError::Store(StoreError::ValidationError(
                 "title must be non-empty and at most 200 chars".into(),
             )));
         }
-        let (doc_id, _) = self.engine.create_document(&wiki_id.0, title)?;
         let now = now();
         let mut c = self.engine.connection()?;
-        let mut p = BTreeMap::new();
-        p.insert("doc".to_string(), Value::String(doc_id.as_str().into()));
-        p.insert(
-            "tags".to_string(),
-            Value::List(
-                tags.iter()
-                    .map(|t| Value::String(t.as_str().into()))
-                    .collect::<Vec<_>>()
-                    .into(),
-            ),
-        );
-        p.insert(
-            "author".to_string(),
-            Value::String(author.unwrap_or("").into()),
-        );
-        p.insert("now".to_string(), Value::String(now.as_str().into()));
-        self.engine.write(
-            &mut c,
-            "MATCH (d:Doc {doc_id: $doc}) \
-             SET d.tags = $tags, d.author = $author, d.created_at = $now, d.updated_at = $now",
-            p,
-        )?;
-        self.get_document(&DocumentId(doc_id))?
-            .ok_or(SpikeError::Store(StoreError::DocumentNotFound))
+        c.begin()?;
+        let outcome = (|| -> SpikeResult<String> {
+            let n = self.engine.next_id_on(&mut c, "id")?;
+            let doc_id = format!("doc-{n}");
+            let mut p = BTreeMap::new();
+            p.insert("doc".to_string(), Value::String(doc_id.as_str().into()));
+            p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
+            p.insert("title".to_string(), Value::String(title.into()));
+            let r = self.engine.write(
+                &mut c,
+                "MATCH (w:Wiki {wiki_id: $wiki}) \
+                 CREATE (d:Doc {doc_id: $doc, wiki_id: $wiki, title: $title, \
+                                revision: 0, state: 'Draft'}) \
+                 RETURN d.doc_id AS id",
+                p,
+            )?;
+            if r.rows.is_empty() {
+                return Err(SpikeError::Store(StoreError::WikiNotFound));
+            }
+            let mut p = BTreeMap::new();
+            p.insert("doc".to_string(), Value::String(doc_id.as_str().into()));
+            p.insert(
+                "tags".to_string(),
+                Value::List(
+                    tags.iter()
+                        .map(|t| Value::String(t.as_str().into()))
+                        .collect::<Vec<_>>()
+                        .into(),
+                ),
+            );
+            p.insert(
+                "author".to_string(),
+                Value::String(author.unwrap_or("").into()),
+            );
+            p.insert("now".to_string(), Value::String(now.as_str().into()));
+            self.engine.write(
+                &mut c,
+                "MATCH (d:Doc {doc_id: $doc}) \
+                 SET d.tags = $tags, d.author = $author, d.created_at = $now, d.updated_at = $now",
+                p,
+            )?;
+            Ok(doc_id)
+        })();
+        let doc_id = match outcome {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = c.rollback();
+                return Err(e);
+            }
+        };
+        if let Some(r) = change.as_ref() {
+            self.write_change_on(&mut c, r)?;
+        }
+        let cut = match change.as_ref() {
+            Some(r) => self.trim_changes_on(&mut c, r.predicted)?,
+            None => None,
+        };
+        let bookmark = self.commit(&mut c)?;
+        let seq = match change.as_ref() {
+            Some(r) => self.finish_change(r, bookmark, cut)?,
+            None => {
+                self.engine.record_bookmark(bookmark);
+                0
+            }
+        };
+        let doc = self
+            .get_document(&DocumentId(doc_id))?
+            .ok_or(SpikeError::Store(StoreError::DocumentNotFound))?;
+        Ok((doc, seq))
     }
 
     /// `updateDocument`: replace the node + edge set, bump the revision, and
@@ -238,11 +650,60 @@ impl RelateStore {
         title: Option<&str>,
         tags: Option<&[String]>,
     ) -> SpikeResult<Document> {
-        self.retry_on_conflict(|| {
-            self.try_update_document_meta(document_id, graph, vectors, base_revision, title, tags)
-        })
+        let (doc, _) = self.retry_on_conflict(|| {
+            self.try_update_document_meta(
+                document_id,
+                graph,
+                vectors,
+                base_revision,
+                title,
+                tags,
+                None,
+            )
+        })?;
+        Ok(doc)
     }
 
+    /// U2b (C-3): `updateDocument` with the `:Change` row inside the same
+    /// commit. The returned `u64` is that commit's own bookmark.
+    pub fn update_document_meta_changed(
+        &self,
+        document_id: &DocumentId,
+        graph: &Graph,
+        vectors: &[(NodeId, Vec<f32>)],
+        base_revision: u64,
+        title: Option<&str>,
+        tags: Option<&[String]>,
+    ) -> SpikeResult<(Document, u64)> {
+        let _guard = self.change_lock.lock().unwrap();
+        let wiki = self
+            .doc_wiki_of(document_id)?
+            .ok_or(SpikeError::Store(StoreError::DocumentNotFound))?;
+        let req = self.next_change_req(ChangeSpec {
+            kind: "update_document".to_string(),
+            wiki_id: Some(wiki),
+            node_ids: graph.nodes.iter().map(|n| n.node_id.0.clone()).collect(),
+            edge_ids: graph
+                .edges
+                .iter()
+                .map(|e| crate::EdgeIdRef::of(e).encode())
+                .collect(),
+        });
+        let (doc, seq) = self.retry_on_conflict(|| {
+            self.try_update_document_meta(
+                document_id,
+                graph,
+                vectors,
+                base_revision,
+                title,
+                tags,
+                Some(req.clone()),
+            )
+        })?;
+        Ok((doc, seq.unwrap_or(0)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn try_update_document_meta(
         &self,
         document_id: &DocumentId,
@@ -251,7 +712,8 @@ impl RelateStore {
         base_revision: u64,
         title: Option<&str>,
         tags: Option<&[String]>,
-    ) -> SpikeResult<Document> {
+        change: Option<ChangeReq>,
+    ) -> SpikeResult<(Document, Option<u64>)> {
         let mut c = self.engine.connection()?;
         let mut p = BTreeMap::new();
         p.insert(
@@ -556,16 +1018,27 @@ impl RelateStore {
             }
             Ok(())
         })();
-        match outcome {
-            Ok(()) => {
-                let bookmark = c.commit()?;
-                self.engine.record_bookmark(bookmark);
-            }
+        if let Some(r) = change.as_ref() {
+            self.write_change_on(&mut c, r)?;
+        }
+        let cut = match change.as_ref() {
+            Some(r) => self.trim_changes_on(&mut c, r.predicted)?,
+            None => None,
+        };
+        let bookmark = match outcome {
+            Ok(()) => self.commit(&mut c)?,
             Err(e) => {
                 let _ = c.rollback();
                 return Err(e);
             }
-        }
+        };
+        let seq = match change.as_ref() {
+            Some(r) => Some(self.finish_change(r, bookmark, cut)?),
+            None => {
+                self.engine.record_bookmark(bookmark);
+                None
+            }
+        };
 
         // The landed lexical leg indexes the document's title/tags as part of
         // every node's text (a doc is retrievable by its title).
@@ -613,8 +1086,10 @@ impl RelateStore {
             .collect();
         self.mark_communities_stale(&member_locs)?;
 
-        self.get_document(document_id)?
-            .ok_or(SpikeError::Store(StoreError::DocumentNotFound))
+        let doc = self
+            .get_document(document_id)?
+            .ok_or(SpikeError::Store(StoreError::DocumentNotFound))?;
+        Ok((doc, seq))
     }
 
     pub fn get_document(&self, document_id: &DocumentId) -> SpikeResult<Option<Document>> {
@@ -860,10 +1335,35 @@ impl RelateStore {
     /// §4.4.3 — the publish gate: a `BROKEN`/`STALE` stored reference, or a
     /// non-cross-wiki reference whose target is not live, blocks publication.
     pub fn publish_document(&self, document_id: &DocumentId) -> SpikeResult<Document> {
-        self.retry_on_conflict(|| self.try_publish_document(document_id))
+        self.retry_on_conflict(|| self.try_publish_document(document_id, None))
+            .map(|(doc, _)| doc)
     }
 
-    fn try_publish_document(&self, document_id: &DocumentId) -> SpikeResult<Document> {
+    /// U2b (C-3): `publishDocument` with the `:Change` row in the same commit.
+    pub fn publish_document_changed(
+        &self,
+        document_id: &DocumentId,
+    ) -> SpikeResult<(Document, u64)> {
+        let _guard = self.change_lock.lock().unwrap();
+        let wiki = self
+            .doc_wiki_of(document_id)?
+            .ok_or(SpikeError::Store(StoreError::DocumentNotFound))?;
+        let req = self.next_change_req(ChangeSpec {
+            kind: "publish_document".to_string(),
+            wiki_id: Some(wiki),
+            node_ids: Vec::new(),
+            edge_ids: Vec::new(),
+        });
+        let (doc, seq) =
+            self.retry_on_conflict(|| self.try_publish_document(document_id, Some(req.clone())))?;
+        Ok((doc, seq.unwrap_or(0)))
+    }
+
+    fn try_publish_document(
+        &self,
+        document_id: &DocumentId,
+        change: Option<ChangeReq>,
+    ) -> SpikeResult<(Document, Option<u64>)> {
         let current = self
             .get_document(document_id)?
             .ok_or(SpikeError::Store(StoreError::DocumentNotFound))?;
@@ -911,7 +1411,7 @@ impl RelateStore {
         if !current.state.can_transition_to(DocState::Published) {
             return Err(SpikeError::Store(StoreError::InvalidState));
         }
-        self.transition(document_id, DocState::Published)
+        self.transition_mutation(document_id, DocState::Published, change, false)
     }
 
     pub fn unpublish_document(&self, document_id: &DocumentId) -> SpikeResult<Document> {
@@ -921,7 +1421,31 @@ impl RelateStore {
         if !current.state.can_transition_to(DocState::Draft) {
             return Err(SpikeError::Store(StoreError::InvalidState));
         }
-        self.transition(document_id, DocState::Draft)
+        self.transition_mutation(document_id, DocState::Draft, None, false)
+            .map(|(doc, _)| doc)
+    }
+
+    /// U2b (C-3): `unpublishDocument` with the `:Change` row in the same commit.
+    pub fn unpublish_document_changed(
+        &self,
+        document_id: &DocumentId,
+    ) -> SpikeResult<(Document, u64)> {
+        let _guard = self.change_lock.lock().unwrap();
+        let current = self
+            .get_document(document_id)?
+            .ok_or(SpikeError::Store(StoreError::DocumentNotFound))?;
+        if !current.state.can_transition_to(DocState::Draft) {
+            return Err(SpikeError::Store(StoreError::InvalidState));
+        }
+        let req = self.next_change_req(ChangeSpec {
+            kind: "unpublish_document".to_string(),
+            wiki_id: Some(current.wiki_id.0.clone()),
+            node_ids: Vec::new(),
+            edge_ids: Vec::new(),
+        });
+        let (doc, seq) =
+            self.transition_mutation(document_id, DocState::Draft, Some(req), false)?;
+        Ok((doc, seq.unwrap_or(0)))
     }
 
     pub fn archive_document(&self, document_id: &DocumentId) -> SpikeResult<Document> {
@@ -931,22 +1455,91 @@ impl RelateStore {
         if !current.state.can_transition_to(DocState::Archived) {
             return Err(SpikeError::Store(StoreError::InvalidState));
         }
-        let archived = self.transition(document_id, DocState::Archived)?;
-        self.propagate_target_archive(document_id)?;
-        Ok(archived)
+        self.transition_mutation(document_id, DocState::Archived, None, true)
+            .map(|(doc, _)| doc)
+    }
+
+    /// U2b (C-3): `archiveDocument` — the state transition, the incoming-edge
+    /// propagation and the `:Change` row all share one commit.
+    pub fn archive_document_changed(
+        &self,
+        document_id: &DocumentId,
+    ) -> SpikeResult<(Document, u64)> {
+        let _guard = self.change_lock.lock().unwrap();
+        let current = self
+            .get_document(document_id)?
+            .ok_or(SpikeError::Store(StoreError::DocumentNotFound))?;
+        if !current.state.can_transition_to(DocState::Archived) {
+            return Err(SpikeError::Store(StoreError::InvalidState));
+        }
+        let req = self.next_change_req(ChangeSpec {
+            kind: "archive_document".to_string(),
+            wiki_id: Some(current.wiki_id.0.clone()),
+            node_ids: Vec::new(),
+            edge_ids: Vec::new(),
+        });
+        let (doc, seq) =
+            self.transition_mutation(document_id, DocState::Archived, Some(req), true)?;
+        Ok((doc, seq.unwrap_or(0)))
+    }
+
+    /// One transaction: the state transition, the optional archive propagation,
+    /// the optional `:Change` row and the retention trim.
+    fn transition_mutation(
+        &self,
+        document_id: &DocumentId,
+        to: DocState,
+        change: Option<ChangeReq>,
+        propagate_archive: bool,
+    ) -> SpikeResult<(Document, Option<u64>)> {
+        let mut c = self.engine.connection()?;
+        c.begin()?;
+        let outcome = (|| -> SpikeResult<()> {
+            self.transition_on(&mut c, document_id, to)?;
+            if propagate_archive {
+                self.propagate_target_archive_on(&mut c, document_id)?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = outcome {
+            let _ = c.rollback();
+            return Err(e);
+        }
+        if let Some(r) = change.as_ref() {
+            self.write_change_on(&mut c, r)?;
+        }
+        let cut = match change.as_ref() {
+            Some(r) => self.trim_changes_on(&mut c, r.predicted)?,
+            None => None,
+        };
+        let bookmark = self.commit(&mut c)?;
+        let seq = match change.as_ref() {
+            Some(r) => Some(self.finish_change(r, bookmark, cut)?),
+            None => {
+                self.engine.record_bookmark(bookmark);
+                None
+            }
+        };
+        let doc = self
+            .get_document(document_id)?
+            .ok_or(SpikeError::Store(StoreError::DocumentNotFound))?;
+        Ok((doc, seq))
     }
 
     /// Archiving a target flips every incoming link/crosslink to BROKEN and every
     /// incoming embed to STALE, bumping each referencing document.
-    fn propagate_target_archive(&self, document_id: &DocumentId) -> SpikeResult<()> {
-        let mut c = self.engine.connection()?;
+    fn propagate_target_archive_on(
+        &self,
+        c: &mut relate::Connection,
+        document_id: &DocumentId,
+    ) -> SpikeResult<()> {
         let mut p = BTreeMap::new();
         p.insert(
             "doc".to_string(),
             Value::String(document_id.0.as_str().into()),
         );
         let rows = self.engine.write(
-            &mut c,
+            c,
             "MATCH (e:Edge {tgt_doc: $doc}) \
              WHERE e.kind IN ['Link', 'Embed', 'Crosslink'] AND e.doc_id <> $doc \
              RETURN e.doc_id AS src_doc, e.src_node AS sn, e.tgt_node AS tn, e.kind AS kind",
@@ -966,7 +1559,7 @@ impl RelateStore {
             pe.insert("kind".to_string(), Value::String(kind.as_str().into()));
             pe.insert("state".to_string(), Value::String(new_state.into()));
             self.engine.write(
-                &mut c,
+                c,
                 "MATCH (e:Edge {doc_id: $doc, src_node: $sn, tgt_node: $tn, kind: $kind}) \
                  SET e.state = $state",
                 pe,
@@ -980,7 +1573,7 @@ impl RelateStore {
             pd.insert("doc".to_string(), Value::String(doc.as_str().into()));
             pd.insert("now".to_string(), Value::String(now().as_str().into()));
             self.engine.write(
-                &mut c,
+                c,
                 "MATCH (d:Doc {doc_id: $doc}) SET d.revision = d.revision + 1, d.updated_at = $now",
                 pd,
             )?;
@@ -988,8 +1581,12 @@ impl RelateStore {
         Ok(())
     }
 
-    fn transition(&self, document_id: &DocumentId, to: DocState) -> SpikeResult<Document> {
-        let mut c = self.engine.connection()?;
+    fn transition_on(
+        &self,
+        c: &mut relate::Connection,
+        document_id: &DocumentId,
+        to: DocState,
+    ) -> SpikeResult<()> {
         let mut p = BTreeMap::new();
         p.insert(
             "doc".to_string(),
@@ -998,72 +1595,118 @@ impl RelateStore {
         p.insert("state".to_string(), Value::String(doc_state_str(to).into()));
         p.insert("now".to_string(), Value::String(now().as_str().into()));
         self.engine.write(
-            &mut c,
+            c,
             "MATCH (d:Doc {doc_id: $doc}) \
              SET d.state = $state, d.revision = d.revision + 1, d.updated_at = $now",
             p,
         )?;
-        self.get_document(document_id)?
-            .ok_or(SpikeError::Store(StoreError::DocumentNotFound))
+        Ok(())
     }
 
     /// §4.4.5 — a document is in use when another document references it.
     pub fn delete_document(&self, document_id: &DocumentId) -> SpikeResult<()> {
+        self.delete_document_inner(document_id, None).map(|_| ())
+    }
+
+    /// U2b (C-3): `deleteDocument` with the `:Change` row in the same commit.
+    pub fn delete_document_changed(&self, document_id: &DocumentId) -> SpikeResult<u64> {
+        let _guard = self.change_lock.lock().unwrap();
+        let wiki = self
+            .doc_wiki_of(document_id)?
+            .ok_or(SpikeError::Store(StoreError::DocumentNotFound))?;
+        let req = self.next_change_req(ChangeSpec {
+            kind: "delete_document".to_string(),
+            wiki_id: Some(wiki),
+            node_ids: Vec::new(),
+            edge_ids: Vec::new(),
+        });
+        self.delete_document_inner(document_id, Some(req))
+            .map(|seq| seq.unwrap_or(0))
+    }
+
+    fn delete_document_inner(
+        &self,
+        document_id: &DocumentId,
+        change: Option<ChangeReq>,
+    ) -> SpikeResult<Option<u64>> {
         let mut c = self.engine.connection()?;
-        let mut p = BTreeMap::new();
-        p.insert(
-            "doc".to_string(),
-            Value::String(document_id.0.as_str().into()),
-        );
-        let exists = self.engine.write(
-            &mut c,
-            "MATCH (d:Doc {doc_id: $doc}) RETURN 1 AS ok",
-            p.clone(),
-        )?;
-        if exists.rows.is_empty() {
-            return Err(SpikeError::Store(StoreError::DocumentNotFound));
-        }
-        let incoming = self.engine.write(
-            &mut c,
-            "MATCH (e:Edge {tgt_doc: $doc}) \
-             WHERE e.doc_id <> $doc AND e.kind IN ['Link', 'Embed', 'Crosslink'] \
-             RETURN count(e) AS n",
-            p.clone(),
-        )?;
-        let n = incoming
-            .rows
-            .first()
-            .and_then(|r| as_i64(&r[0]))
-            .unwrap_or(0);
-        if n > 0 {
-            return Err(SpikeError::Store(StoreError::DocumentInUse));
-        }
-        // A committed fact citing a node of this document also blocks the delete
-        // (the landed delete gate scans the fact store, not only edges).
-        let prefix = format!("{}\u{1f}", document_id.0);
-        let facts = self.engine.write(
-            &mut c,
-            "MATCH (f:Fact) RETURN f.citations AS cites",
-            BTreeMap::new(),
-        )?;
-        for row in &facts.rows {
-            if as_str_list(&row[0]).iter().any(|c| c.starts_with(&prefix)) {
+        c.begin()?;
+        let outcome = (|| -> SpikeResult<()> {
+            let mut p = BTreeMap::new();
+            p.insert(
+                "doc".to_string(),
+                Value::String(document_id.0.as_str().into()),
+            );
+            let exists = self.engine.write(
+                &mut c,
+                "MATCH (d:Doc {doc_id: $doc}) RETURN 1 AS ok",
+                p.clone(),
+            )?;
+            if exists.rows.is_empty() {
+                return Err(SpikeError::Store(StoreError::DocumentNotFound));
+            }
+            let incoming = self.engine.write(
+                &mut c,
+                "MATCH (e:Edge {tgt_doc: $doc}) \
+                 WHERE e.doc_id <> $doc AND e.kind IN ['Link', 'Embed', 'Crosslink'] \
+                 RETURN count(e) AS n",
+                p.clone(),
+            )?;
+            let n = incoming
+                .rows
+                .first()
+                .and_then(|r| as_i64(&r[0]))
+                .unwrap_or(0);
+            if n > 0 {
                 return Err(SpikeError::Store(StoreError::DocumentInUse));
             }
+            // A committed fact citing a node of this document also blocks the
+            // delete (the landed delete gate scans the fact store, not only edges).
+            let prefix = format!("{}\u{1f}", document_id.0);
+            let facts = self.engine.write(
+                &mut c,
+                "MATCH (f:Fact) RETURN f.citations AS cites",
+                BTreeMap::new(),
+            )?;
+            for row in &facts.rows {
+                if as_str_list(&row[0]).iter().any(|c| c.starts_with(&prefix)) {
+                    return Err(SpikeError::Store(StoreError::DocumentInUse));
+                }
+            }
+            self.engine
+                .write(&mut c, "MATCH (e:Edge {doc_id: $doc}) DELETE e", p.clone())?;
+            self.engine.write(
+                &mut c,
+                "MATCH (n:N {doc_id: $doc}) DETACH DELETE n",
+                p.clone(),
+            )?;
+            self.engine
+                .write(&mut c, "MATCH (k:Known {doc_id: $doc}) DELETE k", p.clone())?;
+            self.engine
+                .write(&mut c, "MATCH (d:Doc {doc_id: $doc}) DELETE d", p)?;
+            Ok(())
+        })();
+        if let Err(e) = outcome {
+            let _ = c.rollback();
+            return Err(e);
         }
-        self.engine
-            .write(&mut c, "MATCH (e:Edge {doc_id: $doc}) DELETE e", p.clone())?;
-        self.engine.write(
-            &mut c,
-            "MATCH (n:N {doc_id: $doc}) DETACH DELETE n",
-            p.clone(),
-        )?;
-        self.engine
-            .write(&mut c, "MATCH (k:Known {doc_id: $doc}) DELETE k", p.clone())?;
-        self.engine
-            .write(&mut c, "MATCH (d:Doc {doc_id: $doc}) DELETE d", p)?;
+        if let Some(r) = change.as_ref() {
+            self.write_change_on(&mut c, r)?;
+        }
+        let cut = match change.as_ref() {
+            Some(r) => self.trim_changes_on(&mut c, r.predicted)?,
+            None => None,
+        };
+        let bookmark = self.commit(&mut c)?;
+        let seq = match change.as_ref() {
+            Some(r) => Some(self.finish_change(r, bookmark, cut)?),
+            None => {
+                self.engine.record_bookmark(bookmark);
+                None
+            }
+        };
         self.engine.replace_lexical_doc("", &document_id.0, &[])?;
-        Ok(())
+        Ok(seq)
     }
 
     /// §4.4.2 — a targeted reference-state edit (`FRESH`/`STALE`/`RESOLVED`/`BROKEN`).
@@ -2585,12 +3228,6 @@ impl RelateStore {
     /// `relate:<n>`; a commit that reports no bookmark (defensive: both the
     /// in-memory and the durable stores do report one) falls back to the store
     /// head rather than inventing a value.
-    fn commit_seq(&self, bookmark: Option<String>) -> u64 {
-        let seq = bookmark.as_deref().and_then(RelateEngine::commit_seq_of);
-        self.engine.record_bookmark(bookmark);
-        seq.or_else(|| self.engine.last_token()).unwrap_or(0)
-    }
-
     /// §5.2 route 1 — `declare_community_checked`, the **vacuous** guard: the
     /// community id is store-generated, so there is no pre-image and
     /// `would_record` **is** `presented`. The declaration therefore cannot
@@ -2619,46 +3256,60 @@ impl RelateStore {
             would_record == *authorship,
             "route 1 is vacuous by absence of a pre-image: `would_record` is `presented`"
         );
-        let n = self.engine.next_id("id")?;
-        let community_id = format!("comm-{n}");
+        let _guard = self.change_lock.lock().unwrap();
+        let req = self.next_change_req(ChangeSpec {
+            kind: "declare_community".to_string(),
+            wiki_id: Some(options.wiki_id.0.clone()),
+            node_ids: node_ids.iter().map(|(_, n)| n.0.clone()).collect(),
+            edge_ids: Vec::new(),
+        });
         let mut c = self.engine.connection()?;
         c.begin()?;
-        let mut p = BTreeMap::new();
-        p.insert(
-            "id".to_string(),
-            Value::String(community_id.as_str().into()),
-        );
-        p.insert(
-            "wiki".to_string(),
-            Value::String(options.wiki_id.0.as_str().into()),
-        );
-        p.insert(
-            "summary".to_string(),
-            Value::String(options.summary.as_str().into()),
-        );
-        p.insert("members".to_string(), members_value(node_ids));
-        p.insert(
-            "src".to_string(),
-            Value::String(authorship_source_str(would_record.source).into()),
-        );
-        p.insert(
-            "auth".to_string(),
-            Value::String(authorship_authority_str(would_record.authority).into()),
-        );
-        let written = self.engine.write(
-            &mut c,
-            "CREATE (c:Community {community_id: $id, wiki_id: $wiki, summary: $summary, \
-                                  state: 'Fresh', members: $members, auth_source: $src, \
-                                  auth_authority: $auth})",
-            p,
-        );
-        let seq = match written {
-            Ok(_) => self.commit_seq(c.commit()?),
+        let outcome = (|| -> SpikeResult<String> {
+            let n = self.engine.next_id_on(&mut c, "id")?;
+            let community_id = format!("comm-{n}");
+            let mut p = BTreeMap::new();
+            p.insert(
+                "id".to_string(),
+                Value::String(community_id.as_str().into()),
+            );
+            p.insert(
+                "wiki".to_string(),
+                Value::String(options.wiki_id.0.as_str().into()),
+            );
+            p.insert(
+                "summary".to_string(),
+                Value::String(options.summary.as_str().into()),
+            );
+            p.insert("members".to_string(), members_value(node_ids));
+            p.insert(
+                "src".to_string(),
+                Value::String(authorship_source_str(would_record.source).into()),
+            );
+            p.insert(
+                "auth".to_string(),
+                Value::String(authorship_authority_str(would_record.authority).into()),
+            );
+            self.engine.write(
+                &mut c,
+                "CREATE (c:Community {community_id: $id, wiki_id: $wiki, summary: $summary, \
+                                      state: 'Fresh', members: $members, auth_source: $src, \
+                                      auth_authority: $auth})",
+                p,
+            )?;
+            Ok(community_id)
+        })();
+        let community_id = match outcome {
+            Ok(v) => v,
             Err(e) => {
                 let _ = c.rollback();
                 return Err(e);
             }
         };
+        self.write_change_on(&mut c, &req)?;
+        let cut = self.trim_changes_on(&mut c, req.predicted)?;
+        let bookmark = self.commit(&mut c)?;
+        let seq = self.finish_change(&req, bookmark, cut)?;
         let community = self.get_community(&CommunityId(community_id))?;
         Ok((community, seq))
     }
@@ -2679,6 +3330,18 @@ impl RelateStore {
                 "community summary must be non-empty".into(),
             )));
         }
+        let _guard = self.change_lock.lock().unwrap();
+        let current_community = self.get_community(community_id)?;
+        let req = self.next_change_req(ChangeSpec {
+            kind: "update_community_summary".to_string(),
+            wiki_id: Some(current_community.wiki_id.0.clone()),
+            node_ids: current_community
+                .members
+                .iter()
+                .map(|(_, n)| n.0.clone())
+                .collect(),
+            edge_ids: Vec::new(),
+        });
         let mut c = self.engine.connection()?;
         c.begin()?;
         let outcome = (|| -> SpikeResult<()> {
@@ -2731,13 +3394,14 @@ impl RelateStore {
             )?;
             Ok(())
         })();
-        let seq = match outcome {
-            Ok(()) => self.commit_seq(c.commit()?),
-            Err(e) => {
-                let _ = c.rollback();
-                return Err(e);
-            }
-        };
+        if let Err(e) = outcome {
+            let _ = c.rollback();
+            return Err(e);
+        }
+        self.write_change_on(&mut c, &req)?;
+        let cut = self.trim_changes_on(&mut c, req.predicted)?;
+        let bookmark = self.commit(&mut c)?;
+        let seq = self.finish_change(&req, bookmark, cut)?;
         let community = self.get_community(community_id)?;
         Ok((community, seq))
     }
@@ -2770,6 +3434,17 @@ impl RelateStore {
             }
             None => entity_ids[0].clone(),
         };
+        let _guard = self.change_lock.lock().unwrap();
+        let wiki = match entity_ids.first() {
+            Some((doc, _)) => self.doc_wiki_of(doc)?,
+            None => None,
+        };
+        let req = self.next_change_req(ChangeSpec {
+            kind: "resolve_entities".to_string(),
+            wiki_id: wiki,
+            node_ids: entity_ids.iter().map(|(_, n)| n.0.clone()).collect(),
+            edge_ids: Vec::new(),
+        });
         let mut c = self.engine.connection()?;
         c.begin()?;
         let outcome = (|| -> SpikeResult<(ResolutionResult, Authorship)> {
@@ -2891,13 +3566,17 @@ impl RelateStore {
                 recorded,
             ))
         })();
-        let (result, recorded, seq) = match outcome {
-            Ok((result, recorded)) => (result, recorded, self.commit_seq(c.commit()?)),
+        let (result, recorded) = match outcome {
+            Ok(v) => v,
             Err(e) => {
                 let _ = c.rollback();
                 return Err(e);
             }
         };
+        self.write_change_on(&mut c, &req)?;
+        let cut = self.trim_changes_on(&mut c, req.predicted)?;
+        let bookmark = self.commit(&mut c)?;
+        let seq = self.finish_change(&req, bookmark, cut)?;
         Ok((result, recorded, seq))
     }
 
@@ -2926,9 +3605,16 @@ impl RelateStore {
         }
         self.require_wiki(&options.wiki_id)?;
         let mutated_at = now();
+        let _guard = self.change_lock.lock().unwrap();
+        let mut req = self.next_change_req(ChangeSpec {
+            kind: "merge_facts".to_string(),
+            wiki_id: Some(options.wiki_id.0.clone()),
+            node_ids: Vec::new(),
+            edge_ids: Vec::new(),
+        });
         let mut c = self.engine.connection()?;
         c.begin()?;
-        let outcome = (|| -> SpikeResult<()> {
+        let outcome = (|| -> SpikeResult<String> {
             let mut pw = BTreeMap::new();
             pw.insert(
                 "wiki".to_string(),
@@ -3044,15 +3730,20 @@ impl RelateStore {
                      f.auth_source = $src, f.auth_authority = $auth",
                 p,
             )?;
-            Ok(())
+            Ok(canonical.node_id.0.clone())
         })();
-        let seq = match outcome {
-            Ok(()) => self.commit_seq(c.commit()?),
+        let node_id = match outcome {
+            Ok(v) => v,
             Err(e) => {
                 let _ = c.rollback();
                 return Err(e);
             }
         };
+        req.spec.node_ids = vec![node_id];
+        self.write_change_on(&mut c, &req)?;
+        let cut = self.trim_changes_on(&mut c, req.predicted)?;
+        let bookmark = self.commit(&mut c)?;
+        let seq = self.finish_change(&req, bookmark, cut)?;
         let fact = self.get_fact(&options.wiki_id, &options.canonical_key)?;
         Ok((fact, seq))
     }
@@ -3365,9 +4056,10 @@ impl RelateStore {
         Ok((items, total))
     }
 
-    /// Record one change event after a successful mutation, carrying the landed
-    /// frame's metadata (`wikiId`, `nodeIds`, `edgeIds`, ISO `timestamp`). The
-    /// cursor is the change row's own commit sequence.
+    /// Record one change event carrying the landed frame's metadata (`wikiId`,
+    /// `nodeIds`, `edgeIds`, ISO `timestamp`). U2b: the row is written in its
+    /// **own** transaction with its `seq` stamped from that commit's bookmark,
+    /// so the returned value equals the row's `seq` and the feed's cursor.
     ///
     /// relate rejects nested list properties, so the two id arrays are stored as
     /// JSON text and parsed back on read.
@@ -3378,51 +4070,26 @@ impl RelateStore {
         node_ids: &[String],
         edge_ids: &[String],
     ) -> SpikeResult<u64> {
+        let _guard = self.change_lock.lock().unwrap();
+        let req = self.next_change_req(ChangeSpec {
+            kind: kind.to_string(),
+            wiki_id: wiki_id.map(str::to_string),
+            node_ids: node_ids.to_vec(),
+            edge_ids: edge_ids.to_vec(),
+        });
         let mut c = self.engine.connection()?;
-        let mut p = BTreeMap::new();
-        p.insert("kind".to_string(), Value::String(kind.into()));
-        p.insert("at".to_string(), Value::String(now().as_str().into()));
-        p.insert(
-            "wiki_id".to_string(),
-            match wiki_id {
-                Some(w) => Value::String(w.to_string().into()),
-                None => Value::Null,
-            },
-        );
-        p.insert(
-            "node_ids".to_string(),
-            Value::String(
-                serde_json::to_string(node_ids)
-                    .unwrap_or_else(|_| "[]".into())
-                    .into(),
-            ),
-        );
-        p.insert(
-            "edge_ids".to_string(),
-            Value::String(
-                serde_json::to_string(edge_ids)
-                    .unwrap_or_else(|_| "[]".into())
-                    .into(),
-            ),
-        );
-        self.engine.write(
-            &mut c,
-            "CREATE (:Change {seq: 0, kind: $kind, at: $at, wiki_id: $wiki_id, \
-             node_ids: $node_ids, edge_ids: $edge_ids})",
-            p,
-        )?;
-        let seq = self.last_token().unwrap_or(0);
-        let mut ps = BTreeMap::new();
-        ps.insert("seq".to_string(), Value::Int(seq as i64));
-        self.engine.write(
-            &mut c,
-            "MATCH (h:Change) WHERE h.seq = 0 SET h.seq = $seq",
-            ps,
-        )?;
-        self.change_epoch
-            .store(seq, std::sync::atomic::Ordering::Release);
-        self.trim_changes()?;
-        Ok(seq)
+        c.begin()?;
+        let outcome = (|| -> SpikeResult<()> {
+            self.write_change_on(&mut c, &req)?;
+            Ok(())
+        })();
+        if let Err(e) = outcome {
+            let _ = c.rollback();
+            return Err(e);
+        }
+        let cut = self.trim_changes_on(&mut c, req.predicted)?;
+        let bookmark = self.commit(&mut c)?;
+        self.finish_change(&req, bookmark, cut)
     }
 
     /// The landed `epoch()` analogue: the latest recorded change sequence. An
@@ -3466,50 +4133,11 @@ impl RelateStore {
         self.change_floor.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Retain at most `n` change rows (0 = unbounded); `record_change` trims.
+    /// Retain at most `n` change rows (0 = unbounded). The bound is applied by
+    /// the mutation's own transaction (C-3), never by a separate commit.
     pub fn set_change_retention(&self, n: u64) {
         self.change_retention
             .store(n, std::sync::atomic::Ordering::Release);
-    }
-
-    fn trim_changes(&self) -> SpikeResult<()> {
-        let bound = self
-            .change_retention
-            .load(std::sync::atomic::Ordering::Acquire);
-        if bound == 0 {
-            return Ok(());
-        }
-        let mut c = self.engine.connection()?;
-        let rows = self.engine.write(
-            &mut c,
-            "MATCH (h:Change) RETURN h.seq AS seq ORDER BY seq",
-            BTreeMap::new(),
-        )?;
-        let seqs: Vec<i64> = rows.rows.iter().filter_map(|r| as_i64(&r[0])).collect();
-        if seqs.len() as u64 <= bound {
-            return Ok(());
-        }
-        let drop_n = seqs.len() - bound as usize;
-        let cut = seqs[drop_n - 1];
-        let mut p = BTreeMap::new();
-        p.insert("cut".to_string(), Value::Int(cut));
-        self.engine.write(
-            &mut c,
-            "MATCH (h:Change) WHERE h.seq <= $cut DELETE h",
-            p.clone(),
-        )?;
-        self.change_floor
-            .store(cut.max(0) as u64, std::sync::atomic::Ordering::Release);
-        // Persist the floor for the next open (best effort; the in-memory host
-        // reads it from the atomic).
-        let mut pm = BTreeMap::new();
-        pm.insert("floor".to_string(), Value::Int(cut.max(0)));
-        self.engine.write(
-            &mut c,
-            "MERGE (m:Meta {name: 'change_floor'}) SET m.floor = $floor",
-            pm,
-        )?;
-        Ok(())
     }
 
     /// The current change cursor (the latest recorded change's sequence).
@@ -3784,14 +4412,7 @@ impl RelateStore {
             },
             last_error: degraded
                 .then(|| "a non-core subsystem (embedding/reranker) is unavailable".to_string()),
-            durability: if self.engine.durability_disabled() {
-                "disabled"
-            } else if self.durable {
-                "durable"
-            } else {
-                "in-memory"
-            }
-            .to_string(),
+            durability: self.durability_axis().to_string(),
         }
     }
 

@@ -149,79 +149,30 @@ fn handle_envelope(store: &RelateStore, body: &str) -> WireResponse {
     dispatch(store, method, args)
 }
 
-/// The landed `kind` token for one wire method (the journal's own op literal).
-fn method_op(method: CrudMethod) -> &'static str {
-    use CrudMethod::*;
-    match method {
-        CreateDocument => "create_document",
-        UpdateDocument => "update_document",
-        DeleteDocument => "delete_document",
-        PublishDocument => "publish_document",
-        UnpublishDocument => "unpublish_document",
-        ArchiveDocument => "archive_document",
-        CreateWiki => "create_wiki",
-        GetDocument | ListDocuments | GetWiki | ListWikis => "",
-    }
-}
-
-/// The `change` frame's metadata, collected before the mutation runs (the args
-/// own the graph) and completed from the result (the created wiki/document id).
-#[derive(Default)]
-struct ChangeMeta {
-    wiki_id: Option<String>,
-    node_ids: Vec<String>,
-    edge_ids: Vec<String>,
-}
-
-fn change_meta(store: &RelateStore, args: &CrudRequestArgs) -> ChangeMeta {
-    let doc_wiki =
-        |id: &crate::DocumentId| store.get_document(id).ok().flatten().map(|d| d.wiki_id.0);
-    match args {
-        CrudRequestArgs::CreateWiki { .. } => ChangeMeta::default(),
-        CrudRequestArgs::CreateDocument { wiki_id, .. } => ChangeMeta {
-            wiki_id: Some(wiki_id.0.clone()),
-            ..Default::default()
-        },
-        CrudRequestArgs::UpdateDocument {
-            document_id, body, ..
-        } => ChangeMeta {
-            wiki_id: doc_wiki(document_id),
-            node_ids: body
-                .graph
-                .nodes
-                .iter()
-                .map(|n| n.node_id.0.clone())
-                .collect(),
-            // §3.7's six-term canonical identity, the landed encoding.
-            edge_ids: body
-                .graph
-                .edges
-                .iter()
-                .map(|e| crate::EdgeIdRef::of(e).encode())
-                .collect(),
-        },
-        CrudRequestArgs::DeleteDocument { document_id, .. }
-        | CrudRequestArgs::PublishDocument { document_id, .. }
-        | CrudRequestArgs::UnpublishDocument { document_id, .. }
-        | CrudRequestArgs::ArchiveDocument { document_id, .. } => ChangeMeta {
-            wiki_id: doc_wiki(document_id),
-            ..Default::default()
-        },
-        _ => ChangeMeta::default(),
+/// The adapter's one error mapping (C-4): a relate **fence** (`Storage`) is the
+/// landed `PersistenceUnavailable` (503), never the 502 `EngineError`
+/// over-approximation; a domain fail-state carries its own `StoreError`.
+fn spike_store_error(e: crate::relate::SpikeError) -> StoreError {
+    match e {
+        crate::relate::SpikeError::Store(s) => s,
+        crate::relate::SpikeError::Relate(relate::Error::Storage(_)) => {
+            StoreError::PersistenceUnavailable
+        }
+        _ => StoreError::EngineError,
     }
 }
 
 fn dispatch(store: &RelateStore, method: CrudMethod, args: CrudRequestArgs) -> WireResponse {
-    let mut meta = change_meta(store, &args);
-    let result: Result<CrudResult, crate::relate::SpikeError> = match args {
+    let mutating = crate::crud::is_mutating(&method);
+    let result: Result<(CrudResult, Option<u64>), crate::relate::SpikeError> = match args {
         CrudRequestArgs::CreateDocument { wiki_id, body, .. } => store
-            .create_document(
+            .create_document_changed(
                 &wiki_id,
                 &body.title,
                 body.tags.as_deref().unwrap_or(&[]),
                 body.author.as_deref(),
             )
-            .map(CrudResult::Document),
+            .map(|(d, seq)| (CrudResult::Document(d), Some(seq))),
         CrudRequestArgs::GetDocument { document_id } => store
             .get_document(&document_id)
             .and_then(|d| {
@@ -229,11 +180,11 @@ fn dispatch(store: &RelateStore, method: CrudMethod, args: CrudRequestArgs) -> W
                     StoreError::DocumentNotFound,
                 ))
             })
-            .map(CrudResult::Document),
+            .map(|d| (CrudResult::Document(d), None)),
         CrudRequestArgs::UpdateDocument {
             document_id, body, ..
         } => store
-            .update_document_meta(
+            .update_document_meta_changed(
                 &document_id,
                 &body.graph,
                 &[],
@@ -241,46 +192,39 @@ fn dispatch(store: &RelateStore, method: CrudMethod, args: CrudRequestArgs) -> W
                 body.title.as_deref(),
                 body.tags.as_deref(),
             )
-            .map(CrudResult::Document),
+            .map(|(d, seq)| (CrudResult::Document(d), Some(seq))),
         CrudRequestArgs::DeleteDocument { document_id, .. } => store
-            .delete_document(&document_id)
-            .map(|()| CrudResult::DeleteDocument),
+            .delete_document_changed(&document_id)
+            .map(|seq| (CrudResult::DeleteDocument, Some(seq))),
         CrudRequestArgs::PublishDocument { document_id, .. } => store
-            .publish_document(&document_id)
-            .map(CrudResult::Document),
+            .publish_document_changed(&document_id)
+            .map(|(d, seq)| (CrudResult::Document(d), Some(seq))),
         CrudRequestArgs::UnpublishDocument { document_id, .. } => store
-            .unpublish_document(&document_id)
-            .map(CrudResult::Document),
+            .unpublish_document_changed(&document_id)
+            .map(|(d, seq)| (CrudResult::Document(d), Some(seq))),
         CrudRequestArgs::ArchiveDocument { document_id, .. } => store
-            .archive_document(&document_id)
-            .map(CrudResult::Document),
+            .archive_document_changed(&document_id)
+            .map(|(d, seq)| (CrudResult::Document(d), Some(seq))),
         CrudRequestArgs::ListDocuments { wiki_id, body } => store
             .list_documents(&wiki_id, &body)
-            .map(CrudResult::DocumentList),
-        CrudRequestArgs::CreateWiki { name, .. } => store.create_wiki(&name).map(CrudResult::Wiki),
-        CrudRequestArgs::GetWiki { wiki_id } => store.get_wiki(&wiki_id).map(CrudResult::Wiki),
-        CrudRequestArgs::ListWikis => store.list_wikis().map(CrudResult::WikiList),
+            .map(|l| (CrudResult::DocumentList(l), None)),
+        CrudRequestArgs::CreateWiki { name, .. } => store
+            .create_wiki_changed(&name)
+            .map(|(w, seq)| (CrudResult::Wiki(w), Some(seq))),
+        CrudRequestArgs::GetWiki { wiki_id } => store
+            .get_wiki(&wiki_id)
+            .map(|w| (CrudResult::Wiki(w), None)),
+        CrudRequestArgs::ListWikis => store.list_wikis().map(|w| (CrudResult::WikiList(w), None)),
     };
     match result {
-        Ok(result) => {
-            if meta.wiki_id.is_none() {
-                match &result {
-                    CrudResult::Wiki(w) => meta.wiki_id = Some(w.wiki_id.0.clone()),
-                    CrudResult::Document(d) => meta.wiki_id = Some(d.wiki_id.0.clone()),
-                    _ => {}
-                }
-            }
-            let body = encode_crud_response_with_token(method, result, store.last_token())
-                .to_json()
-                .unwrap_or_default();
-            if crate::crud::is_mutating(&method) {
-                let _ = store.record_change(
-                    method_op(method),
-                    meta.wiki_id.as_deref(),
-                    &meta.node_ids,
-                    &meta.edge_ids,
-                );
-            }
+        Ok((result, token)) => {
+            let body = encode_crud_response_with_token(
+                method,
+                result,
+                if mutating { token } else { None },
+            )
+            .to_json()
+            .unwrap_or_default();
             WireResponse {
                 status: 200,
                 content_type: JSON,
@@ -288,10 +232,7 @@ fn dispatch(store: &RelateStore, method: CrudMethod, args: CrudRequestArgs) -> W
             }
         }
         Err(e) => {
-            let store_err = match e {
-                crate::relate::SpikeError::Store(s) => s,
-                _ => StoreError::EngineError,
-            };
+            let store_err = spike_store_error(e);
             let (status, _) = crate::server_status(&store_err).unwrap_or((500, "engine_error"));
             let env = encode_crud_error(method, store_err);
             WireResponse {
@@ -395,7 +336,7 @@ async fn crud_write_async(
                 }
             }
         }
-        match store.update_document_meta(
+        match store.update_document_meta_changed(
             &document_id,
             &body.graph,
             &vectors,
@@ -403,42 +344,18 @@ async fn crud_write_async(
             body.title.as_deref(),
             body.tags.as_deref(),
         ) {
-            Ok(doc) => {
-                let meta = ChangeMeta {
-                    wiki_id: Some(doc.wiki_id.0.clone()),
-                    node_ids: body
-                        .graph
-                        .nodes
-                        .iter()
-                        .map(|n| n.node_id.0.clone())
-                        .collect(),
-                    edge_ids: body
-                        .graph
-                        .edges
-                        .iter()
-                        .map(|e| crate::EdgeIdRef::of(e).encode())
-                        .collect(),
-                };
+            Ok((doc, seq)) => {
                 let result = CrudResult::Document(doc);
-                let body = encode_crud_response_with_token(method, result, store.last_token())
+                let body = encode_crud_response_with_token(method, result, Some(seq))
                     .to_json()
                     .unwrap_or_default();
-                let _ = store.record_change(
-                    "update_document",
-                    meta.wiki_id.as_deref(),
-                    &meta.node_ids,
-                    &meta.edge_ids,
-                );
                 WireResponse {
                     status: 200,
                     content_type: JSON,
                     body,
                 }
             }
-            Err(e) => match e {
-                crate::relate::SpikeError::Store(e) => store_error_response(&e),
-                _ => store_error_response(&StoreError::EngineError),
-            },
+            Err(e) => store_error_response(&spike_store_error(e)),
         }
     } else {
         dispatch(store, method, args)
@@ -469,10 +386,7 @@ async fn rag_post(
             },
             Err(e) => store_error_response(&e),
         },
-        Err(e) => match e {
-            crate::relate::SpikeError::Store(e) => store_error_response(&e),
-            _ => store_error_response(&StoreError::EngineError),
-        },
+        Err(e) => store_error_response(&spike_store_error(e)),
     }
 }
 
@@ -513,10 +427,7 @@ async fn rag_sse(
                 body,
             }
         }
-        Err(e) => match e {
-            crate::relate::SpikeError::Store(e) => store_error_response(&e),
-            _ => store_error_response(&StoreError::EngineError),
-        },
+        Err(e) => store_error_response(&spike_store_error(e)),
     }
 }
 
@@ -552,33 +463,33 @@ fn handle_override(store: &RelateStore, body: &str) -> WireResponse {
         Ok(decoded) => decoded,
         Err(e) => return decode_error(&e),
     };
-    let value: Result<serde_json::Value, crate::relate::SpikeError> = match args {
+    let value: Result<(serde_json::Value, u64), crate::relate::SpikeError> = match args {
         OverrideRequestArgs::DeclareCommunity {
             node_ids,
             summary,
             wiki_id,
             authorship,
         } => store
-            .declare_community(
+            .declare_community_checked(
                 &node_ids,
                 &DeclareCommunityOptions { summary, wiki_id },
                 &authorship,
             )
-            .map(|c| override_result_value(&CommunityWireBody::from(&c))),
+            .map(|(c, seq)| (override_result_value(&CommunityWireBody::from(&c)), seq)),
         OverrideRequestArgs::UpdateCommunitySummary {
             community_id,
             summary,
             authorship,
         } => store
-            .update_community_summary(&community_id, &summary, &authorship)
-            .map(|c| override_result_value(&CommunityWireBody::from(&c))),
+            .update_community_summary_checked(&community_id, &summary, &authorship)
+            .map(|(c, seq)| (override_result_value(&CommunityWireBody::from(&c)), seq)),
         OverrideRequestArgs::ResolveEntities {
             entity_ids,
             canonical_id,
             wiki_id,
             authorship,
         } => store
-            .resolve_entities(
+            .resolve_entities_checked(
                 &entity_ids,
                 &ResolveEntitiesOptions {
                     canonical_id,
@@ -586,14 +497,19 @@ fn handle_override(store: &RelateStore, body: &str) -> WireResponse {
                 },
                 &authorship,
             )
-            .map(|r| override_result_value(&ResolutionResultWireBody::from((&r, &authorship)))),
+            .map(|(r, _recorded, seq)| {
+                (
+                    override_result_value(&ResolutionResultWireBody::from((&r, &authorship))),
+                    seq,
+                )
+            }),
         OverrideRequestArgs::MergeFacts {
             fact_keys,
             canonical_key,
             wiki_id,
             authorship,
         } => store
-            .merge_facts(
+            .merge_facts_checked(
                 &fact_keys,
                 &MergeFactsOptions {
                     canonical_key,
@@ -601,14 +517,13 @@ fn handle_override(store: &RelateStore, body: &str) -> WireResponse {
                 },
                 &authorship,
             )
-            .map(|f| override_result_value(&FactWireBody::from(&f))),
+            .map(|(f, seq)| (override_result_value(&FactWireBody::from(&f)), seq)),
     };
     match value {
-        Ok(value) => {
-            // Token placeholder: the adapter has no store-head surface yet (slice
-            // 8's named gap); the body shape is the landed versioned one.
-            let env =
-                encode_override_response_with_token(method, value, store.last_token().unwrap_or(0));
+        Ok((value, seq)) => {
+            // The token is the checked operation's own commit bookmark (§3.4
+            // note 1a(i)), never a store-head re-read.
+            let env = encode_override_response_with_token(method, value, seq);
             WireResponse {
                 status: 200,
                 content_type: JSON,
@@ -616,10 +531,7 @@ fn handle_override(store: &RelateStore, body: &str) -> WireResponse {
             }
         }
         Err(e) => {
-            let store_err = match e {
-                crate::relate::SpikeError::Store(s) => s,
-                _ => StoreError::EngineError,
-            };
+            let store_err = spike_store_error(e);
             let (status, _) = crate::server_status(&store_err).unwrap_or((500, "engine_error"));
             let env = encode_override_error(method, store_err);
             WireResponse {
@@ -716,10 +628,7 @@ fn paged_response(store: &RelateStore, wiki: &str, query: &str, nodes: bool) -> 
                 "watermark": watermark.to_string(),
             }),
         ),
-        Err(e) => match e {
-            crate::relate::SpikeError::Store(e) => store_error_response(&e),
-            _ => store_error_response(&StoreError::EngineError),
-        },
+        Err(e) => store_error_response(&spike_store_error(e)),
     }
 }
 

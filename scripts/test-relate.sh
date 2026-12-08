@@ -41,6 +41,7 @@ TARGETS=(
     relate_spine
     relate_live_feed
     relate_ragstore
+    u2b_durability
 )
 
 select=()

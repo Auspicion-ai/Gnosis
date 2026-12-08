@@ -114,6 +114,13 @@ pub struct RelateEngine {
     /// The latest committed `relate:<n>` sequence (D-2: the wire commit token).
     /// `u64::MAX` is the "no write yet" sentinel.
     last_seq: AtomicU64,
+    /// The next commit sequence a write will publish, kept one ahead of the
+    /// last observed bookmark. U2b uses it to stamp a `:Change` row **inside**
+    /// the mutation's own transaction (C-3), so the row's `seq` is the commit's
+    /// own bookmark. It is learned at open by a probe commit (the schema-init
+    /// commits make the first sequence unknowable otherwise) and re-set from
+    /// every successful bookmark.
+    next_seq: AtomicU64,
     /// Set when relate fences the handle after a failed durable write
     /// (`Error::Storage`), so the wire `durability` axis can read `"disabled"`.
     commit_failed: AtomicBool,
@@ -147,6 +154,7 @@ impl RelateEngine {
             dim,
             lexical: Mutex::new(lexical),
             last_seq: AtomicU64::new(u64::MAX),
+            next_seq: AtomicU64::new(1),
             commit_failed: AtomicBool::new(false),
         };
         engine.init_schema()?;
@@ -191,10 +199,16 @@ impl RelateEngine {
     /// caller's transaction.
     pub(crate) fn next_id(&self, counter: &str) -> SpikeResult<u64> {
         let mut c = self.db.connect()?;
+        self.next_id_on(&mut c, counter)
+    }
+
+    /// [`Self::next_id`] on a caller-held connection, so an id allocation can
+    /// share the mutation's transaction (C-3: one commit per mutation).
+    pub(crate) fn next_id_on(&self, c: &mut relate::Connection, counter: &str) -> SpikeResult<u64> {
         let mut p = BTreeMap::new();
         p.insert("name".to_string(), Value::String(counter.into()));
         let r = self.write(
-            &mut c,
+            c,
             "MERGE (m:Meta {name: $name}) \
              ON CREATE SET m.next = 0 \
              SET m.next = m.next + 1 \
@@ -202,6 +216,30 @@ impl RelateEngine {
             p,
         )?;
         Ok(as_u64(&r.rows[0][0]).unwrap_or(0))
+    }
+
+    /// Learn the live write epoch at open: the schema-init commits consume
+    /// relate's sequence before any caller mutation, and the engine exposes no
+    /// public read of the commit timestamp, so one benign `Meta` write reports
+    /// the current sequence as its own bookmark. U2b needs it to stamp the
+    /// `:Change` row inside the mutation's transaction without a wrong first
+    /// token. It is a store-owning bookkeeping commit, never a change row.
+    pub(crate) fn probe_sequence(&self) -> SpikeResult<u64> {
+        let mut c = self.db.connect()?;
+        let mut p = BTreeMap::new();
+        p.insert(
+            "now".to_string(),
+            Value::String(format!("{}", std::process::id()).into()),
+        );
+        let r = self.write(
+            &mut c,
+            "MERGE (m:Meta {name: 'relate_open'}) SET m.pid = $now",
+            p,
+        )?;
+        Ok(r.bookmark
+            .as_deref()
+            .and_then(Self::commit_seq_of)
+            .unwrap_or(0))
     }
 
     /// `createWiki` — returns `wiki-N` and the commit bookmark it landed on.
@@ -557,6 +595,9 @@ impl RelateEngine {
                 if let Some(b) = &r.bookmark {
                     if let Some(seq) = Self::commit_seq_of(b) {
                         self.last_seq.store(seq, Ordering::Release);
+                        self.next_seq
+                            .store(seq.saturating_add(1), Ordering::Release);
+                        self.commit_failed.store(false, Ordering::Release);
                     }
                 }
                 Ok(r)
@@ -575,7 +616,26 @@ impl RelateEngine {
     pub(crate) fn record_bookmark(&self, bookmark: Option<String>) {
         if let Some(seq) = bookmark.as_deref().and_then(Self::commit_seq_of) {
             self.last_seq.store(seq, Ordering::Release);
+            self.next_seq
+                .store(seq.saturating_add(1), Ordering::Release);
+            self.commit_failed.store(false, Ordering::Release);
         }
+    }
+
+    /// Restore the public commit token from the persisted change head at open
+    /// (U2b: the token is restart-comparable). This deliberately does **not**
+    /// move `next_seq`: the probe commit that follows an open already learned
+    /// the live write epoch, which may be ahead of the change head because
+    /// non-change commits (schema init, audit) also consume relate sequences.
+    pub(crate) fn record_token(&self, seq: u64) {
+        if seq > 0 {
+            self.last_seq.store(seq, Ordering::Release);
+        }
+    }
+
+    /// The next commit sequence a write will publish (see [`Self::next_seq`]).
+    pub(crate) fn next_seq(&self) -> u64 {
+        self.next_seq.load(Ordering::Acquire)
     }
 
     /// The latest committed sequence (D-2's commit token), if any write landed.
@@ -591,6 +651,11 @@ impl RelateEngine {
     /// Whether a durable write failed and relate fenced the handle.
     pub fn durability_disabled(&self) -> bool {
         self.commit_failed.load(Ordering::Acquire)
+    }
+
+    /// Latch the fenced-handle state (a commit returned `Error::Storage`).
+    pub(crate) fn fence(&self) {
+        self.commit_failed.store(true, Ordering::Release);
     }
 
     /// A fresh connection (the adapter's transaction seams use it).

@@ -16,7 +16,7 @@ use crate::{
     Triple, TriplePattern, UpdateDocumentRequest, UpdateFactRequest, Wiki, WikiId,
 };
 
-use crate::relate::{RelateStore, SpikeError};
+use crate::relate::{RelateStore, SpikeError, SpikeResult};
 
 /// A `Store`-shaped facade over [`RelateStore`] for the ported suite.
 pub struct PortStore {
@@ -32,9 +32,37 @@ impl Default for PortStore {
 }
 
 impl PortStore {
+    /// The ported-suite fixture: an in-memory store at the phase-4 width. This
+    /// is the ported tests' constructor, **not** the production boot path — the
+    /// production constructors take the dimension explicitly (Q-5), so no
+    /// silent default can poison the ANN.
     pub fn new() -> Self {
+        Self::from_inner(RelateStore::open_memory(2).expect("adapter open"))
+    }
+
+    /// An in-memory adapter at the caller's dimension (the production shape).
+    pub fn open_memory(dim: usize) -> SpikeResult<Self> {
+        Ok(Self::from_inner(RelateStore::open_memory(dim)?))
+    }
+
+    /// A durable adapter at the caller's dimension.
+    pub fn open_path(path: &str, dim: usize) -> SpikeResult<Self> {
+        Ok(Self::from_inner(RelateStore::open_path(path, dim)?))
+    }
+
+    /// **Q-5, fail closed:** a fresh store's dimension comes from the provider
+    /// at boot; with no provider there is no width, so opening fails rather
+    /// than defaulting one (a wrong width poisons the ANN).
+    pub fn open_memory_from_provider(dim: Option<usize>) -> Result<Self, StoreError> {
+        let dim = dim.ok_or(StoreError::EmbeddingUnavailable)?;
+        Ok(Self::from_inner(
+            RelateStore::open_memory(dim).map_err(store_error)?,
+        ))
+    }
+
+    fn from_inner(inner: RelateStore) -> Self {
         Self {
-            inner: RelateStore::open_memory(2).expect("adapter open"),
+            inner,
             provider: Mutex::new(None),
             state: Mutex::new(EngineState::Unavailable),
         }
@@ -510,7 +538,10 @@ impl PortStore {
             } else {
                 Some("a non-core subsystem is unavailable".into())
             },
-            durability: "in-memory".into(),
+            // The three-valued axis comes from the relate handle exactly as
+            // `RelateStore::get_engine_status_with` derives it (D-2/§2.11):
+            // a fenced handle reads `disabled`, never a silent `durable`.
+            durability: self.inner.durability_axis().to_string(),
         }
     }
 
@@ -538,10 +569,13 @@ impl PortStore {
 // as the crate-root `Store`. This impl is additive — the legacy `Store` and this
 // facade are both reachable, and nothing in the served path changes here.
 //
-// Every body delegates to the inherent method of the same name (an inherent
-// method outranks a trait method in resolution, so `self.create_document(…)`
-// inside the trait impl is the inherent one). The four **checked** operations
-// are the exception: they are new, and each delegates to its atomic counterpart
+// Every read body delegates to the inherent method of the same name (an
+// inherent method outranks a trait method in resolution, so
+// `self.create_document(…)` inside the trait impl is the inherent one). The
+// mutating bodies delegate to the adapter's **change-aware** counterparts
+// (`*_changed`), so a `RagStore` mutation also commits its `:Change` row and
+// returns that commit's token — the same surface the wire layer uses. The four
+// **checked** operations are new, and each delegates to its atomic counterpart
 // on `RelateStore` (`src/relate/store.rs`), where the equality guard and its
 // carrier write share ONE relate transaction.
 // ---------------------------------------------------------------------------
@@ -551,7 +585,15 @@ impl RagStore for PortStore {
         wiki_id: &WikiId,
         request: CreateDocumentRequest,
     ) -> Result<Document, StoreError> {
-        self.create_document(wiki_id, request).await
+        self.inner
+            .create_document_changed(
+                wiki_id,
+                &request.title,
+                request.tags.as_deref().unwrap_or(&[]),
+                request.author.as_deref(),
+            )
+            .map(|(doc, _)| doc)
+            .map_err(store_error)
     }
 
     async fn get_document(&self, document_id: &DocumentId) -> Result<Document, StoreError> {
@@ -563,23 +605,45 @@ impl RagStore for PortStore {
         document_id: &DocumentId,
         request: UpdateDocumentRequest,
     ) -> Result<Document, StoreError> {
-        self.update_document(document_id, request).await
+        self.inner
+            .update_document_meta_changed(
+                document_id,
+                &request.graph,
+                &[],
+                request.base_revision,
+                request.title.as_deref(),
+                request.tags.as_deref(),
+            )
+            .map(|(doc, _)| doc)
+            .map_err(store_error)
     }
 
     async fn delete_document(&self, document_id: &DocumentId) -> Result<(), StoreError> {
-        self.delete_document(document_id).await
+        self.inner
+            .delete_document_changed(document_id)
+            .map(|_| ())
+            .map_err(store_error)
     }
 
     async fn publish_document(&self, document_id: &DocumentId) -> Result<Document, StoreError> {
-        self.publish_document(document_id).await
+        self.inner
+            .publish_document_changed(document_id)
+            .map(|(doc, _)| doc)
+            .map_err(store_error)
     }
 
     async fn unpublish_document(&self, document_id: &DocumentId) -> Result<Document, StoreError> {
-        self.unpublish_document(document_id).await
+        self.inner
+            .unpublish_document_changed(document_id)
+            .map(|(doc, _)| doc)
+            .map_err(store_error)
     }
 
     async fn archive_document(&self, document_id: &DocumentId) -> Result<Document, StoreError> {
-        self.archive_document(document_id).await
+        self.inner
+            .archive_document_changed(document_id)
+            .map(|(doc, _)| doc)
+            .map_err(store_error)
     }
 
     async fn list_documents(
@@ -591,7 +655,10 @@ impl RagStore for PortStore {
     }
 
     async fn create_wiki(&self, name: &str) -> Result<Wiki, StoreError> {
-        self.create_wiki(name).await
+        self.inner
+            .create_wiki_changed(name)
+            .map(|(wiki, _)| wiki)
+            .map_err(store_error)
     }
 
     async fn get_wiki(&self, wiki_id: &WikiId) -> Result<Wiki, StoreError> {
@@ -929,6 +996,9 @@ impl RagStore for PortStore {
 fn store_error(e: SpikeError) -> StoreError {
     match e {
         SpikeError::Store(s) => s,
+        // C-4: a relate fence is the landed persistence-unavailable class (503),
+        // never the 502 engine-error over-approximation.
+        SpikeError::Relate(relate::Error::Storage(_)) => StoreError::PersistenceUnavailable,
         _ => StoreError::EngineError,
     }
 }
