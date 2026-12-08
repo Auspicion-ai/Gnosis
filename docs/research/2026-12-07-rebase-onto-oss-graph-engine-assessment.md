@@ -556,3 +556,13 @@ run over the adapter; parity is 20/20 (29/29 with the spine). `ragQuery` accepts
 an absent `wikiId` again (closing the slice-7 gap, and required by the no-wiki SSE
 surface). Gaps: placeholder override `commitToken`, paged reads + `/changes` not
 routed, no embeddings on the wire update, graph mode unported.
+
+### Addendum 14 — phase-1 close-out (2026-12-07)
+
+The adapter now runs the whole RagStore surface plus 15/22 wire routes, with 29
+green tests against the landed engine. D-2 (durability) and D-3 (index freshness)
+are written up as **recommendations for owner sign-off**: re-pin durability to
+relate's WAL/format and use the write's `relate:<n>` bookmark as the commit token;
+delete the derived-cache M-1…M-6 contract because relate's indexes are
+transactional. The named gaps before P1 sign-off are tabulated in
+`docs/specs/relate-rebase-review.md` §13.
