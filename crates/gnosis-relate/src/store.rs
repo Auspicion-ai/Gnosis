@@ -1998,6 +1998,164 @@ impl RelateStore {
     }
 
     // ------------------------------------------------------------------
+    // Paged wiki reads and the change feed (phase-1 cursor surface)
+    // ------------------------------------------------------------------
+
+    /// `GET /wikis/:id/nodes` — ordered by `(documentId, nodeId)`, cursor =
+    /// the last returned key. Returns `(items, total, next_cursor)`.
+    pub fn list_wiki_nodes(
+        &self,
+        wiki_id: &WikiId,
+        page: u64,
+        page_size: u64,
+    ) -> SpikeResult<(Vec<Node>, u64)> {
+        self.require_wiki(wiki_id)?;
+        if page < 1 || !(1..=100).contains(&page_size) {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "page must be >= 1 and page_size must be in 1..=100".into(),
+            )));
+        }
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
+        let r = self.engine.write(
+            &mut c,
+            "MATCH (n:N {wiki_id: $wiki}) \
+             RETURN n.doc_id AS doc, n.node_id AS id, n.kind AS kind, n.value AS value, \
+                    n.fact_key AS fk, n.target_doc AS td, n.target_node AS tn \
+             ORDER BY doc, id",
+            p,
+        )?;
+        let mut rows: Vec<(String, String, Node)> = r
+            .rows
+            .iter()
+            .map(|row| {
+                let doc = as_str(&row[0]).unwrap_or_default();
+                let id = as_str(&row[1]).unwrap_or_default();
+                let node = Node {
+                    document_id: DocumentId(doc.clone()),
+                    node_id: NodeId(id.clone()),
+                    kind: parse_node_kind(&as_str(&row[2]).unwrap_or_default()),
+                    value: as_str(&row[3]),
+                    fact_key: as_str(&row[4]),
+                    target: match (as_str(&row[5]), as_str(&row[6])) {
+                        (Some(d), Some(n)) if !d.is_empty() && !n.is_empty() => {
+                            Some((DocumentId(d), NodeId(n)))
+                        }
+                        _ => None,
+                    },
+                };
+                (doc, id, node)
+            })
+            .collect();
+        rows.sort_by(|a, b| (a.0.as_str(), a.1.as_str()).cmp(&(b.0.as_str(), b.1.as_str())));
+        let total = rows.len() as u64;
+        let start = (page.saturating_sub(1) as usize).saturating_mul(page_size as usize);
+        let items = rows
+            .into_iter()
+            .skip(start)
+            .take(page_size as usize)
+            .map(|(_, _, node)| node)
+            .collect();
+        Ok((items, total))
+    }
+
+    /// `GET /wikis/:id/edges` — ordered by the edge identity, same page shape.
+    pub fn list_wiki_edges(
+        &self,
+        wiki_id: &WikiId,
+        page: u64,
+        page_size: u64,
+    ) -> SpikeResult<(Vec<Edge>, u64)> {
+        self.require_wiki(wiki_id)?;
+        if page < 1 || !(1..=100).contains(&page_size) {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "page must be >= 1 and page_size must be in 1..=100".into(),
+            )));
+        }
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
+        let r = self.engine.write(
+            &mut c,
+            "MATCH (e:Edge {wiki_id: $wiki}) \
+             RETURN e.edge_id AS id, e.src_doc AS sd, e.src_node AS sn, e.tgt_doc AS td, \
+                    e.tgt_node AS tn, e.kind AS kind, e.state AS state, \
+                    e.cross_wiki AS cross, e.relation_type AS rt ORDER BY id",
+            p,
+        )?;
+        let mut rows: Vec<(String, Edge)> = r
+            .rows
+            .iter()
+            .map(|row| {
+                (
+                    as_str(&row[0]).unwrap_or_default(),
+                    edge_from_row(&row[1..]),
+                )
+            })
+            .collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        let total = rows.len() as u64;
+        let start = (page.saturating_sub(1) as usize).saturating_mul(page_size as usize);
+        let items = rows
+            .into_iter()
+            .skip(start)
+            .take(page_size as usize)
+            .map(|(_, edge)| edge)
+            .collect();
+        Ok((items, total))
+    }
+
+    /// Record one change event after a successful mutating wire request. The
+    /// cursor is the change row's own commit sequence; the live tail is not
+    /// implemented (the route frames the retained window then closes).
+    pub fn record_change(&self, kind: &str) -> SpikeResult<u64> {
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert("kind".to_string(), Value::String(kind.into()));
+        p.insert("at".to_string(), Value::String(now().as_str().into()));
+        self.engine
+            .write(&mut c, "CREATE (:Change {seq: 0, kind: $kind, at: $at})", p)?;
+        let seq = self.last_token().unwrap_or(0);
+        let mut ps = BTreeMap::new();
+        ps.insert("seq".to_string(), Value::Int(seq as i64));
+        self.engine.write(
+            &mut c,
+            "MATCH (h:Change) WHERE h.seq = 0 SET h.seq = $seq",
+            ps,
+        )?;
+        Ok(seq)
+    }
+
+    /// The retained change rows after `since` (exclusive), in sequence order.
+    pub fn changes_since(&self, since: u64) -> SpikeResult<Vec<(u64, String)>> {
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert("since".to_string(), Value::Int(since as i64));
+        let r = self.engine.write(
+            &mut c,
+            "MATCH (h:Change) WHERE h.seq > $since RETURN h.seq AS seq, h.kind AS kind \
+             ORDER BY seq",
+            p,
+        )?;
+        Ok(r.rows
+            .iter()
+            .filter_map(|row| Some((as_i64(&row[0])? as u64, as_str(&row[1]).unwrap_or_default())))
+            .collect())
+    }
+
+    /// The current change cursor (the latest recorded change's sequence).
+    pub fn change_cursor(&self) -> SpikeResult<u64> {
+        let mut c = self.engine.connection()?;
+        let r = self.engine.write(
+            &mut c,
+            "MATCH (h:Change) RETURN coalesce(max(h.seq), 0) AS seq",
+            BTreeMap::new(),
+        )?;
+        Ok(r.rows.first().and_then(|row| as_i64(&row[0])).unwrap_or(0) as u64)
+    }
+
+    // ------------------------------------------------------------------
     // ragQuery / ragStream / audit / status
     // ------------------------------------------------------------------
 

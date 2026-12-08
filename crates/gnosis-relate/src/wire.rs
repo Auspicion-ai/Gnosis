@@ -84,6 +84,14 @@ pub fn handle(store: &RelateStore, verb: &str, path_and_query: &str, body: &str)
                 ),
             }
         }
+        ("GET", p) if p.starts_with("/wikis/") && p.ends_with("/nodes") => {
+            let wiki = &p["/wikis/".len()..p.len() - "/nodes".len()];
+            paged_response(store, wiki, query.unwrap_or(""), true)
+        }
+        ("GET", p) if p.starts_with("/wikis/") && p.ends_with("/edges") => {
+            let wiki = &p["/wikis/".len()..p.len() - "/edges".len()];
+            paged_response(store, wiki, query.unwrap_or(""), false)
+        }
         ("GET", p) if p.starts_with("/wikis/") => {
             let id = &p["/wikis/".len()..];
             dispatch(
@@ -106,6 +114,7 @@ pub fn handle(store: &RelateStore, verb: &str, path_and_query: &str, body: &str)
                 },
             )
         }
+        ("GET", "/changes") => changes_response(store, query.unwrap_or("")),
         ("GET", "/engine/status") => status_response(store),
         ("POST", "/engine/maintenance") => maintenance_response(store),
         (
@@ -181,11 +190,16 @@ fn dispatch(store: &RelateStore, method: CrudMethod, args: CrudRequestArgs) -> W
     };
     match result {
         Ok(result) => {
-            let env = encode_crud_response_with_token(method, result, store.last_token());
+            let body = encode_crud_response_with_token(method, result, store.last_token())
+                .to_json()
+                .unwrap_or_default();
+            if gnosis::crud::is_mutating(&method) {
+                let _ = store.record_change(method.method_str());
+            }
             WireResponse {
                 status: 200,
                 content_type: JSON,
-                body: env.to_json().unwrap_or_default(),
+                body,
             }
         }
         Err(e) => {
@@ -452,4 +466,106 @@ fn store_error_response(e: &StoreError) -> WireResponse {
         content_type: JSON,
         body: env.to_json().unwrap_or_default(),
     }
+}
+
+fn parse_common_query(query: &str) -> (u64, u64, Option<String>, u64) {
+    let mut page = 1u64;
+    let mut page_size = 20u64;
+    let mut cursor = None;
+    let mut since = 0u64;
+    for pair in query.split('&') {
+        let (k, v) = match pair.split_once('=') {
+            Some(kv) => kv,
+            None => continue,
+        };
+        match k {
+            "page" => page = v.parse().unwrap_or(1),
+            "page_size" => page_size = v.parse().unwrap_or(20),
+            "cursor" => cursor = Some(percent_decode(v)),
+            "since" => since = v.parse().unwrap_or(0),
+            _ => {}
+        }
+    }
+    (page, page_size, cursor, since)
+}
+
+fn paged_response(store: &RelateStore, wiki: &str, query: &str, nodes: bool) -> WireResponse {
+    let (requested_page, page_size, cursor, _) = parse_common_query(query);
+    let wiki_id = WikiId(wiki.to_string());
+    let watermark = store.last_token().unwrap_or(0);
+    // The landed resume token is `"<watermark>:<page>"`; a token naming the same
+    // watermark continues at its page, any other snapshot restarts at page 1.
+    let page = match cursor.as_deref() {
+        Some(t) => match t.split_once(':') {
+            Some((w, p)) => match (w.parse::<u64>(), p.parse::<u64>()) {
+                (Ok(w), Ok(p)) if w == watermark && p >= 1 => p,
+                _ => requested_page,
+            },
+            None => t.parse::<u64>().unwrap_or(requested_page),
+        },
+        None => requested_page,
+    };
+    let result = if nodes {
+        store
+            .list_wiki_nodes(&wiki_id, page, page_size)
+            .map(|(items, total)| (json!(items), total))
+    } else {
+        store
+            .list_wiki_edges(&wiki_id, page, page_size)
+            .map(|(items, total)| (json!(items), total))
+    };
+    match result {
+        Ok((items, total)) => WireResponse::json(
+            200,
+            json!({
+                "items": items,
+                "total": total,
+                "page": page,
+                "page_size": page_size,
+                "cursor": format!("{watermark}:{}", page.saturating_add(1)),
+                "watermark": watermark.to_string(),
+            }),
+        ),
+        Err(e) => match e {
+            crate::SpikeError::Store(e) => store_error_response(&e),
+            _ => store_error_response(&StoreError::EngineError),
+        },
+    }
+}
+
+fn changes_response(store: &RelateStore, query: &str) -> WireResponse {
+    let (_, _, _, since) = parse_common_query(query);
+    let cursor = store.change_cursor().unwrap_or_default();
+    let mut body =
+        format!("event: cursor\ndata: {{\"type\":\"cursor\",\"cursor\":\"{cursor}\"}}\n\n");
+    if let Ok(events) = store.changes_since(since) {
+        for (seq, kind) in events {
+            body.push_str(&format!(
+                "event: change\ndata: {{\"type\":\"change\",\"cursor\":\"{seq}\",\"kind\":\"{kind}\"}}\n\n"
+            ));
+        }
+    }
+    WireResponse {
+        status: 200,
+        content_type: "text/event-stream",
+        body,
+    }
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(byte) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(byte as char);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
 }

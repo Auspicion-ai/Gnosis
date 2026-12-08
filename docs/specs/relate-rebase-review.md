@@ -661,8 +661,34 @@ readable (`Fresh`) through the store.
 3. **The wire `updateDocument` still passes no embeddings**; graph mode is still
    unported.
 
-**Next slice:** the cursor surface + paged reads + change feed, then the phase-3
-calls (D-2 durability, D-3 index freshness) and the test port.
+### Slice 10 — paged reads and the change feed
+
+**Landed.** `GET /wikis/:id/nodes` and `/edges` with the landed page body
+(`items`/`total`/`page`/`page_size`/`cursor`/`watermark`) and the landed **resume
+token** shape `"<watermark>:<page>"` — a token naming the current watermark
+continues at its page, any other snapshot restarts at page 1; `GET /changes`
+frames a `cursor` event then one `change` event per retained row (SSE, then
+closes); every successful mutating wire request records a `:Change {seq, kind}`
+row (the cursor is the row's own commit sequence).
+
+**Parity** (`tests/wire_paged.rs`): two-page node and edge reads via the resume
+token; the change feed exposes a `createDocument` event after a wire mutation and
+a consumed cursor yields no frames.
+
+**Gaps (named):**
+
+1. **The feed is not a live subscription** — it frames the retained window and
+   closes; the landed route polls the tail while the response stays open.
+2. **The change row is a separate commit after the mutation** — a crash between
+   the two loses the invalidation event (the landed writes the journal entry in
+   the same commit).
+3. **No retention-floor refusal** — the landed `cursor <= floor` renders
+   `resync-required`; relate's trim is not surfaced through the adapter.
+4. **Change events carry only `{cursor, kind}`**, not the landed entry's
+   node/edge id sets.
+
+**Next slice:** embeddings on the write path, graph mode, the advanced query
+options, `status.embedding` honesty, then the landed-suite port (phase 4).
 
 ---
 

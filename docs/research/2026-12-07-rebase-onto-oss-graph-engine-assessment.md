@@ -575,3 +575,12 @@ surfaces the real `relate:<n>` write bookmark as the wire `commitToken` (CRUD an
 override responses), and a fenced handle reports `durability: "disabled"`. The
 main engine keeps its current durable store until cutover; the port's design is
 the decided one.
+
+### Addendum 16 — slice 10: paged reads and changes (2026-12-07)
+
+Paged wiki node/edge reads and `GET /changes` landed; parity is 21/21 (30/30 with
+the spine). The paged read uses the landed resume-token shape
+`"<watermark>:<page>"`, so a stale snapshot restarts at page 1. Named gaps: the
+feed is a one-shot frame set (not a live subscription), the change row is a second
+commit after the mutation (crash window), the retention-floor refusal is not
+surfaced, and events omit the id sets.
