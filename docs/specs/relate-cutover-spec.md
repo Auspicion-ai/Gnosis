@@ -543,6 +543,17 @@ supervisor proceeds without further checkpoints.
   and the 117 retired targets. The shim cannot be `#[cfg(test)]`: integration
   tests link a lib built without that cfg, so it must stay public until U3.
   U1b must not claim D-3.
+- **U5a path correction (2026-12-08).** The pre-fold spike paths cited in §1.2,
+  §3.2 and §3.4 (`src/relate/lib.rs`, and the spike's own `store.rs`/`wire.rs`
+  line ranges) are **dated records**: after the fold there is **no**
+  `src/relate/lib.rs`, and the functions those cells cite resolve in the files
+  this section lists — `open_path` `src/relate/mod.rs:136`,
+  `last_token` `:641`, `durability_disabled` `:651`,
+  `rebuild_lexical` `:141` (called) / `:556` (defined); `change_retention` /
+  `set_change_retention` stay in `src/relate/store.rs` (`:204`/`:4114`). The
+  earlier bullet's claim (every path citation above is resolved) is true of the
+  cells **this pass** re-pointed and is **not** a blanket claim about every path
+  in §3/§4 — reported here, not rewritten.
 
 ## 12. U1b landed (2026-12-08) — the trait surface, and the revised sequencing
 

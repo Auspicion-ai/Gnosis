@@ -1104,7 +1104,33 @@ status handler stays the landed one.
 `state:"Degraded"`, `embedding:true`, `vector:false`, `lastError` set. New target
 `wire::status_projection_distinguishes_degraded_from_unavailable` pins all three
 states. This closes the unit-9 divergence note.
-### Phase-4 close-out (units 7–12)
+### Phase-4 close-out (units 7–12) — SUPERSEDED BY THE CUTOVER (U5a, 2026-12-08)
+
+**LANDED RECORD (2026-12-08).** The cutover track this section queued **has
+landed**: the gate-1 decision record is `docs/specs/relate-cutover-spec.md` §1–§9
+with the Q-1…Q-5 answers in §10, and the per-unit landings are **§11–§17** — U1a
+(the adapter folded in as `gnosis::relate`), U1b (`RagStore for PortStore`), U3
+(the 117 retired attributes; FS-14 reserved), U2a (the legacy derived seam gone),
+U2b (the adapter's durable surface), U1c (`gnosis-server` serves the adapter), U4
+(C-1: the crate-root `Store` **is** the adapter) — i.e. **D-2 and D-3 realized**.
+**Measured, as recorded in §17 (this pass ran no `cargo` command):** full suite
+**1,343 passed / 0 failed / 5 ignored** (74 result lines),
+`scripts/test-relate.sh` **282 / 0 / 5**, clippy + fmt clean. Branch
+`rebase/relate-option-a` only — `main` untouched, nothing pushed.
+
+**What remains** (named in `relate-cutover-spec.md` §17; not restated here):
+(a) **legacy-store removal** — `gnosis::LegacyStore` (the doc-hidden oracle),
+`src/store/durable.rs` and the legacy `VectorIndex` export retire once the **43**
+remaining oracle consumers are re-homed; (b) the **named U2 gaps** —
+wire-reachable change rows for plain fact/triple/reference/embed/community
+mutations, the 409 `ConflictError` mapping, and per-call token behaviour under
+contention.
+
+**The four-item queue below is the dated pre-cutover record** (kept verbatim, per
+the supersede-in-place convention); **none of its items is live work.** Its item 4
+capability list (`multiQuery`, the binary vector field, the two slow determinism
+fixtures) was **not** adjudicated by the cutover and is carried by the review
+sections that own it, not by this note.
 
 **Landed on `rebase/relate-option-a`:** the live axum host over the wire
 dispatcher (unit 7), the landed transport-auth seam end to end (8), the optional
@@ -1117,6 +1143,7 @@ the landed Degraded-wired provider projection (12).
 warnings; fmt check clean. Branch only — `main` untouched, nothing pushed.
 
 **Remaining: the cutover track (each item needs its own spec/unit gate):**
+**SUPERSEDED (U5a, 2026-12-08) — the queue below is the dated record its four items were written into; the in-force state is the LANDED RECORD at the head of this section.**
 
 1. **D-2 durability cutover** — re-pin the main engine's durability to relate's
    WAL/format; the commit token becomes the write's `relate:<n>` bookmark (the
