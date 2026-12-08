@@ -869,9 +869,27 @@ seeded vectors as node embeddings), `snapshot`, `epoch`, `rag_query`,
    `title/tags` into every node's text, so a document is retrievable by its
    title; the adapter indexed node text only. Fixed in the sidecar write.
 
-**Remaining target:** `retrieval_stack` (19 — its tests seed the landed's
-in-memory `VectorIndex` directly; the rag target's snapshot shim now covers the
-same surface) and the wire conformance/property targets. `graph_integration` (66),
+### Phase-4 unit 6 — the retrieval-stack target
+
+**Landed.** `tests/retrieval_stack_integration.rs`: **17 passed / 0 failed /
+2 ignored** (the ignores carry reasons: the landed in-memory binary default-pool
+case, since relate's ANN has no binary field and `binaryFirstPass` degrades to the
+full search by contract; and `multiQuery`, explicitly refused). The facade's
+`bm25_search` now reports `LexicalIndexUnavailable` on a document-less wiki, and
+`vector_search` scores the seeded snapshot directly — wiki-scoped cosine, the
+binary first-pass (Hamming) when binary codes are seeded, and the
+pool-zero validation.
+
+**Two parity corrections found by the oracle:**
+
+1. **Compression's `filter` threshold** — the landed keeps a snippet at
+   `hits / tokens >= 0.25`, not "contains any query term"; the adapter's filter
+   was too permissive (a diluted snippet survived).
+2. **Binary sign rule** — the coarse code is `x > 0.0` (not `>=`), matching the
+   landed `binary_code`.
+
+**Remaining:** the wire conformance/property targets (and the two documented
+wire gaps: the live change tail and real retention). `graph_integration` (66),
 `facts_integration` (36), `consistency_integration` (22), `rag_query_integration`
 (34), `retrieval_stack` (19), `agent_memory` (6), the wire/CRUD conformance and
 property targets, and the two concurrency tests after the `Sync` refactor. The

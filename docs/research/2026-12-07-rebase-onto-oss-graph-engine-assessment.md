@@ -661,3 +661,11 @@ fixture). Two more real bugs were fixed: hybrid must degrade the vector leg when
 no provider is wired (it returned `EmbeddingUnavailable`), and the lexical leg
 must index document titles/tags (a doc is retrievable by its title). The branch
 holds **245 passing tests** across six ported landed targets.
+
+### Addendum 26 — phase-4 unit 6: the retrieval-stack target (2026-12-07)
+
+The retrieval-stack target runs on the adapter: 17 passed / 0 failed / 2 ignored
+(binary default-pool — no binary field on relate's ANN; multiQuery — refused).
+The oracle corrected two details: compression's `hits/tokens >= 0.25` threshold
+and the binary sign rule (`> 0.0`). Seven landed targets are now ported; the
+branch holds 262 passing tests (5 documented ignores).

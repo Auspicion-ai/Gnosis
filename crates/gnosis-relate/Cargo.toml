@@ -27,3 +27,6 @@ gnosis = { path = "../.." }
 [dev-dependencies]
 tokio = { version = "1", features = ["full", "test-util"] }
 tempfile = "3"
+# The retrieval-stack target builds a reqwest-based mock provider.
+reqwest = { version = "0.12", features = ["json"] }
+wiremock = "0.6"

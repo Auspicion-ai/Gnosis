@@ -3249,7 +3249,14 @@ impl RelateStore {
                     tokenize(query).into_iter().collect();
                 results
                     .into_iter()
-                    .filter(|r| tokenize(&r.snippet).into_iter().any(|t| terms.contains(&t)))
+                    .filter(|r| {
+                        let tokens = tokenize(&r.snippet);
+                        if tokens.is_empty() {
+                            return false;
+                        }
+                        let hits = tokens.iter().filter(|t| terms.contains(*t)).count() as f64;
+                        hits / tokens.len() as f64 >= 0.25
+                    })
                     .collect()
             }
             gnosis::CompressionMode::Extract | gnosis::CompressionMode::Graph => results,
