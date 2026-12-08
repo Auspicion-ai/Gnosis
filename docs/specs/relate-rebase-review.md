@@ -725,8 +725,26 @@ has no target/edge matches the landed empty-result-plus-`blockedBy` shape.
 `node_matches_filters`), and a reference root's snippet uses its own `value` (the
 landed uses `node_snippet`).
 
-**Remaining:** the advanced query options (`multiQuery`/`expand`/`compression`/
-`subTaskDag`), the live change feed + retention-floor refusal, and the
+### Slice 13 — snippets, compression, expand-parent, multiQuery refusal
+
+**Landed.** Result **snippets** are populated from node text in every mode;
+`compression: filter` keeps only query-relevant snippets (`extract`/`graph` stay
+pass-through, as in the landed engine); `expand: parent` fills
+`parent {documentId, title, snippet, stale}` for the first `maxParentContext`
+results (staleness from `Embed`/`Crosslink` edges). **`multiQuery` is explicitly
+refused** with a `ValidationError` (the close-out's "implement or refuse" choice)
+rather than silently ignored; `subTaskDag` remains validated-only, matching the
+landed engine.
+
+**Parity** (`tests/parity.rs`, 20/20 with the earlier nineteen): every snippet is
+non-empty; `compression: filter` returns the same ids as the landed engine;
+`expand: parent` returns the same parent `{documentId, title, stale}` and only
+the first result is expanded; the multiQuery refusal is asserted.
+
+**Gap status:** snippet/compression/expand parts of gap 5 closed; `multiQuery`
+refused (documented), `subTaskDag` validated-only.
+
+**Remaining:** the live change feed + retention-floor refusal, and the
 landed-suite port (phase 4).
 
 ---

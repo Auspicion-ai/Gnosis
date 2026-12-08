@@ -2395,14 +2395,18 @@ impl RelateStore {
         let results = match mode {
             QueryMode::Flat => {
                 let hits = self.engine.bm25_opt(wiki_str, query, top_k)?;
-                hits.into_iter().map(item_from_hit).collect()
+                hits.into_iter()
+                    .map(|h| self.item_with_snippet(h))
+                    .collect()
             }
             QueryMode::Vector => {
                 let provider =
                     provider.ok_or(SpikeError::Store(StoreError::EmbeddingUnavailable))?;
                 let qvec = embed_query(query, options, provider).await?;
                 let hits = self.engine.vector_opt(wiki_str, &qvec, top_k)?;
-                hits.into_iter().map(item_from_hit).collect()
+                hits.into_iter()
+                    .map(|h| self.item_with_snippet(h))
+                    .collect()
             }
             QueryMode::Hybrid => {
                 let provider =
@@ -2431,10 +2435,13 @@ impl RelateStore {
                 fused
                     .into_iter()
                     .map(|(d, n)| RagResultItem {
+                        snippet: self
+                            .node_value_opt(&d, &n)
+                            .unwrap_or_default()
+                            .unwrap_or_default(),
                         document_id: DocumentId(d),
                         node_id: NodeId(n),
                         score,
-                        snippet: String::new(),
                         source: Source::Local,
                         parent: None,
                         stale: None,
@@ -2466,6 +2473,12 @@ impl RelateStore {
             }),
             QueryMode::Graph => unreachable!("graph returns early"),
         };
+        let results = self.apply_compression(
+            results,
+            query,
+            options.compression.unwrap_or(gnosis::CompressionMode::None),
+        );
+        let results = self.apply_expand(results, options);
         let result = RagResult {
             query: query.to_string(),
             results,
@@ -2612,7 +2625,10 @@ impl RelateStore {
         top_k: usize,
     ) -> SpikeResult<Vec<RagResultItem>> {
         let hits = self.engine.bm25(&wiki_id.0, query, top_k)?;
-        Ok(hits.into_iter().map(item_from_hit).collect())
+        Ok(hits
+            .into_iter()
+            .map(|h| self.item_with_snippet(h))
+            .collect())
     }
 
     pub fn vector(
@@ -2622,7 +2638,10 @@ impl RelateStore {
         top_k: usize,
     ) -> SpikeResult<Vec<RagResultItem>> {
         let hits = self.engine.vector(&wiki_id.0, query_vector, top_k)?;
-        Ok(hits.into_iter().map(item_from_hit).collect())
+        Ok(hits
+            .into_iter()
+            .map(|h| self.item_with_snippet(h))
+            .collect())
     }
 
     pub fn hybrid(
@@ -2659,6 +2678,103 @@ impl RelateStore {
     // ------------------------------------------------------------------
     // Internals
     // ------------------------------------------------------------------
+
+    fn item_with_snippet(&self, h: crate::Hit) -> RagResultItem {
+        let snippet = self
+            .node_value_opt(&h.document_id, &h.node_id)
+            .unwrap_or_default()
+            .unwrap_or_default();
+        RagResultItem {
+            document_id: DocumentId(h.document_id),
+            node_id: NodeId(h.node_id),
+            score: h.score,
+            snippet,
+            source: Source::Local,
+            parent: None,
+            stale: None,
+        }
+    }
+
+    fn parent_for(&self, doc: &DocumentId, node: &NodeId) -> gnosis::RagParent {
+        let mut c = self.engine.connection().ok();
+        let mut title = String::new();
+        if let Some(c) = c.as_mut() {
+            let mut p = BTreeMap::new();
+            p.insert("doc".to_string(), Value::String(doc.0.as_str().into()));
+            if let Ok(r) =
+                self.engine
+                    .write(c, "MATCH (d:Doc {doc_id: $doc}) RETURN d.title AS title", p)
+            {
+                title = r
+                    .rows
+                    .first()
+                    .and_then(|row| as_str(&row[0]))
+                    .unwrap_or_default();
+            }
+        }
+        let stale = self.reference_is_stale(doc, node).unwrap_or(false);
+        gnosis::RagParent {
+            document_id: doc.clone(),
+            title,
+            snippet: self
+                .node_value_opt(&doc.0, &node.0)
+                .unwrap_or_default()
+                .unwrap_or_default(),
+            stale,
+        }
+    }
+
+    fn reference_is_stale(&self, doc: &DocumentId, node: &NodeId) -> SpikeResult<bool> {
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert("doc".to_string(), Value::String(doc.0.as_str().into()));
+        p.insert("node".to_string(), Value::String(node.0.as_str().into()));
+        let r = self.engine.write(
+            &mut c,
+            "MATCH (e:Edge {doc_id: $doc, src_node: $node}) \
+             WHERE e.kind IN ['Embed', 'Crosslink'] AND e.state = 'Stale' \
+             RETURN count(e) AS n",
+            p,
+        )?;
+        Ok(r.rows.first().and_then(|row| as_i64(&row[0])).unwrap_or(0) > 0)
+    }
+
+    fn apply_compression(
+        &self,
+        results: Vec<RagResultItem>,
+        query: &str,
+        mode: gnosis::CompressionMode,
+    ) -> Vec<RagResultItem> {
+        match mode {
+            gnosis::CompressionMode::None => results,
+            gnosis::CompressionMode::Filter => {
+                let terms: std::collections::HashSet<String> =
+                    tokenize(query).into_iter().collect();
+                results
+                    .into_iter()
+                    .filter(|r| tokenize(&r.snippet).into_iter().any(|t| terms.contains(&t)))
+                    .collect()
+            }
+            gnosis::CompressionMode::Extract | gnosis::CompressionMode::Graph => results,
+        }
+    }
+
+    fn apply_expand(
+        &self,
+        mut results: Vec<RagResultItem>,
+        options: &RagQueryOptions,
+    ) -> Vec<RagResultItem> {
+        if options.expand != Some(gnosis::ExpandMode::Parent) {
+            return results;
+        }
+        let cap = options.max_parent_context.unwrap_or(5) as usize;
+        for (i, r) in results.iter_mut().enumerate() {
+            if i < cap {
+                r.parent = Some(self.parent_for(&r.document_id, &r.node_id));
+            }
+        }
+        results
+    }
 
     fn require_wiki(&self, wiki_id: &WikiId) -> SpikeResult<()> {
         let mut c = self.engine.connection()?;
@@ -2847,6 +2963,13 @@ fn validate_rag_options(query: &str, options: &RagQueryOptions) -> SpikeResult<(
                 "multiQuery.n must be a positive integer".into(),
             )));
         }
+        if mq.enabled {
+            // Explicit refusal (the close-out's "implement or refuse"): the
+            // adapter has no deterministic expansion yet.
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "multiQuery is not supported by the adapter yet".into(),
+            )));
+        }
     }
     if let Some(true) = options.binary_first_pass {
         if options.binary_candidate_pool == Some(0) {
@@ -2911,6 +3034,13 @@ fn triple_from_row(row: &[Value]) -> Triple {
         relation_type: relation,
         created_at: as_str(&row[5]).unwrap_or_default(),
     }
+}
+
+fn tokenize(s: &str) -> Vec<String> {
+    s.split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(|t| t.to_lowercase())
+        .collect()
 }
 
 fn loc_key(doc: &DocumentId, node: &NodeId) -> String {
@@ -3047,18 +3177,6 @@ fn parse_authorship_authority(s: &str) -> Authority {
         "HumanJunior" => Authority::HumanJunior,
         "HumanSenior" => Authority::HumanSenior,
         _ => Authority::System,
-    }
-}
-
-fn item_from_hit(h: crate::Hit) -> RagResultItem {
-    RagResultItem {
-        document_id: DocumentId(h.document_id),
-        node_id: NodeId(h.node_id),
-        score: h.score,
-        snippet: String::new(),
-        source: Source::Local,
-        parent: None,
-        stale: None,
     }
 }
 

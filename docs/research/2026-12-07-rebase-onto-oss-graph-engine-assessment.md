@@ -600,3 +600,10 @@ spine). The walk, the trace steps, citations and the empty-result `blockedBy`
 all match the landed engine. Named gaps: graph-root filters ignored, and the
 reference-root snippet differs cosmetically. Gap 4 from the close-out table is
 closed.
+
+### Addendum 19 — slice 13: snippets, compression, expand, multiQuery (2026-12-07)
+
+Snippets, `compression: filter` and `expand: parent` landed and match the landed
+engine; `multiQuery` is explicitly refused rather than silently ignored, and
+`subTaskDag` stays validated-only. Parity is 24/24 (33/33 with the spine). The
+only retrieval-option gap left is multiQuery (refused, documented).

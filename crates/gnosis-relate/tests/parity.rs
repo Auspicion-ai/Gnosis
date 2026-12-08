@@ -2205,3 +2205,86 @@ async fn graph_mode_matches() {
     assert_eq!(gb.blocked_by, rb.blocked_by);
     assert!(gb.blocked_by.is_some());
 }
+
+// ---------------------------------------------------------------------------
+// Slice 13: snippets, compression, expand-parent, multiQuery refusal
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn compression_and_expand_match() {
+    let (g, gf) = seed_gnosis().await;
+    let (r, _rf) = seed_adapter();
+    let wiki = gf.wiki_a.clone();
+
+    // Snippets are populated.
+    let rh = r
+        .rag_query(
+            "quartz",
+            &RagQueryOptions {
+                wiki_id: Some(wiki.clone()),
+                top_k: Some(5),
+                mode: Some(QueryMode::Flat),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .expect("r flat");
+    assert!(rh.results.iter().all(|i| !i.snippet.is_empty()));
+
+    // compression=filter keeps only query-relevant snippets.
+    let filtered = RagQueryOptions {
+        wiki_id: Some(wiki.clone()),
+        top_k: Some(5),
+        mode: Some(QueryMode::Flat),
+        compression: Some(gnosis::CompressionMode::Filter),
+        ..Default::default()
+    };
+    let gq = g.rag_query("quartz", &filtered).await.expect("g filter");
+    let rq = r
+        .rag_query("quartz", &filtered, None)
+        .await
+        .expect("r filter");
+    let ids = |v: &[gnosis::RagResultItem]| -> Vec<(String, String)> {
+        v.iter()
+            .map(|i| (i.document_id.0.clone(), i.node_id.0.clone()))
+            .collect()
+    };
+    assert_eq!(ids(&gq.results), ids(&rq.results));
+
+    // expand=parent fills the parent for the first maxParentContext results.
+    let expanded = RagQueryOptions {
+        wiki_id: Some(wiki.clone()),
+        top_k: Some(3),
+        mode: Some(QueryMode::Flat),
+        expand: Some(gnosis::ExpandMode::Parent),
+        max_parent_context: Some(1),
+        ..Default::default()
+    };
+    let gq = g.rag_query("quartz", &expanded).await.expect("g expand");
+    let rq = r
+        .rag_query("quartz", &expanded, None)
+        .await
+        .expect("r expand");
+    let parent = |v: &[gnosis::RagResultItem]| {
+        v.first()
+            .and_then(|i| i.parent.as_ref())
+            .map(|p| (p.document_id.0.clone(), p.title.clone(), p.stale))
+    };
+    assert_eq!(parent(&gq.results), parent(&rq.results));
+    assert!(rq.results.iter().skip(1).all(|i| i.parent.is_none()));
+
+    // multiQuery is explicitly refused (the close-out's implement-or-refuse).
+    let mq = RagQueryOptions {
+        wiki_id: Some(wiki),
+        multi_query: Some(gnosis::MultiQueryOptions {
+            enabled: true,
+            n: 2,
+        }),
+        ..Default::default()
+    };
+    assert!(matches!(
+        r.rag_query("quartz", &mq, None).await.expect_err("r mq"),
+        gnosis_relate::SpikeError::Store(StoreError::ValidationError(_))
+    ));
+}
