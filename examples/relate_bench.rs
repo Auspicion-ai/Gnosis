@@ -13,11 +13,11 @@
 
 use std::time::{Duration, Instant};
 
+use gnosis::relate::{RelateEngine, SpikeNode};
 use gnosis::{
     CreateDocumentRequest, Edge, EdgeKind, Graph, Node, NodeId, NodeKind, RagStore, Store,
     UpdateDocumentRequest,
 };
-use gnosis::relate::{RelateEngine, SpikeNode};
 
 const DIM: usize = 64;
 

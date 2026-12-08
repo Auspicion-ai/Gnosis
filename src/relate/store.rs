@@ -2552,6 +2552,512 @@ impl RelateStore {
     }
 
     // ------------------------------------------------------------------
+    // §A2 — the four CHECKED operations over the adapter (U1b, ADDITIVE)
+    //
+    // `docs/specs/a2-override-routes-spec.md` §5.2 pins the four checked
+    // operations and their body-level requirement: the `presented` `Authorship`
+    // is compared with the value the record will carry, and the comparison and
+    // the carrier mutation share **one critical section**, so a differing
+    // presentation is refused before anything is written.
+    //
+    // The adapter's critical section is a **relate explicit transaction**
+    // (`Connection::begin()` … `commit()` / `rollback()`): the capture, the
+    // comparison and every carrier statement run on the one connection inside
+    // the one transaction, so a concurrent committed change that would
+    // invalidate the comparison surfaces as relate's `Error::Conflict` at
+    // commit (retryable) rather than as a silent lost update, and a refusal
+    // `rollback`s — no carrier write survives, no revision moves, no bookmark
+    // advances and no `:Change` row is recorded. **Named gap:** the adapter's
+    // plain surfaces above are per-statement auto-commit reads-then-writes; the
+    // checked copies are the ones that carry the atomicity, which is why they
+    // are separate entry points (the landed `Store` split is the same).
+    //
+    // These are called ONLY from the adapter's `RagStore` impl
+    // (`src/relate/port.rs`) and mirror the landed `Store`'s four checked
+    // operations (`src/store/mod.rs`). The plain surfaces are untouched, so
+    // every moved `relate_*` test keeps its behaviour. The returned `u64` is
+    // the `seq` of THIS call's own commit (the `relate:<n>` bookmark), never a
+    // re-read of the store head.
+    // ------------------------------------------------------------------
+
+    /// Record a commit's bookmark and return the `seq` it published — the
+    /// `u64` the four checked operations return. `relate`'s bookmark is
+    /// `relate:<n>`; a commit that reports no bookmark (defensive: both the
+    /// in-memory and the durable stores do report one) falls back to the store
+    /// head rather than inventing a value.
+    fn commit_seq(&self, bookmark: Option<String>) -> u64 {
+        let seq = bookmark.as_deref().and_then(RelateEngine::commit_seq_of);
+        self.engine.record_bookmark(bookmark);
+        seq.or_else(|| self.engine.last_token()).unwrap_or(0)
+    }
+
+    /// §5.2 route 1 — `declare_community_checked`, the **vacuous** guard: the
+    /// community id is store-generated, so there is no pre-image and
+    /// `would_record` **is** `presented`. The declaration therefore cannot
+    /// refuse; the equality is stated so a reader does not have to infer the
+    /// route's vacuity from a missing comparison.
+    pub fn declare_community_checked(
+        &self,
+        node_ids: &[(DocumentId, NodeId)],
+        options: &DeclareCommunityOptions,
+        authorship: &Authorship,
+    ) -> SpikeResult<(Community, u64)> {
+        self.require_wiki(&options.wiki_id)?;
+        if node_ids.is_empty() {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "a community requires at least one member node".into(),
+            )));
+        }
+        if options.summary.is_empty() {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "community summary must be non-empty".into(),
+            )));
+        }
+        // §5.2 route 1: no comparison operand — the record does not exist yet.
+        let would_record = *authorship;
+        debug_assert!(
+            would_record == *authorship,
+            "route 1 is vacuous by absence of a pre-image: `would_record` is `presented`"
+        );
+        let n = self.engine.next_id("id")?;
+        let community_id = format!("comm-{n}");
+        let mut c = self.engine.connection()?;
+        c.begin()?;
+        let mut p = BTreeMap::new();
+        p.insert(
+            "id".to_string(),
+            Value::String(community_id.as_str().into()),
+        );
+        p.insert(
+            "wiki".to_string(),
+            Value::String(options.wiki_id.0.as_str().into()),
+        );
+        p.insert(
+            "summary".to_string(),
+            Value::String(options.summary.as_str().into()),
+        );
+        p.insert("members".to_string(), members_value(node_ids));
+        p.insert(
+            "src".to_string(),
+            Value::String(authorship_source_str(would_record.source).into()),
+        );
+        p.insert(
+            "auth".to_string(),
+            Value::String(authorship_authority_str(would_record.authority).into()),
+        );
+        let written = self.engine.write(
+            &mut c,
+            "CREATE (c:Community {community_id: $id, wiki_id: $wiki, summary: $summary, \
+                                  state: 'Fresh', members: $members, auth_source: $src, \
+                                  auth_authority: $auth})",
+            p,
+        );
+        let seq = match written {
+            Ok(_) => self.commit_seq(c.commit()?),
+            Err(e) => {
+                let _ = c.rollback();
+                return Err(e);
+            }
+        };
+        let community = self.get_community(&CommunityId(community_id))?;
+        Ok((community, seq))
+    }
+
+    /// §5.2 route 2 — `update_community_summary_checked`: `would_record` is the
+    /// record's **CURRENT** `authorship`, captured and compared against
+    /// `presented` in the same transaction that writes the summary. A
+    /// differing presentation is `ValidationError` before any write; the
+    /// transaction is rolled back, so nothing lands.
+    pub fn update_community_summary_checked(
+        &self,
+        community_id: &CommunityId,
+        summary: &str,
+        authorship: &Authorship,
+    ) -> SpikeResult<(Community, u64)> {
+        if summary.is_empty() {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "community summary must be non-empty".into(),
+            )));
+        }
+        let mut c = self.engine.connection()?;
+        c.begin()?;
+        let outcome = (|| -> SpikeResult<()> {
+            let mut p = BTreeMap::new();
+            p.insert(
+                "id".to_string(),
+                Value::String(community_id.0.as_str().into()),
+            );
+            let current = self.engine.write(
+                &mut c,
+                "MATCH (c:Community {community_id: $id}) \
+                 RETURN c.auth_source AS src, c.auth_authority AS auth",
+                p,
+            )?;
+            let row = current
+                .rows
+                .first()
+                .ok_or(SpikeError::Store(StoreError::CommunityNotFound))?;
+            // §5.2 route 2 / §5.3 item 6: the record's CURRENT value is the
+            // comparison operand, and equality is on BOTH components.
+            let would_record = Authorship {
+                source: parse_authorship_source(&as_str(&row[0]).unwrap_or_default()),
+                authority: parse_authorship_authority(&as_str(&row[1]).unwrap_or_default()),
+            };
+            if would_record != *authorship {
+                return Err(SpikeError::Store(StoreError::ValidationError(
+                    "presented authorship does not match the record's authorship".into(),
+                )));
+            }
+            let mut pw = BTreeMap::new();
+            pw.insert(
+                "id".to_string(),
+                Value::String(community_id.0.as_str().into()),
+            );
+            pw.insert("summary".to_string(), Value::String(summary.into()));
+            pw.insert(
+                "src".to_string(),
+                Value::String(authorship_source_str(authorship.source).into()),
+            );
+            pw.insert(
+                "auth".to_string(),
+                Value::String(authorship_authority_str(authorship.authority).into()),
+            );
+            self.engine.write(
+                &mut c,
+                "MATCH (c:Community {community_id: $id}) \
+                 SET c.summary = $summary, c.auth_source = $src, c.auth_authority = $auth \
+                 RETURN c.community_id AS id",
+                pw,
+            )?;
+            Ok(())
+        })();
+        let seq = match outcome {
+            Ok(()) => self.commit_seq(c.commit()?),
+            Err(e) => {
+                let _ = c.rollback();
+                return Err(e);
+            }
+        };
+        let community = self.get_community(community_id)?;
+        Ok((community, seq))
+    }
+
+    /// §5.2 route 3 — `resolve_entities_checked`: on `canonicalId: Some(c)` the
+    /// canonical key's CURRENT entry is captured and compared
+    /// (`Some(a) ⇒ a`, `None ⇒ presented`); on the engine-chosen `None` branch
+    /// the operand is the pinned `{System, System}` constant. The capture, the
+    /// comparison and every alias/canonical write share the one transaction, so
+    /// a refusal leaves no alias mapping repointed and no canonical written.
+    pub fn resolve_entities_checked(
+        &self,
+        entity_ids: &[(DocumentId, NodeId)],
+        options: &ResolveEntitiesOptions,
+        authorship: &Authorship,
+    ) -> SpikeResult<(ResolutionResult, Authorship, u64)> {
+        if entity_ids.is_empty() {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "entityIds must be non-empty".into(),
+            )));
+        }
+        let canonical = match &options.canonical_id {
+            Some(c) => {
+                if !entity_ids.contains(c) {
+                    return Err(SpikeError::Store(StoreError::ValidationError(
+                        "canonicalId must be among entityIds".into(),
+                    )));
+                }
+                c.clone()
+            }
+            None => entity_ids[0].clone(),
+        };
+        let mut c = self.engine.connection()?;
+        c.begin()?;
+        let outcome = (|| -> SpikeResult<(ResolutionResult, Authorship)> {
+            for (doc, _) in entity_ids {
+                let mut p = BTreeMap::new();
+                p.insert("doc".to_string(), Value::String(doc.0.as_str().into()));
+                let r =
+                    self.engine
+                        .write(&mut c, "MATCH (d:Doc {doc_id: $doc}) RETURN 1 AS ok", p)?;
+                if r.rows.is_empty() {
+                    return Err(SpikeError::Store(StoreError::DocumentNotFound));
+                }
+            }
+            let canonical_key = loc_key(&canonical.0, &canonical.1);
+            let mut pc = BTreeMap::new();
+            pc.insert(
+                "key".to_string(),
+                Value::String(canonical_key.as_str().into()),
+            );
+            let current = self.engine.write(
+                &mut c,
+                "MATCH (n:Canonical {key: $key}) \
+                 RETURN n.auth_source AS src, n.auth_authority AS auth",
+                pc,
+            )?;
+            let entry: Option<Authorship> = current.rows.first().map(|row| Authorship {
+                source: parse_authorship_source(&as_str(&row[0]).unwrap_or_default()),
+                authority: parse_authorship_authority(&as_str(&row[1]).unwrap_or_default()),
+            });
+            let recorded = match &options.canonical_id {
+                Some(_) => entry.unwrap_or(*authorship),
+                None => Authorship {
+                    source: AuthorshipSource::System,
+                    authority: Authority::System,
+                },
+            };
+            if recorded != *authorship {
+                return Err(SpikeError::Store(StoreError::ValidationError(
+                    "presented authorship does not match the record's authorship".into(),
+                )));
+            }
+            let mut merged = Vec::new();
+            let mut aliases = Vec::new();
+            let mut p = BTreeMap::new();
+            p.insert(
+                "key".to_string(),
+                Value::String(canonical_key.as_str().into()),
+            );
+            self.engine
+                .write(&mut c, "MATCH (a:Alias {key: $key}) DELETE a", p)?;
+            for e in entity_ids {
+                if *e == canonical {
+                    continue;
+                }
+                merged.push(EntityPair {
+                    from: e.clone(),
+                    to: canonical.clone(),
+                });
+                aliases.push(Alias {
+                    alias: e.clone(),
+                    canonical: canonical.clone(),
+                });
+                let key = loc_key(&e.0, &e.1);
+                // Path compression: every alias that pointed at `e` now points
+                // directly at the canonical.
+                let mut pr = BTreeMap::new();
+                pr.insert("from".to_string(), Value::String(key.as_str().into()));
+                pr.insert(
+                    "to".to_string(),
+                    Value::String(canonical_key.as_str().into()),
+                );
+                self.engine.write(
+                    &mut c,
+                    "MATCH (a:Alias {canonical: $from}) SET a.canonical = $to",
+                    pr,
+                )?;
+                let mut pe = BTreeMap::new();
+                pe.insert("key".to_string(), Value::String(key.as_str().into()));
+                pe.insert(
+                    "canonical".to_string(),
+                    Value::String(canonical_key.as_str().into()),
+                );
+                self.engine.write(
+                    &mut c,
+                    "MERGE (a:Alias {key: $key}) SET a.canonical = $canonical",
+                    pe,
+                )?;
+                // A node that stops being canonical loses its authorship entry.
+                let mut pd = BTreeMap::new();
+                pd.insert("key".to_string(), Value::String(key.as_str().into()));
+                self.engine
+                    .write(&mut c, "MATCH (n:Canonical {key: $key}) DELETE n", pd)?;
+            }
+            let mut pk = BTreeMap::new();
+            pk.insert(
+                "key".to_string(),
+                Value::String(canonical_key.as_str().into()),
+            );
+            pk.insert(
+                "src".to_string(),
+                Value::String(authorship_source_str(recorded.source).into()),
+            );
+            pk.insert(
+                "auth".to_string(),
+                Value::String(authorship_authority_str(recorded.authority).into()),
+            );
+            self.engine.write(
+                &mut c,
+                "MERGE (n:Canonical {key: $key}) \
+                 SET n.auth_source = $src, n.auth_authority = $auth",
+                pk,
+            )?;
+            Ok((
+                ResolutionResult {
+                    merged,
+                    aliases,
+                    canonical_id: canonical.clone(),
+                },
+                recorded,
+            ))
+        })();
+        let (result, recorded, seq) = match outcome {
+            Ok((result, recorded)) => (result, recorded, self.commit_seq(c.commit()?)),
+            Err(e) => {
+                let _ = c.rollback();
+                return Err(e);
+            }
+        };
+        Ok((result, recorded, seq))
+    }
+
+    /// §5.2 route 4 — `merge_facts_checked`: the R-C `max` is **recomputed from
+    /// the members and compared inside the same transaction that carries the
+    /// canonical fact's write** (one critical section over the re-read, the
+    /// `max`, the comparison and the write). The merge's older refusals — the
+    /// empty/unknown wiki arms, the members' existence, the conflicting-values
+    /// `ConflictError` and the zero-citation invariant — keep their landed
+    /// order ahead of the guard, so the equality guard is the LAST refusal.
+    pub fn merge_facts_checked(
+        &self,
+        fact_keys: &[String],
+        options: &MergeFactsOptions,
+        authorship: &Authorship,
+    ) -> SpikeResult<(Fact, u64)> {
+        if fact_keys.is_empty() {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "factKeys must be non-empty".into(),
+            )));
+        }
+        if !fact_keys.contains(&options.canonical_key) {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "canonicalKey must be among factKeys".into(),
+            )));
+        }
+        self.require_wiki(&options.wiki_id)?;
+        let mutated_at = now();
+        let mut c = self.engine.connection()?;
+        c.begin()?;
+        let outcome = (|| -> SpikeResult<()> {
+            let mut pw = BTreeMap::new();
+            pw.insert(
+                "wiki".to_string(),
+                Value::String(options.wiki_id.0.as_str().into()),
+            );
+            let count = self.engine.write(
+                &mut c,
+                "MATCH (f:Fact {wiki_id: $wiki}) RETURN count(f) AS n",
+                pw,
+            )?;
+            if count
+                .rows
+                .first()
+                .and_then(|row| as_i64(&row[0]))
+                .unwrap_or(0)
+                == 0
+            {
+                return Err(SpikeError::Store(StoreError::ValidationError(
+                    "no facts exist in this wiki".into(),
+                )));
+            }
+            // The members are re-read INSIDE this transaction: the `max` the
+            // guard compares is recomputed from these rows, never from the
+            // caller's argument and never from a read outside the critical
+            // section.
+            let mut members: Vec<Fact> = Vec::new();
+            for key in fact_keys {
+                let mut p = BTreeMap::new();
+                p.insert(
+                    "wiki".to_string(),
+                    Value::String(options.wiki_id.0.as_str().into()),
+                );
+                p.insert("key".to_string(), Value::String(key.as_str().into()));
+                let r = self.engine.write(
+                    &mut c,
+                    "MATCH (f:Fact {wiki_id: $wiki, fact_key: $key}) \
+                     RETURN f.fact_key AS key, f.value AS value, f.document_id AS doc, \
+                            f.node_id AS node, f.updated_at AS updated, f.citations AS cites, \
+                            f.auth_source AS src, f.auth_authority AS auth",
+                    p,
+                )?;
+                let row = r
+                    .rows
+                    .first()
+                    .ok_or(SpikeError::Store(StoreError::DocumentNotFound))?;
+                members.push(fact_from_row(row));
+            }
+            let canonical = members
+                .iter()
+                .find(|f| f.fact_key == options.canonical_key)
+                .cloned()
+                .ok_or(SpikeError::Store(StoreError::DocumentNotFound))?;
+            for f in &members {
+                if f.value != canonical.value {
+                    return Err(SpikeError::Store(StoreError::ConflictError));
+                }
+            }
+            let mut citations: Vec<(DocumentId, NodeId)> = Vec::new();
+            for f in &members {
+                for cite in &f.citations {
+                    if !citations.contains(cite) {
+                        citations.push(cite.clone());
+                    }
+                }
+            }
+            if citations.is_empty() {
+                return Err(SpikeError::Store(StoreError::ValidationError(
+                    "fact requires at least one citation".into(),
+                )));
+            }
+            // The guard's operand, in the same critical section: the R-C `max`
+            // over the members' whole `Authorship` (ties keep the first
+            // appearance), compared with `presented`.
+            let would_record = members
+                .iter()
+                .map(|f| f.authorship)
+                .reduce(|best, cand| {
+                    if cand.authority > best.authority {
+                        cand
+                    } else {
+                        best
+                    }
+                })
+                .unwrap_or(canonical.authorship);
+            if would_record != *authorship {
+                return Err(SpikeError::Store(StoreError::ValidationError(
+                    "presented authorship does not match the record's authorship".into(),
+                )));
+            }
+            let mut p = BTreeMap::new();
+            p.insert(
+                "wiki".to_string(),
+                Value::String(options.wiki_id.0.as_str().into()),
+            );
+            p.insert(
+                "key".to_string(),
+                Value::String(options.canonical_key.as_str().into()),
+            );
+            p.insert("cites".to_string(), citations_value(&citations));
+            p.insert("now".to_string(), Value::String(mutated_at.as_str().into()));
+            p.insert(
+                "src".to_string(),
+                Value::String(authorship_source_str(would_record.source).into()),
+            );
+            p.insert(
+                "auth".to_string(),
+                Value::String(authorship_authority_str(would_record.authority).into()),
+            );
+            self.engine.write(
+                &mut c,
+                "MATCH (f:Fact {wiki_id: $wiki, fact_key: $key}) \
+                 SET f.citations = $cites, f.updated_at = $now, \
+                     f.auth_source = $src, f.auth_authority = $auth",
+                p,
+            )?;
+            Ok(())
+        })();
+        let seq = match outcome {
+            Ok(()) => self.commit_seq(c.commit()?),
+            Err(e) => {
+                let _ = c.rollback();
+                return Err(e);
+            }
+        };
+        let fact = self.get_fact(&options.wiki_id, &options.canonical_key)?;
+        Ok((fact, seq))
+    }
+
+    // ------------------------------------------------------------------
     // Graph mode (§4.5.2)
     // ------------------------------------------------------------------
 
