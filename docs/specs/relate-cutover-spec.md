@@ -685,3 +685,31 @@ retired** (delta 0 from the rewrites).
 * **U1c/U2b:** `StoreConfig::with_provider_identity`/`ProviderIdentity` remain a
   pinned, now-inert configuration value (the §2.12 key's third term); the relate
   WAL/token/fence semantics land on the served path.
+
+## 15. U2b landed (2026-12-08) — the adapter's durable surface
+
+**`85f45c5`.** Durable constructors (`open_memory(dim)`, `open_path(path, dim)`),
+the three-valued axis from the relate handle (`in-memory`/`durable`/`disabled`),
+and the fence mapped to `PersistenceUnavailable` → **503** (no epoch/cursor/floor
+movement; retryable). Default retention is the landed **256**; floor/head/token
+restore on a durable reopen.
+
+**C-3 covered:** `createWiki`, `createDocument`, `updateDocument`,
+`deleteDocument`, `publishDocument`, `unpublishDocument`, `archiveDocument` and
+the four checked overrides write the `:Change` row inside the mutation's own
+transaction, so `commitToken == :Change.seq == GET /changes` cursor; `wire.rs` no
+longer records changes separately. **Named remainder (not wire-reachable yet):**
+plain fact/triple/reference/embed/community mutations.
+
+**Measurements:** relate's `relate:<n>` sequence is comparable across a durable
+reopen (probe: 3 → 4 → 5; the open learns the epoch via one benign `Meta` probe
+commit because `commit_ts` is research-gated). Dimension is explicit and
+`open_memory_from_provider(None)` **fails closed** with `EmbeddingUnavailable`;
+`new()` is the test fixture only.
+
+**Totals:** full suite **1,339 / 0 / 5** (1,330 + 9); `scripts/test-relate.sh`
+**282 / 0 / 5** (273 + 9). Clippy/fmt green.
+
+**Remaining for U1c/U2c:** the crate-root `Store` flip and `gnosis-server`
+serving the adapter; the three deferred U3 witnesses; the RagStore-only mutation
+rows listed above.
