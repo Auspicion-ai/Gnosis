@@ -15,7 +15,7 @@
 //! communities/facts/authorship, or the test port. Those are phases 1–3 of
 //! `docs/specs/relate-rebase-review.md`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
@@ -105,6 +105,11 @@ pub struct RelateEngine {
     /// exclusive access while the engine's reads take `&self` (the spike is
     /// single-threaded; the port will hold the writer on its writer actor).
     lexical: RefCell<LexicalIndex>,
+    /// The latest committed `relate:<n>` sequence (D-2: the wire commit token).
+    last_seq: Cell<Option<u64>>,
+    /// Set when relate fences the handle after a failed durable write
+    /// (`Error::Storage`), so the wire `durability` axis can read `"disabled"`.
+    commit_failed: Cell<bool>,
 }
 
 impl RelateEngine {
@@ -134,6 +139,8 @@ impl RelateEngine {
             db,
             dim,
             lexical: RefCell::new(lexical),
+            last_seq: Cell::new(None),
+            commit_failed: Cell::new(false),
         };
         engine.init_schema()?;
         Ok(engine)
@@ -178,7 +185,8 @@ impl RelateEngine {
         let mut c = self.db.connect()?;
         let mut p = BTreeMap::new();
         p.insert("name".to_string(), Value::String(counter.into()));
-        let r = c.query_with_params(
+        let r = self.write(
+            &mut c,
             "MERGE (m:Meta {name: $name}) \
              ON CREATE SET m.next = 0 \
              SET m.next = m.next + 1 \
@@ -196,7 +204,8 @@ impl RelateEngine {
         let mut p = BTreeMap::new();
         p.insert("id".to_string(), Value::String(wiki_id.as_str().into()));
         p.insert("name".to_string(), Value::String(name.into()));
-        let r = c.query_with_params(
+        let r = self.write(
+            &mut c,
             "CREATE (w:Wiki {wiki_id: $id, name: $name}) RETURN w.wiki_id AS id",
             p,
         )?;
@@ -220,7 +229,8 @@ impl RelateEngine {
         p.insert("doc".to_string(), Value::String(doc_id.as_str().into()));
         p.insert("wiki".to_string(), Value::String(wiki_id.into()));
         p.insert("title".to_string(), Value::String(title.into()));
-        let r = c.query_with_params(
+        let r = self.write(
+            &mut c,
             "MATCH (w:Wiki {wiki_id: $wiki}) \
              CREATE (d:Doc {doc_id: $doc, wiki_id: $wiki, title: $title, \
                             revision: 0, state: 'Draft'}) \
@@ -304,7 +314,7 @@ impl RelateEngine {
              RETURN n.node_id AS id"
                 .to_string()
         };
-        let r = c.query_with_params(&cypher, p)?;
+        let r = self.write(&mut c, &cypher, p)?;
         Ok(r.bookmark.clone())
     }
 
@@ -353,7 +363,8 @@ impl RelateEngine {
             p.insert("rows".to_string(), Value::List(with_vec.into()));
             p.insert("wiki".to_string(), Value::String(wiki_id.into()));
             p.insert("doc".to_string(), Value::String(doc_id.into()));
-            let r = c.query_with_params(
+            let r = self.write(
+                &mut c,
                 &format!(
                     "UNWIND $rows AS r \
                      CREATE (n:N {{key: r.key, wiki_id: $wiki, doc_id: $doc, node_id: r.nid, \
@@ -369,7 +380,8 @@ impl RelateEngine {
             p.insert("rows".to_string(), Value::List(without_vec.into()));
             p.insert("wiki".to_string(), Value::String(wiki_id.into()));
             p.insert("doc".to_string(), Value::String(doc_id.into()));
-            let r = c.query_with_params(
+            let r = self.write(
+                &mut c,
                 "UNWIND $rows AS r \
                  CREATE (n:N {key: r.key, wiki_id: $wiki, doc_id: $doc, node_id: r.nid, \
                               text: r.text})",
@@ -409,7 +421,8 @@ impl RelateEngine {
         p.insert("q".to_string(), Value::String(query.into()));
         p.insert("wiki".to_string(), Value::String(wiki_id.into()));
         p.insert("k".to_string(), Value::Int(k as i64));
-        let r = c.query_with_params(
+        let r = self.write(
+            &mut c,
             "MATCH (n:N) \
              SEARCH n IN (FULLTEXT INDEX node_text FOR $q LIMIT $k) SCORE AS score \
              WHERE n.wiki_id = $wiki \
@@ -466,7 +479,7 @@ impl RelateEngine {
                      ORDER BY score DESC, doc ASC, node ASC"
             }
         };
-        let r = c.query_with_params(cypher, p)?;
+        let r = self.write(&mut c, cypher, p)?;
         Ok(r.rows.iter().map(|row| hit_from_row(row)).collect())
     }
 
@@ -519,6 +532,51 @@ impl RelateEngine {
     /// The configured embedding dimension (the adapter's schema statements).
     pub fn dim(&self) -> usize {
         self.dim
+    }
+
+    /// Run one statement and record its commit sequence (D-2's token) and a
+    /// fenced-handle failure (`durability: "disabled"`). Reads have no bookmark,
+    /// so they leave the token untouched.
+    pub(crate) fn write(
+        &self,
+        c: &mut relate::Connection,
+        cypher: &str,
+        params: BTreeMap<String, Value>,
+    ) -> SpikeResult<relate::QueryResult> {
+        match c.query_with_params(cypher, params) {
+            Ok(r) => {
+                if let Some(b) = &r.bookmark {
+                    if let Some(seq) = Self::commit_seq_of(b) {
+                        self.last_seq.set(Some(seq));
+                    }
+                }
+                Ok(r)
+            }
+            Err(e) => {
+                if matches!(e, relate::Error::Storage(_)) {
+                    self.commit_failed.set(true);
+                }
+                Err(SpikeError::Relate(e))
+            }
+        }
+    }
+
+    /// Record an explicit transaction's commit bookmark (a `commit()` is not a
+    /// `write()`; the token must still advance).
+    pub(crate) fn record_bookmark(&self, bookmark: Option<String>) {
+        if let Some(seq) = bookmark.as_deref().and_then(Self::commit_seq_of) {
+            self.last_seq.set(Some(seq));
+        }
+    }
+
+    /// The latest committed sequence (D-2's commit token), if any write landed.
+    pub fn last_token(&self) -> Option<u64> {
+        self.last_seq.get()
+    }
+
+    /// Whether a durable write failed and relate fenced the handle.
+    pub fn durability_disabled(&self) -> bool {
+        self.commit_failed.get()
     }
 
     /// A fresh connection (the adapter's transaction seams use it).

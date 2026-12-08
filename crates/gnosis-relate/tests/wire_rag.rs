@@ -128,6 +128,8 @@ async fn rag_query_sse_status_maintenance_and_override() {
     let env = gnosis::Envelope::from_json(&resp.body).expect("envelope");
     let v = &env.payload;
     assert_eq!(v["resultVersion"], 2);
+    let token = v["commitToken"].as_str().expect("override commit token");
+    assert!(token.parse::<u64>().is_ok());
     assert!(v["result"]["communityId"]
         .as_str()
         .unwrap_or_default()

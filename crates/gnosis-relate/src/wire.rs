@@ -181,7 +181,7 @@ fn dispatch(store: &RelateStore, method: CrudMethod, args: CrudRequestArgs) -> W
     };
     match result {
         Ok(result) => {
-            let env = encode_crud_response_with_token(method, result, None);
+            let env = encode_crud_response_with_token(method, result, store.last_token());
             WireResponse {
                 status: 200,
                 content_type: JSON,
@@ -420,7 +420,8 @@ fn handle_override(store: &RelateStore, body: &str) -> WireResponse {
         Ok(value) => {
             // Token placeholder: the adapter has no store-head surface yet (slice
             // 8's named gap); the body shape is the landed versioned one.
-            let env = encode_override_response_with_token(method, value, 0);
+            let env =
+                encode_override_response_with_token(method, value, store.last_token().unwrap_or(0));
             WireResponse {
                 status: 200,
                 content_type: JSON,

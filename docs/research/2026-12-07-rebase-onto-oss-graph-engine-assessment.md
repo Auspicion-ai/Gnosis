@@ -566,3 +566,12 @@ relate's WAL/format and use the write's `relate:<n>` bookmark as the commit toke
 delete the derived-cache M-1…M-6 contract because relate's indexes are
 transactional. The named gaps before P1 sign-off are tabulated in
 `docs/specs/relate-rebase-review.md` §13.
+
+### Addendum 15 — D-2 / D-3 accepted; commit token landed (2026-12-07)
+
+The owner accepted both contract calls: durability is re-pinned to relate's
+WAL/format, and the derived-cache M-1…M-6 contract is retired. The branch now
+surfaces the real `relate:<n>` write bookmark as the wire `commitToken` (CRUD and
+override responses), and a fenced handle reports `durability: "disabled"`. The
+main engine keeps its current durable store until cutover; the port's design is
+the decided one.

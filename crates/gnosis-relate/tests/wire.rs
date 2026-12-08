@@ -48,6 +48,14 @@ fn doc_brief(
     )
 }
 
+fn token_of(resp: &WireResponse) -> Option<u64> {
+    let env = Envelope::from_json(&resp.body).ok()?;
+    env.payload
+        .get("commitToken")
+        .and_then(|t| t.as_str())
+        .and_then(|s| s.parse().ok())
+}
+
 fn graph(doc: &DocumentId) -> Graph {
     let node = |id: &str, text: &str| Node {
         document_id: doc.clone(),
@@ -139,6 +147,7 @@ async fn crud_routes_match_the_landed_store() {
         ),
     );
     assert_eq!(resp.status, 200);
+    let doc_token = token_of(&resp).expect("createDocument carries a commit token");
     match decoded(&resp) {
         CrudResult::Document(d) => assert_eq!(doc_brief(&d), doc_brief(&gd)),
         other => panic!("expected document, got {other:?}"),
@@ -176,6 +185,11 @@ async fn crud_routes_match_the_landed_store() {
         ),
     );
     assert_eq!(resp.status, 200);
+    let update_token = token_of(&resp).expect("updateDocument carries a commit token");
+    assert!(
+        update_token > doc_token,
+        "commit token advances: {doc_token} then {update_token}"
+    );
     match decoded(&resp) {
         CrudResult::Document(d) => assert_eq!(doc_brief(&d), doc_brief(&gu)),
         other => panic!("expected document, got {other:?}"),

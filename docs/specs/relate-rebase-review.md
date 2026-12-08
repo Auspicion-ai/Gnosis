@@ -678,7 +678,7 @@ codecs doing all envelope/error/SSE encoding. **29 tests** (20 parity + 9 spine)
 are green against the landed engine; clippy is clean; the main crate is
 untouched.
 
-**Decision D-2 — durability: RECOMMEND re-pin to relate's model.**
+**Decision D-2 — durability: ACCEPTED 2026-12-07 — re-pin to relate's model.**
 - The durable format becomes relate's (WAL + manifest/Parquet or `.rl`); the
   `gnosis-store.json` / `gnosis-derived.json` pair is retired.
 - The wire `durability` axis keeps its three values with relate's meaning:
@@ -689,29 +689,34 @@ untouched.
 - The commit token becomes the **write's `relate:<n>` bookmark** (already the
   change sequence), which closes the placeholder-token gap in the crud and
   override responses as soon as the store methods surface the bookmark.
-- *This is a contract change and needs the owner's sign-off before phase 3.*
+- **Landed on the branch:** every write now records its `relate:<n>` bookmark
+  (`RelateEngine::write` / `record_bookmark`), CRUD and override responses carry
+  the real `commitToken`, and a fenced handle (`Error::Storage`) flips the
+  `durability` axis to `"disabled"`. The main engine's `gnosis-store.json` path
+  stays until cutover; the port's format is relate's.
 
-**Decision D-3 — index freshness: RECOMMEND delete the M-1…M-6 contract.**
+**Decision D-3 — index freshness: ACCEPTED 2026-12-07 — retire the contract.**
 - relate's indexes are transactional, so the derived-cache mismatch matrix
   (`U5-ADV-1`, U6's predicate, `D-D1` §8A.4's M-1…M-6) has no referent.
   The `derived cache` format and its diagnostics are retired with D-2's format.
 - `POST /engine/maintenance` remains as the **operator-triggered rebuild** of
   the lexical sidecar (the adapter already implements it); the ANN index needs
   no rebuild on write.
-- *This deletes tested behaviour and needs the owner's sign-off.*
+- The main engine's M-1…M-6 tests remain until cutover; the port has no derived
+  cache, so the adapter simply never constructs one.
 
 **Named gaps before P1 sign-off** (none is silently skipped):
 
 | # | Gap | Owner |
 | --- | --- | --- |
 | 1 | Paged reads (`/wikis/:id/nodes`, `/wikis/:id/edges`) and `GET /changes` | next unit; needs a cursor/retention design (relate bookmark + a `:Change` log, or a `write_gen` counter) |
-| 2 | `commitToken` in CRUD/override responses | D-2's bookmark surfacing |
+| 2 | ~~`commitToken` in CRUD/override responses~~ **CLOSED** — the write's bookmark is surfaced | — |
 | 3 | Embeddings on the wire `updateDocument` (and on `createDocument` graphs) | provider seam in the handler |
 | 4 | Graph mode (`ragQuery` walk) and the graph leg of hybrid | phase 2 |
 | 5 | `multiQuery`, `expand`, `compression`, `subTaskDag` options | phase 2 (implement or refuse) |
 | 6 | `status.embedding` honesty (`Ready` + `false`) | phase 2 (provider wiring) |
 | 7 | The landed suite ported to run against the adapter | phase 4 |
-| 8 | D-2 / D-3 sign-off | owner |
+| 8 | ~~D-2 / D-3 sign-off~~ **CLOSED** — both accepted 2026-12-07 | — |
 
 **Effort to date on the branch:** 9 slices, ~2.5k lines of adapter + tests, all
 green. The remaining phase-1 items are the cursor/paged/changes surface and the

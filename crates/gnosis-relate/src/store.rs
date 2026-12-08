@@ -61,7 +61,8 @@ impl RelateStore {
         let mut c = self.engine.connection()?;
         let mut p = BTreeMap::new();
         p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
-        let r = c.query_with_params(
+        let r = self.engine.write(
+            &mut c,
             "MATCH (w:Wiki {wiki_id: $wiki}) RETURN w.wiki_id AS id, w.name AS name",
             p,
         )?;
@@ -120,7 +121,8 @@ impl RelateStore {
             Value::String(author.unwrap_or("").into()),
         );
         p.insert("now".to_string(), Value::String(now.as_str().into()));
-        c.query_with_params(
+        self.engine.write(
+            &mut c,
             "MATCH (d:Doc {doc_id: $doc}) \
              SET d.tags = $tags, d.author = $author, d.created_at = $now, d.updated_at = $now",
             p,
@@ -158,7 +160,8 @@ impl RelateStore {
             "doc".to_string(),
             Value::String(document_id.0.as_str().into()),
         );
-        let head = c.query_with_params(
+        let head = self.engine.write(
+            &mut c,
             "MATCH (d:Doc {doc_id: $doc}) RETURN d.revision AS rev, d.wiki_id AS wiki",
             p.clone(),
         )?;
@@ -285,14 +288,20 @@ impl RelateStore {
 
         c.begin()?;
         let outcome = (|| -> SpikeResult<()> {
-            c.query_with_params("MATCH (e:Edge {doc_id: $doc}) DELETE e", p.clone())?;
-            c.query_with_params("MATCH (n:N {doc_id: $doc}) DETACH DELETE n", p.clone())?;
+            self.engine
+                .write(&mut c, "MATCH (e:Edge {doc_id: $doc}) DELETE e", p.clone())?;
+            self.engine.write(
+                &mut c,
+                "MATCH (n:N {doc_id: $doc}) DETACH DELETE n",
+                p.clone(),
+            )?;
             let mut pw = p.clone();
             pw.insert("wiki".to_string(), Value::String(wiki_id.as_str().into()));
             if !with_vec.is_empty() {
                 let mut pw = pw.clone();
                 pw.insert("rows".to_string(), Value::List(with_vec.clone().into()));
-                c.query_with_params(
+                self.engine.write(
+                    &mut c,
                     &format!(
                         "UNWIND $rows AS r \
                          CREATE (n:N {{key: r.key, wiki_id: $wiki, doc_id: $doc, node_id: r.nid, \
@@ -307,7 +316,8 @@ impl RelateStore {
             if !without_vec.is_empty() {
                 let mut pw = pw.clone();
                 pw.insert("rows".to_string(), Value::List(without_vec.clone().into()));
-                c.query_with_params(
+                self.engine.write(
+                    &mut c,
                     "UNWIND $rows AS r \
                      CREATE (n:N {key: r.key, wiki_id: $wiki, doc_id: $doc, node_id: r.nid, \
                                   kind: r.kind, value: r.value, fact_key: r.fk, \
@@ -319,7 +329,8 @@ impl RelateStore {
                 let mut pe = p.clone();
                 pe.insert("wiki".to_string(), Value::String(wiki_id.as_str().into()));
                 pe.insert("edges".to_string(), Value::List(edge_rows.clone().into()));
-                c.query_with_params(
+                self.engine.write(
+                    &mut c,
                     "UNWIND $edges AS e \
                      CREATE (:Edge {edge_id: e.id, doc_id: $doc, wiki_id: $wiki, \
                                     src_doc: e.sd, src_node: e.sn, tgt_doc: e.td, \
@@ -331,7 +342,8 @@ impl RelateStore {
             }
             let mut pn = p.clone();
             pn.insert("now".to_string(), Value::String(now().as_str().into()));
-            c.query_with_params(
+            self.engine.write(
+                &mut c,
                 "MATCH (d:Doc {doc_id: $doc}) SET d.revision = d.revision + 1, d.updated_at = $now",
                 pn.clone(),
             )?;
@@ -356,7 +368,8 @@ impl RelateStore {
                         None => Value::Null,
                     },
                 );
-                c.query_with_params(
+                self.engine.write(
+                    &mut c,
                     "MATCH (d:Doc {doc_id: $doc}) \
                      SET d.title = coalesce($title, d.title), d.tags = coalesce($tags, d.tags)",
                     pm,
@@ -366,7 +379,8 @@ impl RelateStore {
         })();
         match outcome {
             Ok(()) => {
-                let _ = c.commit()?;
+                let bookmark = c.commit()?;
+                self.engine.record_bookmark(bookmark);
             }
             Err(e) => {
                 let _ = c.rollback();
@@ -403,7 +417,8 @@ impl RelateStore {
             "doc".to_string(),
             Value::String(document_id.0.as_str().into()),
         );
-        let head = c.query_with_params(
+        let head = self.engine.write(
+            &mut c,
             "MATCH (d:Doc {doc_id: $doc}) \
              RETURN d.wiki_id AS wiki, d.title AS title, d.revision AS rev, d.state AS state, \
                     d.tags AS tags, d.author AS author, d.created_at AS created, \
@@ -414,13 +429,15 @@ impl RelateStore {
             return Ok(None);
         }
         let row = &head.rows[0];
-        let nodes = c.query_with_params(
+        let nodes = self.engine.write(
+            &mut c,
             "MATCH (n:N {doc_id: $doc}) \
              RETURN n.node_id AS id, n.kind AS kind, n.value AS value, n.fact_key AS fk, \
                     n.target_doc AS td, n.target_node AS tn ORDER BY n.ord",
             p.clone(),
         )?;
-        let edges = c.query_with_params(
+        let edges = self.engine.write(
+            &mut c,
             "MATCH (e:Edge {doc_id: $doc}) \
              RETURN e.src_doc AS sd, e.src_node AS sn, e.tgt_doc AS td, e.tgt_node AS tn, \
                     e.kind AS kind, e.state AS state, e.cross_wiki AS cross, \
@@ -464,7 +481,8 @@ impl RelateStore {
         let mut c = self.engine.connection()?;
         let mut p = BTreeMap::new();
         p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
-        let r = c.query_with_params(
+        let r = self.engine.write(
+            &mut c,
             "MATCH (d:Doc {wiki_id: $wiki}) \
              RETURN d.doc_id AS id, d.title AS title, d.state AS state, d.revision AS rev, \
                     d.updated_at AS updated, d.tags AS tags ORDER BY id",
@@ -574,7 +592,8 @@ impl RelateStore {
             "doc".to_string(),
             Value::String(document_id.0.as_str().into()),
         );
-        let r = c.query_with_params(
+        let r = self.engine.write(
+            &mut c,
             "MATCH (e:Edge {doc_id: $doc, kind: 'DocHead'}) RETURN e.tgt_node AS n LIMIT 1",
             p,
         )?;
@@ -588,7 +607,8 @@ impl RelateStore {
             Value::String(document_id.0.as_str().into()),
         );
         pn.insert("node".to_string(), Value::String(node_id.as_str().into()));
-        let n = c.query_with_params(
+        let n = self.engine.write(
+            &mut c,
             "MATCH (n:N {doc_id: $doc, node_id: $node}) \
              RETURN n.node_id AS id, n.kind AS kind, n.value AS value, n.fact_key AS fk, \
                     n.target_doc AS td, n.target_node AS tn",
@@ -658,7 +678,8 @@ impl RelateStore {
         );
         p.insert("state".to_string(), Value::String(doc_state_str(to).into()));
         p.insert("now".to_string(), Value::String(now().as_str().into()));
-        c.query_with_params(
+        self.engine.write(
+            &mut c,
             "MATCH (d:Doc {doc_id: $doc}) \
              SET d.state = $state, d.revision = d.revision + 1, d.updated_at = $now",
             p,
@@ -675,7 +696,8 @@ impl RelateStore {
             "doc".to_string(),
             Value::String(document_id.0.as_str().into()),
         );
-        let incoming = c.query_with_params(
+        let incoming = self.engine.write(
+            &mut c,
             "MATCH (e:Edge {tgt_doc: $doc}) \
              WHERE e.doc_id <> $doc AND e.kind IN ['Link', 'Embed', 'Crosslink'] \
              RETURN count(e) AS n",
@@ -689,9 +711,15 @@ impl RelateStore {
         if n > 0 {
             return Err(SpikeError::Store(StoreError::DocumentInUse));
         }
-        c.query_with_params("MATCH (e:Edge {doc_id: $doc}) DELETE e", p.clone())?;
-        c.query_with_params("MATCH (n:N {doc_id: $doc}) DETACH DELETE n", p.clone())?;
-        c.query_with_params("MATCH (d:Doc {doc_id: $doc}) DELETE d", p)?;
+        self.engine
+            .write(&mut c, "MATCH (e:Edge {doc_id: $doc}) DELETE e", p.clone())?;
+        self.engine.write(
+            &mut c,
+            "MATCH (n:N {doc_id: $doc}) DETACH DELETE n",
+            p.clone(),
+        )?;
+        self.engine
+            .write(&mut c, "MATCH (d:Doc {doc_id: $doc}) DELETE d", p)?;
         self.engine.replace_lexical_doc("", &document_id.0, &[])?;
         Ok(())
     }
@@ -721,13 +749,15 @@ impl RelateStore {
             "state".to_string(),
             Value::String(state_str(new_state).into()),
         );
-        c.query_with_params(
+        self.engine.write(
+            &mut c,
             "MATCH (e:Edge {doc_id: $doc, src_node: $src, tgt_node: $tgt}) SET e.state = $state",
             p.clone(),
         )?;
         let mut pn = p.clone();
         pn.insert("now".to_string(), Value::String(now().as_str().into()));
-        c.query_with_params(
+        self.engine.write(
+            &mut c,
             "MATCH (d:Doc {doc_id: $doc}) SET d.revision = d.revision + 1, d.updated_at = $now",
             pn,
         )?;
@@ -751,7 +781,8 @@ impl RelateStore {
         let mut c = self.engine.connection()?;
         let mut p = BTreeMap::new();
         p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
-        let r = c.query_with_params(
+        let r = self.engine.write(
+            &mut c,
             "MATCH (e:Edge {wiki_id: $wiki}) \
              WHERE e.kind IN ['Link', 'Embed', 'Crosslink'] \
              RETURN e.doc_id AS doc, e.src_node AS node, e.kind AS kind, e.state AS state, \
@@ -832,7 +863,8 @@ impl RelateStore {
             "key".to_string(),
             Value::String(fact_key.to_string().as_str().into()),
         );
-        let existing = c.query_with_params(
+        let existing = self.engine.write(
+            &mut c,
             "MATCH (f:Fact {wiki_id: $wiki, fact_key: $key}) RETURN f.fact_key AS k",
             p,
         )?;
@@ -869,7 +901,8 @@ impl RelateStore {
             "auth_authority".to_string(),
             Value::String(authorship_authority_str(authorship.authority).into()),
         );
-        c.query_with_params(
+        self.engine.write(
+            &mut c,
             "CREATE (f:Fact {wiki_id: $wiki, fact_key: $key, value: $value, \
                              document_id: $doc, node_id: $node, updated_at: $now, \
                              citations: $cites, auth_source: $auth_source, \
@@ -893,7 +926,8 @@ impl RelateStore {
             "key".to_string(),
             Value::String(fact_key.to_string().as_str().into()),
         );
-        let r = c.query_with_params(
+        let r = self.engine.write(
+            &mut c,
             "MATCH (f:Fact {wiki_id: $wiki, fact_key: $key}) \
              RETURN f.fact_key AS key, f.value AS value, f.document_id AS doc, \
                     f.node_id AS node, f.updated_at AS updated, f.citations AS cites, \
@@ -918,7 +952,8 @@ impl RelateStore {
         let mut c = self.engine.connection()?;
         let mut p = BTreeMap::new();
         p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
-        let r = c.query_with_params(
+        let r = self.engine.write(
+            &mut c,
             "MATCH (f:Fact {wiki_id: $wiki}) MATCH (d:Doc {doc_id: f.document_id}) \
              RETURN f.fact_key AS key, f.value AS value, f.document_id AS doc, \
                     f.node_id AS node, f.updated_at AS updated, f.citations AS cites, \
@@ -1006,7 +1041,8 @@ impl RelateStore {
             "auth_authority".to_string(),
             Value::String(authorship_authority_str(authorship.authority).into()),
         );
-        c.query_with_params(
+        self.engine.write(
+            &mut c,
             "MATCH (f:Fact {wiki_id: $wiki, fact_key: $key}) \
              SET f.value = $value, f.citations = $cites, f.updated_at = $now, \
                  f.auth_source = $auth_source, f.auth_authority = $auth_authority",
@@ -1033,7 +1069,8 @@ impl RelateStore {
             "node".to_string(),
             Value::String(fact_node.0.as_str().into()),
         );
-        let r = c.query_with_params(
+        let r = self.engine.write(
+            &mut c,
             "MATCH (e:Edge {tgt_doc: $doc, tgt_node: $node}) \
              WHERE e.kind IN ['Embed', 'Crosslink'] \
              RETURN e.doc_id AS doc, e.src_node AS src, e.kind AS kind ORDER BY doc, src",
@@ -1054,7 +1091,8 @@ impl RelateStore {
             pe.insert("src".to_string(), Value::String(src.as_str().into()));
             pe.insert("td".to_string(), Value::String(fact_doc.0.as_str().into()));
             pe.insert("tn".to_string(), Value::String(fact_node.0.as_str().into()));
-            c.query_with_params(
+            self.engine.write(
+                &mut c,
                 "MATCH (e:Edge {doc_id: $doc, src_node: $src, tgt_doc: $td, tgt_node: $tn}) \
                  SET e.state = 'Stale'",
                 pe,
@@ -1067,7 +1105,8 @@ impl RelateStore {
             let mut pd = BTreeMap::new();
             pd.insert("doc".to_string(), Value::String(doc.as_str().into()));
             pd.insert("now".to_string(), Value::String(now().as_str().into()));
-            c.query_with_params(
+            self.engine.write(
+                &mut c,
                 "MATCH (d:Doc {doc_id: $doc}) SET d.revision = d.revision + 1, d.updated_at = $now",
                 pd,
             )?;
@@ -1132,7 +1171,8 @@ impl RelateStore {
         let mut p = BTreeMap::new();
         p.insert("doc".to_string(), Value::String(node.0 .0.as_str().into()));
         p.insert("node".to_string(), Value::String(node.1 .0.as_str().into()));
-        let r = c.query_with_params(
+        let r = self.engine.write(
+            &mut c,
             "MATCH (n:N {doc_id: $doc, node_id: $node}) \
              RETURN n.kind AS kind, n.value AS value, n.target_doc AS td, n.target_node AS tn",
             p,
@@ -1251,8 +1291,11 @@ impl RelateStore {
             "wiki".to_string(),
             Value::String(options.wiki_id.0.as_str().into()),
         );
-        let count =
-            c.query_with_params("MATCH (f:Fact {wiki_id: $wiki}) RETURN count(f) AS n", pw)?;
+        let count = self.engine.write(
+            &mut c,
+            "MATCH (f:Fact {wiki_id: $wiki}) RETURN count(f) AS n",
+            pw,
+        )?;
         if count
             .rows
             .first()
@@ -1323,7 +1366,8 @@ impl RelateStore {
             "auth".to_string(),
             Value::String(authorship_authority_str(merged_authorship.authority).into()),
         );
-        c.query_with_params(
+        self.engine.write(
+            &mut c,
             "MATCH (f:Fact {wiki_id: $wiki, fact_key: $key}) \
              SET f.citations = $cites, f.updated_at = $now, \
                  f.auth_source = $src, f.auth_authority = $auth",
@@ -1399,7 +1443,8 @@ impl RelateStore {
         p.insert("ord".to_string(), Value::Int(ord));
         p.insert("now".to_string(), Value::String(now.as_str().into()));
         p.insert("cross".to_string(), Value::Bool(subject.0 != object.0));
-        c.query_with_params(
+        self.engine.write(
+            &mut c,
             "CREATE (:Edge {edge_id: $id, doc_id: $doc, wiki_id: $wiki, \
                             src_doc: $sd, src_node: $sn, tgt_doc: $td, tgt_node: $tn, \
                             kind: 'Relation', state: null, cross_wiki: $cross, \
@@ -1412,7 +1457,8 @@ impl RelateStore {
             Value::String(subject.0 .0.as_str().into()),
         );
         pd.insert("now".to_string(), Value::String(now.as_str().into()));
-        c.query_with_params(
+        self.engine.write(
+            &mut c,
             "MATCH (d:Doc {doc_id: $doc}) SET d.revision = d.revision + 1, d.updated_at = $now",
             pd,
         )?;
@@ -1520,7 +1566,7 @@ impl RelateStore {
         for (k, v) in params {
             p.insert(k.to_string(), Value::String(v.as_str().into()));
         }
-        let r = c.query_with_params(query, p)?;
+        let r = self.engine.write(&mut c, query, p)?;
         Ok(r.rows.iter().map(|row| triple_from_row(row)).collect())
     }
 
@@ -1533,7 +1579,8 @@ impl RelateStore {
         let mut c = self.engine.connection()?;
         let mut p = BTreeMap::new();
         p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
-        let r = c.query_with_params(
+        let r = self.engine.write(
+            &mut c,
             "MATCH (f:Fact {wiki_id: $wiki}) RETURN f.fact_key AS k, f.value AS v ORDER BY k",
             p,
         )?;
@@ -1603,7 +1650,8 @@ impl RelateStore {
             "auth".to_string(),
             Value::String(authorship_authority_str(authorship.authority).into()),
         );
-        c.query_with_params(
+        self.engine.write(
+            &mut c,
             "CREATE (c:Community {community_id: $id, wiki_id: $wiki, summary: $summary, \
                                   state: 'Fresh', members: $members, auth_source: $src, \
                                   auth_authority: $auth})",
@@ -1619,7 +1667,8 @@ impl RelateStore {
             "id".to_string(),
             Value::String(community_id.0.as_str().into()),
         );
-        let r = c.query_with_params(
+        let r = self.engine.write(
+            &mut c,
             "MATCH (c:Community {community_id: $id}) \
              RETURN c.community_id AS id, c.wiki_id AS wiki, c.summary AS summary, \
                     c.members AS members, c.state AS state, c.auth_source AS src, \
@@ -1637,7 +1686,8 @@ impl RelateStore {
         let mut c = self.engine.connection()?;
         let mut p = BTreeMap::new();
         p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
-        let r = c.query_with_params(
+        let r = self.engine.write(
+            &mut c,
             "MATCH (c:Community {wiki_id: $wiki}) \
              RETURN c.community_id AS id, c.wiki_id AS wiki, c.summary AS summary, \
                     c.members AS members, c.state AS state, c.auth_source AS src, \
@@ -1673,7 +1723,8 @@ impl RelateStore {
             "auth".to_string(),
             Value::String(authorship_authority_str(authorship.authority).into()),
         );
-        let r = c.query_with_params(
+        let r = self.engine.write(
+            &mut c,
             "MATCH (c:Community {community_id: $id}) \
              SET c.summary = $summary, c.auth_source = $src, c.auth_authority = $auth \
              RETURN c.community_id AS id",
@@ -1692,7 +1743,8 @@ impl RelateStore {
             "id".to_string(),
             Value::String(community_id.0.as_str().into()),
         );
-        let r = c.query_with_params(
+        let r = self.engine.write(
+            &mut c,
             "MATCH (c:Community {community_id: $id}) RETURN c.state AS state",
             p,
         )?;
@@ -1709,7 +1761,8 @@ impl RelateStore {
             "id".to_string(),
             Value::String(community_id.0.as_str().into()),
         );
-        let r = c.query_with_params(
+        let r = self.engine.write(
+            &mut c,
             "MATCH (c:Community {community_id: $id}) SET c.state = 'Fresh' \
              RETURN c.community_id AS id",
             p,
@@ -1749,7 +1802,8 @@ impl RelateStore {
             let id = as_str(&row[0]).unwrap_or_default();
             let mut p = BTreeMap::new();
             p.insert("id".to_string(), Value::String(id.as_str().into()));
-            c.query_with_params(
+            self.engine.write(
+                &mut c,
                 "MATCH (c:Community {community_id: $id}) SET c.state = 'Stale'",
                 p,
             )?;
@@ -1776,7 +1830,9 @@ impl RelateStore {
             let mut c = self.engine.connection()?;
             let mut p = BTreeMap::new();
             p.insert("doc".to_string(), Value::String(doc.0.as_str().into()));
-            let r = c.query_with_params("MATCH (d:Doc {doc_id: $doc}) RETURN 1 AS ok", p)?;
+            let r = self
+                .engine
+                .write(&mut c, "MATCH (d:Doc {doc_id: $doc}) RETURN 1 AS ok", p)?;
             if r.rows.is_empty() {
                 return Err(SpikeError::Store(StoreError::DocumentNotFound));
             }
@@ -1811,7 +1867,8 @@ impl RelateStore {
                 "key".to_string(),
                 Value::String(canonical_key.as_str().into()),
             );
-            c.query_with_params("MATCH (a:Alias {key: $key}) DELETE a", p)?;
+            self.engine
+                .write(&mut c, "MATCH (a:Alias {key: $key}) DELETE a", p)?;
 
             for e in entity_ids {
                 if *e == canonical {
@@ -1834,7 +1891,8 @@ impl RelateStore {
                     "to".to_string(),
                     Value::String(canonical_key.as_str().into()),
                 );
-                c.query_with_params(
+                self.engine.write(
+                    &mut c,
                     "MATCH (a:Alias {canonical: $from}) SET a.canonical = $to",
                     pr,
                 )?;
@@ -1844,14 +1902,16 @@ impl RelateStore {
                     "canonical".to_string(),
                     Value::String(canonical_key.as_str().into()),
                 );
-                c.query_with_params(
+                self.engine.write(
+                    &mut c,
                     "MERGE (a:Alias {key: $key}) SET a.canonical = $canonical",
                     pe,
                 )?;
                 // A node that stops being canonical loses its authorship entry.
                 let mut pc = BTreeMap::new();
                 pc.insert("key".to_string(), Value::String(key.as_str().into()));
-                c.query_with_params("MATCH (n:Canonical {key: $key}) DELETE n", pc)?;
+                self.engine
+                    .write(&mut c, "MATCH (n:Canonical {key: $key}) DELETE n", pc)?;
             }
 
             let mut pk = BTreeMap::new();
@@ -1867,7 +1927,8 @@ impl RelateStore {
                 "auth".to_string(),
                 Value::String(authorship_authority_str(recorded.authority).into()),
             );
-            c.query_with_params(
+            self.engine.write(
+                &mut c,
                 "MERGE (n:Canonical {key: $key}) \
                  SET n.auth_source = $src, n.auth_authority = $auth",
                 pk,
@@ -1876,7 +1937,8 @@ impl RelateStore {
         })();
         match outcome {
             Ok(()) => {
-                let _ = c.commit()?;
+                let bookmark = c.commit()?;
+                self.engine.record_bookmark(bookmark);
             }
             Err(e) => {
                 let _ = c.rollback();
@@ -1900,7 +1962,8 @@ impl RelateStore {
             "key".to_string(),
             Value::String(loc_key(&entity.0, &entity.1).as_str().into()),
         );
-        let r = c.query_with_params(
+        let r = self.engine.write(
+            &mut c,
             "MATCH (a:Alias {key: $key}) RETURN a.canonical AS canonical",
             p,
         )?;
@@ -1922,7 +1985,8 @@ impl RelateStore {
             "key".to_string(),
             Value::String(loc_key(&canonical.0, &canonical.1).as_str().into()),
         );
-        let r = c.query_with_params(
+        let r = self.engine.write(
+            &mut c,
             "MATCH (n:Canonical {key: $key}) \
              RETURN n.auth_source AS src, n.auth_authority AS auth",
             p,
@@ -2106,12 +2170,17 @@ impl RelateStore {
             ),
         );
         p.insert("ord".to_string(), Value::Int(ord));
-        c.query_with_params(
+        self.engine.write(
+            &mut c,
             "CREATE (:Audit {query: $q, filters: $f, mode: $m, result_count: $n, \
                              timestamp: $ts, requester: $r, ord: $ord})",
             p,
         )?;
         Ok(())
+    }
+
+    pub fn last_token(&self) -> Option<u64> {
+        self.engine.last_token()
     }
 
     pub fn get_engine_status(&self) -> EngineStatus {
@@ -2127,7 +2196,14 @@ impl RelateStore {
                 reranker: false,
             },
             last_error: None,
-            durability: if self.durable { "durable" } else { "in-memory" }.to_string(),
+            durability: if self.engine.durability_disabled() {
+                "disabled"
+            } else if self.durable {
+                "durable"
+            } else {
+                "in-memory"
+            }
+            .to_string(),
         }
     }
 
@@ -2188,7 +2264,7 @@ impl RelateStore {
         let mut c = self.engine.connection()?;
         let mut p = BTreeMap::new();
         p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
-        let r = c.query_with_params(require_wiki_query(), p)?;
+        let r = self.engine.write(&mut c, require_wiki_query(), p)?;
         if r.rows.is_empty() {
             return Err(SpikeError::Store(StoreError::WikiNotFound));
         }
@@ -2200,7 +2276,8 @@ impl RelateStore {
         let mut p = BTreeMap::new();
         p.insert("doc".to_string(), Value::String(doc.0.as_str().into()));
         p.insert("node".to_string(), Value::String(node.0.as_str().into()));
-        let r = c.query_with_params(
+        let r = self.engine.write(
+            &mut c,
             "MATCH (n:N {doc_id: $doc, node_id: $node}) RETURN 1 AS ok",
             p,
         )?;
@@ -2212,7 +2289,8 @@ impl RelateStore {
         let mut p = BTreeMap::new();
         p.insert("doc".to_string(), Value::String(doc.into()));
         p.insert("node".to_string(), Value::String(node.into()));
-        let r = c.query_with_params(
+        let r = self.engine.write(
+            &mut c,
             "MATCH (n:N {doc_id: $doc, node_id: $node}) RETURN n.value AS v",
             p,
         )?;
@@ -2229,7 +2307,7 @@ impl RelateStore {
         for (k, v) in params {
             p.insert(k.to_string(), Value::String(v.as_str().into()));
         }
-        let r = c.query_with_params(query, p)?;
+        let r = self.engine.write(&mut c, query, p)?;
         Ok(r.rows.iter().map(|row| edge_from_row(row)).collect())
     }
 
@@ -2243,14 +2321,16 @@ impl RelateStore {
         p.insert("tn".to_string(), Value::String(node.into()));
         // A committed fact location is live even when the hosting graph carries
         // no such node (the landed `target_is_live` checks the fact map first).
-        let fact = c.query_with_params(
+        let fact = self.engine.write(
+            &mut c,
             "MATCH (f:Fact {document_id: $td, node_id: $tn}) RETURN 1 AS live",
             p.clone(),
         )?;
         if !fact.rows.is_empty() {
             return Ok(true);
         }
-        let r = c.query_with_params(
+        let r = self.engine.write(
+            &mut c,
             "MATCH (n:N {doc_id: $td, node_id: $tn}) MATCH (d:Doc {doc_id: $td}) \
              RETURN d.state AS state",
             p,
@@ -2266,14 +2346,16 @@ impl RelateStore {
         let mut p = BTreeMap::new();
         p.insert("td".to_string(), Value::String(doc.into()));
         p.insert("tn".to_string(), Value::String(node.into()));
-        let fact = c.query_with_params(
+        let fact = self.engine.write(
+            &mut c,
             "MATCH (f:Fact {document_id: $td, node_id: $tn}) RETURN f.value AS v",
             p.clone(),
         )?;
         if let Some(row) = fact.rows.first() {
             return Ok(as_str(&row[0]));
         }
-        let r = c.query_with_params(
+        let r = self.engine.write(
+            &mut c,
             "MATCH (n:N {doc_id: $td, node_id: $tn}) RETURN n.value AS v",
             p,
         )?;
