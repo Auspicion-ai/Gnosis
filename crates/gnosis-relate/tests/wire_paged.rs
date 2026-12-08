@@ -287,3 +287,40 @@ fn change_frames_carry_the_landed_key_set_and_metadata() {
         assert_eq!(terms.len(), 6, "six-term canonical identity");
     }
 }
+
+/// The persisted change floor (and head) survive a durable reopen: a pre-floor
+/// cursor is refused after restart, and the retained window resumes at the floor.
+#[test]
+fn change_floor_and_head_survive_reopen() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path().join("store");
+    let path = dir.to_str().expect("utf8 path");
+
+    let floor = {
+        let store = RelateStore::open_path(path, 4).expect("open");
+        store.set_change_retention(1);
+        let wiki = serde_json::json!({
+            "schemaVersion": 1,
+            "idFormat": "opaque-string-v1",
+            "payload": {"method": "createWiki", "args": {"caller": "u", "name": "w"}}
+        })
+        .to_string();
+        assert_eq!(wire_handle(&store, "POST", "/wikis", &wiki).status, 200);
+        create_document(&store, "C");
+        create_document(&store, "D");
+        let floor = store.retention_floor();
+        assert!(floor > 0, "the two-row window trimmed the oldest change");
+        floor
+    };
+
+    let store = RelateStore::open_path(path, 4).expect("reopen");
+    assert_eq!(store.retention_floor(), floor, "the floor is restored");
+    let resp = wire_handle(&store, "GET", "/changes?since=0", "");
+    assert_eq!(resp.status, 400, "a pre-floor cursor is refused");
+    let v: serde_json::Value = serde_json::from_str(&resp.body).expect("json");
+    assert_eq!(v["code"], "resync_required");
+
+    let resp = wire_handle(&store, "GET", "/changes", "");
+    assert_eq!(resp.status, 200, "the retained window resumes at the floor");
+    assert!(resp.body.contains("event: change"));
+}

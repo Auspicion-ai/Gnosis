@@ -81,7 +81,7 @@ impl RelateStore {
     }
 
     pub fn open_path(path: &str, dim: usize) -> SpikeResult<Self> {
-        Ok(Self {
+        let store = Self {
             engine: RelateEngine::open_path(path, dim)?,
             durable: true,
             annotations: std::sync::Mutex::new(HashMap::new()),
@@ -89,7 +89,37 @@ impl RelateStore {
             change_floor: std::sync::atomic::AtomicU64::new(0),
             change_epoch: std::sync::atomic::AtomicU64::new(0),
             status_degraded: std::sync::atomic::AtomicBool::new(false),
-        })
+        };
+        // Restore the persisted retention floor and the change head, so a
+        // reopened durable store refuses a pre-floor cursor and a subscription
+        // resumes from the right epoch.
+        store.restore_change_meta()?;
+        Ok(store)
+    }
+
+    fn restore_change_meta(&self) -> SpikeResult<()> {
+        let mut c = self.engine.connection()?;
+        if let Ok(r) = self.engine.write(
+            &mut c,
+            "MATCH (m:Meta {name: 'change_floor'}) RETURN m.floor AS floor",
+            BTreeMap::new(),
+        ) {
+            if let Some(floor) = r.rows.first().and_then(|row| as_i64(&row[0])) {
+                self.change_floor
+                    .store(floor.max(0) as u64, std::sync::atomic::Ordering::Release);
+            }
+        }
+        if let Ok(r) = self.engine.write(
+            &mut c,
+            "MATCH (h:Change) RETURN coalesce(max(h.seq), 0) AS seq",
+            BTreeMap::new(),
+        ) {
+            if let Some(seq) = r.rows.first().and_then(|row| as_i64(&row[0])) {
+                self.change_epoch
+                    .store(seq.max(0) as u64, std::sync::atomic::Ordering::Release);
+            }
+        }
+        Ok(())
     }
 
     pub fn engine(&self) -> &RelateEngine {

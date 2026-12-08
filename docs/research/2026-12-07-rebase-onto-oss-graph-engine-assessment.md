@@ -731,3 +731,11 @@ landed `Degraded` (embedding:true, vector:false, the pinned lastError); nothing
 configured is `Unavailable`; reachable is `Ready`. The flag is an adapter
 `set_status_degraded` read by `get_engine_status_with`, so the wire status
 handler is unchanged. Verified live against an unreachable URL.
+
+### Addendum 34 — the change floor across a durable reopen (2026-12-08)
+
+The cutover spec's condition 2 found that unit 10's documented floor restore was
+not implemented: `open_path` reset the floor to 0. The adapter now reads the
+persisted `Meta change_floor` (and the change head) at open, so a reopened
+durable store refuses a pre-floor cursor and resumes the retained window; pinned
+by `wire_paged::change_floor_and_head_survive_reopen`.

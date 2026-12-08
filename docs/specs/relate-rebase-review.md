@@ -1131,3 +1131,9 @@ warnings; fmt check clean. Branch only — `main` untouched, nothing pushed.
    real binary vector field (`binaryFirstPass` degrades to the full search), and
    the two slow determinism fixtures parked in the `ragQuery`/`retrieval_stack`
    targets.
+
+**Follow-up (2026-12-08, cutover spec condition 2):** the floor restore
+promised in this unit was ahead of the code — `open_path` initialised the floor
+to 0 unconditionally. It now restores both the persisted `change_floor` and the
+change head, and `wire_paged::change_floor_and_head_survive_reopen` pins the
+reopen refusal + retained-window resume.

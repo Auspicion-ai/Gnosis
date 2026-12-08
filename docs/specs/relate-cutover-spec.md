@@ -1,0 +1,498 @@
+# Relate cutover — gate-1 proposal/decision record (D-2, D-3)
+
+- **Status:** GATE 1 RECORD — **APPROVE-WITH-CONDITIONS**, 2026-12-08. This record
+  authorizes the *shape* of the cutover and names its units; **no unit's code is
+  authorized by this file** (AGENTS.md's spec gate: the reviewer loop must return
+  empty **and** the user must give the unit's go-ahead).
+- **Decisions recorded:** **D-2** (durability re-pinned to relate's WAL/format)
+  and **D-3** (the derived-cache contract retired) — both **accepted by the user
+  on 2026-12-07**, written up in `docs/specs/relate-rebase-review.md` §13
+  (`:1047-1072`). This file is their cutover realization.
+- **Branch:** `rebase/relate-option-a` (`main` untouched; nothing pushed).
+- **Inputs:** `docs/specs/relate-rebase-review.md` (D-1…D-6, slices 1–14,
+  phase-4 units 1–12, the close-out queue at `:1119-1133`);
+  `docs/research/2026-12-07-rebase-onto-oss-graph-engine-assessment.md` (addenda
+  1–33); the landed adapter (`crates/gnosis-relate/src/`, 6,657 lines); the main
+  engine's durability/derived surface (`src/store/durable.rs`,
+  `src/store/mod.rs`, `src/bin/gnosis_server.rs`); the contracts
+  `docs/specs/durable-store-spec.md` (§2.6, §2.6.1, §2.11, §2.12, §2.15) and
+  `docs/specs/u4-cursor-paged-reads.md` (§2.2, §2.3, §3.2, §3.9); the five
+  trackers.
+- **Format:** decision record · scope + invariants · per-decision contract ·
+  cutover units · test impact ledger · risks · open questions · verdict.
+  Every claim about current behaviour cites `file:line`. Anything not read is
+  marked **UNVERIFIED**.
+- **No code, no tests, no tracker edits were made for this record**; it is
+  read-only evidence plus decisions.
+
+---
+
+## 1. Scope and invariants
+
+### 1.1 What "cutover" means
+
+The main `gnosis` crate's store becomes the relate-backed store:
+
+1. **relate is the only store.** The WAL/graph is the authoritative state; the
+   in-memory sharded store (`src/store/mod.rs:2018-2092`) and its JSON artifacts
+   (`src/store/durable.rs:276-278`) are retired.
+2. **No dual-write in a shipped binary.** Two stores may exist **in one test
+   process** (the differential/parity harness the spike already uses,
+   `crates/gnosis-relate/tests/parity.rs`) — never in a served build. The
+   assessment's "run both stores in shadow" (§7 phase 4) is therefore a **test
+   technique**, not a runtime mode.
+3. **The wire contract does not move.** 22 routes, 22 `StoreError` codes with
+   `server_status` (`src/server.rs:19-46`), `schemaVersion:1`,
+   `idFormat:"opaque-string-v1"`, the SSE frame families, the camelCase method
+   discriminator, and the `resultVersion:2` + `commitToken` mutating body
+   (`src/wire/crud.rs:487-514`) are unchanged.
+4. **The canonical contract is untouched.** `docs/specs/gnosis.md` is not edited
+   by any unit here (review `:181`).
+
+### 1.2 Invariants the cutover must preserve
+
+| # | Invariant | Authority |
+| --- | --- | --- |
+| I-1 | **Single source of truth.** The graph owns triples, vector fields and communities; every lookup index is a derived, **rebuildable** artifact — never a second source of truth. | `docs/specs/gnosis.md` §4.2.7.2; decisions `IMMUTABLE-DERIVED-SNAPSHOT` (`docs/decisions.md:111`), `GRAPH-OWNS-RELATION-AND-MERGE` (`:115`) |
+| I-2 | **No stored status mask.** `durability` and the six subsystem flags are read-time projections (`src/store/mod.rs:2723-2741`); a stored mask is the class U3 removed (`docs/specs/durable-store-spec.md` §2.11) | §2.11 |
+| I-3 | **Manual override is authoritative.** A manual declaration is never overwritten by an automatic pass; the four override routes stay routed | `docs/specs/gnosis.md` §4.2.8; `LAYERED-OVERLAY` (`docs/decisions.md:113`); `OVERRIDE-ROUTES-LANDED` (`:96`) |
+| I-4 | **The four suite constraints are untouched.** AGPL-3.0 (D1); local-first with an optional local provider (D2); interconnection via the shell's proxy (D3); D4 parity at the shell, not in Gnosis | `AGENTS.md`; `docs/decisions.md:14` |
+| I-5 | **Licence hygiene.** relate is Apache-2.0 (fork in its own repo, D-1); tantivy is Apache-2.0/MIT. Attribution/NOTICE obligations ride with the dependency, and the fork lives outside this repo (`docs/specs/relate-fork-setup.md`) | D-1; review §4.1 |
+| I-6 | **Wiki isolation.** Every read/write carries the wiki predicate; relate has no subgraphs (`WITH [n.wiki_id]` prefilter, `crates/gnosis-relate/src/lib.rs:178-184`; tantivy `Must` term, `crates/gnosis-relate/src/lexical.rs:161-167`) | assessment §5.2 item 3 |
+
+### 1.3 What this record does not do
+
+It does not implement, authorize code, edit the trackers, edit the canonical
+contract, or re-open D-1/D-4/D-5/D-6. It records D-2/D-3 as realized by the
+cutover queue (`relate-rebase-review.md:1119-1133`) and turns that queue into
+individually delegable units (§5).
+
+---
+
+## 2. Decision record
+
+| id | decision | status |
+| --- | --- | --- |
+| **D-1** | The fork lives in its own repository (`Auspicion-ai/relate`, pinned by SHA), not in-tree | **ACCEPTED** 2026-12-07 (`relate-rebase-review.md:318-320`) |
+| **D-2** | Durability re-pinned to relate's WAL/format; the wire `commitToken` is the write's `relate:<n>` bookmark; the `durability` axis keeps its three values | **ACCEPTED** 2026-12-07 (`:1047-1062`) — realized by U1/U2 here |
+| **D-3** | The derived-cache / index-freshness contract (M-1…M-6, `U5-ADV-1`, U6's predicate) is retired; indexes rebuild from the graph | **ACCEPTED** 2026-12-07 (`:1064-1072`) — realized by U3 here |
+| **D-4** | Adapter-first: `RelateStore` over the engine, returning the landed types, with the existing suite as the oracle | **ACCEPTED** 2026-12-07 (`:325-328`) |
+| **D-5** | The parity oracle is the landed suite; the A1 blind set generates its own rustdoc | **RESOLVED** 2026-12-07 (`:329-337`) |
+| **D-6** | The lexical leg is a tantivy sidecar (not relate's FTS, measured as a scan) | **RESOLVED (b)** 2026-12-07 (`:338-341`, `:345-380`) |
+| **C-1** | **In-place replacement, not a second crate:** the relate-backed store takes the `gnosis::Store` name and implements `RagStore` (`src/store/mod.rs:3517`), so the crate-root import path and the ~50-method trait are stable for every test target | **PROPOSED** — §5 U1 |
+| **C-2** | **`relate` is the only store, and the legacy artifact is refused, not imported** (a directory holding `gnosis-store.json` with no relate store refuses the boot with a diagnostic) | **PROPOSED** — §5 U1, open question Q-1 |
+| **C-3** | **One commit per mutation:** the `:Change` row is written **in the mutation's own transaction**, so `commitToken` == that row's seq == the change frame's `cursor` (the landed `append_journal` shape, `src/store/mod.rs:2646-2721`) | **PROPOSED** — §5 U2 |
+| **C-4** | **`durability:"disabled"` is the fenced handle**, and a fenced write maps to `StoreError::PersistenceUnavailable` ⇒ **503 `persistence_unavailable`** (not `EngineError` ⇒ 502) | **PROPOSED** — §5 U2 |
+| **C-5** | **The retry/refuse semantics are unchanged:** a refused open exits non-zero **before** the loopback bind; a failed commit leaves `epoch`/cursor untouched and the write safe to retry | **PROPOSED** — §5 U2 |
+| **C-6** | **FS-14 (`VectorIndexUnavailable`) becomes unreachable/reserved.** The §11 row and the `StoreError` variant stay (deleting a row is a contract break), but relate's transactional ANN removes the stale-index cause; `RESERVED-ERRVARIANTS-DISCIPLINE` (`docs/decisions.md:118`) governs | **PROPOSED** — §5 U3, Q-4 |
+| **C-7** | **The shell's configuration surface does not grow.** The product binary keeps the landed five reads; the adapter's `GNOSIS_RELATE_*` names are development-only | **PROPOSED** — §5 U2, Q-5 |
+
+---
+
+## 3. D-2 — durability
+
+### 3.1 What the engine does today (the contract being replaced)
+
+| Clause | Where the contract lives | Where the code lives |
+| --- | --- | --- |
+| The authoritative artifact is `<dir>/gnosis-store.json` (`GNOSIS-STORE\0<version>\n` + corpus + journal + floor) | `durable-store-spec.md` §2.3 | `src/store/durable.rs:17-21`, `:265`, `:276`, `:294-333` |
+| The derived cache is `<dir>/gnosis-derived.json` (vector index + embedding cache + three-term key) | §2.12 | `durable.rs:22-24`, `:267`, `:278`, `:815-895` |
+| One commit = one mutation, taken inside the mutation's critical section, temp → `fsync` → `rename`; `seq` derived **under** the journal lock | §2.4.1, §2.8 | `durable.rs:954-1043` (seq at `:990-992`, staged journal installed only on success at `:1040-1041`) |
+| The commit token is the committed journal `seq`, decimal-rendered, on the 7 mutating CRUD results only | §2.6.1, §2.13 | `src/store/mod.rs:2765-2770`; `src/wire/crud.rs:487-514` |
+| `durability` is a read-time projection with three values | §2.11 | `src/store/mod.rs:2723-2741`; `src/bin/gnosis_server.rs:586-594` |
+| Retention: bounded window `(floor, head]`, floor persisted, `cursor <= floor` refused, `"0"` at `floor == 0` answered | §2.15 clause 1a/2/3 | `durable.rs:291` (256), `:1045-1230`; `src/store/mod.rs:2412-2463` |
+| The change feed frames one frame per committed journal entry, live, no coalescing | `u4-cursor-paged-reads.md` §2.3, §3.10 | `src/bin/gnosis_server.rs:952-1010` |
+| Recovery is `open`: corrupt/wrong-version/truncated ⇒ refuse, nothing partially loaded | §2.2, §2.3 | `durable.rs:1235-1423`; the bin's `exit(1)` before the bind, `src/bin/gnosis_server.rs:1205-1211` |
+
+### 3.2 What replaces it
+
+| Concern | Cutover |
+| --- | --- |
+| Format | **relate's WAL + snapshots at `GNOSIS_SERVER_STORE_PATH`** (`Database::open(path)`, `crates/gnosis-relate/src/lib.rs:136`). The wire `durability` axis keeps `"in-memory"` (unset path, `Store::open_memory`, `store.rs:71-81`) / `"durable"` (path set, `open_path`, `store.rs:83-93`) / `"disabled"` |
+| `disabled` | relate fences the handle on an uncertain WAL outcome: `relate::Error::Storage` is caught at `lib.rs:564-569` and latched into `commit_failed`; `durability_disabled()` (`lib.rs:592-594`) feeds the axis (`store.rs:3251`). **The fence must map to `PersistenceUnavailable` ⇒ 503** — today the wire dispatcher collapses it to `EngineError` ⇒ 502 (`wire.rs:286-291`; `src/server.rs:30` vs `:46`). That mapping is C-4 and a U2 acceptance test |
+| Commit token | the mutation's `QueryResult.bookmark` (`relate:<n>`), parsed at `lib.rs:621-623`, stored by `write`/`record_bookmark` (`:549-579`), surfaced as `store.last_token()` into `encode_crud_response_with_token` (`wire.rs:269`) |
+| Cursor / change feed | a `:Change` node per mutation (`store.rs:2838-2890`), frame order `{type,cursor,wikiId,kind,nodeIds,edgeIds,timestamp}` (`wire.rs`, review unit 11 `:992-1031`), trimmed by `set_change_retention` + `trim_changes` (`store.rs:2934-2977`), floor persisted in `Meta{name:'change_floor'}` (`store.rs:2971-2976`) |
+| Recovery | relate's WAL recovery at `Database::open`; the boot's refuse-or-serve decision keeps the landed shape: **diagnostic + `exit(1)` before the bind** |
+| Retention bound | keep **256** as the default (`durable.rs:291` is the landed format constant) unless Q-5 changes it |
+| Lexical index | tantivy sidecar at `<store>.lexical` (`lib.rs:626-630`), **rebuilt from the graph at open** (`lib.rs:132-142` → `rebuild_lexical`, `:522-539`) |
+
+### 3.3 Three code-vs-record divergences this cutover must close
+
+1. **The retention floor is written but never restored.** `open_path`
+   initializes `change_floor` to `0` (`store.rs:88-89`) and no code reads
+   `Meta{name:'change_floor'}`; the review records it as "restored on
+   `open_path`" (`relate-rebase-review.md:951`). Consequence: after a restart a
+   below-floor cursor is **answered** instead of refused — a silent lie the
+   landed contract forbids (§2.15 clause 3). U2 owns the restore + the test.
+2. **Two commits per mutation.** `record_change` (`store.rs:2838-2890`) commits
+   the `:Change` node in a **separate** transaction after the mutation, and the
+   response's token is rendered *before* it (`wire.rs:269` then `:273`). The
+   response therefore carries the mutation's bookmark `N`, the change row is
+   committed as `N+1` and labelled `N+1` (its `seq` is read from `last_token()`
+   *after* its own `CREATE`, `store.rs:2878`), and `GET /changes`'s cursor is
+   `max(:Change.seq)` = `N+1`. A crash between the two commits loses the
+   invalidation event, and the landed store does not: it appends the journal entry
+   **inside** the mutation's critical section (`src/store/mod.rs:2646-2721`), so
+   token and frame are one event. C-3 folds the row into the mutation's
+   transaction.
+3. **The token's restart comparability is unmeasured.** The adapter's
+   `last_seq` starts at `u64::MAX` (`lib.rs:149`) and is advanced only by a
+   write, so `last_token()` is `None` until the first write of a process
+   (`lib.rs:582-589`). That is *not itself* a contract breach — §2.6.1 pins the
+   token onto mutating results only — but the contract also pins that a token
+   observed before a restart is **comparable** to one observed after it
+   (`durable-store-spec.md` §2.6.1), and comparability depends on relate's
+   commit sequence surviving the reopen. The spike's restart check re-served the
+   stored wiki (`relate-rebase-review.md:954-960`) but did **not** measure the
+   sequence across the boundary. **UNVERIFIED** (would need a spike measurement:
+   write, record the bookmark, `open_path` the same store, write again, compare).
+   If the sequence does not persist, U2 persists the head (`Meta{name:'head'}`,
+   written in the mutation's transaction beside the change row) and initializes
+   `last_seq` from it at open. The landed lib-visible `committed_seq()`
+   (`src/store/mod.rs:2765-2770`) has `change_cursor()` (`store.rs:2980-2988`) as
+   its counterpart either way.
+
+### 3.4 Which landed tests assert the old artifact, and what replaces them
+
+The durable target's helpers probe the format **generically**
+(`dir_files`/`new_artifact`, `tests/props_dd1.rs:593-617`) except where they
+read the `GNOSIS-STORE` header (`header_version_digit`, `:640`). Dispositions:
+
+| Landed test | Asserts today | Cutover |
+| --- | --- | --- |
+| `v2_fresh_path_first_boot` (`tests/dd1_durable_store_conformance.rs:299`) | a fresh dir boots and writes the artifact | **rewrite** → relate store dir; assert `durability:"durable"` |
+| `v3_commit_and_reopen_round_trips_authoritative_state` (`:337`), `v3_reopen_without_mutation_is_idempotent` (`:386`) | reopen restores ids/revisions/docs | **keep the assertion, rewrite the fixture** (no artifact bytes) |
+| `f1_corrupt_artifact_refuses_and_loses_nothing` (`:536`), `f2_format_version_mismatch_fails_closed` (`:581`), `f5_internally_inconsistent_epoch_is_corruption` (`:622`) | corrupt/version-mismatched **store** artifact ⇒ `OpenError`, refuse | **rewrite** to relate's corruption classes; the *behaviour* (refuse before bind) is kept verbatim |
+| `f8_stray_temp_artifact_is_ignored_and_does_not_change_recovery` (`:659`) | the `.tmp` discipline | **retire** (relate owns its temp files) |
+| `f6_failed_commit_moves_nothing_and_is_safe_to_retry` (`:749`), `f6_durability_reads_disabled_after_a_failed_commit` (`:823`), `f6_failed_commit_is_persistence_unavailable_with_503` (`:798`) | the staged-mutation rule + the axis + 503 | **keep as the acceptance set for U2**; the fault injection changes (an unwritable dir must produce relate's fence) |
+| `m4_fresh_store_reports_rebuilt_m4_with_no_diagnostic` (`:1160`), `m5_cache_corruption_never_refuses_the_boot_and_never_installs_a_mismatch` (`:1262`) | M-4/M-5 classes | **retire** (D-3) |
+| `store_path_is_a_directory_and_absent_means_create_it` (`:2106`) | path semantics | **keep** (relate's path is the store's own, §2.9) |
+| `v8_durability_reads_the_three_values` (`:2131`), `durability_is_never_inferred_from_engine_state` (`:2170`) | the three-valued projection, never from `state` | **keep byte-for-byte** |
+| `committed_seq_equals_epoch_and_journal_len_iff_floor_is_zero` (`:1768`) | `seq`/`epoch`/`journal_len` | **rewrite** `journal_len` → the retained change-window length |
+| `cursor_is_restart_stable_within_the_window_and_a_repeat_is_never_a_gap` (`:1070`), `trimmed_cursor_refusal_is_the_explicit_outcome_and_never_a_zero_rendering` (`:1042`), `cursor_at_or_below_a_positive_floor_is_refused_and_zero_at_floor_zero_is_answered` (`:989`) | the restart window + the refusal | **keep the assertions**; the floor restore (§3.3.1) is the new work |
+| `props_dd1` `P-IM-20` `:777`, `P-IM-21` `:1241`, `P-IM-22` `:1876`, `P-IM-23` `:2369`, `P-IM-24` `:2659`, `P-IM-25` `:2895` (the M-1…M-6 row, cap 65), `P-SM-9` `:3730`, `P-TP-7` `:4307` | the D-D1 register | `P-IM-20/21/22/23/24`, `P-SM-9`, `P-TP-7` **rewrite** to the relate store; **`P-IM-25` retires** (its six classes have no referent) |
+| `dd2_retention_trim_conformance` (13) + `blind_dd2_retention_trim_greens` (16) | the trim, the bound, the floor, the seam | **rewrite**: the trim becomes `set_change_retention` + `trim_changes`; `dd2_a1_pin6_the_closed_read_set_stays_five` (`:702`) is the contract witness for C-7 |
+| `blind_dd1` `dd1g15_m4` (`:834`), `dd1g18_m5` (`:957`) | M-4/M-5 | **retire** |
+| `blind_dd1` `dd1g30_spawn_corrupt_store_refuses_the_boot_with_no_listener` (`:1849`) | refuse before the bind | **keep**, re-pointed at relate's corruption |
+| `a1_s18_derived_cache_is_not_a_carrier_and_costs_a_rebuild` (`tests/a1_authorship_provenance_conformance.rs:1947`) | reads `gnosis-derived.json` and asserts no `authorship` key | **retire** (no derived artifact to inspect) |
+
+---
+
+## 4. D-3 — derived-cache retirement
+
+### 4.1 The M-1…M-6 contract, and everything that pins it
+
+The six mismatch classes are `DerivedMismatch::{M1..M6}`
+(`src/store/durable.rs:233-247`), applied by `load_validated_cache`
+(`:1316-1423`) against the three-term validation key
+(format ⊕ `epoch` ⊕ configured provider identity) and reported as
+`DerivedLoadOutcome::{Loaded,Rebuilt{class},Absent}` (`:250-258`).
+
+| Class | Meaning (`durable-store-spec.md` §2.12) | Pinned by |
+| --- | --- | --- |
+| M-1 | artifact format identifier/version unknown | `props_dd1::p_im_25` (`:3139`, `:3154`); `DerivedMismatch::M1` |
+| M-2 | corpus identity (`epoch`) mismatch | `p_im_25` (`:3220`); the live `Rebuilt { M2 }` after the store moves (`docs/specs/u5-index-availability-live-report.md`, cited in `docs/next-steps.md:1136`) |
+| M-3 | provider/model identity mismatch (incl. one side absent) | `p_im_25` (`:3274`, `:3293`, `:3624`); `dd1_durable_store_conformance::no_provider_configured_reports_absent_and_installs_no_index` (`:1181`) |
+| M-4 | artifact absent | `dd1_durable_store_conformance::m4_fresh_store_reports_rebuilt_m4_with_no_diagnostic` (`:1160`); `blind_dd1::dd1g15_m4_fresh_store_rebuilds` (`:834`); `p_im_25` (`:3003`, `:3026`, `:3500`) |
+| M-5 | artifact structurally invalid/partial | `dd1_durable_store_conformance::m5_cache_corruption_never_refuses_the_boot_and_never_installs_a_mismatch` (`:1262`); `blind_dd1::dd1g18_m5_role_split_cache_corruption_vs_store_corruption` (`:957`); `p_im_25` (`:3340-3372`, `:4544`) |
+| M-6 | key matched, load failed | `dd1_gate4_host_findings::residual_01` (`UNREADABLE_CACHE_CLASS = DerivedMismatch::M6`, `:1334`, `:1356`); `p_im_25` (`:3401`, `:3421`) |
+
+**Every one of them is deleted by D-3.** relate's indexes are transactional: a
+write updates the ANN index inside the same transaction, so there is no artifact
+to validate and no stale-index window to detect.
+
+### 4.2 The full retirement set (files and surfaces)
+
+| Surface | Today | Cutover |
+| --- | --- | --- |
+| `DerivedMismatch`, `DerivedLoadOutcome`, `ValidatedCache` | `durable.rs:233-258`, `:1300-1423` | **delete** |
+| the validation key + `gnosis-derived.json` | `durable.rs:22-24`, `:278`, `:815-895` | **delete** |
+| `persist_derived_cache` / `persist_boot_derived_cache` / `persist_derived_cache_payload` | `durable.rs:815-895` | **delete** (the boot call is `src/bin/gnosis_server.rs:1318`) |
+| `load_derived_artifacts`, `compose_boot_indexes` | `durable.rs:1425`, `:1465`; lib re-export `src/lib.rs:193-196`; boot calls `gnosis_server.rs:1263-1265` | **delete** |
+| `install_validated_cache` (the only `.swap_snapshot(` site) | `durable.rs:1880` | **delete** |
+| `build_boot_vector_index` | `src/store/mod.rs`, re-exported `src/lib.rs:147` | **delete** (no boot build) |
+| `DerivedIndexes{lexical,vectors,epoch}` + `snapshot`/`swap_snapshot` | `src/store/mod.rs:927-931`, `:2782-2791` | **delete** |
+| `vector_index_is_fresh` | `src/store/mod.rs:951-953`; re-export `src/lib.rs:147` | **delete** (C-6) |
+| `LexicalIndex{built}` (the "not built" flag) | `src/store/mod.rs:918-920` | **replace** by the tantivy sidecar's own state (`LexicalIndexUnavailable`, `store.rs:3266`) |
+| `rebuild_vector_index` + `POST /engine/maintenance` | `durable.rs:1572`, `src/bin/gnosis_server.rs:87`/`:1079` | **re-home**: the route survives as the **lexical sidecar** rebuild (the adapter already implements it, `wire.rs:125` → `maintenance_response`) |
+| `triple_store` provenance cache | `src/store/mod.rs:2073-2081` | already derived; the adapter keeps `created_at` on the edge (review slice 6, `:570-571`) — unchanged |
+
+### 4.3 The rule, stated once
+
+> **No second source of truth, no stored mask, and no artifact to validate.**
+> The graph is the authority. relate maintains its own ANN index transactionally;
+> the lexical index is a tantivy sidecar **rebuilt from the graph at open**; and
+> no index is ever persisted or validated by Gnosis code.
+
+---
+
+## 5. Cutover units
+
+Each unit is delegable on its own (RCA-5). Every unit owes the standard gate set
+(the repo's TDD/adversarial/blind/doc/trio pipeline). "Does not change" lists are
+binding scope fences.
+
+### U1 — the storage swap (relate is the only store)
+
+- **Goal.** The relate-backed store *is* `gnosis::Store`: same crate-root type
+  name, same `RagStore` impl (`src/store/mod.rs:3517`), so every test target's
+  `use gnosis::Store` keeps compiling. No dual-write.
+- **Files/surfaces.** `Cargo.toml` (+`relate` pinned by SHA, +`tantivy`); a new
+  `src/store/relate/` (the spike's `store.rs`/`lib.rs`/`lexical.rs` moved in);
+  `src/store/mod.rs` (the `Store` façade; the in-memory shard machinery goes);
+  `src/store/durable.rs` (its `Store`/`StoreConfig`/`OpenError` types survive
+  until U2/U3 own their deletion); `crates/gnosis-relate/src/port.rs` machinery moves to
+  `tests/`; `crates/gnosis-relate/tests/*` become `tests/*` targets.
+- **Contract.** §1.2 I-1/I-6; the `RagStore` method set (assessment §1.2, ~50
+  methods); the landed types are returned field-for-field; `Store::new()` stays
+  the in-memory constructor and `open_store(&StoreConfig)` the durable one
+  (`src/lib.rs:193-196` are the pinned names).
+- **Acceptance tests (named).** The seven already-ported targets, re-homed and
+  green: `store_integration` (48) · `facts_integration` (34/36) ·
+  `consistency_integration` (19/22) · `agent_memory_integration` (6) ·
+  `graph_integration` (64/66) · `rag_query_integration` (34) ·
+  `retrieval_stack_integration` (19); plus the spike-internal `parity.rs` (20) and
+  `spine.rs` (9), which stay as the differential harness (`relate-rebase-review.md:1115`).
+  New: `the_ragstore_trait_is_implemented_by_the_relate_store`,
+  `no_production_path_constructs_the_legacy_store`.
+- **Rollback / fail-closed.** A boot at a path holding `gnosis-store.json` and no
+  relate store **refuses** (C-2) rather than starting empty over user data; the
+  open failure is a stderr diagnostic + `exit(1)` before the bind
+  (`src/bin/gnosis_server.rs:1205-1211` is the shape). **UNVERIFIED:** relate's
+  behaviour when `Database::open` is handed a non-empty directory with no relate
+  store (the spike only ever opens paths it created itself —
+  `crates/gnosis-relate/src/lib.rs:136`);
+  U1 must measure it and, if relate creates its files alongside, detect the legacy
+  artifact **before** the open rather than after.
+- **Does not change.** The 22 routes, the 22 codes, the envelope, the SSE
+  families, auth (`src/auth.rs`), the four override routes, and the `Store`
+  /`RagStore` names.
+
+### U2 — durability, the commit token, recovery/refuse, the retention floor
+
+- **Goal.** D-2 as behaviour: one commit per mutation, the token is that
+  commit's bookmark, the three-valued axis, refuse-or-recover, a persisted floor,
+  and a restart-stable cursor.
+- **Files/surfaces.** the relate store's `write`/`record_bookmark`/`last_token`
+  (`lib.rs:549-590`); `record_change` (`store.rs:2838-2890`) folded into the
+  mutation transaction (C-3); `open_path` (`store.rs:83-93`) gains the floor
+  restore; the wire dispatcher's error mapping (`wire.rs:286-291`); the bin's
+  store open (`gnosis_server.rs:1183-1211`), status (`:586-594`), and feed
+  (`:952-1010` → the adapter's already-live subscription, bin
+  `crates/gnosis-relate/src/bin/gnosis_relate_server.rs:214-275`).
+- **Contract.** §2.6.1 (token), §2.11 (axis), §2.15 clause 1a/2/3 (floor,
+  refusal, `"0"`-at-floor-0 carve-out), `u4-cursor-paged-reads.md` §3.2 (the three
+  cursor cases), §3.9 (the 400 `resync_required` rendering), §3.6 (the frame).
+- **Acceptance tests (named).** `f6_failed_commit_moves_nothing_and_is_safe_to_retry`,
+  `f6_durability_reads_disabled_after_a_failed_commit`,
+  `a_fenced_commit_maps_to_persistence_unavailable_with_503` (new, modelled on
+  `f6_failed_commit_is_persistence_unavailable_with_503:798`);
+  `durability_reads_the_three_values` and
+  `durability_is_never_inferred_from_engine_state` (kept);
+  `the_change_row_and_the_mutation_are_one_commit` (new — the C-3 witness);
+  `commit_token_equals_the_change_rows_cursor` (new);
+  `token_and_cursor_are_comparable_across_a_restart` (new, from §2.6.1);
+  `a_cursor_at_or_below_the_persisted_floor_is_refused_after_a_restart` (new —
+  §3.3.1); `cursor_at_or_below_a_positive_floor_is_refused_and_zero_at_floor_zero_is_answered`
+  and `trimmed_cursor_refusal_is_the_explicit_outcome_and_never_a_zero_rendering`
+  (kept); the trim set `dd2_o1`/`o2`/`o5`/`o7`/`o8`/`o10`,
+  `dd2_cursor_consequences_at_a_production_floor`,
+  `dd2_recover_never_trims_and_a_rewind_never_lowers_the_floor` (rewritten);
+  `change_frames_carry_the_landed_key_set_and_metadata` and `live_feed` (already
+  landed in the spike).
+- **Rollback / fail-closed.** A refused recovery exits before the bind (no
+  listener); a failed commit leaves the cursor/head and the graph as they were
+  and is safe to retry; `disabled` is reported, never a silent success.
+- **Does not change.** The token's encoding (decimal string, the 7 mutating
+  methods only), the refusal body `{"code":"resync_required","message":…}` at
+  400, `GET /engine/status`'s auth exemption, or the `EngineSubsystems` six-key
+  set.
+
+### U3 — derived-cache retirement
+
+- **Goal.** Delete §4.2's surfaces; replace the derived-index lifecycle with
+  "relate maintains the ANN; the lexical sidecar rebuilds at open".
+- **Files/surfaces.** `src/store/durable.rs` (the load/persist/install/build
+  block), `src/store/mod.rs` (`DerivedIndexes`, the freshness predicate,
+  `snapshot`/`swap_snapshot`, `build_boot_vector_index`), `src/lib.rs:146-196`
+  (the re-exports), `src/bin/gnosis_server.rs:1263-1318` (the boot's load →
+  compose → swap → persist chain), `src/server.rs` (the maintenance route row
+  survives with a new store effect), the adapter's `rebuild_lexical`
+  (`lib.rs:522-539`) and `maintenance_response`.
+- **Contract.** D-3; I-1/I-2; the review's `POST /engine/maintenance` re-home
+  (`relate-rebase-review.md:1068-1070`).
+- **Acceptance tests (named).** `no_derived_artifact_is_written`
+  (new — a boot leaves no `gnosis-derived.json`); `a_mutation_is_visible_to_the_ann_leg_immediately`
+  (new — the transactional-freshness replacement for U6's predicate);
+  `the_lexical_sidecar_is_rebuilt_at_open` (the unit-10 restart, now a port);
+  `a_stale_sidecar_costs_a_rebuild_not_a_refused_boot` (the M-5 *behaviour*,
+  which survives D-3 for the lexical artifact);
+  `maintenance_rebuilds_only_the_lexical_sidecar` (the route's new effect);
+  `fs14_is_unreachable_on_a_ready_store` (C-6 — the retired cause proven absent).
+- **Retired targets.** the whole U5/U6/install-seam family: 113 tests across
+  `u5_boot_vector_index_conformance` (16), `u6_vector_freshness_conformance` (4),
+  `props_u5_index_availability` (4), `props_u5_install_seam` (6),
+  `blind_u5_boot_vector_index_greens` (27), `blind_u5_index_availability_greens`
+  (10), `blind_u5_install_seam_doc_greens` (14),
+  `blind_u6_vector_index_freshness_greens` (32) — plus `props_dd1::P-IM-25` and
+  the M-class rows of §3.4.
+- **Rollback / fail-closed.** A missing/corrupt sidecar costs a rebuild, never a
+  refused boot (the M-5 role split, preserved for the *derived* artifact only).
+- **Does not change.** The §11 map (22 rows; `VectorIndexUnavailable` stays,
+  reserved), the status flags' key set, or the `state` axis.
+
+### U4 — wire goldens + packaging
+
+- **Goal.** Prove the 22-route surface over the production store, and settle the
+  crate layout.
+- **Files/surfaces.** the four blind sets re-pointed at the merged store:
+  `blind_p1a_crud_wire_greens` (22), `blind_a2_override_routes_greens` (23),
+  `blind_auth_transport_greens` (27), `blind_u4_cursor_paged_reads_greens` (40);
+  the conformance/property pairs that carry the goldens
+  (`wire_conformance` 60, `crud_wire_conformance` 36, `props_wire` 8,
+  `props_crud_wire` 8, `a2_override_routes_conformance` 27, `props_a2` 9);
+  `props_eval` (8) + `src/bin/gnosis_eval.rs` (which builds `Store::new()`,
+  `:198`); `Cargo.toml` (the workspace question).
+- **Contract.** the wire contract (`docs/specs/engine-wire-contract.md`), the
+  P1a/A2/AUTH/U4 specs; rank parity on the labelled eval corpus (assessment §7;
+  review §7's checklist `:207-218`).
+- **Acceptance tests (named).** the four blind sets at their recorded counts with
+  assertions unchanged; `rank_parity_on_the_labelled_eval_corpus` (the eval
+  harness re-run over the relate store — the spike has no eval port yet);
+  `the_maintenance_route_still_answers_200` (kept);
+  `the_status_projection_distinguishes_degraded_from_unavailable` (already
+  landed in the spike, `wire.rs`).
+- **Rollback / fail-closed.** a golden mismatch is a unit failure, never a golden
+  edit (the standing rule: print the landed number).
+- **Does not change.** any route, any golden body, or the auth hand-over order.
+- **Packaging decision (this record's recommendation).** No new workspace
+  membership is needed **if** C-1 holds: the adapter's code moves into the
+  `gnosis` crate and `relate`/`tantivy` become its dependencies. The reverse
+  (`gnosis` depending on `crates/gnosis-relate`) is impossible without a cycle —
+  `crates/gnosis-relate/Cargo.toml` already depends on `gnosis = { path = "../.." }`
+  for the landed types and codecs. The root manifest declares **no `[workspace]`**
+  (`Cargo.toml:1-3`), so adding one would change `cargo test` semantics for the
+  main crate; that is Q-3.
+
+### U5 — tracker/doc reconciliation and legacy removal
+
+- **Goal.** The record matches the tree after U1–U4.
+- **Files/surfaces.** `docs/next-steps.md` (a DONE row; the 1,183-line tracker is
+  the "real long pole" the assessment names, `:140-143`); `docs/decisions.md`
+  (supersede `ENGINE-DURABLE-INDEX-PERSISTENCE` `:104`, `ENGINE-COMMIT-TOKEN`
+  `:106`, `ENGINE-CURSOR-RESTART-STABLE` `:107`, `DURABLE-STORE-LANDED` `:99`,
+  `OPERATOR-TRIGGERED-DERIVED-RE-DERIVATION` `:94`, `U6-VECTOR-FRESHNESS-LANDED`
+  `:100`; add the cutover rows); `docs/defects.md` (close/annotate
+  `U5-ADV-1`…`U5-ADV-6` `:104-109`, `U6-RESID-1` `:111`, `P-9` `:102`/`:112`);
+  `docs/pending.md` (the GR-3 maintenance row `:110`); `docs/HANDOFF.md` (the
+  shell-side asks: the store format, `:111-112`); `docs/specs/relate-rebase-review.md`
+  (the cutover queue becomes a landed record).
+- **Legacy paths to remove.** there is **no** Incanter code in `src/` — the
+  references are prose only (`docs/decisions.md:12-13`, `docs/pending.md:14`,
+  `docs/next-steps.md:17`), so "removal" here means reconciling the *record*, not
+  deleting code. What does get deleted is U3's block plus the in-memory shard
+  machinery and `gnosis-store.json`'s writer.
+- **Contract.** the AGENTS.md handover rule: reconcile the five trackers and the
+  relevant `docs/specs/*.md` against the actual build state.
+- **Acceptance tests (named).** the doc-review gate itself; plus
+  `closure_witness_the_bin_reads_exactly_five_forms_with_the_store_path_fifth`
+  (`tests/dd1_durable_store_conformance.rs:2017`) and
+  `no_store_path_cli_flag_is_pinned` (`:2058`) — kept, since C-7 keeps the five.
+- **Rollback / fail-closed.** none (doc-only); a wrong tracker edit is reverted
+  in place with a dated marker, never deleted (the repo's convention).
+- **Does not change.** any `src/` or `tests/` byte.
+
+---
+
+## 6. Test impact ledger
+
+**Baseline.** The main suite is recorded at **1,172 passed / 0 failed / 0
+ignored on 63 targets** (`docs/next-steps.md:1136`; assessment §1.1). The spike
+is recorded at **266 passed / 0 failed / 5 documented ignores**
+(`relate-rebase-review.md:1115`) across the standalone package's test targets
+(`crates/gnosis-relate/tests/`, 13 files; the review's own operational note
+counts 14 integration binaries and the doc-test harness,
+`:967-990`).
+
+**Caveat (honest).** A static count of `#[test]`/`#[tokio::test]` attributes in
+`tests/` today is **1,143**; the spike has **260** head-of-line attributes
+against 271 recorded outcomes (266 passed + 5 ignored). The deltas are
+loop/parameterised cases and were **not** re-measured — **no `cargo` command was
+run for this record** (the box is memory-constrained; `.cargo/config.toml` pins
+`jobs = 2` for exactly this reason). All per-target figures below are attribute
+counts measured by grep, or recorded counts where named as such.
+
+| Disposition | Targets | Tests | Basis |
+| --- | --- | --- | --- |
+| **Kept byte-for-byte** — of these, **230** construct no store at all (pure codecs, metrics, SSE frames, spawned-bin HTTP) | `crud_wire_conformance` 36, `props_crud_wire` 8, `props_wire` 8, `eval_harness` 11, `props_sse_response_surface` 4, `blind_sse_response_surface_greens` 2, `blind_sse_response_surface_doc_greens` 18, `blind_p1a_crud_wire_greens` 22, `blind_u2_query_post_greens` 24, `blind_auth_transport_greens` 27, `gnosis_server_conformance` 25, `blind_p2_gnosis_server_greens` 15, `gnosis_server_e2e` 29, `integration` 1 = **230 with zero store contact**; plus `wire_conformance` 59, `a2_override_routes_conformance` 27, `props_a2` 9, `auth_transport_conformance` 8, `props_auth` 8, `blind_a2_override_routes_greens` 23, `blind_a1_authorship_provenance_greens` 16, `a1_authorship_provenance_conformance` 19 (all but `a1_s18`), `blind_u3_status_honesty_greens` 13, `props_gnosis_server` 37, `props_a1` 8 = **227 that construct `Store` only as a fixture/router state** | **457** | measured: zero `Store::new()`/`open_store(` in the first group; C-1 (same type name + `RagStore`) is what keeps the second group compiling |
+| **Rewritten** — the store-internal/durable/cursor surfaces | `dd1_durable_store_conformance` 54, `props_dd1` 8 (`P-IM-25` retired), `dd1_gate4_host_findings` 19, `blind_dd1_durable_store_greens` 29 (`dd1g15`/`dd1g18` retired), `dd2_retention_trim_conformance` 13, `blind_dd2_retention_trim_greens` 16, `dd2_gate4_host_findings` 4, `props_eval` 8 (+ `gnosis_eval`), `props_u4` 8, `blind_u4_cursor_paged_reads_greens` 40, `u4_cursor_paged_reads_conformance` 57, `wire_conformance` 1 (`:1253`) | **257** | §3.4 + §5 U2/U4 |
+| **Rewritten (ported, already green on the spike)** | `store_integration` 48, `facts_integration` 34, `consistency_integration` 19, `graph_integration` 64, `rag_query_integration` 34, `retrieval_stack_integration` 19, `agent_memory_integration` 6 | **224** | recorded 48/36/22/66/34/19/6 (review §14, `:768-893`) |
+| **Retired** — D-3's contract | `u5_boot_vector_index_conformance` 16, `u6_vector_freshness_conformance` 4, `props_u5_index_availability` 4, `props_u5_install_seam` 6, `blind_u5_boot_vector_index_greens` 27, `blind_u5_index_availability_greens` 10, `blind_u5_install_seam_doc_greens` 14, `blind_u6_vector_index_freshness_greens` 32, `props_dd1::P-IM-25` 1, `a1_s18` 1, `blind_dd1::dd1g15`+`dd1g18` 2 | **117** | §4.1/§4.2 |
+| **Residual** — rank/order assertions over the store | `props_store` 10, `props_graph` 21, `props_facts` 14, `props_consistency` 11, `props_retrieval` 8, `props_community_context` 9, `community_context_integration` 15 | **88** | per-row: mostly *kept* (they assert rank/order, not storage — e.g. `tests/props_retrieval.rs:365-400` re-derives RRF from the ordered lists); a handful touch D-3 |
+
+Arithmetic: 457 + 257 + 224 + 117 + 88 = **1,143**, the measured attribute total.
+The three rows that matter for planning are **retired 117** (D-3's whole
+contract), **rewritten 257** (D-2's whole contract), and the **230 tests that
+never touch a store** (the wire/pure floor the cutover must not disturb).
+
+---
+
+## 7. Risks and mitigations
+
+| # | Risk | Why it is real (evidence) | Mitigation / the test that catches it |
+| --- | --- | --- | --- |
+| R-1 | **Dual-write / dual-store drift** | the only correct shape is one writer; the assessment's shadow mode (§7 phase 4) is easy to smuggle into a binary | C-1; `no_production_path_constructs_the_legacy_store`; the differential harness lives only in `tests/` |
+| R-2 | **Token and cursor disagree** | today the token is rendered before `record_change` (`wire.rs:269` vs `:273`), so the two differ by one seq and a crash window exists (review `:682-684`) | C-3; `the_change_row_and_the_mutation_are_one_commit`; `commit_token_equals_the_change_rows_cursor` |
+| R-3 | **Token/cursor comparability across a restart is unmeasured** | relate's sequence persistence across a reopen is not in the spike's evidence (§3.3.3, **UNVERIFIED**); the contract pins comparability within the window (`durable-store-spec.md` §2.6.1) | measure the sequence across `open_path`; if it does not persist, persist the head in the `:Change` transaction; `token_and_cursor_are_comparable_across_a_restart` |
+| R-4 | **Floor not restored** ⇒ a stale cursor is silently answered | `store.rs:88-89` zeroes the floor; no `Meta` read at open (§3.3.1) | U2's floor restore; `a_cursor_at_or_below_the_persisted_floor_is_refused_after_a_restart` |
+| R-5 | **Fenced write reported as 502 `engine_error`** | `wire.rs:286-291` collapses non-`StoreError` to `EngineError`; `src/server.rs:30` vs `:46` | C-4; `a_fenced_commit_maps_to_persistence_unavailable_with_503` |
+| R-6 | **Concurrent-write parity** | the landed store has two multi-thread tests (rejoined by the `Sync` adapter, review `:789-793`); relate is one writer per store with write-write conflicts | keep the two concurrency tests; keep the adapter's bounded `retry_on_conflict` (`store.rs:3431`); map conflicts to `ConflictError` 409 (add-on 22) |
+| R-7 | **Lexical sidecar rebuild cost and staleness** | rebuilt at every durable open (`lib.rs:132-142`); the graph is the source, so a crash between the graph commit and the tantivy commit heals at next open (review §11) | `the_lexical_sidecar_is_rebuilt_at_open`; the boot cost is measured at <1 s / 20k nodes (review §11) |
+| R-8 | **Lexical read-path serialization** | one `Mutex<LexicalIndex>` on the query path (`lib.rs:113`, `:421-423`); the landed BM25 scans under a shard read lock | a BM25 contention test (extend the store target's concurrency pair); measured 22.8 µs/query at 20k (review §8.2) leaves headroom |
+| R-9 | **Rank parity, not score parity** | relate's ANN and tantivy's analyzers give different scores; `props_eval` computes metrics *by rank*, and `props_retrieval` re-derives RRF from the ordered lists (`tests/props_retrieval.rs:365-400`), so rank parity is the right oracle | `rank_parity_on_the_labelled_eval_corpus`; do **not** assert raw cosine/BM25 values |
+| R-10 | **FS-14 becomes unreachable** (a §11 row with no producer) | the predicate (`src/store/mod.rs:951-953`) has no referent once indexes are transactional | C-6: the variant and row stay, documented RESERVED (`RESERVED-ERRVARIANTS-DISCIPLINE`); `fs14_is_unreachable_on_a_ready_store` proves the absence rather than leaving it silent |
+| R-11 | **Configuration surface grows** | the adapter reads seven `GNOSIS_RELATE_*` forms (`crates/gnosis-relate/src/bin/gnosis_relate_server.rs:10-14`, `:106-123`); the landed set is five (`docs/decisions.md:103`; `GNOSIS_SERVER_STORE_PATH` is the fifth) | C-7; U5 keeps `closure_witness_the_bin_reads_exactly_five_forms_with_the_store_path_fifth`; Q-5 decides the two knobs with no landed equivalent (`DIM`, `CHANGE_RETENTION`) |
+| R-12 | **Performance inversion** | relate's FTS is a scan (160 ms/20k); tantivy is 22.8 µs/20k; ANN 5.75 ms/20k dominates the hybrid (review §8.1/§8.2) | the lexical leg is tantivy **only** (D-6); the bench example stays as the regression probe |
+| R-13 | **Wiki leak** | relate has no subgraphs; every query needs the predicate | the `WITH [n.wiki_id]` prefilter (`lib.rs:178-184`) + the tantivy `Must` term (`crates/gnosis-relate/src/lexical.rs:161-167`); the parity suite's cross-wiki assertions (review `:400-406`) |
+| R-14 | **Refusing the legacy artifact is itself risky** | starting empty over an existing `gnosis-store.json` would look like data loss | C-2 (refuse + diagnostic); `opening_a_legacy_store_dir_refuses` (new, U1) |
+| R-15 | **Build/memory** | a full run links arrow/parquet/tantivy plus a dozen-plus test binaries on a 7 GiB box (`relate-rebase-review.md:967-990`) | `.cargo/config.toml` `jobs = 2`; `scripts/test-relate.sh` builds once and runs serially — the main suite should adopt the same runner |
+
+---
+
+## 8. Open questions (user-decidable only)
+
+| id | Question | Why it is genuinely open | Recommendation |
+| --- | --- | --- | --- |
+| **Q-1** | **`gnosis-store.json`: refuse, or import once?** | C-2's refusal is the safe default and matches the A1 refuse-not-migrate precedent (`durable.rs:268-274`), but an operator with a live durable store would lose it unless they re-ingest. Only the owner can price that | **refuse** (no migration); an importer would be a separate unit with its own spec |
+| **Q-2** | **Does the legacy in-memory `Store` survive as a test-only oracle?** | it is the spike's parity oracle and `props_eval`/`gnosis_eval` still construct it (`tests/props_eval.rs:4-5`; `src/bin/gnosis_eval.rs:198`); keeping it means two store implementations in-tree, which I-1 tolerates only if it is unreachable from a served binary | **retire it** after U4's eval parity run; until then it is a `#[cfg(test)]`-only oracle, never linked into a bin |
+| **Q-3** | **Does `crates/gnosis-relate` become a workspace member, or is it retired?** | the review's queue names the decision (`relate-rebase-review.md:1127-1129`); under C-1 the answer may be "neither — the code moves into `gnosis`" | **retire the crate** once its tests are re-homed as `tests/*` targets; add no `[workspace]` to the root manifest |
+| **Q-4** | **Is FS-14 kept as a reachable fail-state (a non-relate fallback index), or reserved?** | C-6 reserves it; a fallback would be a second index implementation, i.e. a second source of truth | **reserve it**; keep the §11 row and the variant |
+| **Q-5** | **The two knobs with no landed equivalent — `GNOSIS_RELATE_DIM` and `GNOSIS_RELATE_CHANGE_RETENTION`.** Add a sixth/seventh configuration read, or pin values? | the shell's configuration surface is a contract (`durable-store-spec.md` §8A.2; the closed set is five, `docs/decisions.md:103`); relate's vector index is created at schema init with a caller-supplied dimension (`crates/gnosis-relate/src/lib.rs:178-185`), so a **fresh** store needs the dimension before any write — only the provider knows it; and the retention bound is a format constant today (`durable.rs:291` = 256) | **pin both**: dimension taken from the provider at boot (fail-closed when no provider is wired and the store is fresh), retention fixed at 256; a config knob is a contract amendment, not a cutover detail. **UNVERIFIED:** whether relate exposes an existing index's dimension, which would let a non-fresh store avoid the knob entirely (would need relate's index-inspection API) |
+
+---
+
+## 9. Gate-1 verdict
+
+**GATE-1 VERDICT: APPROVE-WITH-CONDITIONS** — D-2 and D-3 are correctly scoped,
+the cutover decomposes into five independently delegable units (U1–U5), and the
+landed adapter already realizes the D-2/D-3 shapes (real `relate:<n>` tokens, a
+live 7-key change feed, durable open, a real retention window, the tantivy
+sidecar). The conditions are:
+
+1. **C-3 before U2's green** — the change row must share the mutation's
+   transaction, or the token and the cursor keep the one-seq disagreement §3.3
+   records.
+2. **§3.3.1's floor restore** is a U2 acceptance criterion, not a follow-up: the
+   review's "restored on `open_path`" (`relate-rebase-review.md:951`) is not true
+   of the code as landed (`store.rs:88-89`).
+3. **C-4's 503 mapping** lands with U2; today a fenced write reports 502.
+4. **Q-1 (the legacy artifact) must be answered before U1's open path is
+   written**, because the refusal/import choice changes the open's contract.
+5. **Q-5 (the two knobs) must be answered before U2's boot wiring**, because it
+   decides whether the shell's closed configuration set grows.
+
+Per AGENTS.md's autonomy rule, once each unit's spec gate returns empty **and**
+the user has authorized that unit's code, the supervisor runs red → green →
+adversarial → blind-greens → live-scenario → proofreader → doc review → trio →
+tracker close-out → PBT without further checkpoints. **This record authorizes no
+code.**
