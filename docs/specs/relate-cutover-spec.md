@@ -713,3 +713,52 @@ commit because `commit_ts` is research-gated). Dimension is explicit and
 **Remaining for U1c/U2c:** the crate-root `Store` flip and `gnosis-server`
 serving the adapter; the three deferred U3 witnesses; the RagStore-only mutation
 rows listed above.
+
+## 16. U1c landed (2026-12-08) — the production server serves the adapter
+
+**`10fc88f`.** `gnosis-server` now boots `gnosis::relate::PortStore` (durable at
+`GNOSIS_SERVER_STORE_PATH`, in-memory otherwise), retention pinned to 256, the
+provider wired as before (configured-unreachable ⇒ `Degraded`), and a legacy
+`gnosis-store.json` directory is refused before any relate open (C-2/Q-1). All 11
+CRUD + 4 override routes, query/stream/status, maintenance (lexical only),
+`GET /changes` (cursor-first, retained window, live 100 ms tail, 7-key frame,
+below-floor `since` ⇒ 400) and both paged reads run on the adapter. The
+crate-root `Store` name is untouched — the legacy type stays as the test oracle.
+
+**Parity gaps found by the spawned-binary goldens (all fixed in the adapter/server):**
+
+1. **Cursor/token holey** — the adapter used relate's global commit bookmark
+   (which counts schema/probe/audit commits), so frames read 11,12 while U4
+   requires step-1 `1..head` and C-3's token == row seq == cursor. Replaced with a
+   dedicated contiguous journal-entry counter stamped inside the mutation's
+   transaction.
+2. **Shadowed mutations** — the bin's concrete `Arc<PortStore>` calls resolved to
+   the inherent plain methods, bypassing the `RagStore` change-aware impls; the
+   mutations now dispatch explicitly through the trait.
+3. **Empty rebuilt sidecar** — `rebuild_lexical` indexed `n.text` while port
+   nodes store `value`; it now indexes `value` (fallback `text`) plus the
+   document's title/tags.
+4. **Corrupt sidecar refused the boot** — the derived sidecar is now discarded and
+   recreated (the `a_stale_sidecar...` witness).
+5. **Status `lastError`** — `PortStore::get_engine_status` now matches the landed
+   surface (the fixed literal only on `Degraded`).
+6. **Validation vs readiness order** — `rag_query`/`rag_stream` validate before
+   the READY gate and trim the query.
+
+**Tests re-pointed (reported, not weakened):** `gate4_02` and the install-site
+census now assert no derived build/install on the served boot; `props_gnosis_server`
+P-IM-18(d)/P-IM-19(c) assert the retired boot build/marker absent. Totals:
+**1,342 / 0 / 5** full (1,339 + 3 witnesses), moved targets **282 / 0 / 5**;
+clippy/fmt green.
+
+**Caveat (Q-5):** the provider-derived dimension is implemented for **durable**
+boots (one boot embed probe). The in-memory boot keeps a pinned fallback width and
+makes no boot embed call, because the retained hermetic SSE blind test pins that
+budget at zero; `open_memory_from_provider(None)` remains the fail-closed
+constructor with its U2b witness.
+
+**Remaining:** U4 (crate-root alias flip, wire-golden/eval re-point, packaging and
+the `sha2` manifest cleanup; `gnosis_eval` still constructs the legacy store) and
+U5 (trackers/docs, legacy removal). Named U2 remainder: plain fact/triple/
+reference/embed/community mutations are not yet wire-reachable change rows; the
+409 `ConflictError` mapping and per-call token under contention remain.
