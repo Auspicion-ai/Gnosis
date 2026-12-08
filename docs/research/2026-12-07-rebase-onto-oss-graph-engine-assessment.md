@@ -691,3 +691,13 @@ The host reads the Ollama env, probes `/api/tags`, and wires the provider only
 when reachable. The unreachable path was verified live: one boot warning and an
 honest `Unavailable`/`embedding:false` status. A reachable provider makes the
 wire write path embed and the status read `Ready`.
+
+### Addendum 30 — phase-4 unit 10: durability + a real change window (2026-12-08)
+
+`GNOSIS_RELATE_STORE_PATH` selects relate's durable format and the status reads
+`durability:"durable"`; a restart against the same path serves the stored wiki
+(and rebuilds the lexical sidecar from the graph). `set_change_retention(n)`
+trims `:Change` rows, advances a persisted floor, and `GET /changes?since=<floor`
+answers the landed `400 resync_required`. Live: four mutations with a two-row
+window → `since=0` refused. The SSE routes remain retained-window (the live tail
+is transport-side).

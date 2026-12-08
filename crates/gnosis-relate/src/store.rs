@@ -42,6 +42,10 @@ pub struct RelateStore {
     /// annotations), so a concurrent `update_document` with a base that differs
     /// only by annotations reconciles instead of conflicting.
     annotations: std::sync::Mutex<HashMap<String, HashSet<u64>>>,
+    /// The number of `:Change` rows to retain (0 = unbounded).
+    change_retention: std::sync::atomic::AtomicU64,
+    /// The highest change sequence discarded by retention (the floor).
+    change_floor: std::sync::atomic::AtomicU64,
 }
 
 impl RelateStore {
@@ -50,6 +54,8 @@ impl RelateStore {
             engine: RelateEngine::open_memory(dim)?,
             durable: false,
             annotations: std::sync::Mutex::new(HashMap::new()),
+            change_retention: std::sync::atomic::AtomicU64::new(0),
+            change_floor: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -58,6 +64,8 @@ impl RelateStore {
             engine: RelateEngine::open_path(path, dim)?,
             durable: true,
             annotations: std::sync::Mutex::new(HashMap::new()),
+            change_retention: std::sync::atomic::AtomicU64::new(0),
+            change_floor: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -2816,6 +2824,7 @@ impl RelateStore {
             "MATCH (h:Change) WHERE h.seq = 0 SET h.seq = $seq",
             ps,
         )?;
+        self.trim_changes()?;
         Ok(seq)
     }
 
@@ -2836,11 +2845,56 @@ impl RelateStore {
             .collect())
     }
 
-    /// The retained-window floor. The adapter records changes without a trim
-    /// policy, so nothing is discarded and no cursor can be refused today; the
-    /// wire check is in place for when relate's retention is surfaced.
+    /// The retained-window floor: the highest change sequence discarded by the
+    /// retention policy (0 when nothing has been trimmed).
     pub fn retention_floor(&self) -> u64 {
-        0
+        self.change_floor.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Retain at most `n` change rows (0 = unbounded); `record_change` trims.
+    pub fn set_change_retention(&self, n: u64) {
+        self.change_retention
+            .store(n, std::sync::atomic::Ordering::Release);
+    }
+
+    fn trim_changes(&self) -> SpikeResult<()> {
+        let bound = self
+            .change_retention
+            .load(std::sync::atomic::Ordering::Acquire);
+        if bound == 0 {
+            return Ok(());
+        }
+        let mut c = self.engine.connection()?;
+        let rows = self.engine.write(
+            &mut c,
+            "MATCH (h:Change) RETURN h.seq AS seq ORDER BY seq",
+            BTreeMap::new(),
+        )?;
+        let seqs: Vec<i64> = rows.rows.iter().filter_map(|r| as_i64(&r[0])).collect();
+        if seqs.len() as u64 <= bound {
+            return Ok(());
+        }
+        let drop_n = seqs.len() - bound as usize;
+        let cut = seqs[drop_n - 1];
+        let mut p = BTreeMap::new();
+        p.insert("cut".to_string(), Value::Int(cut));
+        self.engine.write(
+            &mut c,
+            "MATCH (h:Change) WHERE h.seq <= $cut DELETE h",
+            p.clone(),
+        )?;
+        self.change_floor
+            .store(cut.max(0) as u64, std::sync::atomic::Ordering::Release);
+        // Persist the floor for the next open (best effort; the in-memory host
+        // reads it from the atomic).
+        let mut pm = BTreeMap::new();
+        pm.insert("floor".to_string(), Value::Int(cut.max(0)));
+        self.engine.write(
+            &mut c,
+            "MERGE (m:Meta {name: 'change_floor'}) SET m.floor = $floor",
+            pm,
+        )?;
+        Ok(())
     }
 
     /// The current change cursor (the latest recorded change's sequence).

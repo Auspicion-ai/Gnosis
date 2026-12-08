@@ -1,10 +1,17 @@
 //! The live transport host over the adapter: a thin axum wrapper around the
 //! wire dispatcher, so the HTTP surface is exercisable end to end.
 //!
-//! Scope note: this is the phase-1 host. It binds loopback, dispatches the 22
-//! routes through `wire_handle_async` (the landed codecs do every encoding), and
-//! serves `text/event-stream` bodies for the SSE routes. Transport auth (the
-//! landed per-boot token) and a wired embedding provider are phase-3/2 items.
+//! Scope: it binds loopback, dispatches the 22 routes through
+//! `wire_handle_async` (the landed codecs do every encoding), serves
+//! `text/event-stream` bodies for the SSE routes, carries the landed per-boot
+//! transport token, and wires an optional local embedding provider. Configuration
+//! is env-only (no CLI flag, no config file):
+//!
+//! * `GNOSIS_RELATE_BIND` — the listen address (default `127.0.0.1:7391`)
+//! * `GNOSIS_RELATE_STORE_PATH` — durable store path (unset ⇒ in-memory)
+//! * `GNOSIS_RELATE_DIM` — embedding width (default 4)
+//! * `GNOSIS_RELATE_CHANGE_RETENTION` — retained change rows (0/unset ⇒ unbounded)
+//! * `GNOSIS_RELATE_OLLAMA_URL` / `_MODEL` / `_TIMEOUT_MS` — the optional provider
 
 use std::future::Future;
 use std::pin::Pin;
@@ -96,7 +103,25 @@ struct AppState {
 
 #[tokio::main]
 async fn main() {
-    let store = Arc::new(RelateStore::open_memory(4).expect("adapter open"));
+    let dim = std::env::var("GNOSIS_RELATE_DIM")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(4);
+    // D-2's durability axis: a store path selects relate's durable format
+    // (`durable`); unset stays byte-identical in-memory (`in-memory`).
+    let store = match std::env::var("GNOSIS_RELATE_STORE_PATH").ok() {
+        Some(path) => RelateStore::open_path(&path, dim).expect("adapter open (durable)"),
+        None => RelateStore::open_memory(dim).expect("adapter open"),
+    };
+    // The retained change window (unbounded when unset); a cursor below the
+    // floor is answered `resync_required`.
+    if let Some(n) = std::env::var("GNOSIS_RELATE_CHANGE_RETENTION")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        store.set_change_retention(n);
+    }
+    let store = Arc::new(store);
     // Optional local provider (D2): a configured-but-unreachable Ollama leaves
     // the engine honest (`Unavailable`, no vector leg) rather than claiming a
     // capability it cannot serve.

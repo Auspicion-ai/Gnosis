@@ -126,3 +126,44 @@ fn paged_reads_and_change_feed() {
     let resp = wire_handle(&store, "GET", &format!("/changes?since={cursor}"), "");
     assert!(!resp.body.contains("event: change"));
 }
+
+fn create_document(store: &RelateStore, title: &str) {
+    let body = serde_json::json!({
+        "schemaVersion": 1,
+        "idFormat": "opaque-string-v1",
+        "payload": {"method": "createDocument", "args": {
+            "caller": "u", "wikiId": "wiki-0",
+            "body": {"title": title, "tags": null, "author": null}
+        }}
+    })
+    .to_string();
+    let resp = wire_handle(store, "POST", "/documents", &body);
+    assert_eq!(resp.status, 200, "createDocument {title}");
+}
+
+#[test]
+fn change_retention_trims_and_refuses_stale_cursors() {
+    let store = seed();
+    store.set_change_retention(2);
+
+    // Three mutating wire requests: the third trims the oldest row.
+    create_document(&store, "C");
+    create_document(&store, "D");
+    create_document(&store, "E");
+
+    let floor = store.retention_floor();
+    assert!(floor > 0, "the trim advanced the floor");
+
+    // A cursor before the retained window is refused with `resync_required`.
+    let resp = wire_handle(&store, "GET", "/changes?since=0", "");
+    assert_eq!(resp.status, 400);
+    let v: serde_json::Value = serde_json::from_str(&resp.body).expect("json");
+    assert_eq!(v["code"], "resync_required");
+
+    // At the floor the two retained events are served; the tail cursor is the
+    // latest recorded sequence.
+    let resp = wire_handle(&store, "GET", &format!("/changes?since={floor}"), "");
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.body.matches("event: change").count(), 2);
+    assert!(resp.body.contains("\"kind\":\"createDocument\""));
+}
