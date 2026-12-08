@@ -23,10 +23,12 @@ use std::path::PathBuf;
 use relate::{Database, Value};
 
 mod lexical;
+mod port;
 mod store;
 mod wire;
 
 pub use lexical::LexicalIndex;
+pub use port::PortStore;
 pub use store::RelateStore;
 pub use wire::{handle as wire_handle, handle_async as wire_handle_async, WireResponse};
 

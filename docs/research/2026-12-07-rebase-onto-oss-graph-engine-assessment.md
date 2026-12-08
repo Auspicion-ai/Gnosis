@@ -618,3 +618,12 @@ it. The live tail stays transport-side by design: the store exposes
 is **32 tests in total** (20 parity + 9 spine + 3 wire targets; the running
 per-addendum counts above are indicative, and this line is the authoritative
 count). Phase 4 (the landed-suite port) is the remaining work.
+
+### Addendum 21 — phase-4 pilot: the landed store target runs on the adapter (2026-12-07)
+
+`tests/store_integration.rs` was ported by import swap over a `PortStore` facade:
+**48/48 pass**, and the oracle found seven real adapter bugs (missing wiki/title
+validation, unknown-wiki error mapping, invalid-graph acceptance, silent delete of
+a missing id), all fixed. The two multi-thread concurrency tests await a `Sync`
+adapter (`RefCell`/`Cell` → mutex/atomics). The branch now runs **80 tests** in
+total.

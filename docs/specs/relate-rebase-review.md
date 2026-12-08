@@ -759,8 +759,37 @@ The adapter's `GET /changes` frames the retained window and closes; the HTTP
 transport (the shell/bin) owns the long-lived subscription loop. This keeps the
 library free of a transport-shaped stream while leaving the mechanism available.
 
-**Remaining:** the landed-suite port (phase 4), and a real retention policy when
-relate exposes its WAL trim.
+**Remaining:** the rest of the landed-suite port (phase 4), and a real retention
+policy when relate exposes its WAL trim.
+
+---
+
+## 14. Phase 4 pilot — the landed document-store target (2026-12-07)
+
+**Landed.** `PortStore` (a test-facing facade with the landed CRUD signatures) and
+`crates/gnosis-relate/tests/port_store.rs` — the landed
+`tests/store_integration.rs` target ported **by import swap only** (`use
+gnosis_relate::PortStore as Store;`). **48/48 ported scenarios pass.** The two
+multi-thread concurrency tests are excluded: `RelateEngine` is `!Sync` today
+(`RefCell` + `Cell`), so `Arc<PortStore>` cannot cross worker threads; making
+those atomics/mutexes is the prerequisite for that pair and for the multi-threaded
+shell.
+
+**The pilot earned its keep — it found seven real adapter bugs, all fixed:**
+
+1. `create_document` on an unknown wiki surfaced `EngineError` instead of
+   `WikiNotFound` (the engine's `Semantic` carrier leaked).
+2. Empty/overlong **wiki names** were accepted.
+3. Empty/overlong **document titles** were accepted.
+4. `update_document` accepted a graph with no `doc-head`/`doc-end`.
+5. `delete_document` silently succeeded on a missing id.
+
+**Remaining targets (≈180 tests):** `graph_integration` (66),
+`facts_integration` (36), `consistency_integration` (22), `rag_query_integration`
+(34), `retrieval_stack` (19), `agent_memory` (6), the wire/CRUD conformance and
+property targets, and the two concurrency tests after the `Sync` refactor. The
+pattern is per-target: a shim method set + the file copied with its import and
+`Store` alias swapped, then fix what the oracle finds.
 
 ---
 

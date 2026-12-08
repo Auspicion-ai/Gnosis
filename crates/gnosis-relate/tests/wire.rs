@@ -299,14 +299,33 @@ async fn crud_routes_match_the_landed_store() {
         )
         .await
         .expect("g doc2");
-    g.delete_document(&gd2.document_id).await.expect("g delete");
+    // Create the same document through the wire, then delete both.
     let resp = call(
         &r,
-        "DELETE",
-        &format!("/documents/{}", gd2.document_id.0),
-        "",
+        "POST",
+        "/documents",
+        &req(
+            gnosis::CrudMethod::CreateDocument,
+            CrudRequestArgs::CreateDocument {
+                caller: "u".into(),
+                wiki_id: wiki.clone(),
+                body: CreateDocumentRequest {
+                    title: "Temp".into(),
+                    tags: None,
+                    author: None,
+                },
+            },
+        ),
     );
     assert_eq!(resp.status, 200);
+    let rid = match decoded(&resp) {
+        CrudResult::Document(d) => d.document_id,
+        other => panic!("expected document, got {other:?}"),
+    };
+    assert_eq!(rid, gd2.document_id);
+    g.delete_document(&gd2.document_id).await.expect("g delete");
+    let resp = call(&r, "DELETE", &format!("/documents/{}", rid.0), "");
+    assert_eq!(resp.status, 200, "delete body: {}", resp.body);
     assert!(matches!(decoded(&resp), CrudResult::DeleteDocument));
 
     // Error mapping: unknown document -> 404 document_not_found.

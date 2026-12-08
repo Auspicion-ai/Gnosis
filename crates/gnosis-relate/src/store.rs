@@ -95,6 +95,11 @@ impl RelateStore {
     }
 
     pub fn create_wiki(&self, name: &str) -> SpikeResult<Wiki> {
+        if name.is_empty() || name.chars().count() > 100 {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "wiki name must be non-empty and at most 100 chars".into(),
+            )));
+        }
         let (id, _) = self.engine.create_wiki(name)?;
         Ok(Wiki {
             wiki_id: WikiId(id),
@@ -109,6 +114,12 @@ impl RelateStore {
         tags: &[String],
         author: Option<&str>,
     ) -> SpikeResult<Document> {
+        self.require_wiki(wiki_id)?;
+        if title.is_empty() || title.chars().count() > 200 {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "title must be non-empty and at most 200 chars".into(),
+            )));
+        }
         let (doc_id, _) = self.engine.create_document(&wiki_id.0, title)?;
         let now = now();
         let mut c = self.engine.connection()?;
@@ -178,6 +189,23 @@ impl RelateStore {
         let revision = as_i64(&head.rows[0][0]).unwrap_or(-1);
         if revision != base_revision as i64 {
             return Err(SpikeError::Store(StoreError::ConflictError));
+        }
+        // §4.1.3: exactly one doc-head and one doc-end.
+        let heads = graph
+            .edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::DocHead)
+            .count();
+        let ends = graph
+            .edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::DocEnd)
+            .count();
+        if heads != 1 || ends != 1 {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "graph must be a valid Provident graph (exactly one doc-head and one doc-end)"
+                    .into(),
+            )));
         }
         let wiki_id = as_str(&head.rows[0][1]).unwrap_or_default();
 
@@ -703,6 +731,14 @@ impl RelateStore {
             "doc".to_string(),
             Value::String(document_id.0.as_str().into()),
         );
+        let exists = self.engine.write(
+            &mut c,
+            "MATCH (d:Doc {doc_id: $doc}) RETURN 1 AS ok",
+            p.clone(),
+        )?;
+        if exists.rows.is_empty() {
+            return Err(SpikeError::Store(StoreError::DocumentNotFound));
+        }
         let incoming = self.engine.write(
             &mut c,
             "MATCH (e:Edge {tgt_doc: $doc}) \
