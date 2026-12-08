@@ -959,7 +959,32 @@ floor, the refusal and the two retained frames (exclusive `since`).
 **Boundary (named):** the change feed is still a **retained window**, not a live
 tail — the transport owns the polling loop, so the SSE route frames what is
 stored and closes. The floor is persisted best-effort for the in-memory case
-(the durable open reads it back). `graph_integration` (66),
+(the durable open reads it back).
+
+### Operational note — the full-run test runner (build once, capped fan-out)
+
+A full `cargo test` for this package compiles the lib, the server bin, 14
+integration-test binaries and the doc-test harness. On the dev box (7 GiB RAM,
+6 cores, desktop resident) cargo's default scheduling of many rustc/link jobs at
+once has tripped the OOM killer and restarted the session; test *parallelism*
+was never the cause (`--test-threads=1` throughout), the **build fan-out** was.
+
+Two controls now exist:
+
+* `.cargo/config.toml` (repo root) pins `[build] jobs = 2`, so every cargo
+  invocation from the repo — including `--manifest-path` runs from the root —
+  bounds concurrent compilers. `CARGO_BUILD_JOBS` overrides it for CI or a
+  bigger machine.
+* `scripts/test-relate.sh` builds **once** (`cargo test --no-run --locked`) and
+  then runs the built binaries with `--test-threads=1`, so no target is rebuilt
+  between tests. `CARGO_BUILD_JOBS=N` raises the cap; `GNOSIS_RELATE_SKIP_BUILD=1`
+  runs without the build phase; a trailing argument filters tests.
+
+Verified: one forced rebuild ran with **max 2 concurrent rustc**, one compile
+phase (`Finished` in 1m11s), then 14 serial test binaries + doc tests, with the
+config-only (env unset) path also capped at 2. Full result unchanged:
+**263 passed / 0 failed / 5 ignored**; no leftover processes, listeners or temp
+stores after the run. `graph_integration` (66),
 `facts_integration` (36), `consistency_integration` (22), `rag_query_integration`
 (34), `retrieval_stack` (19), `agent_memory` (6), the wire/CRUD conformance and
 property targets, and the two concurrency tests after the `Sync` refactor. The

@@ -701,3 +701,13 @@ trims `:Change` rows, advances a persisted floor, and `GET /changes?since=<floor
 answers the landed `400 resync_required`. Live: four mutations with a two-row
 window → `since=0` refused. The SSE routes remain retained-window (the live tail
 is transport-side).
+
+### Addendum 31 — build once, capped fan-out (2026-12-08)
+
+The session restarts during long runs tracked the compiler fan-out, not test
+parallelism: the box has 7 GiB RAM and a single rustc peak near 2.7 GiB, while
+cargo scheduled several jobs. `.cargo/config.toml` now pins `[build] jobs = 2`
+(env-overridable), and `scripts/test-relate.sh` builds once (`--no-run
+--locked`) before the serial (`--test-threads=1`) run. Measured: max 2 concurrent
+rustc, one compile phase (1m11s), then 263 passed / 0 failed / 5 ignored, no
+leftover processes or stores.
