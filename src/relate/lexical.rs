@@ -48,14 +48,21 @@ impl LexicalIndex {
         Self::from_index(Index::create_in_ram(schema()), None)
     }
 
-    /// A durable index at `dir` (created if absent).
+    /// A durable index at `dir` (created if absent). A stale or corrupt derived
+    /// sidecar (the M-5 *behaviour*, D-3's survivor) costs a **rebuild**, never a
+    /// refused boot: if the on-disk index cannot be opened, the derived directory
+    /// is discarded and recreated empty; the caller (`open_path`) then rebuilds it
+    /// from the graph.
     pub fn open_or_create(dir: &Path) -> SpikeResult<Self> {
-        let index = if dir.join("meta.json").exists() {
-            Index::open_in_dir(dir)?
-        } else {
-            std::fs::create_dir_all(dir)?;
-            Index::create_in_dir(dir, schema())?
-        };
+        if dir.join("meta.json").exists() {
+            if let Ok(index) = Index::open_in_dir(dir) {
+                return Self::from_index(index, Some(dir.to_path_buf()));
+            }
+            // The sidecar is derived; a corrupt one is not user data. Drop it.
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        std::fs::create_dir_all(dir)?;
+        let index = Index::create_in_dir(dir, schema())?;
         Self::from_index(index, Some(dir.to_path_buf()))
     }
 

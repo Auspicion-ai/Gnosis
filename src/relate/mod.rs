@@ -30,7 +30,7 @@ mod wire;
 
 pub use lexical::LexicalIndex;
 pub use port::PortStore;
-pub use store::RelateStore;
+pub use store::{ChangeRow, RelateStore};
 pub use wire::{
     change_frame, cursor_frame, handle as wire_handle, handle_async as wire_handle_async,
     WireResponse,
@@ -111,16 +111,10 @@ pub struct RelateEngine {
     /// exclusive access while the engine's reads take `&self` (the spike is
     /// single-threaded; the port will hold the writer on its writer actor).
     lexical: Mutex<LexicalIndex>,
-    /// The latest committed `relate:<n>` sequence (D-2: the wire commit token).
+    /// The latest committed `relate:<n>` sequence (the engine's own commit
+    /// bookmark, kept for diagnostics; the **wire** token is the change counter).
     /// `u64::MAX` is the "no write yet" sentinel.
     last_seq: AtomicU64,
-    /// The next commit sequence a write will publish, kept one ahead of the
-    /// last observed bookmark. U2b uses it to stamp a `:Change` row **inside**
-    /// the mutation's own transaction (C-3), so the row's `seq` is the commit's
-    /// own bookmark. It is learned at open by a probe commit (the schema-init
-    /// commits make the first sequence unknowable otherwise) and re-set from
-    /// every successful bookmark.
-    next_seq: AtomicU64,
     /// Set when relate fences the handle after a failed durable write
     /// (`Error::Storage`), so the wire `durability` axis can read `"disabled"`.
     commit_failed: AtomicBool,
@@ -154,7 +148,6 @@ impl RelateEngine {
             dim,
             lexical: Mutex::new(lexical),
             last_seq: AtomicU64::new(u64::MAX),
-            next_seq: AtomicU64::new(1),
             commit_failed: AtomicBool::new(false),
         };
         engine.init_schema()?;
@@ -557,11 +550,17 @@ impl RelateEngine {
     }
 
     /// Rebuild the lexical sidecar from the graph (the single source of truth).
+    /// The indexed text is the node's `value` plus its document's title/tags —
+    /// exactly what the live write path indexes (`replace_lexical_doc`), so a
+    /// reopened durable store serves the same BM25 corpus the writer built.
     pub fn rebuild_lexical(&self) -> SpikeResult<()> {
         let mut c = self.db.connect()?;
         let r = c.query(
             "MATCH (n:N) \
-             RETURN n.doc_id AS doc, n.node_id AS node, n.wiki_id AS wiki, n.text AS text",
+             MATCH (d:Doc {doc_id: n.doc_id}) \
+             RETURN n.doc_id AS doc, n.node_id AS node, n.wiki_id AS wiki, \
+                    coalesce(n.value, n.text) AS value, \
+                    d.title AS title, d.tags AS tags",
         )?;
         let mut lx = self.lexical.lock().unwrap();
         lx.clear()?;
@@ -569,7 +568,17 @@ impl RelateEngine {
             let doc = as_str(&row[0]).unwrap_or_default();
             let node = as_str(&row[1]).unwrap_or_default();
             let wiki = as_str(&row[2]).unwrap_or_default();
-            let text = as_str(&row[3]).unwrap_or_default();
+            let value = as_str(&row[3]).unwrap_or_default();
+            let title = as_str(&row[4]).unwrap_or_default();
+            let tags = match &row[5] {
+                Value::List(items) => items
+                    .iter()
+                    .filter_map(as_str)
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                _ => String::new(),
+            };
+            let text = format!("{value} {title} {tags}").trim().to_string();
             lx.add_nodes(&wiki, &doc, &[(node, text)])?;
         }
         lx.commit()?;
@@ -595,8 +604,6 @@ impl RelateEngine {
                 if let Some(b) = &r.bookmark {
                     if let Some(seq) = Self::commit_seq_of(b) {
                         self.last_seq.store(seq, Ordering::Release);
-                        self.next_seq
-                            .store(seq.saturating_add(1), Ordering::Release);
                         self.commit_failed.store(false, Ordering::Release);
                     }
                 }
@@ -616,26 +623,18 @@ impl RelateEngine {
     pub(crate) fn record_bookmark(&self, bookmark: Option<String>) {
         if let Some(seq) = bookmark.as_deref().and_then(Self::commit_seq_of) {
             self.last_seq.store(seq, Ordering::Release);
-            self.next_seq
-                .store(seq.saturating_add(1), Ordering::Release);
             self.commit_failed.store(false, Ordering::Release);
         }
     }
 
-    /// Restore the public commit token from the persisted change head at open
-    /// (U2b: the token is restart-comparable). This deliberately does **not**
-    /// move `next_seq`: the probe commit that follows an open already learned
-    /// the live write epoch, which may be ahead of the change head because
-    /// non-change commits (schema init, audit) also consume relate sequences.
+    /// Restore the engine's diagnostic commit token from the persisted change
+    /// head at open. The **wire** token is the change counter (`RelateStore`),
+    /// which restores itself from the persisted head; this keeps the engine's
+    /// own bookmark view coherent for diagnostics.
     pub(crate) fn record_token(&self, seq: u64) {
         if seq > 0 {
             self.last_seq.store(seq, Ordering::Release);
         }
-    }
-
-    /// The next commit sequence a write will publish (see [`Self::next_seq`]).
-    pub(crate) fn next_seq(&self) -> u64 {
-        self.next_seq.load(Ordering::Acquire)
     }
 
     /// The latest committed sequence (D-2's commit token), if any write landed.

@@ -216,12 +216,22 @@ impl RelateStore {
     }
 
     fn next_change_req(&self, spec: ChangeSpec) -> ChangeReq {
+        // U1c parity: the change cursor is a **journal-entry counter**, stepping
+        // by exactly one per recorded change (the wire contract's `(floor, head]`
+        // step-1 rule), not relate's global commit bookmark — that sequence also
+        // counts schema/constraint/probe/audit commits, so using it as the cursor
+        // would leave holes in the feed. The row is still written inside the
+        // mutation's own transaction (C-3); only the number it carries changes.
+        // Every caller holds `change_lock`, so the read-modify-write is serial.
         ChangeReq {
             spec,
             uid: self
                 .change_uid
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            predicted: self.engine.next_seq(),
+            predicted: self
+                .change_epoch
+                .load(std::sync::atomic::Ordering::Acquire)
+                .saturating_add(1),
         }
     }
 
@@ -335,57 +345,23 @@ impl RelateStore {
         Ok(Some(cut))
     }
 
-    /// Repair a change row whose predicted sequence differed from the commit
-    /// bookmark (only possible with an interleaved external writer). The token
-    /// and the cursor stay equal: the row and the persisted head are moved to
-    /// the actual bookmark.
-    fn repair_change(&self, req: &ChangeReq, actual: u64) -> SpikeResult<()> {
-        let mut c = self.engine.connection()?;
-        c.begin()?;
-        let outcome = (|| -> SpikeResult<()> {
-            let mut p = BTreeMap::new();
-            p.insert("uid".to_string(), Value::Int(req.uid as i64));
-            p.insert("seq".to_string(), Value::Int(actual as i64));
-            self.engine
-                .write(&mut c, "MATCH (h:Change {uid: $uid}) SET h.seq = $seq", p)?;
-            let mut ph = BTreeMap::new();
-            ph.insert("seq".to_string(), Value::Int(actual as i64));
-            self.engine
-                .write(&mut c, "MERGE (m:Meta {name: 'head'}) SET m.seq = $seq", ph)?;
-            Ok(())
-        })();
-        match outcome {
-            Ok(()) => {
-                let bookmark = self.commit(&mut c)?;
-                self.engine.record_bookmark(bookmark);
-                Ok(())
-            }
-            Err(e) => {
-                let _ = c.rollback();
-                Err(e)
-            }
-        }
-    }
-
-    /// Finish a change-aware commit: record the bookmark, repair on a mismatch,
-    /// advance the floor/head atomics, and return the token (the commit's own
-    /// bookmark, which is the row's `seq`).
+    /// Finish a change-aware commit: record the relate bookmark (for the durable
+    /// fence/handle health), advance the floor, and return the **change sequence**
+    /// (the row's own `seq`, C-3). Since U1c the sequence is independent of
+    /// relate's commit bookmark, so no repair step is needed: the row written
+    /// under `change_lock` is already numbered correctly.
     fn finish_change(
         &self,
         req: &ChangeReq,
         bookmark: Option<String>,
         cut: Option<u64>,
     ) -> SpikeResult<u64> {
-        let actual = bookmark.as_deref().and_then(RelateEngine::commit_seq_of);
         self.engine.record_bookmark(bookmark);
-        let seq = actual.unwrap_or(req.predicted);
-        if seq != req.predicted {
-            self.repair_change(req, seq)?;
-        }
         if let Some(cut) = cut {
             self.change_floor
                 .store(cut, std::sync::atomic::Ordering::Release);
         }
+        let seq = req.predicted;
         self.change_epoch
             .store(seq, std::sync::atomic::Ordering::Release);
         Ok(seq)
@@ -4155,6 +4131,17 @@ impl RelateStore {
     // ragQuery / ragStream / audit / status
     // ------------------------------------------------------------------
 
+    /// The landed option validation, exposed for the `RagStore` façade: the
+    /// validation errors (400) must surface **before** the READY gate (503), the
+    /// same order the legacy store applies. Total over the landed option set.
+    pub fn validate_query(&self, query: &str, options: &RagQueryOptions) -> Result<(), StoreError> {
+        match validate_rag_options(query, options) {
+            Ok(()) => Ok(()),
+            Err(SpikeError::Store(e)) => Err(e),
+            Err(_) => Err(StoreError::EngineError),
+        }
+    }
+
     pub async fn rag_query(
         &self,
         query: &str,
@@ -4369,8 +4356,17 @@ impl RelateStore {
         Ok(())
     }
 
+    /// The latest recorded **change** sequence (D-2's commit token / the feed's
+    /// cursor), if any change landed. Since U1c this is the dedicated journal-entry
+    /// counter, not relate's global commit bookmark (which also counts
+    /// schema/probe/audit commits and would make the cursor holey).
     pub fn last_token(&self) -> Option<u64> {
-        self.engine.last_token()
+        let v = self.change_epoch.load(std::sync::atomic::Ordering::Acquire);
+        if v == 0 {
+            None
+        } else {
+            Some(v)
+        }
     }
 
     /// Without a wired provider the landed boot is `UNAVAILABLE` and the vector
@@ -4769,7 +4765,7 @@ impl RelateStore {
 }
 
 fn validate_rag_options(query: &str, options: &RagQueryOptions) -> SpikeResult<()> {
-    if query.is_empty() {
+    if query.trim().is_empty() {
         return Err(SpikeError::Store(StoreError::ValidationError(
             "query must be non-empty".into(),
         )));

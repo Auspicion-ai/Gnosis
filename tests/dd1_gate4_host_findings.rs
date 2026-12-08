@@ -563,14 +563,14 @@ fn count(hay: &str, needle: &str) -> usize {
     hay.matches(needle).count()
 }
 
-/// **Finding 2, rewritten by U2a for D-3 — the boot builds the index in memory
-/// and installs it; there is no load-or-rebuild step left.**
+/// **Finding 2, rewritten by U2a for D-3 and re-pointed by U1c — the served
+/// boot has no derived-index build/install step at all.**
 ///
-/// The pre-D-3 finding was that the boot never called the persisted-cache load
-/// step. With the derived cache retired the surviving obligation is the chain the
-/// boot must actually run: probe → build (exactly once, for a wired provider) →
-/// the ONE install site. The source-text pins are the same shape, moved onto the
-/// current symbols.
+/// U2a's interim boot built the legacy store's in-memory index; U1c serves the
+/// relate adapter, whose ANN is transactional (no snapshot to build, install,
+/// load, compose or persist). The surviving claim is the absence of that whole
+/// chain on the boot path, plus the adapter boot order: provider probe → store
+/// open → engine-state application.
 #[test]
 fn gate4_02_the_boot_builds_the_index_and_installs_it() {
     let bin = include_str!("../src/bin/gnosis_server.rs");
@@ -578,13 +578,13 @@ fn gate4_02_the_boot_builds_the_index_and_installs_it() {
 
     assert_eq!(
         count(region, "gnosis::build_vector_index("),
-        1,
-        "D-3: the boot's in-memory build occurs exactly once in the boot region"
+        0,
+        "U1c/D-3: the served boot builds no derived vector index"
     );
     assert_eq!(
         count(region, "store.install_vector_index("),
-        1,
-        "D-3: exactly ONE install site in the boot region"
+        0,
+        "U1c/D-3: the served boot installs no derived vector index"
     );
     assert_eq!(
         count(region, "gnosis::load_derived_artifacts(")
@@ -594,21 +594,34 @@ fn gate4_02_the_boot_builds_the_index_and_installs_it() {
         "D-3: no load/compose/persist step remains on the boot path"
     );
 
-    // The pinned sequence: probe → build → install → engine state.
+    // The adapter is the one served store, in both durability modes.
+    assert_eq!(
+        count(region, "PortStore::open_path("),
+        1,
+        "U1c: one durable adapter constructor on the boot path"
+    );
+    assert_eq!(
+        count(region, "PortStore::open_memory("),
+        1,
+        "U1c: one in-memory adapter constructor on the boot path"
+    );
+
+    // The pinned sequence: probe → open → engine state.
     let probe = region.find("is_available()").expect("the probe");
-    let build = region
-        .find("gnosis::build_vector_index(")
-        .expect("the build");
-    let install = region
-        .find("store.install_vector_index(")
-        .expect("the install");
+    let open = region
+        .find("PortStore::open_path(")
+        .expect("the durable open");
     let state = region
         .find("store.set_engine_state(")
         .expect("the engine-state application");
     assert!(
-        probe < build && build < install && install < state,
-        "the boot order: probe ({probe}) → build ({build}) → install ({install}) → \
-         set_engine_state ({state})"
+        probe < open && open < state,
+        "the boot order: probe ({probe}) → open ({open}) → set_engine_state ({state})"
+    );
+    assert_eq!(
+        count(region, "store.set_status_degraded(true)"),
+        1,
+        "the configured-unreachable provider applies the landed `Degraded` state"
     );
 }
 
@@ -1957,11 +1970,11 @@ fn gate4_surface_guard_no_new_route_or_wire_code() {
         "§2.14: the 22nd §11 row is unchanged"
     );
 
-    // **U2a (D-3) — the install-site census, rewritten.** The derived-cache
-    // install (`install_validated_cache`/`swap_snapshot`) is retired; the only
-    // installer left is the in-memory `install_vector_index`. The census is a
-    // closed list of the `src/` sites that can install an index:
-    //   1. `src/bin/gnosis_server.rs` — the boot's own single site;
+    // **U1c (D-3) — the install-site census, re-pointed.** The served boot now
+    // runs the relate adapter, whose ANN is transactional: no derived index is
+    // built or installed on the boot path. The legacy in-memory installer remains
+    // for the test oracle and the eval vehicle, outside the served boot.
+    //   1. `src/bin/gnosis_server.rs` — none (the adapter boot installs nothing);
     //   2. `src/bin/gnosis_eval.rs` — the P3 eval vehicle, outside the boot path;
     //   3. `src/store/durable.rs` — none (no derived artefact is loaded);
     //   4. `src/store/mod.rs` — the definition only, behind a caller's back never.
@@ -1978,8 +1991,8 @@ fn gate4_surface_guard_no_new_route_or_wire_code() {
             include_str!("../src/bin/gnosis_server.rs"),
             ".install_vector_index("
         ),
-        1,
-        "exactly one install site in the server boot"
+        0,
+        "U1c: the served boot installs no derived index (the adapter ANN is transactional)"
     );
     assert_eq!(
         count(

@@ -9587,23 +9587,24 @@ async fn u6_p_im_18_boot_epoch_alignment() {
         cases += 1;
     }
 
-    // (d) the bin witness: exactly one build + one install, and no derived
-    // composition survives.
+    // (d) the bin witness (U1c): the served boot no longer builds or installs a
+    // derived vector index at all — the relate adapter's ANN is transactional —
+    // and no derived composition survives.
     {
         let src = U6_BIN_SRC;
-        if u6_count(src, "gnosis::build_vector_index(") != 1 {
+        if u6_count(src, "gnosis::build_vector_index(") != 0 {
             push_cex!(
                 cexes,
-                "the bin carries {} `gnosis::build_vector_index(…)` calls; the boot's build is \
-                 the ONE and no other composition may rebuild",
+                "the bin carries {} `gnosis::build_vector_index(…)` calls; the served boot \
+                 builds no derived index (U1c/D-3)",
                 u6_count(src, "gnosis::build_vector_index(")
             );
         }
-        if u6_count(src, ".install_vector_index(") != 1 {
+        if u6_count(src, ".install_vector_index(") != 0 {
             push_cex!(
                 cexes,
-                "the bin carries {} `.install_vector_index(…)` calls; the boot's install is the \
-                 ONE site",
+                "the bin carries {} `.install_vector_index(…)` calls; the served boot installs \
+                 no derived index (U1c/D-3)",
                 u6_count(src, ".install_vector_index(")
             );
         }
@@ -9788,35 +9789,26 @@ async fn u6_p_im_19_build_failure_diagnostic() {
         cases += 1;
     }
 
-    // (c) the source-text witness (the pinned manifest anchor): the marker
-    // exists exactly once, BEFORE the composition that consumes `built`, and no
-    // logging crate is used.
+    // (c) the source-text witness (U1c re-point): the served boot no longer runs
+    // the legacy build, so its failure diagnostic is retired with it. The
+    // in-force claim is the ABSENCE of both the build call and the marker, plus
+    // the stderr/no-logging-crate discipline the boot still honours.
     {
         let src = U6_BIN_SRC;
         let marker = "gnosis-server: boot vector-index build failed: ";
-        if u6_count(src, marker) != 1 {
+        if u6_count(src, marker) != 0 {
             push_cex!(
                 cexes,
-                "the bin must write the pinned stderr marker exactly once; found {} occurrence(s) \
+                "the retired boot-build diagnostic must not remain; found {} occurrence(s) \
                  of {marker:?}",
                 u6_count(src, marker)
             );
         }
-        match (src.find(marker), src.find("gnosis::build_vector_index(")) {
-            (Some(m), Some(b)) => {
-                // **D-3** — the diagnostic is written immediately after the build
-                // call it reports on (the retired composition it used to precede no
-                // longer exists).
-                if m < b {
-                    push_cex!(
-                        cexes,
-                        "the diagnostic is written BEFORE the build it reports on — the pinned \
-                         order is build → diagnostic"
-                    );
-                }
-            }
-            (None, _) => {}
-            (_, None) => push_cex!(cexes, "the bin carries no boot build call"),
+        if u6_count(src, "gnosis::build_vector_index(") != 0 {
+            push_cex!(
+                cexes,
+                "the served boot carries a derived build call (U1c/D-3 retires it)"
+            );
         }
         if u6_count(src, "log::") + u6_count(src, "tracing::") + u6_count(src, "log4rs") != 0 {
             push_cex!(

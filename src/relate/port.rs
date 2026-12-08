@@ -16,7 +16,7 @@ use crate::{
     Triple, TriplePattern, UpdateDocumentRequest, UpdateFactRequest, Wiki, WikiId,
 };
 
-use crate::relate::{RelateStore, SpikeError, SpikeResult};
+use crate::relate::{ChangeRow, RelateStore, SpikeError, SpikeResult};
 
 /// A `Store`-shaped facade over [`RelateStore`] for the ported suite.
 pub struct PortStore {
@@ -410,6 +410,86 @@ impl PortStore {
         self.inner.last_token().unwrap_or(0)
     }
 
+    // -----------------------------------------------------------------------
+    // U1c — the minimal inherent wrappers the served `gnosis-server` needs.
+    // These are non-`RagStore` calls (the trait does not carry the cursor/feed,
+    // the paged reads, the maintenance effect or the boot's status seam), so the
+    // server reaches them here rather than through the trait. No wire byte moves.
+    // -----------------------------------------------------------------------
+
+    /// The committed **change sequence** (the wire `commitToken` / feed cursor),
+    /// restored across a durable reopen by the adapter's own persisted head.
+    pub fn committed_seq(&self) -> u64 {
+        self.inner.last_token().unwrap_or(0)
+    }
+
+    /// The retained-window floor (the highest discarded change `seq`; `0` when
+    /// nothing has been trimmed).
+    pub fn retention_floor(&self) -> u64 {
+        self.inner.retention_floor()
+    }
+
+    /// The current feed cursor: the latest recorded change sequence.
+    pub fn change_cursor(&self) -> Result<u64, StoreError> {
+        self.inner.change_cursor().map_err(store_error)
+    }
+
+    /// The change head (used by the live feed's idle check): one atomic load.
+    pub fn change_epoch(&self) -> u64 {
+        self.inner.change_epoch()
+    }
+
+    /// The retained change rows after `since` (exclusive), in sequence order.
+    pub fn changes_since(&self, since: u64) -> Result<Vec<ChangeRow>, StoreError> {
+        self.inner.changes_since(since).map_err(store_error)
+    }
+
+    /// Set the retained-change bound (`0` = unbounded); the boot pins `256`.
+    pub fn set_change_retention(&self, n: u64) {
+        self.inner.set_change_retention(n);
+    }
+
+    /// The paged wiki-scoped node read (U4's route surface). The adapter bounds
+    /// `page >= 1` and `page_size ∈ 1..=100` and returns `(items, total)`.
+    pub fn list_wiki_nodes(
+        &self,
+        wiki_id: &WikiId,
+        page: u64,
+        page_size: u64,
+    ) -> Result<(Vec<Node>, u64), StoreError> {
+        self.inner
+            .list_wiki_nodes(wiki_id, page, page_size)
+            .map_err(store_error)
+    }
+
+    /// The paged wiki-scoped edge read (U4's route surface).
+    pub fn list_wiki_edges(
+        &self,
+        wiki_id: &WikiId,
+        page: u64,
+        page_size: u64,
+    ) -> Result<(Vec<Edge>, u64), StoreError> {
+        self.inner
+            .list_wiki_edges(wiki_id, page, page_size)
+            .map_err(store_error)
+    }
+
+    /// `POST /engine/maintenance`'s whole effect: rebuild the tantivy lexical
+    /// sidecar from the graph. Nothing else moves (D-3).
+    pub fn rebuild_lexical_index(&self) -> Result<(), StoreError> {
+        self.inner.engine().rebuild_lexical().map_err(store_error)
+    }
+
+    /// The boot's `Degraded` seam for a configured-but-unreachable provider. The
+    /// status read below derives from this façade's state, so the latch is set on
+    /// both the adapter handle and the façade's `EngineState`.
+    pub fn set_status_degraded(&self, degraded: bool) {
+        self.inner.set_status_degraded(degraded);
+        if degraded {
+            *self.state.lock().unwrap() = EngineState::Degraded;
+        }
+    }
+
     /// The adapter's **real** embedding write (§4.5.3a): set one node's full-field
     /// embedding on the graph. The relate ANN index is transactional, so the
     /// vector leg sees the write immediately — there is no derived snapshot to
@@ -481,6 +561,10 @@ impl PortStore {
         query: &str,
         options: &RagQueryOptions,
     ) -> Result<RagResult, StoreError> {
+        // Parity with the landed engine: option validation (400) precedes the
+        // READY gate (503), so a malformed query on a not-ready engine is a
+        // validation error, not an availability error.
+        self.inner.validate_query(query, options)?;
         let state = *self.state.lock().unwrap();
         if options.mode.unwrap_or(crate::QueryMode::Flat) != crate::QueryMode::Graph
             && state != EngineState::Ready
@@ -502,6 +586,9 @@ impl PortStore {
         query: &str,
         options: &RagQueryOptions,
     ) -> Result<RagStream, StoreError> {
+        // Parity with the landed engine: option validation (400) precedes the
+        // READY gate (503).
+        self.inner.validate_query(query, options)?;
         let state = *self.state.lock().unwrap();
         if options.mode.unwrap_or(crate::QueryMode::Flat) != crate::QueryMode::Graph
             && state != EngineState::Ready
@@ -533,10 +620,10 @@ impl PortStore {
                 embedding,
                 reranker: false,
             },
-            last_error: if state == EngineState::Ready {
-                None
+            last_error: if state == EngineState::Degraded {
+                Some("a non-core subsystem (embedding/reranker) is unavailable".into())
             } else {
-                Some("a non-core subsystem is unavailable".into())
+                None
             },
             // The three-valued axis comes from the relate handle exactly as
             // `RelateStore::get_engine_status_with` derives it (D-2/§2.11):
