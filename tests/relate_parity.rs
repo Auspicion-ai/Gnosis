@@ -9,6 +9,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use gnosis::relate::RelateStore;
 use gnosis::{
     CreateDocumentRequest, DeclareCommunityOptions, DerivedIndexes, DocState, DocumentId, Edge,
     EdgeKind, EmbeddingProvider, EngineState, FieldType, FirstPassOptions, Graph, LexicalIndex,
@@ -16,7 +17,6 @@ use gnosis::{
     RagStore, ReferenceState, ResolveEntitiesOptions, ResolveOptions, Store, StoreError,
     UpdateDocumentRequest, VectorIndex, WikiId,
 };
-use gnosis_relate::RelateStore;
 
 const DIM: usize = 4;
 
@@ -717,7 +717,7 @@ async fn publish_gate_matches_and_recovers() {
     assert!(matches!(gerr, StoreError::UnresolvedReference));
     assert!(matches!(
         rerr,
-        gnosis_relate::SpikeError::Store(StoreError::UnresolvedReference)
+        gnosis::relate::SpikeError::Store(StoreError::UnresolvedReference)
     ));
 
     // Re-sync r2 and drop r3: the same second update on both stores.
@@ -862,7 +862,7 @@ async fn fact_lifecycle_matches() {
             &author_human()
         )
         .expect_err("r duplicate"),
-        gnosis_relate::SpikeError::Store(StoreError::ConflictError)
+        gnosis::relate::SpikeError::Store(StoreError::ConflictError)
     ));
 
     // Minimum-citation invariant.
@@ -875,7 +875,7 @@ async fn fact_lifecycle_matches() {
     assert!(matches!(
         r.create_fact(&wiki, &doc, "other", "x", &[], &author_human())
             .expect_err("r no citation"),
-        gnosis_relate::SpikeError::Store(StoreError::ValidationError(_))
+        gnosis::relate::SpikeError::Store(StoreError::ValidationError(_))
     ));
 
     // Missing fact.
@@ -885,7 +885,7 @@ async fn fact_lifecycle_matches() {
     ));
     assert!(matches!(
         r.get_fact(&wiki, "nope").expect_err("r missing"),
-        gnosis_relate::SpikeError::Store(StoreError::DocumentNotFound)
+        gnosis::relate::SpikeError::Store(StoreError::DocumentNotFound)
     ));
 
     // List: page 1, size 1.
@@ -1168,7 +1168,7 @@ async fn resolve_references_matches() {
     assert!(matches!(
         r.resolve_references(&[(dr.document_id.clone(), NodeId("x1".into()))], &tight)
             .expect_err("r hops"),
-        gnosis_relate::SpikeError::Store(StoreError::HopLimitExceeded)
+        gnosis::relate::SpikeError::Store(StoreError::HopLimitExceeded)
     ));
 }
 
@@ -1350,7 +1350,7 @@ async fn community_lifecycle_and_staleness_match() {
             &author_human()
         )
         .expect_err("r empty"),
-        gnosis_relate::SpikeError::Store(StoreError::ValidationError(_))
+        gnosis::relate::SpikeError::Store(StoreError::ValidationError(_))
     ));
     assert!(matches!(
         g.get_community(&gnosis::CommunityId("comm-nope".into()))
@@ -1361,7 +1361,7 @@ async fn community_lifecycle_and_staleness_match() {
     assert!(matches!(
         r.get_community(&gnosis::CommunityId("comm-nope".into()))
             .expect_err("r missing"),
-        gnosis_relate::SpikeError::Store(StoreError::CommunityNotFound)
+        gnosis::relate::SpikeError::Store(StoreError::CommunityNotFound)
     ));
 }
 
@@ -1537,7 +1537,7 @@ async fn propose_candidate_matches() {
     assert!(matches!(
         r.propose_candidate_fact(&wiki, &dangling, &author_human())
             .expect_err("r dangling"),
-        gnosis_relate::SpikeError::Store(StoreError::ValidationError(_))
+        gnosis::relate::SpikeError::Store(StoreError::ValidationError(_))
     ));
     assert!(matches!(
         g.propose_candidate_fact(&wiki, &candidate, &author_human())
@@ -1548,7 +1548,7 @@ async fn propose_candidate_matches() {
     assert!(matches!(
         r.propose_candidate_fact(&wiki, &candidate, &author_human())
             .expect_err("r dup"),
-        gnosis_relate::SpikeError::Store(StoreError::ConflictError)
+        gnosis::relate::SpikeError::Store(StoreError::ConflictError)
     ));
 }
 
@@ -1651,7 +1651,7 @@ async fn merge_facts_matches() {
     assert!(matches!(
         r.merge_facts(&conflict_keys, &opts, &author_human())
             .expect_err("r conflict"),
-        gnosis_relate::SpikeError::Store(StoreError::ConflictError)
+        gnosis::relate::SpikeError::Store(StoreError::ConflictError)
     ));
 
     // Unknown key / empty set / canonical outside the set.
@@ -1672,7 +1672,7 @@ async fn merge_facts_matches() {
             &author_human()
         )
         .expect_err("r unknown"),
-        gnosis_relate::SpikeError::Store(StoreError::DocumentNotFound)
+        gnosis::relate::SpikeError::Store(StoreError::DocumentNotFound)
     ));
     assert!(matches!(
         g.merge_facts(&[], &opts, &author_human())
@@ -1683,7 +1683,7 @@ async fn merge_facts_matches() {
     assert!(matches!(
         r.merge_facts(&[], &opts, &author_human())
             .expect_err("r empty"),
-        gnosis_relate::SpikeError::Store(StoreError::ValidationError(_))
+        gnosis::relate::SpikeError::Store(StoreError::ValidationError(_))
     ));
 }
 
@@ -1790,7 +1790,7 @@ async fn triples_match() {
     ));
     assert!(matches!(
         r.add_triple(&a1, "", &a2, &wiki).expect_err("r empty rel"),
-        gnosis_relate::SpikeError::Store(StoreError::ValidationError(_))
+        gnosis::relate::SpikeError::Store(StoreError::ValidationError(_))
     ));
     let missing = (gf.doc_a1.clone(), NodeId("nope".into()));
     assert!(matches!(
@@ -1801,7 +1801,7 @@ async fn triples_match() {
     ));
     assert!(matches!(
         r.get_triples(&missing, &out_opts).expect_err("r missing"),
-        gnosis_relate::SpikeError::Store(StoreError::ValidationError(_))
+        gnosis::relate::SpikeError::Store(StoreError::ValidationError(_))
     ));
 }
 
@@ -1848,7 +1848,7 @@ async fn profile_summary_matches() {
     assert!(matches!(
         r.get_profile_summary(&gnosis::WikiId("wiki-nope".into()))
             .expect_err("r wiki"),
-        gnosis_relate::SpikeError::Store(StoreError::WikiNotFound)
+        gnosis::relate::SpikeError::Store(StoreError::WikiNotFound)
     ));
 }
 
@@ -1926,7 +1926,7 @@ async fn rag_query_modes_match() {
             r.rag_query("q", &bad, Some(&provider))
                 .await
                 .expect_err("r bad"),
-            gnosis_relate::SpikeError::Store(StoreError::ValidationError(_))
+            gnosis::relate::SpikeError::Store(StoreError::ValidationError(_))
         ));
     }
     assert!(matches!(
@@ -2285,6 +2285,6 @@ async fn compression_and_expand_match() {
     };
     assert!(matches!(
         r.rag_query("quartz", &mq, None).await.expect_err("r mq"),
-        gnosis_relate::SpikeError::Store(StoreError::ValidationError(_))
+        gnosis::relate::SpikeError::Store(StoreError::ValidationError(_))
     ));
 }

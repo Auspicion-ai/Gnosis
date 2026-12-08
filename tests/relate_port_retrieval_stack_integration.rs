@@ -43,13 +43,13 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use gnosis::relate::PortStore as Store;
 use gnosis::{
     CompressionMode, CreateDocumentRequest, DerivedIndexes, Document, DocumentId, Edge, EdgeKind,
     EmbeddingProvider, FieldType, FirstPassOptions, Graph, MultiQueryOptions, Node, NodeId,
     NodeKind, QueryAuditFilters, QueryMode, RagQueryOptions, RagResult, StoreError,
     UpdateDocumentRequest, VectorIndex, WikiId,
 };
-use gnosis_relate::PortStore as Store;
 
 // ---------------------------------------------------------------------------
 // Helpers (mirroring the other suites)

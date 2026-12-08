@@ -4,11 +4,11 @@ use std::future::Future;
 use std::pin::Pin;
 
 use gnosis::crud::{encode_crud_request, CrudRequestArgs};
+use gnosis::relate::{wire_handle, wire_handle_async, RelateStore};
 use gnosis::{
     CrudMethod, Edge, EdgeKind, EmbeddingProvider, Graph, Node, NodeId, NodeKind, Store,
     StoreError, UpdateDocumentRequest,
 };
-use gnosis_relate::{wire_handle, wire_handle_async, RelateStore};
 
 struct FixedProvider(Vec<f32>);
 

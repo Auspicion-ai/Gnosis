@@ -44,7 +44,7 @@ pub enum SpikeError {
     Io(std::io::Error),
     /// A domain fail-state carried as the landed `StoreError`, so the adapter
     /// and the landed engine fail with the same typed reason.
-    Store(gnosis::StoreError),
+    Store(crate::StoreError),
 }
 
 impl fmt::Display for SpikeError {
@@ -72,8 +72,8 @@ impl From<tantivy::TantivyError> for SpikeError {
     }
 }
 
-impl From<gnosis::StoreError> for SpikeError {
-    fn from(e: gnosis::StoreError) -> Self {
+impl From<crate::StoreError> for SpikeError {
+    fn from(e: crate::StoreError) -> Self {
         Self::Store(e)
     }
 }
@@ -629,7 +629,7 @@ fn lexical_dir(store_path: &str) -> PathBuf {
     PathBuf::from(format!("{store_path}.lexical"))
 }
 
-/// The exact Gnosis RRF rule (see `gnosis::rrf_fuse`): contributions are
+/// The exact Gnosis RRF rule (see `crate::rrf_fuse`): contributions are
 /// grouped per key and summed in ascending order, so mathematically-tied keys
 /// cannot land one ULP apart by list order; the final order is score
 /// descending then `(documentId, nodeId)` ascending.

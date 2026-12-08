@@ -23,8 +23,8 @@ use axum::http::{header, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use axum::Router;
+use gnosis::relate::{change_frame, cursor_frame, wire_handle_async, RelateStore};
 use gnosis::{EmbeddingProvider, StoreError};
-use gnosis_relate::{change_frame, cursor_frame, wire_handle_async, RelateStore};
 
 /// The local Ollama provider (the landed bin's shape): a probe on `/api/tags`
 /// and one embed call on `/api/embed`, sharing the lib's bounded client.

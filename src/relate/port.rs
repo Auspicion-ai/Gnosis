@@ -5,7 +5,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use gnosis::{
+use crate::{
     Authorship, CandidateFact, Community, CommunityId, CommunityState, ConsistencyReferenceReport,
     CreateDocumentRequest, DeclareCommunityOptions, DerivedIndexes, Document, DocumentId,
     DocumentList, Edge, EdgeKind, EmbeddingProvider, EngineState, EngineStatus, EngineSubsystems,
@@ -16,7 +16,7 @@ use gnosis::{
     Triple, TriplePattern, UpdateDocumentRequest, UpdateFactRequest, Wiki, WikiId,
 };
 
-use crate::{RelateStore, SpikeError};
+use crate::relate::{RelateStore, SpikeError};
 
 /// A `Store`-shaped facade over [`RelateStore`] for the ported suite.
 pub struct PortStore {
@@ -136,7 +136,7 @@ impl PortStore {
         document_id: &DocumentId,
         fact_key: &str,
         value: &str,
-        citations: &[(DocumentId, gnosis::NodeId)],
+        citations: &[(DocumentId, crate::NodeId)],
         authorship: &Authorship,
     ) -> Result<Fact, StoreError> {
         self.inner
@@ -181,7 +181,7 @@ impl PortStore {
 
     pub async fn declare_community(
         &self,
-        node_ids: &[(DocumentId, gnosis::NodeId)],
+        node_ids: &[(DocumentId, crate::NodeId)],
         options: &DeclareCommunityOptions,
         authorship: &Authorship,
     ) -> Result<Community, StoreError> {
@@ -211,7 +211,7 @@ impl PortStore {
     pub async fn re_sync_embed(
         &self,
         document_id: &DocumentId,
-        node_id: &gnosis::NodeId,
+        node_id: &crate::NodeId,
     ) -> Result<Document, StoreError> {
         self.inner
             .re_sync_embed(document_id, node_id)
@@ -548,12 +548,12 @@ impl PortStore {
         options: &RagQueryOptions,
     ) -> Result<RagResult, StoreError> {
         let state = *self.state.lock().unwrap();
-        if options.mode.unwrap_or(gnosis::QueryMode::Flat) != gnosis::QueryMode::Graph
+        if options.mode.unwrap_or(crate::QueryMode::Flat) != crate::QueryMode::Graph
             && state != EngineState::Ready
         {
             return Err(StoreError::EngineUnavailable);
         }
-        if options.mode == Some(gnosis::QueryMode::Vector) && self.snapshot().vectors.is_none() {
+        if options.mode == Some(crate::QueryMode::Vector) && self.snapshot().vectors.is_none() {
             return Err(StoreError::VectorIndexUnavailable);
         }
         let provider = self.provider.lock().unwrap().clone();
@@ -572,7 +572,7 @@ impl PortStore {
         options: &RagQueryOptions,
     ) -> Result<RagStream, StoreError> {
         let state = *self.state.lock().unwrap();
-        if options.mode.unwrap_or(gnosis::QueryMode::Flat) != gnosis::QueryMode::Graph
+        if options.mode.unwrap_or(crate::QueryMode::Flat) != crate::QueryMode::Graph
             && state != EngineState::Ready
         {
             return Err(StoreError::EngineUnavailable);

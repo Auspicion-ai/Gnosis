@@ -27,12 +27,24 @@ axum = "0.7"
 # makes a transitive-only crate ADDRESSABLE and adds no new source and no version
 # move (the locked `0.2.17` is what the direct line resolves to).
 getrandom = "0.2"
+# U1a — the relate-backed adapter (`src/relate/`, folded in from the former
+# standalone relate spike package, Q-3: the crate is retired, no `[workspace]`).
+# D-1: the fork lives in its own repository, pinned by revision (see
+# `docs/specs/relate-fork-setup.md` for the one-line swap).
+relate = { git = "https://github.com/Auspicion-ai/relate", rev = "2e1b4ad81adb06a7d248f861cfc788a4fb9dfc68" }
+# D-6(b): a real inverted index for the adapter's lexical leg (relate v1.5.0's
+# FTS is a scan — see docs/specs/relate-rebase-review.md §8.1).
+tantivy = "0.27"
+# ISO-8601 timestamps for the Document-shaped adapter.
+time = { version = "0.3", features = ["formatting"] }
 
 [dev-dependencies]
 # tokio test support
 tokio = { version = "1", features = ["full", "test-util"] }
 # mocking the embedding provider HTTP layer in tests (no live remote call in CI)
 wiremock = "0.6"
+# U1a — temp store dirs for the moved `relate_*` targets.
+tempfile = "3"
 
 [[bin]]
 name = "gnosis"
@@ -49,6 +61,13 @@ path = "src/bin/gnosis_eval.rs"
 [[bin]]
 name = "gnosis-server"
 path = "src/bin/gnosis_server.rs"
+
+# U1a — the relate adapter's transport host (moved in from the retired spike
+# package). A thin axum wrapper over the adapter's wire dispatcher;
+# development-only `GNOSIS_RELATE_*` knobs.
+[[bin]]
+name = "gnosis-relate-server"
+path = "src/bin/gnosis_relate_server.rs"
 
 [lib]
 name = "gnosis"

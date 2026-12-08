@@ -13,6 +13,7 @@ pub mod consistency; // §4.4 consistency enforcement
 pub mod facts; // §4.3 fact/citation tracking
 pub mod graph; // §4.2 knowledge graph (subject-relation model, entity resolution)
 pub mod provider; // §7.2 P2 §9.5.6 — the provider request bound + the knob's pure resolver
+pub mod relate; // relate-backed adapter (folded in from the former `gnosis-relate` package)
 pub mod retrieval; // §4.5 RAG/agent-memory retrieval (query modes + vector fields)
 pub mod server; // §7.2 P2 — pure server-side mapping fns (status / decode-outcome / routing)
 pub mod store; // §4.1 document store (persistence, RAG store interface)

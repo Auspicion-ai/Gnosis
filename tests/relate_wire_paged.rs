@@ -1,7 +1,7 @@
 //! Wire slice: paged wiki reads and the change feed.
 
+use gnosis::relate::{wire_handle, RelateStore};
 use gnosis::{Edge, EdgeKind, Graph, Node, NodeId, NodeKind};
-use gnosis_relate::{wire_handle, RelateStore};
 
 fn node(doc: &gnosis::DocumentId, id: &str, text: &str) -> Node {
     Node {

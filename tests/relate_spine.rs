@@ -3,11 +3,11 @@
 //! monotonic commit sequence — and that the lexical leg agrees with Gnosis's
 //! landed BM25 on an unambiguous query.
 
+use gnosis::relate::{rrf, RelateEngine, SpikeNode};
 use gnosis::{
     CreateDocumentRequest, DocumentId, Edge, EdgeKind, Graph, Node, NodeId, NodeKind, RagStore,
     Store, UpdateDocumentRequest,
 };
-use gnosis_relate::{rrf, RelateEngine, SpikeNode};
 
 fn corpus() -> Vec<SpikeNode> {
     vec![

@@ -15,7 +15,7 @@ use tantivy::query::{BooleanQuery, Occur, QueryParser, TermQuery};
 use tantivy::schema::{Field, IndexRecordOption, Schema, Value, STORED, STRING, TEXT};
 use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, TantivyDocument, Term};
 
-use crate::{Hit, SpikeResult};
+use crate::relate::{Hit, SpikeResult};
 
 /// A tantivy-backed BM25 index over node text.
 pub struct LexicalIndex {

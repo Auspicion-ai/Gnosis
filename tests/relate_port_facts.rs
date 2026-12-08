@@ -66,12 +66,12 @@
 
 use std::sync::Arc;
 
+use gnosis::relate::PortStore as Store;
 use gnosis::{
     CandidateFact, CreateDocumentRequest, DocState, DocumentId, Edge, EdgeKind, Graph,
     ListFactsFilter, Node, NodeId, NodeKind, QueryAuditEntry, QueryAuditFilters, QueryMode,
     StoreError, UpdateFactRequest, WikiId,
 };
-use gnosis_relate::PortStore as Store;
 
 // ---------------------------------------------------------------------------
 // A1 (authorship-provenance) — the call-site argument helper.

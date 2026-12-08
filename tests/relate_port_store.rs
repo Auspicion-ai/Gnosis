@@ -21,11 +21,11 @@
 
 use std::sync::Arc;
 
+use gnosis::relate::PortStore as Store;
 use gnosis::{
     CreateDocumentRequest, DocState, DocumentId, Edge, EdgeKind, Graph, ListDocumentsFilter, Node,
     NodeId, NodeKind, ReferenceState, StoreError, UpdateDocumentRequest, WikiId,
 };
-use gnosis_relate::PortStore as Store;
 
 // ---------------------------------------------------------------------------
 // Test-graph helpers

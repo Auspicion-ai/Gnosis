@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use gnosis::{
+use crate::{
     Alias, Authority, Authorship, AuthorshipSource, BlockedBy, CandidateFact, Community,
     CommunityContext, CommunityId, CommunityState, ConsistencyReferenceReport,
     DeclareCommunityOptions, DocState, Document, DocumentId, DocumentList, DocumentSummary, Edge,
@@ -25,7 +25,7 @@ use gnosis::{
 use relate::Value;
 use time::OffsetDateTime;
 
-use crate::{rrf, RelateEngine, SpikeError, SpikeResult};
+use crate::relate::{rrf, RelateEngine, SpikeError, SpikeResult};
 
 type GraphQueryOutcome = (
     Vec<RagResultItem>,
@@ -3136,7 +3136,7 @@ impl RelateStore {
         let results = self.apply_compression(
             results,
             query,
-            options.compression.unwrap_or(gnosis::CompressionMode::None),
+            options.compression.unwrap_or(crate::CompressionMode::None),
         );
         let results = self.apply_expand(results, options);
         let result = RagResult {
@@ -3354,7 +3354,7 @@ impl RelateStore {
     // Internals
     // ------------------------------------------------------------------
 
-    fn item_with_snippet(&self, h: crate::Hit) -> RagResultItem {
+    fn item_with_snippet(&self, h: crate::relate::Hit) -> RagResultItem {
         let snippet = self
             .node_value_opt(&h.document_id, &h.node_id)
             .unwrap_or_default()
@@ -3370,7 +3370,7 @@ impl RelateStore {
         }
     }
 
-    fn parent_for(&self, doc: &DocumentId, node: &NodeId) -> gnosis::RagParent {
+    fn parent_for(&self, doc: &DocumentId, node: &NodeId) -> crate::RagParent {
         let mut c = self.engine.connection().ok();
         let mut title = String::new();
         if let Some(c) = c.as_mut() {
@@ -3388,7 +3388,7 @@ impl RelateStore {
             }
         }
         let stale = self.reference_is_stale(doc, node).unwrap_or(false);
-        gnosis::RagParent {
+        crate::RagParent {
             document_id: doc.clone(),
             title,
             snippet: self
@@ -3418,11 +3418,11 @@ impl RelateStore {
         &self,
         results: Vec<RagResultItem>,
         query: &str,
-        mode: gnosis::CompressionMode,
+        mode: crate::CompressionMode,
     ) -> Vec<RagResultItem> {
         match mode {
-            gnosis::CompressionMode::None => results,
-            gnosis::CompressionMode::Filter => {
+            crate::CompressionMode::None => results,
+            crate::CompressionMode::Filter => {
                 let terms: std::collections::HashSet<String> =
                     tokenize(query).into_iter().collect();
                 results
@@ -3437,7 +3437,7 @@ impl RelateStore {
                     })
                     .collect()
             }
-            gnosis::CompressionMode::Extract | gnosis::CompressionMode::Graph => results,
+            crate::CompressionMode::Extract | crate::CompressionMode::Graph => results,
         }
     }
 
@@ -3446,7 +3446,7 @@ impl RelateStore {
         mut results: Vec<RagResultItem>,
         options: &RagQueryOptions,
     ) -> Vec<RagResultItem> {
-        if options.expand != Some(gnosis::ExpandMode::Parent) {
+        if options.expand != Some(crate::ExpandMode::Parent) {
             return results;
         }
         let cap = options.max_parent_context.unwrap_or(5) as usize;

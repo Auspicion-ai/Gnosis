@@ -53,6 +53,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Barrier};
 
 use futures::StreamExt;
+use gnosis::relate::PortStore as Store;
 use gnosis::{
     rrf_fuse, BlockedBy, CreateDocumentRequest, DerivedIndexes, Document, DocumentId, Edge,
     EdgeKind, EmbeddingProvider, EngineState, ExpandMode, FieldType, Graph, GraphTraceStep,
@@ -61,7 +62,6 @@ use gnosis::{
     ReferenceState, Source, StoreError, TraceDescriptor, UpdateDocumentRequest, VectorIndex,
     WikiId,
 };
-use gnosis_relate::PortStore as Store;
 
 // ---------------------------------------------------------------------------
 // Helpers (mirroring the §4.2/§4.3/§4.4 suites)

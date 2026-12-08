@@ -4,11 +4,11 @@
 use gnosis::crud::{
     decode_crud_response_versioned, encode_crud_request, CrudRequestArgs, CrudResult,
 };
+use gnosis::relate::{wire_handle, RelateStore, WireResponse};
 use gnosis::{
     CreateDocumentRequest, DocState, Document, DocumentId, Edge, EdgeKind, Envelope, Graph, Node,
     NodeId, NodeKind, RagStore, Store, UpdateDocumentRequest,
 };
-use gnosis_relate::{wire_handle, RelateStore, WireResponse};
 
 fn req(method: gnosis::CrudMethod, args: CrudRequestArgs) -> String {
     encode_crud_request(method, args).to_json().expect("encode")
