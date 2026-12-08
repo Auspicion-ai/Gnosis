@@ -595,8 +595,8 @@ close-out table are closed; 31 tests green.
 
 ### Addendum 18 — slice 12: graph mode (2026-12-07)
 
-Graph mode and the hybrid graph leg landed; parity is 23/23 (32/32 with the
-spine). The walk, the trace steps, citations and the empty-result `blockedBy`
+Graph mode and the hybrid graph leg landed; the suite then held 19 parity tests
+plus the 9 spine tests and 1 wire test. The walk, the trace steps, citations and the empty-result `blockedBy`
 all match the landed engine. Named gaps: graph-root filters ignored, and the
 reference-root snippet differs cosmetically. Gap 4 from the close-out table is
 closed.
@@ -605,7 +605,8 @@ closed.
 
 Snippets, `compression: filter` and `expand: parent` landed and match the landed
 engine; `multiQuery` is explicitly refused rather than silently ignored, and
-`subTaskDag` stays validated-only. Parity is 24/24 (33/33 with the spine). The
+`subTaskDag` stays validated-only. The suite held 20 parity tests plus the 9
+spine tests and 2 wire targets at that point. The
 only retrieval-option gap left is multiQuery (refused, documented).
 
 ### Addendum 20 — slice 14: retention refusal and the feed boundary (2026-12-07)
@@ -614,5 +615,6 @@ The paged-read and change-feed routes now run the landed `classify_cursor`
 against a (currently 0) retention floor and render 400 `resync_required` below
 it. The live tail stays transport-side by design: the store exposes
 `change_cursor`/`changes_since`, and the transport owns the polling loop. Parity
-is 24/24 (33/33 with the spine). Phase 4 (the landed-suite port) is the remaining
-work.
+is **32 tests in total** (20 parity + 9 spine + 3 wire targets; the running
+per-addendum counts above are indicative, and this line is the authoritative
+count). Phase 4 (the landed-suite port) is the remaining work.
