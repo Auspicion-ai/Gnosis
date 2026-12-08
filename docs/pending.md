@@ -132,3 +132,35 @@ record: `archive/reviews/2026-09-17-u3-status-honesty-doc-review.md`.
 | **The app-side findings the `AG-UG-1` live battery produced (owned by the SHELL, not by Gnosis)** — resizing unreachable (the four `.gutter[data-zone]` measure `display:none`/`0×0`); a rendered `data-document-id` row that does not open on a real click; the `+` new-tab control a no-op while a store is focused; the Debug panel painting raw source text instead of its census line; the MCP loopback-token gate not rejecting a request with no token or a wrong one; enabling the `gnosis` group opening the MCP gate while the engine panes still read "group is not enabled"; and the shell building both engine proxies **with no bearer token** so a token-protected engine is unreachable | 2026-09-28 | **PARKED — filed outward, never patched here** (Gnosis never patches another project's source). **Revisit condition:** the shell's own defect tracker picks them up (see `docs/HANDOFF.md`'s outbound block). Evidence: `docs/specs/ag-ug-1-live-report-2026-09-28.md` (coverage table + row-level ledger). |
 
 | **`AG-UG-1` INDEX TIDY DEBT — the deferred move of the index's oversized reconciliation blocks into the archive** | 2026-09-28 | **PARKED — a recorded debt with an owner and a revisit condition.** The original tidy pass damaged (and this session repaired) about 42 characters of a **duplicated** annotation block in `docs/user-guide/README.md`; the tidy itself remains undone because every retrieval path in this session truncates a single line at ~2000 bytes, and the index's blocks are 3,000–8,500 characters on one line. **Owner:** the next documentation pass **with a shell-capable tool wall** (`sed -n 'Np'`/`awk`/`git show`), or the Astrographer landing pass. **Revisit condition:** any pass that can read a byte-exact oversized line; it must move the superseded-figure narrative to `archive/reviews/2026-09-28-ag-ug-1-doc-review.md` and leave a one-line pointer in the index. **Recorded constraint:** the damage is flagged in the index, in the gate-8 record and in the `docs/next-steps.md` DONE row — no unique claim, figure or status was lost, and the figures in force are `26 PASS / 9 FAIL / 20 not driven / 418 n/a = 473` over `473` claims / `54` `live-unverified`. |
+
+## `CUTOVER-EVIDENCE-RE-DERIVATION` — OPEN (filed 2026-12-08, U5a doc review)
+
+The cutover's U3/U2a/U4 units deleted the legacy boot build and re-pointed
+`gnosis_eval`; six tracker cells still carry evidence that no longer exists. Each
+row's **status is unchanged** until a unit re-derives its claim on the adapter:
+
+1. `docs/defects.md` **`P-9`** — the "reachable in-repo today" argument
+   (`gnosis_eval` seeds a `VectorIndex` directly) is superseded: after U4
+   `gnosis_eval` is adapter-based (`open_memory(dim)` + `set_node_embedding`).
+   The row stays OPEN (F2-owned); its reachability must be re-derived.
+2. `docs/defects.md` **`U5-ADV-3`** — cites the deleted failed-build branch
+   (`src/bin/gnosis_server.rs:425-432`). Whether the `Degraded` +
+   `embedding:true` + generic `lastError` contradiction survives on the adapter
+   (`src/relate/store.rs`'s `Degraded` literal) is **UNVERIFIED**.
+3. `docs/defects.md` **`U5-ADV-4`** — the build's `Err` discard is gone with the
+   build; whether the adapter surfaces relate-open/lexical-rebuild failures is
+   **UNVERIFIED** (the row's DISCHARGED status stands as a dated record).
+4. `docs/defects.md` **`U5-ADV-6`** — cites `vector_index_is_fresh` and
+   `build_boot_vector_index`, both deleted; the wired-but-degenerate-provider
+   class plausibly survives on the adapter (the ANN leg is served), evidence
+   owed; status OPEN.
+5. `docs/decisions.md` — the 2026-12-08 `RELATE-CUTOVER-*` section supersedes the
+   D-2/D-3-era rows **by name**; per-cell forward markers were deliberately not
+   added in U5a (line-number discipline). A later pass may add them.
+6. `docs/HANDOFF.md` — the "durable store and its format are the ENGINE's" row
+   has no in-cell pointer to the new store-format block (the block points at it).
+   Cosmetic; no claim is stale.
+
+**Owner:** the next documentation/evidence pass, after the legacy-store removal
+re-homes the oracle's 43 consumers. **Trigger:** that unit, or any consumer report
+that depends on one of these claims.

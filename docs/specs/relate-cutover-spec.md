@@ -12,7 +12,7 @@
 - **Inputs:** `docs/specs/relate-rebase-review.md` (D-1…D-6, slices 1–14,
   phase-4 units 1–12, the close-out queue at `:1119-1133`);
   `docs/research/2026-12-07-rebase-onto-oss-graph-engine-assessment.md` (addenda
-  1–33); the landed adapter (`src/relate/`, 6,657 lines); the main
+  1–34); the landed adapter (`src/relate/`, 6,657 lines); the main
   engine's durability/derived surface (`src/store/durable.rs`,
   `src/store/mod.rs`, `src/bin/gnosis_server.rs`); the contracts
   `docs/specs/durable-store-spec.md` (§2.6, §2.6.1, §2.11, §2.12, §2.15) and
