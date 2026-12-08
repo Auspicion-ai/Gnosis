@@ -592,3 +592,11 @@ the graph transaction, so wire-written documents enter the ANN leg; and
 `getEngineStatus` applies the landed honesty rule (no provider ⇒ UNAVAILABLE,
 `vector`/`embedding` false; provider ⇒ READY, both true). Gaps 3 and 6 from the
 close-out table are closed; 31 tests green.
+
+### Addendum 18 — slice 12: graph mode (2026-12-07)
+
+Graph mode and the hybrid graph leg landed; parity is 23/23 (32/32 with the
+spine). The walk, the trace steps, citations and the empty-result `blockedBy`
+all match the landed engine. Named gaps: graph-root filters ignored, and the
+reference-root snippet differs cosmetically. Gap 4 from the close-out table is
+closed.

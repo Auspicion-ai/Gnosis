@@ -458,6 +458,17 @@ fn reference_node(
     }
 }
 
+fn ref_without_target(doc: &DocumentId, id: &str) -> Node {
+    Node {
+        document_id: doc.clone(),
+        node_id: NodeId(id.into()),
+        kind: NodeKind::Reference,
+        value: None,
+        fact_key: None,
+        target: None,
+    }
+}
+
 fn reference_graph(
     source: &DocumentId,
     target: &DocumentId,
@@ -1998,4 +2009,199 @@ async fn rag_stream_and_status_match_shape() {
     let bare = r.get_engine_status();
     assert_eq!(bare.state, gnosis::EngineState::Unavailable);
     assert!(!bare.subsystems.vector && !bare.subsystems.embedding);
+}
+
+// ---------------------------------------------------------------------------
+// Slice 12: graph mode
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn graph_mode_matches() {
+    let (g, gf) = seed_gnosis().await;
+    let (r, _rf) = seed_adapter();
+    let wiki = gf.wiki_a.clone();
+    let target = gf.doc_a2.clone();
+
+    // Target doc with a content leaf.
+    let t_nodes = vec![node(&target, "t1", "leaf")];
+    let t_edges = edges(&target, "t1", "t1");
+    g.update_document(
+        &target,
+        UpdateDocumentRequest {
+            base_revision: 1,
+            graph: Graph {
+                nodes: t_nodes.clone(),
+                edges: t_edges.clone(),
+            },
+            title: None,
+            tags: None,
+        },
+    )
+    .await
+    .expect("g target");
+    r.update_document(
+        &target,
+        &Graph {
+            nodes: t_nodes,
+            edges: t_edges,
+        },
+        &[],
+        1,
+    )
+    .expect("r target");
+
+    // Source doc: r1 -> t1, r2 -> r1, r3 (no target, no edge) blocked.
+    let src = gf.doc_a1.clone();
+    let mut src_nodes = vec![
+        reference_node(
+            &src,
+            "r1",
+            None,
+            Some((target.clone(), NodeId("t1".into()))),
+        ),
+        reference_node(&src, "r2", None, Some((src.clone(), NodeId("r1".into())))),
+        ref_without_target(&src, "r3"),
+    ];
+    src_nodes.push(node(&src, "a1", "quartz crystal lattice"));
+    let src_edges = vec![
+        Edge {
+            source: (src.clone(), NodeId("ROOT".into())),
+            target: (src.clone(), NodeId("r1".into())),
+            kind: EdgeKind::DocHead,
+            state: None,
+            cross_wiki: false,
+            relation_type: None,
+        },
+        Edge {
+            source: (src.clone(), NodeId("r1".into())),
+            target: (target.clone(), NodeId("t1".into())),
+            kind: EdgeKind::Link,
+            state: None,
+            cross_wiki: false,
+            relation_type: None,
+        },
+        Edge {
+            source: (src.clone(), NodeId("r2".into())),
+            target: (src.clone(), NodeId("r1".into())),
+            kind: EdgeKind::Link,
+            state: None,
+            cross_wiki: false,
+            relation_type: None,
+        },
+        Edge {
+            source: (src.clone(), NodeId("r3".into())),
+            target: (src.clone(), NodeId("END".into())),
+            kind: EdgeKind::DocEnd,
+            state: None,
+            cross_wiki: false,
+            relation_type: None,
+        },
+    ];
+    let src_graph = Graph {
+        nodes: src_nodes,
+        edges: src_edges,
+    };
+    g.update_document(
+        &src,
+        UpdateDocumentRequest {
+            base_revision: 1,
+            graph: src_graph.clone(),
+            title: None,
+            tags: None,
+        },
+    )
+    .await
+    .expect("g source");
+    r.update_document(&src, &src_graph, &[], 1)
+        .expect("r source");
+
+    let options = RagQueryOptions {
+        wiki_id: Some(wiki.clone()),
+        top_k: Some(5),
+        mode: Some(QueryMode::Graph),
+        ..Default::default()
+    };
+    let gq = g.rag_query("q", &options).await.expect("g graph");
+    let rq = r.rag_query("q", &options, None).await.expect("r graph");
+    let gids: Vec<(String, String)> = gq
+        .results
+        .iter()
+        .map(|i| (i.document_id.0.clone(), i.node_id.0.clone()))
+        .collect();
+    let rids: Vec<(String, String)> = rq
+        .results
+        .iter()
+        .map(|i| (i.document_id.0.clone(), i.node_id.0.clone()))
+        .collect();
+    assert_eq!(gids, rids);
+    assert_eq!(
+        gq.results.iter().map(|i| i.score).collect::<Vec<_>>(),
+        rq.results.iter().map(|i| i.score).collect::<Vec<_>>()
+    );
+    assert_eq!(gq.trace, rq.trace);
+    assert_eq!(gq.citations, rq.citations);
+    assert_eq!(gq.blocked_by, rq.blocked_by);
+
+    // A wiki whose only reference has no target/edge is fully blocked.
+    let bw = g.create_wiki("blocked").await.expect("g bw");
+    let bd = g
+        .create_document(
+            &bw.wiki_id,
+            CreateDocumentRequest {
+                title: "B".into(),
+                tags: None,
+                author: None,
+            },
+        )
+        .await
+        .expect("g bd");
+    let bw2 = r.create_wiki("blocked").expect("r bw");
+    let bd2 = r
+        .create_document(&bw2.wiki_id, "B", &[], None)
+        .expect("r bd");
+    let bg = Graph {
+        nodes: vec![ref_without_target(&bd.document_id, "r5")],
+        edges: vec![
+            Edge {
+                source: (bd.document_id.clone(), NodeId("ROOT".into())),
+                target: (bd.document_id.clone(), NodeId("r5".into())),
+                kind: EdgeKind::DocHead,
+                state: None,
+                cross_wiki: false,
+                relation_type: None,
+            },
+            Edge {
+                source: (bd.document_id.clone(), NodeId("r5".into())),
+                target: (bd.document_id.clone(), NodeId("END".into())),
+                kind: EdgeKind::DocEnd,
+                state: None,
+                cross_wiki: false,
+                relation_type: None,
+            },
+        ],
+    };
+    g.update_document(
+        &bd.document_id,
+        UpdateDocumentRequest {
+            base_revision: 0,
+            graph: bg.clone(),
+            title: None,
+            tags: None,
+        },
+    )
+    .await
+    .expect("g bg");
+    r.update_document(&bd2.document_id, &bg, &[], 0)
+        .expect("r bg");
+    let bopts = RagQueryOptions {
+        wiki_id: Some(bw.wiki_id.clone()),
+        top_k: Some(5),
+        mode: Some(QueryMode::Graph),
+        ..Default::default()
+    };
+    let gb = g.rag_query("q", &bopts).await.expect("g blocked");
+    let rb = r.rag_query("q", &bopts, None).await.expect("r blocked");
+    assert!(gb.results.is_empty() && rb.results.is_empty());
+    assert_eq!(gb.blocked_by, rb.blocked_by);
+    assert!(gb.blocked_by.is_some());
 }

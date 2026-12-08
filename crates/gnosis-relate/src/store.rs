@@ -11,22 +11,29 @@
 use std::collections::{BTreeMap, HashMap};
 
 use gnosis::{
-    Alias, Authority, Authorship, AuthorshipSource, CandidateFact, Community, CommunityContext,
-    CommunityId, CommunityState, ConsistencyReferenceReport, DeclareCommunityOptions, DocState,
-    Document, DocumentId, DocumentList, DocumentSummary, Edge, EdgeKind, EmbeddingProvider,
-    EngineState, EngineStatus, EngineSubsystems, EntityPair, Fact, FactList, GetTriplesFilter,
-    Graph, HybridTrace, ListDocumentsFilter, ListFactsFilter, MergeFactsOptions, Node, NodeId,
-    NodeKind, ProfileSummary, ProposalOutcome, QueryAuditEntry, QueryAuditFilters, QueryMode,
-    QueryTriplesOptions, RagChunk, RagQueryOptions, RagResult, RagResultItem, RagStream, RagTrace,
-    ReferenceState, Rejection, ResolutionResult, ResolveEntitiesOptions, ResolveOptions,
-    ResolvedFact, Source, StoreError, TraceDescriptor, Triple, TripleDirection, TriplePattern,
-    UpdateFactRequest, Wiki, WikiId,
+    Alias, Authority, Authorship, AuthorshipSource, BlockedBy, CandidateFact, Community,
+    CommunityContext, CommunityId, CommunityState, ConsistencyReferenceReport,
+    DeclareCommunityOptions, DocState, Document, DocumentId, DocumentList, DocumentSummary, Edge,
+    EdgeKind, EmbeddingProvider, EngineState, EngineStatus, EngineSubsystems, EntityPair, Fact,
+    FactList, GetTriplesFilter, Graph, GraphTraceStep, HybridTrace, ListDocumentsFilter,
+    ListFactsFilter, MergeFactsOptions, Node, NodeId, NodeKind, ProfileSummary, ProposalOutcome,
+    QueryAuditEntry, QueryAuditFilters, QueryMode, QueryTriplesOptions, RagChunk, RagQueryOptions,
+    RagResult, RagResultItem, RagStream, RagTrace, ReferenceState, Rejection, ResolutionResult,
+    ResolveEntitiesOptions, ResolveOptions, ResolvedFact, Source, StoreError, TraceDescriptor,
+    Triple, TripleDirection, TriplePattern, UpdateFactRequest, Wiki, WikiId,
 };
 use relate::Value;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
 use crate::{rrf, RelateEngine, SpikeError, SpikeResult};
+
+type GraphQueryOutcome = (
+    Vec<RagResultItem>,
+    Vec<GraphTraceStep>,
+    Vec<(DocumentId, NodeId)>,
+    Option<Vec<BlockedBy>>,
+);
 
 /// A `RagStore`-shaped facade over [`RelateEngine`].
 pub struct RelateStore {
@@ -1998,6 +2005,205 @@ impl RelateStore {
     }
 
     // ------------------------------------------------------------------
+    // Graph mode (§4.5.2)
+    // ------------------------------------------------------------------
+
+    /// Resolved reference roots (the graph leg's ranked list, score 1.0).
+    pub fn graph_leg(
+        &self,
+        wiki: Option<&WikiId>,
+        max_hops: u64,
+        top_k: usize,
+    ) -> SpikeResult<Vec<(DocumentId, NodeId)>> {
+        Ok(self
+            .graph_query(wiki, max_hops, top_k)?
+            .0
+            .into_iter()
+            .map(|r| (r.document_id, r.node_id))
+            .collect())
+    }
+
+    pub fn graph_query(
+        &self,
+        wiki: Option<&WikiId>,
+        max_hops: u64,
+        top_k: usize,
+    ) -> SpikeResult<GraphQueryOutcome> {
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        let roots_q = match wiki {
+            Some(w) => {
+                p.insert("wiki".to_string(), Value::String(w.0.as_str().into()));
+                "MATCH (n:N {wiki_id: $wiki}) WHERE n.kind = 'Reference' \
+                 RETURN n.doc_id AS doc, n.node_id AS id ORDER BY doc, id"
+            }
+            None => {
+                "MATCH (n:N) WHERE n.kind = 'Reference' \
+                     RETURN n.doc_id AS doc, n.node_id AS id ORDER BY doc, id"
+            }
+        };
+        let r = self.engine.write(&mut c, roots_q, p)?;
+        let roots: Vec<(DocumentId, NodeId)> = r
+            .rows
+            .iter()
+            .map(|row| {
+                (
+                    DocumentId(as_str(&row[0]).unwrap_or_default()),
+                    NodeId(as_str(&row[1]).unwrap_or_default()),
+                )
+            })
+            .collect();
+
+        let mut steps = Vec::new();
+        let mut citations: Vec<(DocumentId, NodeId)> = Vec::new();
+        let mut blocked: Vec<BlockedBy> = Vec::new();
+        let mut resolved: Vec<(DocumentId, NodeId)> = Vec::new();
+        for root in &roots {
+            let mut path = Vec::new();
+            if self
+                .graph_walk(
+                    root,
+                    max_hops,
+                    0,
+                    &mut path,
+                    &mut steps,
+                    &mut citations,
+                    &mut blocked,
+                )?
+                .is_some()
+            {
+                resolved.push(root.clone());
+            }
+        }
+        let mut seen_c = std::collections::HashSet::new();
+        citations.retain(|c| seen_c.insert(c.clone()));
+        let mut seen_b = std::collections::HashSet::new();
+        blocked.retain(|b| seen_b.insert((b.document_id.clone(), b.node_id.clone())));
+        resolved.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        resolved.truncate(top_k);
+        let empty = resolved.is_empty();
+        let results = resolved
+            .into_iter()
+            .map(|(d, n)| RagResultItem {
+                snippet: self
+                    .node_value_opt(&d.0, &n.0)
+                    .unwrap_or_default()
+                    .unwrap_or_default(),
+                document_id: d,
+                node_id: n,
+                score: 1.0,
+                source: Source::Local,
+                parent: None,
+                stale: None,
+            })
+            .collect();
+        let blocked_by = if empty && !blocked.is_empty() {
+            Some(blocked)
+        } else {
+            None
+        };
+        Ok((results, steps, citations, blocked_by))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn graph_walk(
+        &self,
+        node: &(DocumentId, NodeId),
+        max_hops: u64,
+        hops: u64,
+        path: &mut Vec<(DocumentId, NodeId)>,
+        steps: &mut Vec<GraphTraceStep>,
+        citations: &mut Vec<(DocumentId, NodeId)>,
+        blocked: &mut Vec<BlockedBy>,
+    ) -> SpikeResult<Option<String>> {
+        if hops > max_hops {
+            return Err(SpikeError::Store(StoreError::HopLimitExceeded));
+        }
+        if path.contains(node) {
+            return Err(SpikeError::Store(StoreError::CycleDetected));
+        }
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert("doc".to_string(), Value::String(node.0 .0.as_str().into()));
+        p.insert("node".to_string(), Value::String(node.1 .0.as_str().into()));
+        let r = self.engine.write(
+            &mut c,
+            "MATCH (n:N {doc_id: $doc, node_id: $node}) \
+             RETURN n.kind AS kind, n.value AS value, n.target_doc AS td, n.target_node AS tn",
+            p.clone(),
+        )?;
+        let row = r
+            .rows
+            .first()
+            .ok_or(SpikeError::Store(StoreError::DocumentNotFound))?;
+        let kind = parse_node_kind(&as_str(&row[0]).unwrap_or_default());
+        match kind {
+            NodeKind::Reference => {
+                let er = self.engine.write(
+                    &mut c,
+                    "MATCH (e:Edge {doc_id: $doc, src_node: $node}) \
+                     WHERE e.kind IN ['Link', 'Embed', 'Crosslink'] \
+                     RETURN e.tgt_doc AS td, e.tgt_node AS tn, e.kind AS kind, e.state AS state \
+                     ORDER BY e.ord LIMIT 1",
+                    p,
+                )?;
+                let (target, edge_kind, state) = match er.rows.first() {
+                    Some(erow) => (
+                        (
+                            DocumentId(as_str(&erow[0]).unwrap_or_default()),
+                            NodeId(as_str(&erow[1]).unwrap_or_default()),
+                        ),
+                        parse_edge_kind(&as_str(&erow[2]).unwrap_or_default()),
+                        parse_reference_state(&as_str(&erow[3]).unwrap_or_default())
+                            .unwrap_or(ReferenceState::Resolved),
+                    ),
+                    None => match (as_str(&row[2]), as_str(&row[3])) {
+                        (Some(td), Some(tn)) if !td.is_empty() && !tn.is_empty() => (
+                            (DocumentId(td), NodeId(tn)),
+                            EdgeKind::Link,
+                            ReferenceState::Resolved,
+                        ),
+                        _ => {
+                            blocked.push(BlockedBy {
+                                document_id: node.0.clone(),
+                                node_id: node.1.clone(),
+                                state: ReferenceState::Broken,
+                            });
+                            return Ok(None);
+                        }
+                    },
+                };
+                if matches!(state, ReferenceState::Broken | ReferenceState::Stale) {
+                    blocked.push(BlockedBy {
+                        document_id: node.0.clone(),
+                        node_id: node.1.clone(),
+                        state,
+                    });
+                    return Ok(None);
+                }
+                path.push(node.clone());
+                steps.push(GraphTraceStep {
+                    from: node.clone(),
+                    to: target.clone(),
+                    edge: edge_kind,
+                    state,
+                });
+                let value =
+                    self.graph_walk(&target, max_hops, hops + 1, path, steps, citations, blocked)?;
+                path.pop();
+                Ok(value)
+            }
+            NodeKind::Fact | NodeKind::Content => {
+                if kind == NodeKind::Fact && !citations.contains(node) {
+                    citations.push(node.clone());
+                }
+                Ok(as_str(&row[1]))
+            }
+            NodeKind::Community => Ok(None),
+        }
+    }
+
+    // ------------------------------------------------------------------
     // Paged wiki reads and the change feed (phase-1 cursor surface)
     // ------------------------------------------------------------------
 
@@ -2171,6 +2377,21 @@ impl RelateStore {
         let mode = options.mode.unwrap_or(QueryMode::Flat);
         let top_k = options.top_k.unwrap_or(10) as usize;
 
+        if mode == QueryMode::Graph {
+            let (results, steps, citations, blocked_by) =
+                self.graph_query(wiki.as_ref(), options.max_hops.unwrap_or(3), top_k)?;
+            let result = RagResult {
+                query: query.to_string(),
+                results,
+                engine: "gnosis".into(),
+                citations,
+                trace: RagTrace::Graph(steps),
+                blocked_by,
+            };
+            self.append_audit(query, options, mode, result.results.len() as u64)?;
+            return Ok(result);
+        }
+
         let results = match mode {
             QueryMode::Flat => {
                 let hits = self.engine.bm25_opt(wiki_str, query, top_k)?;
@@ -2187,9 +2408,15 @@ impl RelateStore {
                 let provider =
                     provider.ok_or(SpikeError::Store(StoreError::EmbeddingUnavailable))?;
                 let qvec = embed_query(query, options, provider).await?;
+                let graph: Vec<(String, String)> = self
+                    .graph_leg(wiki.as_ref(), options.max_hops.unwrap_or(3), top_k)?
+                    .into_iter()
+                    .map(|(d, n)| (d.0, n.0))
+                    .collect();
                 let lexical = self.engine.bm25_opt(wiki_str, query, top_k)?;
                 let dense = self.engine.vector_opt(wiki_str, &qvec, top_k)?;
                 let lists = vec![
+                    graph,
                     lexical
                         .iter()
                         .map(|h| (h.document_id.clone(), h.node_id.clone()))
@@ -2214,9 +2441,7 @@ impl RelateStore {
                     })
                     .collect()
             }
-            QueryMode::Graph => {
-                return Err(not_ported("graph mode is not ported yet"));
-            }
+            QueryMode::Graph => unreachable!("graph returns early"),
         };
 
         let trace = match mode {
@@ -2407,9 +2632,15 @@ impl RelateStore {
         query_vector: &[f32],
         top_k: usize,
     ) -> SpikeResult<Vec<(DocumentId, NodeId)>> {
+        let graph: Vec<(String, String)> = self
+            .graph_leg(Some(wiki_id), 3, top_k)?
+            .into_iter()
+            .map(|(d, n)| (d.0, n.0))
+            .collect();
         let lexical = self.engine.bm25(&wiki_id.0, query, top_k)?;
         let dense = self.engine.vector(&wiki_id.0, query_vector, top_k)?;
         let lists = vec![
+            graph,
             lexical
                 .iter()
                 .map(|h| (h.document_id.clone(), h.node_id.clone()))
@@ -2638,12 +2869,6 @@ async fn embed_query(
         query.to_string()
     };
     Ok(provider.embed(&text).await?)
-}
-
-fn not_ported(_what: &str) -> SpikeError {
-    // The adapter's phase-1 gap surface; the wire layer maps this to 502 until
-    // the feature lands (the port plan's phase 2/3).
-    SpikeError::Store(StoreError::EngineError)
 }
 
 fn store_error_of(e: SpikeError) -> StoreError {

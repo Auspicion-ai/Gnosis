@@ -705,9 +705,29 @@ status assertions now use `get_engine_status_with(true)`.
 **Gaps closed:** embeddings on the wire update (gap 3) and `status.embedding`
 honesty (gap 6).
 
-**Remaining:** graph mode + the hybrid graph leg, the advanced query options
-(`multiQuery`/`expand`/`compression`/`subTaskDag`), the live change feed and the
-retention-floor refusal, and the landed-suite port (phase 4).
+### Slice 12 — graph mode and the hybrid graph leg
+
+**Landed.** `graph_query` / `graph_walk`: roots are every `Reference` node in the
+wiki (sorted by `(documentId, nodeId)`); a walk follows the node's first
+`Link`/`Embed`/`Crosslink` edge (or its `target` as a synthetic `Link`/`Resolved`),
+blocks on `Broken`/`Stale`, returns a `Fact`/`Content` value (citing a `Fact`),
+and raises `HopLimitExceeded`/`CycleDetected`; resolved roots score 1.0 and are
+truncated to `top_k`; `blockedBy` is present only on an empty result. The
+**hybrid** modes now fuse three lists — graph, vector, lexical — so the
+`HybridTrace`'s leg claim is true.
+
+**Parity** (`tests/parity.rs`, 19/19 with the earlier eighteen): results, scores,
+the full `GraphTraceStep` sequence, citations and `blockedBy` match the landed
+`rag_query(mode=graph)` on a two-hop reference chain; a wiki whose only reference
+has no target/edge matches the landed empty-result-plus-`blockedBy` shape.
+
+**Gaps (named):** graph-root `filters` are ignored (the landed applies
+`node_matches_filters`), and a reference root's snippet uses its own `value` (the
+landed uses `node_snippet`).
+
+**Remaining:** the advanced query options (`multiQuery`/`expand`/`compression`/
+`subTaskDag`), the live change feed + retention-floor refusal, and the
+landed-suite port (phase 4).
 
 ---
 
