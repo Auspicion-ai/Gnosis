@@ -12,7 +12,7 @@
 - **Inputs:** `docs/specs/relate-rebase-review.md` (D-1…D-6, slices 1–14,
   phase-4 units 1–12, the close-out queue at `:1119-1133`);
   `docs/research/2026-12-07-rebase-onto-oss-graph-engine-assessment.md` (addenda
-  1–33); the landed adapter (`crates/gnosis-relate/src/`, 6,657 lines); the main
+  1–33); the landed adapter (`src/relate/`, 6,657 lines); the main
   engine's durability/derived surface (`src/store/durable.rs`,
   `src/store/mod.rs`, `src/bin/gnosis_server.rs`); the contracts
   `docs/specs/durable-store-spec.md` (§2.6, §2.6.1, §2.11, §2.12, §2.15) and
@@ -38,7 +38,7 @@ The main `gnosis` crate's store becomes the relate-backed store:
    (`src/store/durable.rs:276-278`) are retired.
 2. **No dual-write in a shipped binary.** Two stores may exist **in one test
    process** (the differential/parity harness the spike already uses,
-   `crates/gnosis-relate/tests/parity.rs`) — never in a served build. The
+   `tests/parity.rs`) — never in a served build. The
    assessment's "run both stores in shadow" (§7 phase 4) is therefore a **test
    technique**, not a runtime mode.
 3. **The wire contract does not move.** 22 routes, 22 `StoreError` codes with
@@ -58,7 +58,7 @@ The main `gnosis` crate's store becomes the relate-backed store:
 | I-3 | **Manual override is authoritative.** A manual declaration is never overwritten by an automatic pass; the four override routes stay routed | `docs/specs/gnosis.md` §4.2.8; `LAYERED-OVERLAY` (`docs/decisions.md:113`); `OVERRIDE-ROUTES-LANDED` (`:96`) |
 | I-4 | **The four suite constraints are untouched.** AGPL-3.0 (D1); local-first with an optional local provider (D2); interconnection via the shell's proxy (D3); D4 parity at the shell, not in Gnosis | `AGENTS.md`; `docs/decisions.md:14` |
 | I-5 | **Licence hygiene.** relate is Apache-2.0 (fork in its own repo, D-1); tantivy is Apache-2.0/MIT. Attribution/NOTICE obligations ride with the dependency, and the fork lives outside this repo (`docs/specs/relate-fork-setup.md`) | D-1; review §4.1 |
-| I-6 | **Wiki isolation.** Every read/write carries the wiki predicate; relate has no subgraphs (`WITH [n.wiki_id]` prefilter, `crates/gnosis-relate/src/lib.rs:178-184`; tantivy `Must` term, `crates/gnosis-relate/src/lexical.rs:161-167`) | assessment §5.2 item 3 |
+| I-6 | **Wiki isolation.** Every read/write carries the wiki predicate; relate has no subgraphs (`WITH [n.wiki_id]` prefilter, `src/relate/lib.rs:178-184`; tantivy `Must` term, `src/relate/lexical.rs:161-167`) | assessment §5.2 item 3 |
 
 ### 1.3 What this record does not do
 
@@ -108,7 +108,7 @@ individually delegable units (§5).
 
 | Concern | Cutover |
 | --- | --- |
-| Format | **relate's WAL + snapshots at `GNOSIS_SERVER_STORE_PATH`** (`Database::open(path)`, `crates/gnosis-relate/src/lib.rs:136`). The wire `durability` axis keeps `"in-memory"` (unset path, `Store::open_memory`, `store.rs:71-81`) / `"durable"` (path set, `open_path`, `store.rs:83-93`) / `"disabled"` |
+| Format | **relate's WAL + snapshots at `GNOSIS_SERVER_STORE_PATH`** (`Database::open(path)`, `src/relate/lib.rs:136`). The wire `durability` axis keeps `"in-memory"` (unset path, `Store::open_memory`, `store.rs:71-81`) / `"durable"` (path set, `open_path`, `store.rs:83-93`) / `"disabled"` |
 | `disabled` | relate fences the handle on an uncertain WAL outcome: `relate::Error::Storage` is caught at `lib.rs:564-569` and latched into `commit_failed`; `durability_disabled()` (`lib.rs:592-594`) feeds the axis (`store.rs:3251`). **The fence must map to `PersistenceUnavailable` ⇒ 503** — today the wire dispatcher collapses it to `EngineError` ⇒ 502 (`wire.rs:286-291`; `src/server.rs:30` vs `:46`). That mapping is C-4 and a U2 acceptance test |
 | Commit token | the mutation's `QueryResult.bookmark` (`relate:<n>`), parsed at `lib.rs:621-623`, stored by `write`/`record_bookmark` (`:549-579`), surfaced as `store.last_token()` into `encode_crud_response_with_token` (`wire.rs:269`) |
 | Cursor / change feed | a `:Change` node per mutation (`store.rs:2838-2890`), frame order `{type,cursor,wikiId,kind,nodeIds,edgeIds,timestamp}` (`wire.rs`, review unit 11 `:992-1031`), trimmed by `set_change_retention` + `trim_changes` (`store.rs:2934-2977`), floor persisted in `Meta{name:'change_floor'}` (`store.rs:2971-2976`) |
@@ -241,8 +241,8 @@ binding scope fences.
   `src/store/relate/` (the spike's `store.rs`/`lib.rs`/`lexical.rs` moved in);
   `src/store/mod.rs` (the `Store` façade; the in-memory shard machinery goes);
   `src/store/durable.rs` (its `Store`/`StoreConfig`/`OpenError` types survive
-  until U2/U3 own their deletion); `crates/gnosis-relate/src/port.rs` machinery moves to
-  `tests/`; `crates/gnosis-relate/tests/*` become `tests/*` targets.
+  until U2/U3 own their deletion); `src/relate/port.rs` machinery moves to
+  `tests/`; `tests/*` become `tests/*` targets.
 - **Contract.** §1.2 I-1/I-6; the `RagStore` method set (assessment §1.2, ~50
   methods); the landed types are returned field-for-field; `Store::new()` stays
   the in-memory constructor and `open_store(&StoreConfig)` the durable one
@@ -261,7 +261,7 @@ binding scope fences.
   (`src/bin/gnosis_server.rs:1205-1211` is the shape). **UNVERIFIED:** relate's
   behaviour when `Database::open` is handed a non-empty directory with no relate
   store (the spike only ever opens paths it created itself —
-  `crates/gnosis-relate/src/lib.rs:136`);
+  `src/relate/lib.rs:136`);
   U1 must measure it and, if relate creates its files alongside, detect the legacy
   artifact **before** the open rather than after.
 - **Does not change.** The 22 routes, the 22 codes, the envelope, the SSE
@@ -279,7 +279,7 @@ binding scope fences.
   restore; the wire dispatcher's error mapping (`wire.rs:286-291`); the bin's
   store open (`gnosis_server.rs:1183-1211`), status (`:586-594`), and feed
   (`:952-1010` → the adapter's already-live subscription, bin
-  `crates/gnosis-relate/src/bin/gnosis_relate_server.rs:214-275`).
+  `src/bin/gnosis_relate_server.rs:214-275`).
 - **Contract.** §2.6.1 (token), §2.11 (axis), §2.15 clause 1a/2/3 (floor,
   refusal, `"0"`-at-floor-0 carve-out), `u4-cursor-paged-reads.md` §3.2 (the three
   cursor cases), §3.9 (the 400 `resync_required` rendering), §3.6 (the frame).
@@ -410,7 +410,7 @@ binding scope fences.
 ignored on 63 targets** (`docs/next-steps.md:1136`; assessment §1.1). The spike
 is recorded at **266 passed / 0 failed / 5 documented ignores**
 (`relate-rebase-review.md:1115`) across the standalone package's test targets
-(`crates/gnosis-relate/tests/`, 13 files; the review's own operational note
+(`tests/`, 13 files; the review's own operational note
 counts 14 integration binaries and the doc-test harness,
 `:967-990`).
 
@@ -451,9 +451,9 @@ never touch a store** (the wire/pure floor the cutover must not disturb).
 | R-8 | **Lexical read-path serialization** | one `Mutex<LexicalIndex>` on the query path (`lib.rs:113`, `:421-423`); the landed BM25 scans under a shard read lock | a BM25 contention test (extend the store target's concurrency pair); measured 22.8 µs/query at 20k (review §8.2) leaves headroom |
 | R-9 | **Rank parity, not score parity** | relate's ANN and tantivy's analyzers give different scores; `props_eval` computes metrics *by rank*, and `props_retrieval` re-derives RRF from the ordered lists (`tests/props_retrieval.rs:365-400`), so rank parity is the right oracle | `rank_parity_on_the_labelled_eval_corpus`; do **not** assert raw cosine/BM25 values |
 | R-10 | **FS-14 becomes unreachable** (a §11 row with no producer) | the predicate (`src/store/mod.rs:951-953`) has no referent once indexes are transactional | C-6: the variant and row stay, documented RESERVED (`RESERVED-ERRVARIANTS-DISCIPLINE`); `fs14_is_unreachable_on_a_ready_store` proves the absence rather than leaving it silent |
-| R-11 | **Configuration surface grows** | the adapter reads seven `GNOSIS_RELATE_*` forms (`crates/gnosis-relate/src/bin/gnosis_relate_server.rs:10-14`, `:106-123`); the landed set is five (`docs/decisions.md:103`; `GNOSIS_SERVER_STORE_PATH` is the fifth) | C-7; U5 keeps `closure_witness_the_bin_reads_exactly_five_forms_with_the_store_path_fifth`; Q-5 decides the two knobs with no landed equivalent (`DIM`, `CHANGE_RETENTION`) |
+| R-11 | **Configuration surface grows** | the adapter reads seven `GNOSIS_RELATE_*` forms (`src/bin/gnosis_relate_server.rs:10-14`, `:106-123`); the landed set is five (`docs/decisions.md:103`; `GNOSIS_SERVER_STORE_PATH` is the fifth) | C-7; U5 keeps `closure_witness_the_bin_reads_exactly_five_forms_with_the_store_path_fifth`; Q-5 decides the two knobs with no landed equivalent (`DIM`, `CHANGE_RETENTION`) |
 | R-12 | **Performance inversion** | relate's FTS is a scan (160 ms/20k); tantivy is 22.8 µs/20k; ANN 5.75 ms/20k dominates the hybrid (review §8.1/§8.2) | the lexical leg is tantivy **only** (D-6); the bench example stays as the regression probe |
-| R-13 | **Wiki leak** | relate has no subgraphs; every query needs the predicate | the `WITH [n.wiki_id]` prefilter (`lib.rs:178-184`) + the tantivy `Must` term (`crates/gnosis-relate/src/lexical.rs:161-167`); the parity suite's cross-wiki assertions (review `:400-406`) |
+| R-13 | **Wiki leak** | relate has no subgraphs; every query needs the predicate | the `WITH [n.wiki_id]` prefilter (`lib.rs:178-184`) + the tantivy `Must` term (`src/relate/lexical.rs:161-167`); the parity suite's cross-wiki assertions (review `:400-406`) |
 | R-14 | **Refusing the legacy artifact is itself risky** | starting empty over an existing `gnosis-store.json` would look like data loss | C-2 (refuse + diagnostic); `opening_a_legacy_store_dir_refuses` (new, U1) |
 | R-15 | **Build/memory** | a full run links arrow/parquet/tantivy plus a dozen-plus test binaries on a 7 GiB box (`relate-rebase-review.md:967-990`) | `.cargo/config.toml` `jobs = 2`; `scripts/test-relate.sh` builds once and runs serially — the main suite should adopt the same runner |
 
@@ -467,7 +467,7 @@ never touch a store** (the wire/pure floor the cutover must not disturb).
 | **Q-2** | **Does the legacy in-memory `Store` survive as a test-only oracle?** | it is the spike's parity oracle and `props_eval`/`gnosis_eval` still construct it (`tests/props_eval.rs:4-5`; `src/bin/gnosis_eval.rs:198`); keeping it means two store implementations in-tree, which I-1 tolerates only if it is unreachable from a served binary | **retire it** after U4's eval parity run; until then it is a `#[cfg(test)]`-only oracle, never linked into a bin |
 | **Q-3** | **Does `crates/gnosis-relate` become a workspace member, or is it retired?** | the review's queue names the decision (`relate-rebase-review.md:1127-1129`); under C-1 the answer may be "neither — the code moves into `gnosis`" | **retire the crate** once its tests are re-homed as `tests/*` targets; add no `[workspace]` to the root manifest |
 | **Q-4** | **Is FS-14 kept as a reachable fail-state (a non-relate fallback index), or reserved?** | C-6 reserves it; a fallback would be a second index implementation, i.e. a second source of truth | **reserve it**; keep the §11 row and the variant |
-| **Q-5** | **The two knobs with no landed equivalent — `GNOSIS_RELATE_DIM` and `GNOSIS_RELATE_CHANGE_RETENTION`.** Add a sixth/seventh configuration read, or pin values? | the shell's configuration surface is a contract (`durable-store-spec.md` §8A.2; the closed set is five, `docs/decisions.md:103`); relate's vector index is created at schema init with a caller-supplied dimension (`crates/gnosis-relate/src/lib.rs:178-185`), so a **fresh** store needs the dimension before any write — only the provider knows it; and the retention bound is a format constant today (`durable.rs:291` = 256) | **pin both**: dimension taken from the provider at boot (fail-closed when no provider is wired and the store is fresh), retention fixed at 256; a config knob is a contract amendment, not a cutover detail. **UNVERIFIED:** whether relate exposes an existing index's dimension, which would let a non-fresh store avoid the knob entirely (would need relate's index-inspection API) |
+| **Q-5** | **The two knobs with no landed equivalent — `GNOSIS_RELATE_DIM` and `GNOSIS_RELATE_CHANGE_RETENTION`.** Add a sixth/seventh configuration read, or pin values? | the shell's configuration surface is a contract (`durable-store-spec.md` §8A.2; the closed set is five, `docs/decisions.md:103`); relate's vector index is created at schema init with a caller-supplied dimension (`src/relate/lib.rs:178-185`), so a **fresh** store needs the dimension before any write — only the provider knows it; and the retention bound is a format constant today (`durable.rs:291` = 256) | **pin both**: dimension taken from the provider at boot (fail-closed when no provider is wired and the store is fresh), retention fixed at 256; a config knob is a contract amendment, not a cutover detail. **UNVERIFIED:** whether relate exposes an existing index's dimension, which would let a non-fresh store avoid the knob entirely (would need relate's index-inspection API) |
 
 ---
 
@@ -514,3 +514,32 @@ record's recommended option:
 4 and 5 now DISCHARGED. Conditions 1–3 are U2/U3 acceptance criteria. Per
 AGENTS.md's autonomy rule, the cutover units U1–U5 are authorized for code; the
 supervisor proceeds without further checkpoints.
+
+## 11. U1a landed (2026-12-08) — paths resolved; the U1b sequencing constraint
+
+- **`5928c65`** folded the adapter into `gnosis::relate`:
+  `src/relate/{mod,store,wire,lexical,port}.rs`,
+  `src/bin/gnosis_relate_server.rs`, and 13 `tests/relate_*.rs` targets; the
+  standalone package (manifest/lock/target) is deleted; the root manifest gained
+  `relate` (same rev), `tantivy 0.27`, `time` and dev `tempfile`. The production
+  `Store`/`RagStore`/durability/derived machinery was **not** touched.
+  Full suite: **1,439 passed / 0 failed / 5 ignored** (1,172 baseline + 267
+  moved); clippy and fmt green.
+- **`5f34e64`** restored the performance harness the package move dropped, as
+  `examples/relate_bench.rs` / `examples/relate_probe.rs` (both build), because
+  the assessment's performance evidence depends on them.
+- Every path citation above is resolved to the post-move location. The remaining
+  bare `crates/gnosis-relate` mentions are historical: the crate is retired
+  (Q-3), not moved as a package.
+- **U1b sequencing constraint (found during the U1a review):**
+  `src/relate/port.rs`'s `PortStore` carries a test-facing `DerivedIndexes`
+  snapshot shim — i.e. it implements the M-1…M-6 surface D-3 retires. The
+  same-name `Store` + `RagStore` impl (U1b) and the retirement (U3) therefore
+  interlock. Recommended order: U1b introduces the production adapter
+  type and its `RagStore` impl **additively** (legacy `Store` and `PortStore`
+  untouched, so the 1,439-test suite stays green); U1c re-exports the production
+  type as the crate-root `Store` and wires `gnosis-server` to it (the legacy type
+  remains the test oracle, reachable only from tests); U3 then deletes `PortStore`
+  and the 117 retired targets. The shim cannot be `#[cfg(test)]`: integration
+  tests link a lib built without that cfg, so it must stay public until U3.
+  U1b must not claim D-3.
