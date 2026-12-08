@@ -1,6 +1,5 @@
-// Ported landed target (phase-4 pilot): the file is a copy of
-// `tests/store_integration.rs` with only the `Store` import swapped, so the
-// copy keeps its original lint shape.
+// Ported landed target (phase-4): copied from tests/store_integration.rs with
+// only the Store import swapped.
 #![allow(clippy::all)]
 #![allow(dead_code)]
 
@@ -1386,3 +1385,128 @@ async fn list_wikis_returns_all_wikis() {
 // ---------------------------------------------------------------------------
 // Concurrency contract (SHARDED-RWLOCK-STORE / ARC-SHARED-ENGINE)
 // ---------------------------------------------------------------------------
+
+/// Concurrent readers: many tokio tasks `getDocument` a shared `Arc<Store>`
+/// simultaneously; every read succeeds and sees the same `revision`/`state`.
+///
+/// **Hardened (adversarial finding: the old version ran on the single-threaded
+/// default `#[tokio::test]` runtime and its op bodies had no `.await`, so the 16
+/// spawned tasks were fully serialized and proved nothing about concurrency).**
+/// This version runs on a **multi-thread** runtime (`worker_threads = 4`) and
+/// every reader waits on a shared `Barrier` before issuing its `get_document`,
+/// so 8 readers genuinely race the read path across worker threads — a buggy
+/// per-reader guard (e.g. one that swallows errors or returns a torn/partial
+/// revision) must be exposed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_readers_all_get_document() {
+    let store = Arc::new(Store::new());
+    let w = new_wiki(&store, "w").await;
+    let created = store
+        .create_document(&w, make_meta_request("shared"))
+        .await
+        .unwrap();
+    let id = created.document_id.clone();
+
+    const N: usize = 8;
+    let barrier = Arc::new(tokio::sync::Barrier::new(N));
+    let handles: Vec<_> = (0..N)
+        .map(|_| {
+            let s = Arc::clone(&store);
+            let id = id.clone();
+            let barrier = Arc::clone(&barrier);
+            tokio::spawn(async move {
+                // All 8 readers block here and are released together, so they
+                // truly overlap in flight across worker threads.
+                barrier.wait().await;
+                let d = s.get_document(&id).await.expect("reader saw the document");
+                (d.revision, d.state)
+            })
+        })
+        .collect();
+
+    for h in handles {
+        let (revision, state) = h.await.expect("reader task did not panic");
+        assert_eq!(
+            revision, created.revision,
+            "all concurrent readers see the same revision"
+        );
+        assert_eq!(
+            state,
+            DocState::Draft,
+            "all concurrent readers see the same state"
+        );
+    }
+}
+
+/// Optimistic-concurrency atomicity: two tasks `updateDocument` the same doc
+/// with the **same base revision** (`0`). Under the shard `write()` guard
+/// (compare-base-revision → apply → bump, §4.1.4 + SHARDED-RWLOCK-STORE), exactly
+/// **one** succeeds; the other gets `ConflictError`.
+///
+/// **Hardened (adversarial finding: the old version ran single-threaded with no
+/// `.await`, so the two updates were serialized and the test did not exercise
+/// contention at all).** This version runs on a **multi-thread** runtime and
+/// both tasks wait on `Barrier(2)` before issuing their update, so both read the
+/// same base revision `R` and race to commit — if the store's critical section
+/// is sound, exactly one wins and the other is `ConflictError`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_update_same_base_exactly_one_succeeds() {
+    let store = Arc::new(Store::new());
+    let w = new_wiki(&store, "w").await;
+    let created = store
+        .create_document(&w, make_meta_request("v0"))
+        .await
+        .unwrap();
+    let id = created.document_id.clone();
+    // R — the base revision both contenders read and both try to commit from.
+    let base = created.revision;
+
+    let s1 = Arc::clone(&store);
+    let s2 = Arc::clone(&store);
+    let id1 = id.clone();
+    let id2 = id.clone();
+    let req1 = update("v1", base);
+    let req2 = update("v2", base);
+
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let b1 = Arc::clone(&barrier);
+    let b2 = Arc::clone(&barrier);
+
+    // Both tasks wait on the barrier before calling `update_document`, so both
+    // hold base R = created.revision while they race to commit from it.
+    let t1 = tokio::spawn(async move {
+        b1.wait().await;
+        s1.update_document(&id1, req1).await
+    });
+    let t2 = tokio::spawn(async move {
+        b2.wait().await;
+        s2.update_document(&id2, req2).await
+    });
+
+    let mut succeeded = 0usize;
+    let mut conflicted = 0usize;
+    let mut unexpected = 0usize;
+    for h in [t1, t2] {
+        match h.await {
+            Ok(Ok(_)) => succeeded += 1,
+            Ok(Err(StoreError::ConflictError)) => conflicted += 1,
+            Ok(Err(other)) => {
+                let _ = other;
+                unexpected += 1;
+            }
+            Err(_) => unexpected += 1,
+        }
+    }
+    assert_eq!(
+        unexpected, 0,
+        "no unexpected errors/panics under concurrent update"
+    );
+    assert_eq!(
+        succeeded, 1,
+        "exactly one update must win under the same base revision (§4.1.4)"
+    );
+    assert_eq!(
+        conflicted, 1,
+        "the loser must be rejected with ConflictError (HTTP 409)"
+    );
+}

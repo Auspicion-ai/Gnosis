@@ -4,8 +4,9 @@
 //! landed test body compiles with only its `Store` import swapped.
 
 use gnosis::{
-    CreateDocumentRequest, Document, DocumentId, DocumentList, ListDocumentsFilter, StoreError,
-    UpdateDocumentRequest, Wiki, WikiId,
+    Authorship, CandidateFact, CreateDocumentRequest, Document, DocumentId, DocumentList, Fact,
+    FactList, ListDocumentsFilter, ListFactsFilter, MergeFactsOptions, ProposalOutcome,
+    QueryAuditEntry, StoreError, UpdateDocumentRequest, UpdateFactRequest, Wiki, WikiId,
 };
 
 use crate::{RelateStore, SpikeError};
@@ -112,6 +113,70 @@ impl PortStore {
 
     pub async fn list_wikis(&self) -> Result<Vec<Wiki>, StoreError> {
         self.inner.list_wikis().map_err(store_error)
+    }
+
+    pub async fn create_fact(
+        &self,
+        wiki_id: &WikiId,
+        document_id: &DocumentId,
+        fact_key: &str,
+        value: &str,
+        citations: &[(DocumentId, gnosis::NodeId)],
+        authorship: &Authorship,
+    ) -> Result<Fact, StoreError> {
+        self.inner
+            .create_fact(wiki_id, document_id, fact_key, value, citations, authorship)
+            .map_err(store_error)
+    }
+
+    pub async fn get_fact(&self, wiki_id: &WikiId, fact_key: &str) -> Result<Fact, StoreError> {
+        self.inner.get_fact(wiki_id, fact_key).map_err(store_error)
+    }
+
+    pub async fn list_facts(
+        &self,
+        wiki_id: &WikiId,
+        filter: &ListFactsFilter,
+    ) -> Result<FactList, StoreError> {
+        self.inner.list_facts(wiki_id, filter).map_err(store_error)
+    }
+
+    pub async fn update_fact(
+        &self,
+        wiki_id: &WikiId,
+        fact_key: &str,
+        request: &UpdateFactRequest,
+        authorship: &Authorship,
+    ) -> Result<Fact, StoreError> {
+        self.inner
+            .update_fact(wiki_id, fact_key, request, authorship)
+            .map_err(store_error)
+    }
+
+    pub async fn propose_candidate_fact(
+        &self,
+        wiki_id: &WikiId,
+        candidate: &CandidateFact,
+        authorship: &Authorship,
+    ) -> Result<ProposalOutcome, StoreError> {
+        self.inner
+            .propose_candidate_fact(wiki_id, candidate, authorship)
+            .map_err(store_error)
+    }
+
+    pub async fn get_query_audit_log(&self) -> Result<Vec<QueryAuditEntry>, StoreError> {
+        self.inner.get_query_audit_log().map_err(store_error)
+    }
+
+    pub async fn merge_facts(
+        &self,
+        fact_keys: &[String],
+        options: &MergeFactsOptions,
+        authorship: &Authorship,
+    ) -> Result<Fact, StoreError> {
+        self.inner
+            .merge_facts(fact_keys, options, authorship)
+            .map_err(store_error)
     }
 }
 

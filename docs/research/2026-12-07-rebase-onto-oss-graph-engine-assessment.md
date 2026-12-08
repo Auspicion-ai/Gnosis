@@ -627,3 +627,11 @@ validation, unknown-wiki error mapping, invalid-graph acceptance, silent delete 
 a missing id), all fixed. The two multi-thread concurrency tests await a `Sync`
 adapter (`RefCell`/`Cell` → mutex/atomics). The branch now runs **80 tests** in
 total.
+
+### Addendum 22 — phase-4 unit 2: facts target, Sync adapter (2026-12-07)
+
+The adapter is now Send+Sync (Mutex + atomics), so the store target's two
+concurrency tests run: 50/50. The facts target is ported: 36/36, and it found
+three more bugs — concurrent fact uniqueness (unique uid constraint + Conflict
+mapping), the delete gate ignoring fact citations, and a non-30-char timestamp
+format. The branch runs **118 tests** in total.

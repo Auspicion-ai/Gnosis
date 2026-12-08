@@ -784,6 +784,24 @@ shell.
 4. `update_document` accepted a graph with no `doc-head`/`doc-end`.
 5. `delete_document` silently succeeded on a missing id.
 
+### Phase-4 unit 2 — the facts target, and a `Sync` adapter
+
+**Landed.** The adapter is now **`Send + Sync`** (`Mutex<LexicalIndex>`, atomic
+commit token/failure flag), so the two multi-thread concurrency tests in the
+store target rejoin the port (`50/50`). The landed `tests/facts_integration.rs`
+was ported by import swap over the same `PortStore` facade: **36/36 pass**.
+
+**The oracle found three more real bugs, all fixed:**
+
+1. **Concurrent `create_fact` for one key let every caller win** — a TOCTOU
+   between the pre-check and the create. Fixed with a unique `:Fact.uid`
+   (`wiki\u{1f}key`) constraint and mapping relate's constraint/write conflict
+   to `ConflictError`; the two concurrency tests now assert exactly one winner.
+2. **`delete_document` ignored committed facts** — a fact citing a node of the
+   document did not block the delete. The gate now scans `:Fact.citations`.
+3. **Timestamps were not the landed 30-char shape** (Rfc3339 drops the fraction
+   at zero nanoseconds) — `now()` now emits exactly 9 fractional digits + `Z`.
+
 **Remaining targets (≈180 tests):** `graph_integration` (66),
 `facts_integration` (36), `consistency_integration` (22), `rag_query_integration`
 (34), `retrieval_stack` (19), `agent_memory` (6), the wire/CRUD conformance and

@@ -15,10 +15,11 @@
 //! communities/facts/authorship, or the test port. Those are phases 1–3 of
 //! `docs/specs/relate-rebase-review.md`.
 
-use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use relate::{Database, Value};
 
@@ -106,12 +107,13 @@ pub struct RelateEngine {
     /// The lexical sidecar. `RefCell` because a tantivy `IndexWriter` needs
     /// exclusive access while the engine's reads take `&self` (the spike is
     /// single-threaded; the port will hold the writer on its writer actor).
-    lexical: RefCell<LexicalIndex>,
+    lexical: Mutex<LexicalIndex>,
     /// The latest committed `relate:<n>` sequence (D-2: the wire commit token).
-    last_seq: Cell<Option<u64>>,
+    /// `u64::MAX` is the "no write yet" sentinel.
+    last_seq: AtomicU64,
     /// Set when relate fences the handle after a failed durable write
     /// (`Error::Storage`), so the wire `durability` axis can read `"disabled"`.
-    commit_failed: Cell<bool>,
+    commit_failed: AtomicBool,
 }
 
 impl RelateEngine {
@@ -140,9 +142,9 @@ impl RelateEngine {
         let engine = Self {
             db,
             dim,
-            lexical: RefCell::new(lexical),
-            last_seq: Cell::new(None),
-            commit_failed: Cell::new(false),
+            lexical: Mutex::new(lexical),
+            last_seq: AtomicU64::new(u64::MAX),
+            commit_failed: AtomicBool::new(false),
         };
         engine.init_schema()?;
         Ok(engine)
@@ -166,6 +168,7 @@ impl RelateEngine {
         c.query(
             "CREATE CONSTRAINT canonical_key IF NOT EXISTS FOR (c:Canonical) REQUIRE c.key IS UNIQUE",
         )?;
+        c.query("CREATE CONSTRAINT fact_uid IF NOT EXISTS FOR (f:Fact) REQUIRE f.uid IS UNIQUE")?;
         // Kept only for the D-6(b) comparison (`bm25_relate`); the port does not
         // use relate FTS (it is a scan).
         c.query("CREATE FULLTEXT INDEX node_text IF NOT EXISTS FOR (n:N) ON EACH [n.text]")?;
@@ -261,12 +264,12 @@ impl RelateEngine {
         node: &SpikeNode,
     ) -> SpikeResult<Option<String>> {
         let bookmark = self.add_node_graph(wiki_id, doc_id, node)?;
-        self.lexical.borrow_mut().add_nodes(
+        self.lexical.lock().unwrap().add_nodes(
             wiki_id,
             doc_id,
             &[(node.node_id.clone(), node.text.clone())],
         )?;
-        self.lexical.borrow_mut().commit()?;
+        self.lexical.lock().unwrap().commit()?;
         Ok(bookmark)
     }
 
@@ -398,9 +401,10 @@ impl RelateEngine {
             .map(|n| (n.node_id.clone(), n.text.clone()))
             .collect();
         self.lexical
-            .borrow_mut()
+            .lock()
+            .unwrap()
             .add_nodes(wiki_id, doc_id, &pairs)?;
-        self.lexical.borrow_mut().commit()?;
+        self.lexical.lock().unwrap().commit()?;
         Ok(bookmark)
     }
 
@@ -412,7 +416,7 @@ impl RelateEngine {
     /// `wiki = None` searches every wiki (the landed `ragQuery` allows an
     /// absent `wikiId`).
     pub fn bm25_opt(&self, wiki_id: Option<&str>, query: &str, k: usize) -> SpikeResult<Vec<Hit>> {
-        self.lexical.borrow().search_opt(wiki_id, query, k)
+        self.lexical.lock().unwrap().search_opt(wiki_id, query, k)
     }
 
     /// The relate FTS leg, kept for the comparison that motivated D-6(b).
@@ -518,7 +522,7 @@ impl RelateEngine {
             "MATCH (n:N) \
              RETURN n.doc_id AS doc, n.node_id AS node, n.wiki_id AS wiki, n.text AS text",
         )?;
-        let mut lx = self.lexical.borrow_mut();
+        let mut lx = self.lexical.lock().unwrap();
         lx.clear()?;
         for row in &r.rows {
             let doc = as_str(&row[0]).unwrap_or_default();
@@ -549,14 +553,14 @@ impl RelateEngine {
             Ok(r) => {
                 if let Some(b) = &r.bookmark {
                     if let Some(seq) = Self::commit_seq_of(b) {
-                        self.last_seq.set(Some(seq));
+                        self.last_seq.store(seq, Ordering::Release);
                     }
                 }
                 Ok(r)
             }
             Err(e) => {
                 if matches!(e, relate::Error::Storage(_)) {
-                    self.commit_failed.set(true);
+                    self.commit_failed.store(true, Ordering::Release);
                 }
                 Err(SpikeError::Relate(e))
             }
@@ -567,18 +571,23 @@ impl RelateEngine {
     /// `write()`; the token must still advance).
     pub(crate) fn record_bookmark(&self, bookmark: Option<String>) {
         if let Some(seq) = bookmark.as_deref().and_then(Self::commit_seq_of) {
-            self.last_seq.set(Some(seq));
+            self.last_seq.store(seq, Ordering::Release);
         }
     }
 
     /// The latest committed sequence (D-2's commit token), if any write landed.
     pub fn last_token(&self) -> Option<u64> {
-        self.last_seq.get()
+        let v = self.last_seq.load(Ordering::Acquire);
+        if v == u64::MAX {
+            None
+        } else {
+            Some(v)
+        }
     }
 
     /// Whether a durable write failed and relate fenced the handle.
     pub fn durability_disabled(&self) -> bool {
-        self.commit_failed.get()
+        self.commit_failed.load(Ordering::Acquire)
     }
 
     /// A fresh connection (the adapter's transaction seams use it).
@@ -594,12 +603,13 @@ impl RelateEngine {
         nodes: &[(String, String)],
     ) -> SpikeResult<()> {
         self.lexical
-            .borrow_mut()
+            .lock()
+            .unwrap()
             .replace_doc(wiki_id, doc_id, nodes)
     }
 
     pub fn lexical_num_docs(&self) -> u64 {
-        self.lexical.borrow().num_docs()
+        self.lexical.lock().unwrap().num_docs()
     }
 
     /// The store's commit sequence as a `u64`, parsed from the last write's

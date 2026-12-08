@@ -23,7 +23,6 @@ use gnosis::{
     Triple, TripleDirection, TriplePattern, UpdateFactRequest, Wiki, WikiId,
 };
 use relate::Value;
-use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
 use crate::{rrf, RelateEngine, SpikeError, SpikeResult};
@@ -754,6 +753,19 @@ impl RelateStore {
         if n > 0 {
             return Err(SpikeError::Store(StoreError::DocumentInUse));
         }
+        // A committed fact citing a node of this document also blocks the delete
+        // (the landed delete gate scans the fact store, not only edges).
+        let prefix = format!("{}\u{1f}", document_id.0);
+        let facts = self.engine.write(
+            &mut c,
+            "MATCH (f:Fact) RETURN f.citations AS cites",
+            BTreeMap::new(),
+        )?;
+        for row in &facts.rows {
+            if as_str_list(&row[0]).iter().any(|c| c.starts_with(&prefix)) {
+                return Err(SpikeError::Store(StoreError::DocumentInUse));
+            }
+        }
         self.engine
             .write(&mut c, "MATCH (e:Edge {doc_id: $doc}) DELETE e", p.clone())?;
         self.engine.write(
@@ -934,6 +946,10 @@ impl RelateStore {
             "node".to_string(),
             Value::String(format!("fact-{fact_key}").as_str().into()),
         );
+        p.insert(
+            "uid".to_string(),
+            Value::String(format!("{}\u{1f}{}", wiki_id.0, fact_key).as_str().into()),
+        );
         p.insert("now".to_string(), Value::String(now.as_str().into()));
         p.insert("cites".to_string(), citations_value(&deduped));
         p.insert(
@@ -944,14 +960,22 @@ impl RelateStore {
             "auth_authority".to_string(),
             Value::String(authorship_authority_str(authorship.authority).into()),
         );
-        self.engine.write(
+        let created = self.engine.write(
             &mut c,
-            "CREATE (f:Fact {wiki_id: $wiki, fact_key: $key, value: $value, \
+            "CREATE (f:Fact {uid: $uid, wiki_id: $wiki, fact_key: $key, value: $value, \
                              document_id: $doc, node_id: $node, updated_at: $now, \
                              citations: $cites, auth_source: $auth_source, \
                              auth_authority: $auth_authority})",
             p,
-        )?;
+        );
+        if let Err(e) = created {
+            let conflicted = matches!(e, SpikeError::Relate(relate::Error::Conflict))
+                || e.to_string().to_lowercase().contains("constraint");
+            if conflicted {
+                return Err(SpikeError::Store(StoreError::ConflictError));
+            }
+            return Err(e);
+        }
         self.get_fact(wiki_id, fact_key)
     }
 
@@ -3269,10 +3293,19 @@ fn edge_id(edge: &Edge) -> String {
     )
 }
 
+/// The landed `iso_now()` shape: exactly 30 chars, 9 fractional digits, `Z`.
 fn now() -> String {
-    OffsetDateTime::now_utc()
-        .format(&Rfc3339)
-        .unwrap_or_default()
+    let dt = OffsetDateTime::now_utc();
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:09}Z",
+        dt.year(),
+        u8::from(dt.month()),
+        dt.day(),
+        dt.hour(),
+        dt.minute(),
+        dt.second(),
+        dt.nanosecond()
+    )
 }
 
 fn node_kind_str(k: NodeKind) -> &'static str {
