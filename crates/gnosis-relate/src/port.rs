@@ -4,9 +4,11 @@
 //! landed test body compiles with only its `Store` import swapped.
 
 use gnosis::{
-    Authorship, CandidateFact, CreateDocumentRequest, Document, DocumentId, DocumentList, Fact,
-    FactList, ListDocumentsFilter, ListFactsFilter, MergeFactsOptions, ProposalOutcome,
-    QueryAuditEntry, StoreError, UpdateDocumentRequest, UpdateFactRequest, Wiki, WikiId,
+    Authorship, CandidateFact, Community, CommunityId, CommunityState, ConsistencyReferenceReport,
+    CreateDocumentRequest, DeclareCommunityOptions, Document, DocumentId, DocumentList, Fact,
+    FactList, ListDocumentsFilter, ListFactsFilter, MergeFactsOptions, ProfileSummary,
+    ProposalOutcome, QueryAuditEntry, StoreError, UpdateDocumentRequest, UpdateFactRequest, Wiki,
+    WikiId,
 };
 
 use crate::{RelateStore, SpikeError};
@@ -162,6 +164,61 @@ impl PortStore {
         self.inner
             .propose_candidate_fact(wiki_id, candidate, authorship)
             .map_err(store_error)
+    }
+
+    pub async fn declare_community(
+        &self,
+        node_ids: &[(DocumentId, gnosis::NodeId)],
+        options: &DeclareCommunityOptions,
+        authorship: &Authorship,
+    ) -> Result<Community, StoreError> {
+        self.inner
+            .declare_community(node_ids, options, authorship)
+            .map_err(store_error)
+    }
+
+    pub async fn community_state(
+        &self,
+        community_id: &CommunityId,
+    ) -> Result<CommunityState, StoreError> {
+        self.inner
+            .community_state(community_id)
+            .map_err(store_error)
+    }
+
+    pub async fn re_derive_community(
+        &self,
+        community_id: &CommunityId,
+    ) -> Result<Community, StoreError> {
+        self.inner
+            .re_derive_community(community_id)
+            .map_err(store_error)
+    }
+
+    pub async fn re_sync_embed(
+        &self,
+        document_id: &DocumentId,
+        node_id: &gnosis::NodeId,
+    ) -> Result<Document, StoreError> {
+        self.inner
+            .re_sync_embed(document_id, node_id)
+            .map_err(store_error)
+    }
+
+    pub async fn get_consistency_report(
+        &self,
+        wiki_id: &WikiId,
+    ) -> Result<Vec<ConsistencyReferenceReport>, StoreError> {
+        self.inner
+            .get_consistency_report(wiki_id)
+            .map_err(store_error)
+    }
+
+    pub async fn get_profile_summary(
+        &self,
+        wiki_id: &WikiId,
+    ) -> Result<ProfileSummary, StoreError> {
+        self.inner.get_profile_summary(wiki_id).map_err(store_error)
     }
 
     pub async fn get_query_audit_log(&self) -> Result<Vec<QueryAuditEntry>, StoreError> {

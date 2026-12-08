@@ -657,6 +657,10 @@ impl RelateStore {
     /// §4.4.3 — the publish gate: a `BROKEN`/`STALE` stored reference, or a
     /// non-cross-wiki reference whose target is not live, blocks publication.
     pub fn publish_document(&self, document_id: &DocumentId) -> SpikeResult<Document> {
+        self.retry_on_conflict(|| self.try_publish_document(document_id))
+    }
+
+    fn try_publish_document(&self, document_id: &DocumentId) -> SpikeResult<Document> {
         let current = self
             .get_document(document_id)?
             .ok_or(SpikeError::Store(StoreError::DocumentNotFound))?;
@@ -675,6 +679,30 @@ impl RelateStore {
             }
             if !edge.cross_wiki && !self.target_is_live(&edge.target.0 .0, &edge.target.1 .0)? {
                 return Err(SpikeError::Store(StoreError::UnresolvedReference));
+            }
+        }
+        // §4.4.1a: a node of this document that is a member of a STALE community
+        // blocks publication until the community is re-derived.
+        {
+            let mut c = self.engine.connection()?;
+            let comms = self.engine.write(
+                &mut c,
+                "MATCH (c:Community) RETURN c.members AS members, c.state AS state",
+                BTreeMap::new(),
+            )?;
+            for row in &comms.rows {
+                if as_str(&row[1]).as_deref() != Some("Stale") {
+                    continue;
+                }
+                let members = as_str_list(&row[0]);
+                if current
+                    .graph
+                    .nodes
+                    .iter()
+                    .any(|n| members.contains(&loc_key(document_id, &n.node_id)))
+                {
+                    return Err(SpikeError::Store(StoreError::UnresolvedReference));
+                }
             }
         }
         if !current.state.can_transition_to(DocState::Published) {
@@ -700,7 +728,61 @@ impl RelateStore {
         if !current.state.can_transition_to(DocState::Archived) {
             return Err(SpikeError::Store(StoreError::InvalidState));
         }
-        self.transition(document_id, DocState::Archived)
+        let archived = self.transition(document_id, DocState::Archived)?;
+        self.propagate_target_archive(document_id)?;
+        Ok(archived)
+    }
+
+    /// Archiving a target flips every incoming link/crosslink to BROKEN and every
+    /// incoming embed to STALE, bumping each referencing document.
+    fn propagate_target_archive(&self, document_id: &DocumentId) -> SpikeResult<()> {
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert(
+            "doc".to_string(),
+            Value::String(document_id.0.as_str().into()),
+        );
+        let rows = self.engine.write(
+            &mut c,
+            "MATCH (e:Edge {tgt_doc: $doc}) \
+             WHERE e.kind IN ['Link', 'Embed', 'Crosslink'] AND e.doc_id <> $doc \
+             RETURN e.doc_id AS src_doc, e.src_node AS sn, e.tgt_node AS tn, e.kind AS kind",
+            p,
+        )?;
+        let mut docs: Vec<String> = Vec::new();
+        for row in &rows.rows {
+            let src_doc = as_str(&row[0]).unwrap_or_default();
+            let sn = as_str(&row[1]).unwrap_or_default();
+            let tn = as_str(&row[2]).unwrap_or_default();
+            let kind = as_str(&row[3]).unwrap_or_default();
+            let new_state = if kind == "Embed" { "Stale" } else { "Broken" };
+            let mut pe = BTreeMap::new();
+            pe.insert("doc".to_string(), Value::String(src_doc.as_str().into()));
+            pe.insert("sn".to_string(), Value::String(sn.as_str().into()));
+            pe.insert("tn".to_string(), Value::String(tn.as_str().into()));
+            pe.insert("kind".to_string(), Value::String(kind.as_str().into()));
+            pe.insert("state".to_string(), Value::String(new_state.into()));
+            self.engine.write(
+                &mut c,
+                "MATCH (e:Edge {doc_id: $doc, src_node: $sn, tgt_node: $tn, kind: $kind}) \
+                 SET e.state = $state",
+                pe,
+            )?;
+            if !docs.contains(&src_doc) {
+                docs.push(src_doc);
+            }
+        }
+        for doc in docs {
+            let mut pd = BTreeMap::new();
+            pd.insert("doc".to_string(), Value::String(doc.as_str().into()));
+            pd.insert("now".to_string(), Value::String(now().as_str().into()));
+            self.engine.write(
+                &mut c,
+                "MATCH (d:Doc {doc_id: $doc}) SET d.revision = d.revision + 1, d.updated_at = $now",
+                pd,
+            )?;
+        }
+        Ok(())
     }
 
     fn transition(&self, document_id: &DocumentId, to: DocState) -> SpikeResult<Document> {
@@ -833,6 +915,7 @@ impl RelateStore {
         &self,
         wiki_id: &WikiId,
     ) -> SpikeResult<Vec<ConsistencyReferenceReport>> {
+        self.require_wiki(wiki_id)?;
         let mut c = self.engine.connection()?;
         let mut p = BTreeMap::new();
         p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
@@ -1067,6 +1150,16 @@ impl RelateStore {
         request: &UpdateFactRequest,
         authorship: &Authorship,
     ) -> SpikeResult<Fact> {
+        self.retry_on_conflict(|| self.try_update_fact(wiki_id, fact_key, request, authorship))
+    }
+
+    fn try_update_fact(
+        &self,
+        wiki_id: &WikiId,
+        fact_key: &str,
+        request: &UpdateFactRequest,
+        authorship: &Authorship,
+    ) -> SpikeResult<Fact> {
         self.require_wiki(wiki_id)?;
         if request.value.trim().is_empty() {
             return Err(SpikeError::Store(StoreError::ValidationError(
@@ -1179,6 +1272,126 @@ impl RelateStore {
             )?;
         }
         Ok(())
+    }
+
+    /// §4.4.3 re-sync: point the reference node's snapshot at its target's
+    /// canonical value, flip the embed fresh, and bump the document. The body is
+    /// one transaction with a bounded retry on relate's write-write conflict, so
+    /// concurrent re-syncs of the same embed all succeed.
+    pub fn re_sync_embed(
+        &self,
+        document_id: &DocumentId,
+        node_id: &NodeId,
+    ) -> SpikeResult<Document> {
+        for _ in 0..16 {
+            match self.try_re_sync_embed(document_id, node_id) {
+                Ok(doc) => return Ok(doc),
+                Err(SpikeError::Relate(relate::Error::Conflict)) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(SpikeError::Store(StoreError::ConflictError))
+    }
+
+    fn try_re_sync_embed(
+        &self,
+        document_id: &DocumentId,
+        node_id: &NodeId,
+    ) -> SpikeResult<Document> {
+        let mut c = self.engine.connection()?;
+        {
+            let mut p = BTreeMap::new();
+            p.insert(
+                "doc".to_string(),
+                Value::String(document_id.0.as_str().into()),
+            );
+            let exists =
+                self.engine
+                    .write(&mut c, "MATCH (d:Doc {doc_id: $doc}) RETURN 1 AS ok", p)?;
+            if exists.rows.is_empty() {
+                return Err(SpikeError::Store(StoreError::DocumentNotFound));
+            }
+        }
+        c.begin()?;
+        let outcome = (|| -> SpikeResult<()> {
+            let mut p = BTreeMap::new();
+            p.insert(
+                "doc".to_string(),
+                Value::String(document_id.0.as_str().into()),
+            );
+            p.insert("node".to_string(), Value::String(node_id.0.as_str().into()));
+            let edge = self.engine.write(
+                &mut c,
+                "MATCH (e:Edge {doc_id: $doc, src_node: $node}) \
+                 WHERE e.kind IN ['Embed', 'Crosslink'] \
+                 RETURN e.tgt_doc AS td, e.tgt_node AS tn ORDER BY e.ord LIMIT 1",
+                p.clone(),
+            )?;
+            let row = edge
+                .rows
+                .first()
+                .ok_or(SpikeError::Store(StoreError::ValidationError(
+                    "reference node has no embed edge".into(),
+                )))?;
+            let td = as_str(&row[0]).unwrap_or_default();
+            let tn = as_str(&row[1]).unwrap_or_default();
+            let canonical = self.target_canonical(&td, &tn)?.ok_or(SpikeError::Store(
+                StoreError::ValidationError("embed target has no canonical value".into()),
+            ))?;
+            let mut pv = BTreeMap::new();
+            pv.insert(
+                "doc".to_string(),
+                Value::String(document_id.0.as_str().into()),
+            );
+            pv.insert("node".to_string(), Value::String(node_id.0.as_str().into()));
+            pv.insert(
+                "value".to_string(),
+                Value::String(canonical.as_str().into()),
+            );
+            self.engine.write(
+                &mut c,
+                "MATCH (n:N {doc_id: $doc, node_id: $node}) SET n.value = $value",
+                pv,
+            )?;
+            let mut pe = BTreeMap::new();
+            pe.insert(
+                "doc".to_string(),
+                Value::String(document_id.0.as_str().into()),
+            );
+            pe.insert("src".to_string(), Value::String(node_id.0.as_str().into()));
+            pe.insert("td".to_string(), Value::String(td.as_str().into()));
+            pe.insert("tn".to_string(), Value::String(tn.as_str().into()));
+            self.engine.write(
+                &mut c,
+                "MATCH (e:Edge {doc_id: $doc, src_node: $src, tgt_doc: $td, tgt_node: $tn}) \
+                 SET e.state = 'Fresh'",
+                pe,
+            )?;
+            let mut pd = BTreeMap::new();
+            pd.insert(
+                "doc".to_string(),
+                Value::String(document_id.0.as_str().into()),
+            );
+            pd.insert("now".to_string(), Value::String(now().as_str().into()));
+            self.engine.write(
+                &mut c,
+                "MATCH (d:Doc {doc_id: $doc}) SET d.revision = d.revision + 1, d.updated_at = $now",
+                pd,
+            )?;
+            Ok(())
+        })();
+        match outcome {
+            Ok(()) => {
+                let bookmark = c.commit()?;
+                self.engine.record_bookmark(bookmark);
+            }
+            Err(e) => {
+                let _ = c.rollback();
+                return Err(e);
+            }
+        }
+        self.get_document(document_id)?
+            .ok_or(SpikeError::Store(StoreError::DocumentNotFound))
     }
 
     // ------------------------------------------------------------------
@@ -2841,6 +3054,17 @@ impl RelateStore {
             }
         }
         results
+    }
+
+    fn retry_on_conflict<T>(&self, mut f: impl FnMut() -> SpikeResult<T>) -> SpikeResult<T> {
+        for _ in 0..16 {
+            match f() {
+                Ok(v) => return Ok(v),
+                Err(SpikeError::Relate(relate::Error::Conflict)) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(SpikeError::Store(StoreError::ConflictError))
     }
 
     fn require_wiki(&self, wiki_id: &WikiId) -> SpikeResult<()> {

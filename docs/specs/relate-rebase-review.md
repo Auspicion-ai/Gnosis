@@ -802,7 +802,32 @@ was ported by import swap over the same `PortStore` facade: **36/36 pass**.
 3. **Timestamps were not the landed 30-char shape** (Rfc3339 drops the fraction
    at zero nanoseconds) — `now()` now emits exactly 9 fractional digits + `Z`.
 
-**Remaining targets (≈180 tests):** `graph_integration` (66),
+### Phase-4 unit 3 — consistency and agent-memory targets
+
+**Landed.** `get_consistency_report`, `get_profile_summary`, the community
+wrappers and the missing `re_sync_embed` (one transaction + a bounded
+conflict-retry) in the facade; `tests/consistency_integration.rs` **22/22** and
+`tests/agent_memory_integration.rs` **6/6**.
+
+**The oracle found five more real bugs, all fixed:**
+
+1. **Archiving a target did not propagate** — incoming links stayed `Resolved`
+   and embeds `Fresh`. The archive now flips incoming `Link`/`Crosslink` to
+   `Broken` and `Embed` to `Stale`, bumping each referencing document (and the
+   first implementation's unscoped update was caught by the same test: both edges
+   ended `Stale`).
+2. **The publish gate ignored community staleness** — a document whose node is a
+   member of a `Stale` community published anyway. The gate now refuses with
+   `UnresolvedReference`.
+3. **`re_sync_embed` was missing** — implemented as one transaction with a
+   bounded retry, so concurrent re-syncs of the same embed all succeed.
+4. **`get_consistency_report` on an unknown wiki** returned an empty list instead
+   of `WikiNotFound`.
+5. **Under the fact/publish/re-sync stress**, `update_fact` and `publish`
+   surfaced raw write-write conflicts as `EngineError`; both now retry a bounded
+   number of times and resolve coherently.
+
+**Remaining targets (≈120 tests):** `graph_integration` (66),
 `facts_integration` (36), `consistency_integration` (22), `rag_query_integration`
 (34), `retrieval_stack` (19), `agent_memory` (6), the wire/CRUD conformance and
 property targets, and the two concurrency tests after the `Sync` refactor. The

@@ -635,3 +635,11 @@ concurrency tests run: 50/50. The facts target is ported: 36/36, and it found
 three more bugs — concurrent fact uniqueness (unique uid constraint + Conflict
 mapping), the delete gate ignoring fact citations, and a non-30-char timestamp
 format. The branch runs **118 tests** in total.
+
+### Addendum 23 — phase-4 unit 3: consistency + agent memory (2026-12-07)
+
+The consistency target (22/22) and agent-memory target (6/6) now run on the
+adapter. Five more real bugs surfaced and were fixed: target-archive propagation,
+the community-staleness publish gate, a missing transactional re-sync, the
+report's unknown-wiki error, and conflict retries under the fact/publish/re-sync
+stress. The branch runs **146 tests** in total; graph/rag/retrieval targets remain.
