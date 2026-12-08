@@ -112,7 +112,7 @@ fn paged_reads_and_change_feed() {
 
     let resp = wire_handle(&store, "GET", "/changes?since=0", "");
     assert!(resp.body.contains("event: change"));
-    assert!(resp.body.contains("\"kind\":\"createDocument\""));
+    assert!(resp.body.contains("\"kind\":\"create_document\""));
     let cursor = resp
         .body
         .lines()
@@ -127,8 +127,18 @@ fn paged_reads_and_change_feed() {
     assert!(!resp.body.contains("event: change"));
 }
 
-fn create_document(store: &RelateStore, title: &str) {
-    let body = serde_json::json!({
+fn create_document_id(store: &RelateStore, title: &str) -> String {
+    let resp = wire_handle(store, "POST", "/documents", &create_document_body(title));
+    assert_eq!(resp.status, 200, "createDocument {title}");
+    let v: serde_json::Value = serde_json::from_str(&resp.body).expect("json");
+    v["payload"]["result"]["document_id"]
+        .as_str()
+        .expect("document id")
+        .to_string()
+}
+
+fn create_document_body(title: &str) -> String {
+    serde_json::json!({
         "schemaVersion": 1,
         "idFormat": "opaque-string-v1",
         "payload": {"method": "createDocument", "args": {
@@ -136,8 +146,11 @@ fn create_document(store: &RelateStore, title: &str) {
             "body": {"title": title, "tags": null, "author": null}
         }}
     })
-    .to_string();
-    let resp = wire_handle(store, "POST", "/documents", &body);
+    .to_string()
+}
+
+fn create_document(store: &RelateStore, title: &str) {
+    let resp = wire_handle(store, "POST", "/documents", &create_document_body(title));
     assert_eq!(resp.status, 200, "createDocument {title}");
 }
 
@@ -165,5 +178,112 @@ fn change_retention_trims_and_refuses_stale_cursors() {
     let resp = wire_handle(&store, "GET", &format!("/changes?since={floor}"), "");
     assert_eq!(resp.status, 200);
     assert_eq!(resp.body.matches("event: change").count(), 2);
-    assert!(resp.body.contains("\"kind\":\"createDocument\""));
+    assert!(resp.body.contains("\"kind\":\"create_document\""));
+}
+
+fn change_data_lines(body: &str) -> Vec<String> {
+    body.lines()
+        .filter(|l| l.starts_with("data:") && l.contains("\"type\":\"change\""))
+        .map(|l| l["data: ".len()..].to_string())
+        .collect()
+}
+
+/// The landed 7-key `change` frame: exact key set and order, closed `kind`
+/// tokens, nullable `wikiId`, id arrays, ISO timestamp — plus the update's
+/// six-term `edgeIds` identity.
+#[test]
+fn change_frames_carry_the_landed_key_set_and_metadata() {
+    let store = seed();
+
+    // createDocument through the wire.
+    let id = create_document_id(&store, "C");
+    let resp = wire_handle(&store, "GET", "/changes", "");
+    assert_eq!(resp.status, 200);
+    assert!(resp.body.starts_with("event: cursor\n"));
+    let frames = change_data_lines(&resp.body);
+    assert_eq!(frames.len(), 1, "one frame per committed entry");
+    let data = &frames[0];
+
+    // Exact key order: {type, cursor, wikiId, kind, nodeIds, edgeIds, timestamp}.
+    let pos = |k: &str| {
+        data.find(&format!("\"{k}\""))
+            .unwrap_or_else(|| panic!("missing {k}"))
+    };
+    let keys = [
+        "type",
+        "cursor",
+        "wikiId",
+        "kind",
+        "nodeIds",
+        "edgeIds",
+        "timestamp",
+    ];
+    for pair in keys.windows(2) {
+        assert!(pos(pair[0]) < pos(pair[1]), "key order {:?}", keys);
+    }
+
+    let v: serde_json::Value = serde_json::from_str(data).expect("frame json");
+    assert_eq!(v["type"], "change");
+    assert_eq!(v["kind"], "create_document");
+    assert_eq!(v["wikiId"], "wiki-0");
+    assert!(v["cursor"]
+        .as_str()
+        .map(|c| !c.is_empty() && c.chars().all(|ch| ch.is_ascii_digit()))
+        .unwrap_or(false));
+    assert_eq!(v["nodeIds"].as_array().map(|a| a.len()), Some(0));
+    assert_eq!(v["edgeIds"].as_array().map(|a| a.len()), Some(0));
+    let ts = v["timestamp"].as_str().expect("timestamp");
+    assert!(ts.len() >= 20 && ts.contains('T'), "ISO-8601: {ts:?}");
+
+    // updateDocument through the wire → node/edge ids in the frame.
+    let doc: serde_json::Value =
+        serde_json::from_str(&wire_handle(&store, "GET", &format!("/documents/{id}"), "").body)
+            .expect("doc json");
+    let revision = doc["payload"]["result"]["revision"]
+        .as_u64()
+        .expect("revision");
+    let update = serde_json::json!({
+        "schemaVersion": 1,
+        "idFormat": "opaque-string-v1",
+        "payload": {"method": "updateDocument", "args": {
+            "caller": "u", "documentId": id,
+            "body": {
+                "base_revision": revision,
+                "graph": {
+                    "nodes": [{
+                        "document_id": id, "node_id": "n1", "kind": "Content",
+                        "value": "quartz text", "fact_key": null, "target": null
+                    }],
+                    "edges": [
+                        {"source": [id, "ROOT"], "target": [id, "n1"], "kind": "DocHead",
+                         "state": null, "cross_wiki": false, "relation_type": null},
+                        {"source": [id, "n1"], "target": [id, "END"], "kind": "DocEnd",
+                         "state": null, "cross_wiki": false, "relation_type": null}
+                    ]
+                },
+                "title": null, "tags": null
+            }
+        }}
+    })
+    .to_string();
+    let resp = wire_handle(&store, "POST", &format!("/documents/{id}/update"), &update);
+    assert_eq!(resp.status, 200, "update: {}", resp.body);
+
+    let resp = wire_handle(&store, "GET", "/changes", "");
+    let frames = change_data_lines(&resp.body);
+    let last: serde_json::Value = serde_json::from_str(frames.last().expect("frame")).unwrap();
+    assert_eq!(last["kind"], "update_document");
+    assert_eq!(
+        last["nodeIds"].as_array().map(|a| a.len()),
+        Some(1),
+        "the update's node ids"
+    );
+    assert_eq!(last["wikiId"], "wiki-0");
+    let edges = last["edgeIds"].as_array().expect("edge ids");
+    assert_eq!(edges.len(), 2);
+    for edge in edges {
+        let terms: Vec<serde_json::Value> =
+            serde_json::from_str(edge.as_str().expect("edge id is a string")).expect("6 terms");
+        assert_eq!(terms.len(), 6, "six-term canonical identity");
+    }
 }

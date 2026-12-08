@@ -46,6 +46,21 @@ pub struct RelateStore {
     change_retention: std::sync::atomic::AtomicU64,
     /// The highest change sequence discarded by retention (the floor).
     change_floor: std::sync::atomic::AtomicU64,
+    /// The latest recorded change sequence (the landed `epoch()` analogue): a
+    /// cheap wake check for an open subscription, never a substitute for the
+    /// tail read that advances its cursor.
+    change_epoch: std::sync::atomic::AtomicU64,
+}
+
+/// One retained change row, rendered as the landed 7-key `change` frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeRow {
+    pub seq: u64,
+    pub wiki_id: Option<String>,
+    pub kind: String,
+    pub node_ids: Vec<String>,
+    pub edge_ids: Vec<String>,
+    pub timestamp: String,
 }
 
 impl RelateStore {
@@ -56,6 +71,7 @@ impl RelateStore {
             annotations: std::sync::Mutex::new(HashMap::new()),
             change_retention: std::sync::atomic::AtomicU64::new(0),
             change_floor: std::sync::atomic::AtomicU64::new(0),
+            change_epoch: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -66,6 +82,7 @@ impl RelateStore {
             annotations: std::sync::Mutex::new(HashMap::new()),
             change_retention: std::sync::atomic::AtomicU64::new(0),
             change_floor: std::sync::atomic::AtomicU64::new(0),
+            change_epoch: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -2806,16 +2823,52 @@ impl RelateStore {
         Ok((items, total))
     }
 
-    /// Record one change event after a successful mutating wire request. The
-    /// cursor is the change row's own commit sequence; the live tail is not
-    /// implemented (the route frames the retained window then closes).
-    pub fn record_change(&self, kind: &str) -> SpikeResult<u64> {
+    /// Record one change event after a successful mutation, carrying the landed
+    /// frame's metadata (`wikiId`, `nodeIds`, `edgeIds`, ISO `timestamp`). The
+    /// cursor is the change row's own commit sequence.
+    ///
+    /// relate rejects nested list properties, so the two id arrays are stored as
+    /// JSON text and parsed back on read.
+    pub fn record_change(
+        &self,
+        kind: &str,
+        wiki_id: Option<&str>,
+        node_ids: &[String],
+        edge_ids: &[String],
+    ) -> SpikeResult<u64> {
         let mut c = self.engine.connection()?;
         let mut p = BTreeMap::new();
         p.insert("kind".to_string(), Value::String(kind.into()));
         p.insert("at".to_string(), Value::String(now().as_str().into()));
-        self.engine
-            .write(&mut c, "CREATE (:Change {seq: 0, kind: $kind, at: $at})", p)?;
+        p.insert(
+            "wiki_id".to_string(),
+            match wiki_id {
+                Some(w) => Value::String(w.to_string().into()),
+                None => Value::Null,
+            },
+        );
+        p.insert(
+            "node_ids".to_string(),
+            Value::String(
+                serde_json::to_string(node_ids)
+                    .unwrap_or_else(|_| "[]".into())
+                    .into(),
+            ),
+        );
+        p.insert(
+            "edge_ids".to_string(),
+            Value::String(
+                serde_json::to_string(edge_ids)
+                    .unwrap_or_else(|_| "[]".into())
+                    .into(),
+            ),
+        );
+        self.engine.write(
+            &mut c,
+            "CREATE (:Change {seq: 0, kind: $kind, at: $at, wiki_id: $wiki_id, \
+             node_ids: $node_ids, edge_ids: $edge_ids})",
+            p,
+        )?;
         let seq = self.last_token().unwrap_or(0);
         let mut ps = BTreeMap::new();
         ps.insert("seq".to_string(), Value::Int(seq as i64));
@@ -2824,24 +2877,44 @@ impl RelateStore {
             "MATCH (h:Change) WHERE h.seq = 0 SET h.seq = $seq",
             ps,
         )?;
+        self.change_epoch
+            .store(seq, std::sync::atomic::Ordering::Release);
         self.trim_changes()?;
         Ok(seq)
     }
 
-    /// The retained change rows after `since` (exclusive), in sequence order.
-    pub fn changes_since(&self, since: u64) -> SpikeResult<Vec<(u64, String)>> {
+    /// The landed `epoch()` analogue: the latest recorded change sequence. An
+    /// unchanged value means nothing was appended, so an open subscription can
+    /// skip its tail scan (one atomic load per interval while caught up).
+    pub fn change_epoch(&self) -> u64 {
+        self.change_epoch.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The retained change rows after `since` (exclusive), in sequence order,
+    /// with the landed frame's metadata.
+    pub fn changes_since(&self, since: u64) -> SpikeResult<Vec<ChangeRow>> {
         let mut c = self.engine.connection()?;
         let mut p = BTreeMap::new();
         p.insert("since".to_string(), Value::Int(since as i64));
         let r = self.engine.write(
             &mut c,
-            "MATCH (h:Change) WHERE h.seq > $since RETURN h.seq AS seq, h.kind AS kind \
+            "MATCH (h:Change) WHERE h.seq > $since RETURN h.seq AS seq, h.wiki_id AS wiki_id, \
+             h.kind AS kind, h.node_ids AS node_ids, h.edge_ids AS edge_ids, h.at AS at \
              ORDER BY seq",
             p,
         )?;
         Ok(r.rows
             .iter()
-            .filter_map(|row| Some((as_i64(&row[0])? as u64, as_str(&row[1]).unwrap_or_default())))
+            .filter_map(|row| {
+                Some(ChangeRow {
+                    seq: as_i64(&row[0])? as u64,
+                    wiki_id: as_str(&row[1]),
+                    kind: as_str(&row[2]).unwrap_or_default(),
+                    node_ids: parse_id_array(as_str(&row[3]).as_deref()),
+                    edge_ids: parse_id_array(as_str(&row[4]).as_deref()),
+                    timestamp: as_str(&row[5]).unwrap_or_default(),
+                })
+            })
             .collect())
     }
 
@@ -3816,6 +3889,12 @@ fn edge_id(edge: &Edge) -> String {
         edge.target.1 .0,
         edge_kind_str(edge.kind)
     )
+}
+
+/// Decode one JSON-encoded id array written by `record_change`.
+fn parse_id_array(raw: Option<&str>) -> Vec<String> {
+    raw.and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+        .unwrap_or_default()
 }
 
 /// The landed `iso_now()` shape: exactly 30 chars, 9 fractional digits, `Z`.

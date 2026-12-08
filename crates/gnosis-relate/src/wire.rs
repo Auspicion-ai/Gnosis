@@ -48,15 +48,21 @@ pub fn handle(store: &RelateStore, verb: &str, path_and_query: &str, body: &str)
         None => (path_and_query, None),
     };
     match (verb, path) {
-        (
-            "POST",
-            "/documents"
-            | "/documents/:id/update"
-            | "/documents/:id/publish"
-            | "/documents/:id/unpublish"
-            | "/documents/:id/archive"
-            | "/wikis",
-        ) => handle_envelope(store, body),
+        ("POST", "/documents" | "/wikis") => handle_envelope(store, body),
+        // `/documents/:id/<action>` with a REAL id: the landed router registers
+        // these three-segment paths, so the suffix is validated here and an
+        // unknown action stays a 404 (never a decoded mutation).
+        ("POST", p) if p.starts_with("/documents/") => {
+            match p["/documents/".len()..].split_once('/') {
+                Some((_, "update" | "publish" | "unpublish" | "archive")) => {
+                    handle_envelope(store, body)
+                }
+                _ => WireResponse::json(
+                    404,
+                    json!({"code": "not_found", "message": "no such route"}),
+                ),
+            }
+        }
         ("GET", p) if p.starts_with("/documents/") => {
             let id = &p["/documents/".len()..];
             dispatch(
@@ -143,7 +149,70 @@ fn handle_envelope(store: &RelateStore, body: &str) -> WireResponse {
     dispatch(store, method, args)
 }
 
+/// The landed `kind` token for one wire method (the journal's own op literal).
+fn method_op(method: CrudMethod) -> &'static str {
+    use CrudMethod::*;
+    match method {
+        CreateDocument => "create_document",
+        UpdateDocument => "update_document",
+        DeleteDocument => "delete_document",
+        PublishDocument => "publish_document",
+        UnpublishDocument => "unpublish_document",
+        ArchiveDocument => "archive_document",
+        CreateWiki => "create_wiki",
+        GetDocument | ListDocuments | GetWiki | ListWikis => "",
+    }
+}
+
+/// The `change` frame's metadata, collected before the mutation runs (the args
+/// own the graph) and completed from the result (the created wiki/document id).
+#[derive(Default)]
+struct ChangeMeta {
+    wiki_id: Option<String>,
+    node_ids: Vec<String>,
+    edge_ids: Vec<String>,
+}
+
+fn change_meta(store: &RelateStore, args: &CrudRequestArgs) -> ChangeMeta {
+    let doc_wiki =
+        |id: &gnosis::DocumentId| store.get_document(id).ok().flatten().map(|d| d.wiki_id.0);
+    match args {
+        CrudRequestArgs::CreateWiki { .. } => ChangeMeta::default(),
+        CrudRequestArgs::CreateDocument { wiki_id, .. } => ChangeMeta {
+            wiki_id: Some(wiki_id.0.clone()),
+            ..Default::default()
+        },
+        CrudRequestArgs::UpdateDocument {
+            document_id, body, ..
+        } => ChangeMeta {
+            wiki_id: doc_wiki(document_id),
+            node_ids: body
+                .graph
+                .nodes
+                .iter()
+                .map(|n| n.node_id.0.clone())
+                .collect(),
+            // §3.7's six-term canonical identity, the landed encoding.
+            edge_ids: body
+                .graph
+                .edges
+                .iter()
+                .map(|e| gnosis::EdgeIdRef::of(e).encode())
+                .collect(),
+        },
+        CrudRequestArgs::DeleteDocument { document_id, .. }
+        | CrudRequestArgs::PublishDocument { document_id, .. }
+        | CrudRequestArgs::UnpublishDocument { document_id, .. }
+        | CrudRequestArgs::ArchiveDocument { document_id, .. } => ChangeMeta {
+            wiki_id: doc_wiki(document_id),
+            ..Default::default()
+        },
+        _ => ChangeMeta::default(),
+    }
+}
+
 fn dispatch(store: &RelateStore, method: CrudMethod, args: CrudRequestArgs) -> WireResponse {
+    let mut meta = change_meta(store, &args);
     let result: Result<CrudResult, crate::SpikeError> = match args {
         CrudRequestArgs::CreateDocument { wiki_id, body, .. } => store
             .create_document(
@@ -190,11 +259,23 @@ fn dispatch(store: &RelateStore, method: CrudMethod, args: CrudRequestArgs) -> W
     };
     match result {
         Ok(result) => {
+            if meta.wiki_id.is_none() {
+                match &result {
+                    CrudResult::Wiki(w) => meta.wiki_id = Some(w.wiki_id.0.clone()),
+                    CrudResult::Document(d) => meta.wiki_id = Some(d.wiki_id.0.clone()),
+                    _ => {}
+                }
+            }
             let body = encode_crud_response_with_token(method, result, store.last_token())
                 .to_json()
                 .unwrap_or_default();
             if gnosis::crud::is_mutating(&method) {
-                let _ = store.record_change(method.method_str());
+                let _ = store.record_change(
+                    method_op(method),
+                    meta.wiki_id.as_deref(),
+                    &meta.node_ids,
+                    &meta.edge_ids,
+                );
             }
             WireResponse {
                 status: 200,
@@ -319,11 +400,31 @@ async fn crud_write_async(
             body.tags.as_deref(),
         ) {
             Ok(doc) => {
+                let meta = ChangeMeta {
+                    wiki_id: Some(doc.wiki_id.0.clone()),
+                    node_ids: body
+                        .graph
+                        .nodes
+                        .iter()
+                        .map(|n| n.node_id.0.clone())
+                        .collect(),
+                    edge_ids: body
+                        .graph
+                        .edges
+                        .iter()
+                        .map(|e| gnosis::EdgeIdRef::of(e).encode())
+                        .collect(),
+                };
                 let result = CrudResult::Document(doc);
                 let body = encode_crud_response_with_token(method, result, store.last_token())
                     .to_json()
                     .unwrap_or_default();
-                let _ = store.record_change(method.method_str());
+                let _ = store.record_change(
+                    "update_document",
+                    meta.wiki_id.as_deref(),
+                    &meta.node_ids,
+                    &meta.edge_ids,
+                );
                 WireResponse {
                     status: 200,
                     content_type: JSON,
@@ -618,22 +719,72 @@ fn paged_response(store: &RelateStore, wiki: &str, query: &str, nodes: bool) -> 
     }
 }
 
+/// `since` as presented, distinguishing "absent" (resume from the retained
+/// floor — the landed feed's connect behaviour) from an explicit `"0"`.
+fn presented_since(query: &str) -> Option<u64> {
+    query.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        (k == "since").then(|| v.parse().unwrap_or(0))
+    })
+}
+
+/// The `cursor` frame: the feed's own head, never a change.
+pub fn cursor_frame(cursor: u64) -> String {
+    format!(
+        "event: cursor\ndata: {{\"type\":\"cursor\",\"cursor\":{}}}\n\n",
+        serde_json::Value::String(cursor.to_string())
+    )
+}
+
+/// One `change` frame in the landed, EXACT key order:
+/// `{type, cursor, wikiId, kind, nodeIds, edgeIds, timestamp}`.
+pub fn change_frame(row: &crate::store::ChangeRow) -> String {
+    let wiki = match &row.wiki_id {
+        Some(w) => serde_json::Value::String(w.clone()),
+        None => serde_json::Value::Null,
+    };
+    let nodes = serde_json::Value::Array(
+        row.node_ids
+            .iter()
+            .cloned()
+            .map(serde_json::Value::String)
+            .collect(),
+    );
+    let edges = serde_json::Value::Array(
+        row.edge_ids
+            .iter()
+            .cloned()
+            .map(serde_json::Value::String)
+            .collect(),
+    );
+    format!(
+        "event: change\ndata: {{\"type\":\"change\",\"cursor\":{},\"wikiId\":{},\"kind\":{},\"nodeIds\":{},\"edgeIds\":{},\"timestamp\":{}}}\n\n",
+        serde_json::Value::String(row.seq.to_string()),
+        wiki,
+        serde_json::Value::String(row.kind.clone()),
+        nodes,
+        edges,
+        serde_json::Value::String(row.timestamp.clone()),
+    )
+}
+
 fn changes_response(store: &RelateStore, query: &str) -> WireResponse {
-    let (_, _, _, since) = parse_common_query(query);
-    if since < store.retention_floor() {
-        return WireResponse::json(
-            400,
-            json!({"code": "resync_required", "message": "the cursor precedes the retained window"}),
-        );
-    }
+    let floor = store.retention_floor();
+    let since = match presented_since(query) {
+        Some(s) if s < floor => {
+            return WireResponse::json(
+                400,
+                json!({"code": "resync_required", "message": "the cursor precedes the retained window"}),
+            );
+        }
+        Some(s) => s,
+        None => floor,
+    };
     let cursor = store.change_cursor().unwrap_or_default();
-    let mut body =
-        format!("event: cursor\ndata: {{\"type\":\"cursor\",\"cursor\":\"{cursor}\"}}\n\n");
+    let mut body = cursor_frame(cursor);
     if let Ok(events) = store.changes_since(since) {
-        for (seq, kind) in events {
-            body.push_str(&format!(
-                "event: change\ndata: {{\"type\":\"change\",\"cursor\":\"{seq}\",\"kind\":\"{kind}\"}}\n\n"
-            ));
+        for row in events {
+            body.push_str(&change_frame(&row));
         }
     }
     WireResponse {

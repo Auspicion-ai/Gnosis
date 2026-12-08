@@ -984,7 +984,43 @@ Verified: one forced rebuild ran with **max 2 concurrent rustc**, one compile
 phase (`Finished` in 1m11s), then 14 serial test binaries + doc tests, with the
 config-only (env unset) path also capped at 2. Full result unchanged:
 **263 passed / 0 failed / 5 ignored**; no leftover processes, listeners or temp
-stores after the run. `graph_integration` (66),
+stores after the run.
+
+### Phase-4 unit 11 — the live change feed and the landed frame shape
+
+**The frame is the landed one.** `record_change` now carries the frame's
+metadata (the journal's own snake_case op token, `wikiId`, `nodeIds`, the
+six-term `EdgeIdRef` `edgeIds`, and a 30-char ISO timestamp), and both the
+retained-window response and the transport emit the EXACT key order
+`{type, cursor, wikiId, kind, nodeIds, edgeIds, timestamp}`. relate rejects
+nested list properties, so the two id arrays are stored as JSON text and parsed
+on read. `kind` is the closed 20-token set's literal (`create_wiki`,
+`create_document`, `update_document`, …), not the camelCase wire method.
+
+**The feed is a subscription.** `GET /changes` on the host is intercepted
+before the one-shot wire handler: it frames the cursor, then the retained window
+from the resume point, then stays open and polls the adapter's tail every
+`CHANGES_FEED_POLL` (100 ms, the landed bound). A caught-up subscription costs
+one atomic epoch load per interval; the tail scan runs only when the epoch
+moved. No keep-alive, no coalescing, no `done` frame. An **absent** `since`
+resumes from the retention floor (the landed connect behaviour); an **explicit**
+`since` below the floor is the pinned 400 `resync_required`.
+
+**Routing defect fixed (found by this unit's own test).** The POST dispatcher
+matched the literal `"/documents/:id/update"` placeholders, so a real
+`POST /documents/doc-2/update` answered 404. The three-segment action routes now
+match a real id and validate the action set (`update|publish|unpublish|archive`);
+an unknown action stays 404.
+
+**Verified live** (`GNOSIS_RELATE_BIND=127.0.0.1:0`): subscribe → create a wiki →
+create a document; the subscription received the cursor frame, the retained
+`create_wiki` frame, and the **post-connect** `create_document` frame with the
+7-key body (`cursor` string, `wikiId` `"wiki-0"`, 30-char timestamp). With
+`GNOSIS_RELATE_CHANGE_RETENTION=1`: `?since=0` → 400 `resync_required`, no
+`since` → the retained frame served. New targets:
+`wire_paged::change_frames_carry_the_landed_key_set_and_metadata` (exact key
+order, kinds, metadata, six-term `edgeIds`) and `live_feed` (spawns the real
+host, subscribes, then commits and receives the live frame). `graph_integration` (66),
 `facts_integration` (36), `consistency_integration` (22), `rag_query_integration`
 (34), `retrieval_stack` (19), `agent_memory` (6), the wire/CRUD conformance and
 property targets, and the two concurrency tests after the `Sync` refactor. The

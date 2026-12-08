@@ -711,3 +711,15 @@ cargo scheduled several jobs. `.cargo/config.toml` now pins `[build] jobs = 2`
 --locked`) before the serial (`--test-threads=1`) run. Measured: max 2 concurrent
 rustc, one compile phase (1m11s), then 263 passed / 0 failed / 5 ignored, no
 leftover processes or stores.
+
+### Addendum 32 — phase-4 unit 11: the live feed and the landed frame (2026-12-08)
+
+Change rows now carry the landed metadata and render the exact 7-key frame in
+order (`type, cursor, wikiId, kind, nodeIds, edgeIds, timestamp`) with the
+journal's snake_case op tokens; `edgeIds` is the six-term `EdgeIdRef` identity.
+The host turns `GET /changes` into a subscription: cursor + retained window,
+then a 100 ms poll of the tail (atomic epoch gate), no keep-alive and no done.
+Absent `since` resumes at the floor; an explicit below-floor `since` is the 400
+`resync_required`. A pre-existing routing defect (literal `:id` placeholders on
+the POST document actions) was found and fixed. Live: a change committed after
+connect was framed without reconnecting. Suite 265 / 0 / 5.

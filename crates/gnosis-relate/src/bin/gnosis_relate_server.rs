@@ -17,14 +17,14 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::{header, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use axum::Router;
 use gnosis::{EmbeddingProvider, StoreError};
-use gnosis_relate::{wire_handle_async, RelateStore};
+use gnosis_relate::{change_frame, cursor_frame, wire_handle_async, RelateStore};
 
 /// The local Ollama provider (the landed bin's shape): a probe on `/api/tags`
 /// and one embed call on `/api/embed`, sharing the lib's bounded client.
@@ -148,7 +148,8 @@ async fn main() {
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
         .unwrap_or_else(|e| panic!("bind {addr}: {e}"));
-    println!("gnosis-relate-server listening on http://{addr}");
+    let bound = listener.local_addr().map(|a| a.to_string()).unwrap_or(addr);
+    println!("gnosis-relate-server listening on http://{bound}");
     axum::serve(listener, app).await.expect("serve");
 }
 
@@ -162,6 +163,13 @@ async fn handler(
         .path_and_query()
         .map(|p| p.as_str().to_string())
         .unwrap_or_else(|| uri.path().to_string());
+    // `GET /changes` is a SUBSCRIPTION: the retained window is framed on
+    // connect and the connection stays open, polling the adapter's tail. The
+    // library's wire handler returns the retained window and closes (that is
+    // what in-process tests consume); the transport owns the live loop.
+    if method == Method::GET && uri.path() == "/changes" {
+        return changes_feed(state.store.clone(), uri.query().unwrap_or(""));
+    }
     let body = String::from_utf8_lossy(&body).to_string();
     let out = wire_handle_async(
         &state.store,
@@ -185,4 +193,76 @@ async fn handler(
         out.body,
     )
         .into_response()
+}
+
+/// §3.10's bounded poll interval (the landed value): a committed change reaches
+/// an open subscription within this bound. A caught-up subscription costs one
+/// atomic load per interval; the tail scan runs only when the epoch moved.
+const CHANGES_FEED_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// `GET /changes` as a subscription: cursor-first frame, then one `change` frame
+/// per retained (and subsequently committed) entry, in commit order. An explicit
+/// `since` below the retention floor is the pinned 400 `resync_required`; an
+/// absent `since` resumes from the floor (the landed connect behaviour).
+fn changes_feed(store: std::sync::Arc<RelateStore>, query: &str) -> Response {
+    let floor = store.retention_floor();
+    let presented = query.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        (k == "since").then(|| v.parse::<u64>().unwrap_or(0))
+    });
+    let start = match presented {
+        Some(s) if s < floor => {
+            return (
+                StatusCode::BAD_REQUEST,
+                [(header::CONTENT_TYPE, "application/json")],
+                r#"{"code":"resync_required","message":"the cursor precedes the retained window"}"#,
+            )
+                .into_response();
+        }
+        Some(s) => s,
+        None => floor,
+    };
+    let cursor = store.change_cursor().unwrap_or(0);
+    let mut head = cursor_frame(cursor);
+    let mut last = start;
+    if let Ok(rows) = store.changes_since(start) {
+        for row in rows {
+            last = last.max(row.seq);
+            head.push_str(&change_frame(&row));
+        }
+    }
+    let stream = futures::stream::unfold(
+        (store, last, Some(Bytes::from(head))),
+        |(store, mut last, pending)| async move {
+            if let Some(bytes) = pending {
+                return Some((
+                    Ok::<_, std::convert::Infallible>(bytes),
+                    (store, last, None),
+                ));
+            }
+            // No keep-alive, no coalescing, no `done`: idle writes nothing and
+            // the next committed entry becomes the next frame.
+            loop {
+                tokio::time::sleep(CHANGES_FEED_POLL).await;
+                if store.change_epoch() <= last {
+                    continue;
+                }
+                let mut body = String::new();
+                if let Ok(rows) = store.changes_since(last) {
+                    for row in rows {
+                        last = last.max(row.seq);
+                        body.push_str(&change_frame(&row));
+                    }
+                }
+                if !body.is_empty() {
+                    return Some((Ok(Bytes::from(body)), (store, last, None)));
+                }
+            }
+        },
+    );
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .body(Body::from_stream(stream))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }

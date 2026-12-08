@@ -31,7 +31,10 @@ mod wire;
 pub use lexical::LexicalIndex;
 pub use port::PortStore;
 pub use store::RelateStore;
-pub use wire::{handle as wire_handle, handle_async as wire_handle_async, WireResponse};
+pub use wire::{
+    change_frame, cursor_frame, handle as wire_handle, handle_async as wire_handle_async,
+    WireResponse,
+};
 
 /// The spike's error surface: the two engines plus I/O.
 #[derive(Debug)]

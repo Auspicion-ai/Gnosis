@@ -22,7 +22,7 @@ serde_json = "1"
 axum = "0.7"
 tokio = { version = "1", features = ["full"] }
 # The optional local embedding provider (Ollama HTTP).
-reqwest = { version = "0.12", features = ["json"] }
+reqwest = { version = "0.12", features = ["json", "stream"] }
 # ISO-8601 timestamps for the Document-shaped adapter.
 time = { version = "0.3", features = ["formatting"] }
 # The phase-1 adapter returns the landed types (Document/Wiki/RagResultItem),
