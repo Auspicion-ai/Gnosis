@@ -3,13 +3,17 @@
 //! (the same async method names/arguments as the `RagStore` CRUD subset) so a
 //! landed test body compiles with only its `Store` import swapped.
 
+use std::sync::{Arc, Mutex};
+
 use gnosis::{
     Authorship, CandidateFact, Community, CommunityId, CommunityState, ConsistencyReferenceReport,
-    CreateDocumentRequest, DeclareCommunityOptions, Document, DocumentId, DocumentList, Edge,
-    EdgeKind, Fact, FactList, GetTriplesFilter, ListDocumentsFilter, ListFactsFilter,
+    CreateDocumentRequest, DeclareCommunityOptions, DerivedIndexes, Document, DocumentId,
+    DocumentList, Edge, EdgeKind, EmbeddingProvider, EngineState, EngineStatus, EngineSubsystems,
+    Fact, FactList, FieldType, GetTriplesFilter, ListDocumentsFilter, ListFactsFilter,
     MergeFactsOptions, Node, NodeId, ProfileSummary, ProposalOutcome, QueryAuditEntry,
-    QueryTriplesOptions, ResolutionResult, ResolveEntitiesOptions, ResolveOptions, ResolvedFact,
-    StoreError, Triple, TriplePattern, UpdateDocumentRequest, UpdateFactRequest, Wiki, WikiId,
+    QueryTriplesOptions, RagQueryOptions, RagResult, RagStream, ResolutionResult,
+    ResolveEntitiesOptions, ResolveOptions, ResolvedFact, StoreError, Triple, TriplePattern,
+    UpdateDocumentRequest, UpdateFactRequest, Wiki, WikiId,
 };
 
 use crate::{RelateStore, SpikeError};
@@ -17,6 +21,10 @@ use crate::{RelateStore, SpikeError};
 /// A `Store`-shaped facade over [`RelateStore`] for the ported suite.
 pub struct PortStore {
     inner: RelateStore,
+    provider: Mutex<Option<Arc<dyn EmbeddingProvider>>>,
+    state: Mutex<EngineState>,
+    snapshot: Mutex<DerivedIndexes>,
+    vectors_indexed: Mutex<bool>,
 }
 
 impl Default for PortStore {
@@ -28,7 +36,11 @@ impl Default for PortStore {
 impl PortStore {
     pub fn new() -> Self {
         Self {
-            inner: RelateStore::open_memory(4).expect("adapter open"),
+            inner: RelateStore::open_memory(2).expect("adapter open"),
+            provider: Mutex::new(None),
+            state: Mutex::new(EngineState::Unavailable),
+            snapshot: Mutex::new(DerivedIndexes::default()),
+            vectors_indexed: Mutex::new(false),
         }
     }
 
@@ -360,6 +372,104 @@ impl PortStore {
         self.inner
             .update_community_summary(community_id, summary, authorship)
             .map_err(store_error)
+    }
+
+    pub fn set_engine_state(&self, state: EngineState) {
+        *self.state.lock().unwrap() = state;
+    }
+
+    pub fn set_embedding_provider(&self, provider: Arc<dyn EmbeddingProvider>) {
+        *self.provider.lock().unwrap() = Some(provider);
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.inner.last_token().unwrap_or(0)
+    }
+
+    /// The landed tests seed the in-memory `VectorIndex` directly; the adapter's
+    /// index is transactional, so applying the entries as node embeddings is the
+    /// faithful translation.
+    /// The immutable derived snapshot (the landed tests assert that a swap
+    /// publishes a new `Arc` and in-flight readers keep the old one).
+    pub fn snapshot(&self) -> Arc<DerivedIndexes> {
+        Arc::new(self.snapshot.lock().unwrap().clone())
+    }
+
+    pub fn swap_snapshot(&self, snapshot: DerivedIndexes) {
+        *self.snapshot.lock().unwrap() = snapshot.clone();
+        *self.vectors_indexed.lock().unwrap() = snapshot.vectors.is_some();
+        if let Some(index) = snapshot.vectors {
+            for ((doc, node, field), vec) in index.entries {
+                if field != FieldType::Full {
+                    continue;
+                }
+                let _ = self.inner.set_node_embedding(&doc, &node, &vec);
+            }
+        }
+    }
+
+    pub async fn rag_query(
+        &self,
+        query: &str,
+        options: &RagQueryOptions,
+    ) -> Result<RagResult, StoreError> {
+        let state = *self.state.lock().unwrap();
+        if options.mode.unwrap_or(gnosis::QueryMode::Flat) != gnosis::QueryMode::Graph
+            && state != EngineState::Ready
+        {
+            return Err(StoreError::EngineUnavailable);
+        }
+        if options.mode == Some(gnosis::QueryMode::Vector) && self.snapshot().vectors.is_none() {
+            return Err(StoreError::VectorIndexUnavailable);
+        }
+        let provider = self.provider.lock().unwrap().clone();
+        let out = self
+            .inner
+            .rag_query(query, options, provider.as_deref())
+            .await
+            .map_err(store_error);
+        out
+    }
+
+    pub async fn rag_stream(
+        &self,
+        query: &str,
+        options: &RagQueryOptions,
+    ) -> Result<RagStream, StoreError> {
+        let state = *self.state.lock().unwrap();
+        if options.mode.unwrap_or(gnosis::QueryMode::Flat) != gnosis::QueryMode::Graph
+            && state != EngineState::Ready
+        {
+            return Err(StoreError::EngineUnavailable);
+        }
+        let provider = self.provider.lock().unwrap().clone();
+        self.inner
+            .rag_stream(query, options, provider.as_deref())
+            .await
+            .map_err(store_error)
+    }
+
+    pub async fn get_engine_status(&self) -> EngineStatus {
+        let state = *self.state.lock().unwrap();
+        let embedding = self.provider.lock().unwrap().is_some();
+        EngineStatus {
+            state,
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            subsystems: EngineSubsystems {
+                store: true,
+                graph: true,
+                lexical: true,
+                vector: *self.vectors_indexed.lock().unwrap(),
+                embedding,
+                reranker: false,
+            },
+            last_error: if state == EngineState::Ready {
+                None
+            } else {
+                Some("a non-core subsystem is unavailable".into())
+            },
+            durability: "in-memory".into(),
+        }
     }
 
     pub async fn get_query_audit_log(&self) -> Result<Vec<QueryAuditEntry>, StoreError> {

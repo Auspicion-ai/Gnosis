@@ -506,10 +506,38 @@ impl RelateStore {
             }
         }
 
+        // The landed lexical leg indexes the document's title/tags as part of
+        // every node's text (a doc is retrievable by its title).
+        let (doc_title, doc_tags) = {
+            let mut c = self.engine.connection()?;
+            let mut p = BTreeMap::new();
+            p.insert(
+                "doc".to_string(),
+                Value::String(document_id.0.as_str().into()),
+            );
+            let r = self.engine.write(
+                &mut c,
+                "MATCH (d:Doc {doc_id: $doc}) RETURN d.title AS title, d.tags AS tags",
+                p,
+            )?;
+            match r.rows.first() {
+                Some(row) => (
+                    as_str(&row[0]).unwrap_or_default(),
+                    as_str_list(&row[1]).join(" "),
+                ),
+                None => (String::new(), String::new()),
+            }
+        };
         let pairs: Vec<(String, String)> = graph
             .nodes
             .iter()
-            .filter_map(|n| n.value.as_ref().map(|v| (n.node_id.0.clone(), v.clone())))
+            .map(|n| {
+                let value = n.value.clone().unwrap_or_default();
+                (
+                    n.node_id.0.clone(),
+                    format!("{value} {doc_title} {doc_tags}").trim().to_string(),
+                )
+            })
             .collect();
         self.engine
             .replace_lexical_doc(&wiki_id, &document_id.0, &pairs)?;
@@ -1408,6 +1436,42 @@ impl RelateStore {
                 pd,
             )?;
         }
+        Ok(())
+    }
+
+    /// Set one node's embedding (the phase-4 facade's `swap_snapshot` path).
+    pub fn set_node_embedding(
+        &self,
+        document_id: &DocumentId,
+        node_id: &NodeId,
+        vector: &[f32],
+    ) -> SpikeResult<()> {
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert(
+            "doc".to_string(),
+            Value::String(document_id.0.as_str().into()),
+        );
+        p.insert("node".to_string(), Value::String(node_id.0.as_str().into()));
+        p.insert(
+            "vec".to_string(),
+            Value::List(
+                vector
+                    .iter()
+                    .map(|f| Value::Float(*f as f64))
+                    .collect::<Vec<_>>()
+                    .into(),
+            ),
+        );
+        self.engine.write(
+            &mut c,
+            &format!(
+                "MATCH (n:N {{doc_id: $doc, node_id: $node}}) \
+                 SET n.embedding = vector($vec, {}, FLOAT32)",
+                self.engine.dim()
+            ),
+            p,
+        )?;
         Ok(())
     }
 
@@ -2838,27 +2902,31 @@ impl RelateStore {
                     .collect()
             }
             QueryMode::Hybrid => {
-                let provider =
-                    provider.ok_or(SpikeError::Store(StoreError::EmbeddingUnavailable))?;
-                let qvec = embed_query(query, options, provider).await?;
                 let graph: Vec<(String, String)> = self
                     .graph_leg(wiki.as_ref(), options.max_hops.unwrap_or(3), top_k)?
                     .into_iter()
                     .map(|(d, n)| (d.0, n.0))
                     .collect();
                 let lexical = self.engine.bm25_opt(wiki_str, query, top_k)?;
-                let dense = self.engine.vector_opt(wiki_str, &qvec, top_k)?;
-                let lists = vec![
+                let mut lists = vec![
                     graph,
                     lexical
                         .iter()
                         .map(|h| (h.document_id.clone(), h.node_id.clone()))
                         .collect(),
-                    dense
-                        .iter()
-                        .map(|h| (h.document_id.clone(), h.node_id.clone()))
-                        .collect(),
                 ];
+                // The landed hybrid degrades the vector leg to empty when the
+                // provider is absent; it is not a query failure.
+                if let Some(p) = provider {
+                    let qvec = embed_query(query, options, p).await?;
+                    let dense = self.engine.vector_opt(wiki_str, &qvec, top_k)?;
+                    lists.push(
+                        dense
+                            .iter()
+                            .map(|h| (h.document_id.clone(), h.node_id.clone()))
+                            .collect(),
+                    );
+                }
                 let fused = rrf(&lists, top_k);
                 let score = 1.0 / 61.0;
                 fused

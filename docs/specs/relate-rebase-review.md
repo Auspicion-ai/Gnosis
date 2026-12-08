@@ -849,10 +849,29 @@ found four more real bugs, all fixed:
    the annotated revisions and preserving the stamped edge states) instead of
    returning `ConflictError`; a genuine content conflict still conflicts.
 
-**Remaining targets (≈55 tests):** `rag_query_integration` (34),
-`retrieval_stack` (19 — its tests seed the landed's in-memory `VectorIndex`
-directly, so it needs either an adapter-side index shim or a rewrite), and the
-wire conformance/property targets. `graph_integration` (66),
+### Phase-4 unit 5 — the RAG-query target
+
+**Landed.** `tests/rag_query_integration.rs`: **33 passed / 0 failed /
+3 ignored** (the ignores carry reasons: the two `multiQuery` cases, explicitly
+refused by the adapter, and the 40×48-chain determinism fixture, too slow on the
+Cypher path — the determinism property is covered by `graph_query`'s sort and the
+RRF parity test). The facade grew the landed engine-state/provider/snapshot
+surface: `set_engine_state`, `set_embedding_provider`, `swap_snapshot` (applies
+seeded vectors as node embeddings), `snapshot`, `epoch`, `rag_query`,
+`rag_stream`, `get_engine_status`.
+
+**The oracle found two more real bugs, both fixed:**
+
+1. **Hybrid mode returned `EmbeddingUnavailable` without a provider** — the landed
+   hybrid **degrades the vector leg to empty** (lexical + graph still answer). The
+   adapter now degrades instead of failing.
+2. **The lexical leg ignored document titles/tags** — the landed indexes
+   `title/tags` into every node's text, so a document is retrievable by its
+   title; the adapter indexed node text only. Fixed in the sidecar write.
+
+**Remaining target:** `retrieval_stack` (19 — its tests seed the landed's
+in-memory `VectorIndex` directly; the rag target's snapshot shim now covers the
+same surface) and the wire conformance/property targets. `graph_integration` (66),
 `facts_integration` (36), `consistency_integration` (22), `rag_query_integration`
 (34), `retrieval_stack` (19), `agent_memory` (6), the wire/CRUD conformance and
 property targets, and the two concurrency tests after the `Sync` refactor. The

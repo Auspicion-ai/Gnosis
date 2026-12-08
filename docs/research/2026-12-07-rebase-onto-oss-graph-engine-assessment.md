@@ -652,3 +652,12 @@ vs invalid node), `query_triples` limit validation, `:Known` markers so a remove
 node yields empty triples, and state-annotation reconciliation for a concurrent
 `set_reference_state` + `update_document`. Five landed targets are ported; the
 rag/retrieval targets (which seed the landed's in-memory index) remain.
+
+### Addendum 25 — phase-4 unit 5: the RAG-query target (2026-12-07)
+
+`tests/rag_query_integration.rs` runs on the adapter: 33 passed / 0 failed / 3
+ignored (multiQuery ×2 — explicitly refused — and the slow 40×48 determinism
+fixture). Two more real bugs were fixed: hybrid must degrade the vector leg when
+no provider is wired (it returned `EmbeddingUnavailable`), and the lexical leg
+must index document titles/tags (a doc is retrievable by its title). The branch
+holds **245 passing tests** across six ported landed targets.
