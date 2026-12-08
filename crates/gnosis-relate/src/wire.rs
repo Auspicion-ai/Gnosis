@@ -9,7 +9,13 @@ use gnosis::crud::{
     decode_crud_request, encode_crud_error, encode_crud_response_with_token, CrudRequestArgs,
     CrudResult,
 };
-use gnosis::{CrudMethod, DocState, DocumentId, Envelope, ListDocumentsFilter, StoreError, WikiId};
+use gnosis::wire::graph::{CommunityWireBody, FactWireBody, ResolutionResultWireBody};
+use gnosis::{
+    decode_override_request, encode_override_error, encode_override_response_with_token,
+    override_result_value, CrudMethod, DeclareCommunityOptions, DocState, DocumentId,
+    EmbeddingProvider, Envelope, ListDocumentsFilter, MergeFactsOptions, OverrideRequestArgs,
+    QueryPath, ResolveEntitiesOptions, SseParams, StoreError, WikiId,
+};
 use serde_json::json;
 
 use crate::RelateStore;
@@ -100,6 +106,15 @@ pub fn handle(store: &RelateStore, verb: &str, path_and_query: &str, body: &str)
                 },
             )
         }
+        ("GET", "/engine/status") => status_response(store),
+        ("POST", "/engine/maintenance") => maintenance_response(store),
+        (
+            "POST",
+            "/graph/communities"
+            | "/graph/communities/:id/summary"
+            | "/graph/entities/resolve"
+            | "/graph/facts/merge",
+        ) => handle_override(store, body),
         _ => WireResponse::json(
             404,
             json!({"code": "not_found", "message": "no such route"}),
@@ -225,4 +240,215 @@ fn parse_list_query(query: &str) -> (Option<String>, ListDocumentsFilter) {
         }
     }
     (wiki_id, filter)
+}
+
+/// The bin-style entry: rag routes need the async provider seam, everything else
+/// is synchronous.
+pub async fn handle_async(
+    store: &RelateStore,
+    verb: &str,
+    path_and_query: &str,
+    body: &str,
+    provider: Option<&dyn EmbeddingProvider>,
+) -> WireResponse {
+    let (path, query) = match path_and_query.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (path_and_query, None),
+    };
+    match (verb, path) {
+        ("POST", "/rag/query") => rag_post(store, body, provider).await,
+        ("GET", "/rag/stream") => rag_sse(store, query.unwrap_or(""), provider).await,
+        _ => handle(store, verb, path_and_query, body),
+    }
+}
+
+async fn rag_post(
+    store: &RelateStore,
+    body: &str,
+    provider: Option<&dyn EmbeddingProvider>,
+) -> WireResponse {
+    let env = match Envelope::from_json(body) {
+        Ok(env) => env,
+        Err(e) => return decode_error(&e),
+    };
+    let (query, options) =
+        match gnosis::decode_query_request(QueryPath::Post, &env, SseParams::default()) {
+            Ok(decoded) => decoded,
+            Err(gnosis::QueryDecodeError::Transport(e)) => return decode_error(&e),
+            Err(gnosis::QueryDecodeError::Validation(e)) => return store_error_response(&e),
+        };
+    match store.rag_query(&query, &options, provider).await {
+        Ok(result) => match gnosis::encode_result_checked(&result) {
+            Ok(env) => WireResponse {
+                status: 200,
+                content_type: JSON,
+                body: env.to_json().unwrap_or_default(),
+            },
+            Err(e) => store_error_response(&e),
+        },
+        Err(e) => match e {
+            crate::SpikeError::Store(e) => store_error_response(&e),
+            _ => store_error_response(&StoreError::EngineError),
+        },
+    }
+}
+
+async fn rag_sse(
+    store: &RelateStore,
+    query: &str,
+    provider: Option<&dyn EmbeddingProvider>,
+) -> WireResponse {
+    let mut params = SseParams::default();
+    for pair in query.split('&') {
+        let (k, v) = match pair.split_once('=') {
+            Some(kv) => kv,
+            None => continue,
+        };
+        match k {
+            "query" => params.query = Some(v),
+            "topK" => params.top_k = Some(v),
+            "mode" => params.mode = Some(v),
+            _ => {}
+        }
+    }
+    let empty = Envelope::with_payload(json!({}));
+    let (q, options) = match gnosis::decode_query_request(QueryPath::Sse, &empty, params) {
+        Ok(decoded) => decoded,
+        Err(gnosis::QueryDecodeError::Transport(e)) => return decode_error(&e),
+        Err(gnosis::QueryDecodeError::Validation(e)) => return store_error_response(&e),
+    };
+    match store.rag_stream(&q, &options, provider).await {
+        Ok(mut stream) => {
+            use futures::StreamExt;
+            let mut body = String::new();
+            while let Some(chunk) = stream.next().await {
+                body.push_str(&gnosis::sse::encode_event(&chunk));
+            }
+            WireResponse {
+                status: 200,
+                content_type: "text/event-stream",
+                body,
+            }
+        }
+        Err(e) => match e {
+            crate::SpikeError::Store(e) => store_error_response(&e),
+            _ => store_error_response(&StoreError::EngineError),
+        },
+    }
+}
+
+fn status_response(store: &RelateStore) -> WireResponse {
+    let report = gnosis::status::health(&store.get_engine_status());
+    WireResponse {
+        status: 200,
+        content_type: JSON,
+        body: serde_json::to_string(&report).unwrap_or_default(),
+    }
+}
+
+fn maintenance_response(store: &RelateStore) -> WireResponse {
+    match store.engine().rebuild_lexical() {
+        Ok(()) => WireResponse::json(200, json!({"rebuilt": true})),
+        Err(e) => WireResponse::json(
+            503,
+            json!({"code": "engine_error", "message": e.to_string()}),
+        ),
+    }
+}
+
+fn handle_override(store: &RelateStore, body: &str) -> WireResponse {
+    let env = match Envelope::from_json(body) {
+        Ok(env) => env,
+        Err(e) => return decode_error(&e),
+    };
+    let (method, args) = match decode_override_request(&env) {
+        Ok(decoded) => decoded,
+        Err(e) => return decode_error(&e),
+    };
+    let value: Result<serde_json::Value, crate::SpikeError> = match args {
+        OverrideRequestArgs::DeclareCommunity {
+            node_ids,
+            summary,
+            wiki_id,
+            authorship,
+        } => store
+            .declare_community(
+                &node_ids,
+                &DeclareCommunityOptions { summary, wiki_id },
+                &authorship,
+            )
+            .map(|c| override_result_value(&CommunityWireBody::from(&c))),
+        OverrideRequestArgs::UpdateCommunitySummary {
+            community_id,
+            summary,
+            authorship,
+        } => store
+            .update_community_summary(&community_id, &summary, &authorship)
+            .map(|c| override_result_value(&CommunityWireBody::from(&c))),
+        OverrideRequestArgs::ResolveEntities {
+            entity_ids,
+            canonical_id,
+            wiki_id,
+            authorship,
+        } => store
+            .resolve_entities(
+                &entity_ids,
+                &ResolveEntitiesOptions {
+                    canonical_id,
+                    wiki_id,
+                },
+                &authorship,
+            )
+            .map(|r| override_result_value(&ResolutionResultWireBody::from((&r, &authorship)))),
+        OverrideRequestArgs::MergeFacts {
+            fact_keys,
+            canonical_key,
+            wiki_id,
+            authorship,
+        } => store
+            .merge_facts(
+                &fact_keys,
+                &MergeFactsOptions {
+                    canonical_key,
+                    wiki_id,
+                },
+                &authorship,
+            )
+            .map(|f| override_result_value(&FactWireBody::from(&f))),
+    };
+    match value {
+        Ok(value) => {
+            // Token placeholder: the adapter has no store-head surface yet (slice
+            // 8's named gap); the body shape is the landed versioned one.
+            let env = encode_override_response_with_token(method, value, 0);
+            WireResponse {
+                status: 200,
+                content_type: JSON,
+                body: env.to_json().unwrap_or_default(),
+            }
+        }
+        Err(e) => {
+            let store_err = match e {
+                crate::SpikeError::Store(s) => s,
+                _ => StoreError::EngineError,
+            };
+            let (status, _) = gnosis::server_status(&store_err).unwrap_or((500, "engine_error"));
+            let env = encode_override_error(method, store_err);
+            WireResponse {
+                status,
+                content_type: JSON,
+                body: env.to_json().unwrap_or_default(),
+            }
+        }
+    }
+}
+
+fn store_error_response(e: &StoreError) -> WireResponse {
+    let (status, _) = gnosis::server_status(e).unwrap_or((500, "engine_error"));
+    let env = gnosis::codecs::encode_error(e);
+    WireResponse {
+        status,
+        content_type: JSON,
+        body: env.to_json().unwrap_or_default(),
+    }
 }

@@ -28,7 +28,7 @@ mod wire;
 
 pub use lexical::LexicalIndex;
 pub use store::RelateStore;
-pub use wire::{handle as wire_handle, WireResponse};
+pub use wire::{handle as wire_handle, handle_async as wire_handle_async, WireResponse};
 
 /// The spike's error surface: the two engines plus I/O.
 #[derive(Debug)]
@@ -392,7 +392,13 @@ impl RelateEngine {
 
     /// The lexical leg: tantivy (D-6(b)).
     pub fn bm25(&self, wiki_id: &str, query: &str, k: usize) -> SpikeResult<Vec<Hit>> {
-        self.lexical.borrow().search(wiki_id, query, k)
+        self.bm25_opt(Some(wiki_id), query, k)
+    }
+
+    /// `wiki = None` searches every wiki (the landed `ragQuery` allows an
+    /// absent `wikiId`).
+    pub fn bm25_opt(&self, wiki_id: Option<&str>, query: &str, k: usize) -> SpikeResult<Vec<Hit>> {
+        self.lexical.borrow().search_opt(wiki_id, query, k)
     }
 
     /// The relate FTS leg, kept for the comparison that motivated D-6(b).
@@ -418,6 +424,16 @@ impl RelateEngine {
     /// declared in the index (`WITH [n.wiki_id]`) and applied **inside** the
     /// search, before ranking and `LIMIT`.
     pub fn vector(&self, wiki_id: &str, qvec: &[f32], k: usize) -> SpikeResult<Vec<Hit>> {
+        self.vector_opt(Some(wiki_id), qvec, k)
+    }
+
+    /// `wiki = None` searches every wiki.
+    pub fn vector_opt(
+        &self,
+        wiki_id: Option<&str>,
+        qvec: &[f32],
+        k: usize,
+    ) -> SpikeResult<Vec<Hit>> {
         let mut c = self.db.connect()?;
         let mut p = BTreeMap::new();
         p.insert(
@@ -429,16 +445,28 @@ impl RelateEngine {
                     .into(),
             ),
         );
-        p.insert("wiki".to_string(), Value::String(wiki_id.into()));
         p.insert("k".to_string(), Value::Int(k as i64));
-        let r = c.query_with_params(
-            "MATCH (n:N) \
-             SEARCH n IN (VECTOR INDEX node_vec FOR $v WHERE n.wiki_id = $wiki LIMIT $k) \
-             SCORE AS score \
-             RETURN n.doc_id AS doc, n.node_id AS node, score \
-             ORDER BY score DESC, doc ASC, node ASC",
-            p,
-        )?;
+        let cypher = match wiki_id {
+            Some(_) => {
+                p.insert(
+                    "wiki".to_string(),
+                    Value::String(wiki_id.unwrap_or_default().into()),
+                );
+                "MATCH (n:N) \
+                 SEARCH n IN (VECTOR INDEX node_vec FOR $v WHERE n.wiki_id = $wiki LIMIT $k) \
+                 SCORE AS score \
+                 RETURN n.doc_id AS doc, n.node_id AS node, score \
+                 ORDER BY score DESC, doc ASC, node ASC"
+            }
+            None => {
+                "MATCH (n:N) \
+                     SEARCH n IN (VECTOR INDEX node_vec FOR $v LIMIT $k) \
+                     SCORE AS score \
+                     RETURN n.doc_id AS doc, n.node_id AS node, score \
+                     ORDER BY score DESC, doc ASC, node ASC"
+            }
+        };
+        let r = c.query_with_params(cypher, p)?;
         Ok(r.rows.iter().map(|row| hit_from_row(row)).collect())
     }
 

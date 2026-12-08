@@ -140,17 +140,32 @@ impl LexicalIndex {
     /// Ties are made deterministic the same way Gnosis's ordering is: fetch a
     /// wider window, sort by `(score desc, doc_id, node_id)`, then truncate.
     pub fn search(&self, wiki_id: &str, query: &str, k: usize) -> SpikeResult<Vec<Hit>> {
+        self.search_opt(Some(wiki_id), query, k)
+    }
+
+    /// `wiki = None` searches every wiki (the landed `ragQuery` allows an absent
+    /// `wikiId`).
+    pub fn search_opt(
+        &self,
+        wiki_id: Option<&str>,
+        query: &str,
+        k: usize,
+    ) -> SpikeResult<Vec<Hit>> {
         if query.trim().is_empty() || k == 0 {
             return Ok(Vec::new());
         }
         let parser = QueryParser::for_index(&self.index, vec![self.f_text]);
         let (text_query, _errors) = parser.parse_query_lenient(query);
-        let wiki_term = Term::from_field_text(self.f_wiki, wiki_id);
-        let wiki_query = TermQuery::new(wiki_term, IndexRecordOption::Basic);
-        let boolean = BooleanQuery::new(vec![
-            (Occur::Must, text_query),
-            (Occur::Must, Box::new(wiki_query)),
-        ]);
+        let mut clauses: Vec<(Occur, Box<dyn tantivy::query::Query>)> =
+            vec![(Occur::Must, text_query)];
+        if let Some(wiki) = wiki_id {
+            let wiki_term = Term::from_field_text(self.f_wiki, wiki);
+            clauses.push((
+                Occur::Must,
+                Box::new(TermQuery::new(wiki_term, IndexRecordOption::Basic)),
+            ));
+        }
+        let boolean = BooleanQuery::new(clauses);
 
         let searcher = self.reader.searcher();
         let window = k.saturating_mul(8).max(k);

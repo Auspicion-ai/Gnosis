@@ -548,3 +548,11 @@ full lifecycle decodes identically to the landed store; parity is 19/19 (28/28
 with the spine). Gaps: no `commitToken` (the adapter lacks a store-head surface),
 the wire update passes no embeddings, and the rag/override/paged/changes/
 maintenance/SSE routes are not yet routed.
+
+### Addendum 13 — slice 9: query/status/override routes (2026-12-07)
+
+`ragQuery`, SSE, the status report, maintenance and the four override routes now
+run over the adapter; parity is 20/20 (29/29 with the spine). `ragQuery` accepts
+an absent `wikiId` again (closing the slice-7 gap, and required by the no-wiki SSE
+surface). Gaps: placeholder override `commitToken`, paged reads + `/changes` not
+routed, no embeddings on the wire update, graph mode unported.

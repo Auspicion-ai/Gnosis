@@ -632,6 +632,34 @@ error map yields **404 `not_found`** (the table's spelling), **400
 3. **Not yet routed:** `POST /rag/query`, the four override routes, the paged
    reads + `GET /changes`, `POST /engine/maintenance`, and SSE.
 
-**Next slice:** the remaining routes (rag query/SSE, overrides, paged reads +
-changes, maintenance), then the phase-3 calls (D-2 durability, D-3 index
-freshness) and the test port.
+### Slice 9 — the remaining query/status/override routes
+
+**Landed.** `handle_async` (the bin-shaped entry) with `POST /rag/query`
+(`decode_query_request` → adapter `rag_query` → `encode_result_checked`),
+`GET /rag/stream` (the SSE frame stream via `encode_event`, `text/event-stream`),
+`GET /engine/status` (the landed `HealthReport` from `status::health`),
+`POST /engine/maintenance` (lexical sidecar rebuild), and the four override
+routes (`decode_override_request` → declare/summary/resolve/merge →
+`encode_override_response_with_token`). **`ragQuery` now accepts an absent
+`wikiId`** (all wikis) — the slice-7 gap is closed: lexical `search_opt` and
+vector `vector_opt` drop the wiki predicate when it is absent, which the pre-U4
+SSE surface requires (it has no wiki parameter).
+
+**Parity** (`tests/wire_rag.rs`): the POST query decodes through the landed
+`decode_result` and matches the adapter's own BM25 order; the SSE response is
+200 `text/event-stream` with `event: result` and `event: done`; the status report
+carries `schemaVersion:1` and the `durability` axis; maintenance returns 200; a
+`declareCommunity` override decodes with `resultVersion:2` and the community is
+readable (`Fresh`) through the store.
+
+**Gaps (named):**
+
+1. **Override responses carry a placeholder `commitToken:"0"`** — the adapter
+   still has no store-head surface (the slice-8 gap).
+2. **Paged reads (`/wikis/:id/nodes`, `/wikis/:id/edges`) and `GET /changes` are
+   not routed** — they need the cursor/retention surface.
+3. **The wire `updateDocument` still passes no embeddings**; graph mode is still
+   unported.
+
+**Next slice:** the cursor surface + paged reads + change feed, then the phase-3
+calls (D-2 durability, D-3 index freshness) and the test port.

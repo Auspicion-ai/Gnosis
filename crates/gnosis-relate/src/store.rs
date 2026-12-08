@@ -16,11 +16,11 @@ use gnosis::{
     Document, DocumentId, DocumentList, DocumentSummary, Edge, EdgeKind, EmbeddingProvider,
     EngineState, EngineStatus, EngineSubsystems, EntityPair, Fact, FactList, GetTriplesFilter,
     Graph, HybridTrace, ListDocumentsFilter, ListFactsFilter, MergeFactsOptions, Node, NodeId,
-    NodeKind, ProfileSummary,
-    ProposalOutcome, QueryAuditEntry, QueryAuditFilters, QueryMode, QueryTriplesOptions, RagChunk,
-    RagQueryOptions, RagResult, RagResultItem, RagStream, RagTrace, ReferenceState, Rejection,
-    ResolutionResult, ResolveEntitiesOptions, ResolveOptions, ResolvedFact, Source, StoreError,
-    TraceDescriptor, Triple, TripleDirection, TriplePattern, UpdateFactRequest, Wiki, WikiId,
+    NodeKind, ProfileSummary, ProposalOutcome, QueryAuditEntry, QueryAuditFilters, QueryMode,
+    QueryTriplesOptions, RagChunk, RagQueryOptions, RagResult, RagResultItem, RagStream, RagTrace,
+    ReferenceState, Rejection, ResolutionResult, ResolveEntitiesOptions, ResolveOptions,
+    ResolvedFact, Source, StoreError, TraceDescriptor, Triple, TripleDirection, TriplePattern,
+    UpdateFactRequest, Wiki, WikiId,
 };
 use relate::Value;
 use time::format_description::well_known::Rfc3339;
@@ -1944,32 +1944,46 @@ impl RelateStore {
         provider: Option<&dyn EmbeddingProvider>,
     ) -> SpikeResult<RagResult> {
         validate_rag_options(query, options)?;
-        let wiki = options
-            .wiki_id
-            .clone()
-            .ok_or_else(|| not_ported("wikiId is required by the adapter in phase 1"))?;
+        let wiki = options.wiki_id.clone();
+        let wiki_str = wiki.as_ref().map(|w| w.0.as_str());
         let mode = options.mode.unwrap_or(QueryMode::Flat);
         let top_k = options.top_k.unwrap_or(10) as usize;
 
         let results = match mode {
-            QueryMode::Flat => self.bm25(&wiki, query, top_k)?,
+            QueryMode::Flat => {
+                let hits = self.engine.bm25_opt(wiki_str, query, top_k)?;
+                hits.into_iter().map(item_from_hit).collect()
+            }
             QueryMode::Vector => {
                 let provider =
                     provider.ok_or(SpikeError::Store(StoreError::EmbeddingUnavailable))?;
                 let qvec = embed_query(query, options, provider).await?;
-                self.vector(&wiki, &qvec, top_k)?
+                let hits = self.engine.vector_opt(wiki_str, &qvec, top_k)?;
+                hits.into_iter().map(item_from_hit).collect()
             }
             QueryMode::Hybrid => {
                 let provider =
                     provider.ok_or(SpikeError::Store(StoreError::EmbeddingUnavailable))?;
                 let qvec = embed_query(query, options, provider).await?;
-                let fused = self.hybrid(&wiki, query, &qvec, top_k)?;
+                let lexical = self.engine.bm25_opt(wiki_str, query, top_k)?;
+                let dense = self.engine.vector_opt(wiki_str, &qvec, top_k)?;
+                let lists = vec![
+                    lexical
+                        .iter()
+                        .map(|h| (h.document_id.clone(), h.node_id.clone()))
+                        .collect(),
+                    dense
+                        .iter()
+                        .map(|h| (h.document_id.clone(), h.node_id.clone()))
+                        .collect(),
+                ];
+                let fused = rrf(&lists, top_k);
                 let score = 1.0 / 61.0;
                 fused
                     .into_iter()
                     .map(|(d, n)| RagResultItem {
-                        document_id: d,
-                        node_id: n,
+                        document_id: DocumentId(d),
+                        node_id: NodeId(n),
                         score,
                         snippet: String::new(),
                         source: Source::Local,
