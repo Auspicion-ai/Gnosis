@@ -1104,3 +1104,30 @@ status handler stays the landed one.
 `state:"Degraded"`, `embedding:true`, `vector:false`, `lastError` set. New target
 `wire::status_projection_distinguishes_degraded_from_unavailable` pins all three
 states. This closes the unit-9 divergence note.
+### Phase-4 close-out (units 7–12)
+
+**Landed on `rebase/relate-option-a`:** the live axum host over the wire
+dispatcher (unit 7), the landed transport-auth seam end to end (8), the optional
+Ollama provider (9), durable open + a real change-retention window and floor
+(10), the live `GET /changes` subscription with the landed 7-key frame (11), and
+the landed Degraded-wired provider projection (12).
+
+**Totals:** **266 passed / 0 failed / 5 documented ignores**;
+`scripts/test-relate.sh` (build once, `CARGO_BUILD_JOBS=2`) green; clippy 0
+warnings; fmt check clean. Branch only — `main` untouched, nothing pushed.
+
+**Remaining: the cutover track (each item needs its own spec/unit gate):**
+
+1. **D-2 durability cutover** — re-pin the main engine's durability to relate's
+   WAL/format; the commit token becomes the write's `relate:<n>` bookmark (the
+   adapter already surfaces it).
+2. **D-3 derived-cache retirement** — remove the M-1…M-6 contract and
+   `gnosis-store.json` from the main engine; the graph is the single source of
+   truth, indexes rebuild from it.
+3. **Remaining wire goldens** — port the landed P1a/A2/AUTH/U4 blind sets against
+   the adapter (their codecs are already reused), and decide whether
+   `gnosis-relate` becomes a workspace member (it is standalone today).
+4. **Named capability gaps** — `multiQuery` (refused with a validation error), no
+   real binary vector field (`binaryFirstPass` degrades to the full search), and
+   the two slow determinism fixtures parked in the `ragQuery`/`retrieval_stack`
+   targets.
