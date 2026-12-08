@@ -889,7 +889,24 @@ pool-zero validation.
    landed `binary_code`.
 
 **Remaining:** the wire conformance/property targets (and the two documented
-wire gaps: the live change tail and real retention). `graph_integration` (66),
+wire gaps: the live change tail and real retention).
+
+### Phase-4 unit 7 — the live transport host
+
+**Landed.** `crates/gnosis-relate/src/bin/gnosis_relate_server.rs` — the phase-1
+host: an axum fallback that hands every request to `wire_handle_async` and renders
+its `{status, media type, body}`. The landed codecs do all encoding; the host is
+transport only. Live smoke (loopback, 2026-12-08): `POST /wikis` → 200 with
+`schemaVersion:1`, `resultVersion:2` and a real `commitToken`; `POST /documents`
+→ 200; `GET /engine/status` → 200 `Unavailable` with `vector:false` (no provider
+wired — the honest read); `GET /rag/stream` → 200 `text/event-stream` with an
+`event: result` frame.
+
+**Boundaries (named):** loopback only; **no transport auth** (the landed
+per-boot token is phase 3); no provider wiring (vector/hybrid need it); the SSE
+routes send the retained frame set — the live tail remains the transport's
+polling loop. The bin is a compile-verified companion, not part of `default-members`
+(the spike crate is standalone), so the main trio is untouched. `graph_integration` (66),
 `facts_integration` (36), `consistency_integration` (22), `rag_query_integration`
 (34), `retrieval_stack` (19), `agent_memory` (6), the wire/CRUD conformance and
 property targets, and the two concurrency tests after the `Sync` refactor. The

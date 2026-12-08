@@ -669,3 +669,11 @@ The retrieval-stack target runs on the adapter: 17 passed / 0 failed / 2 ignored
 The oracle corrected two details: compression's `hits/tokens >= 0.25` threshold
 and the binary sign rule (`> 0.0`). Seven landed targets are now ported; the
 branch holds 262 passing tests (5 documented ignores).
+
+### Addendum 27 — phase-4 unit 7: the live transport host (2026-12-08)
+
+A thin axum host over the wire dispatcher is live: CRUD returns the landed
+envelope with a real commit token, status is honest without a provider, and the
+SSE route serves `text/event-stream`. Boundaries: loopback, no transport auth
+yet, no provider, one-shot SSE frame sets. The branch holds 262 tests across
+seven ported landed targets.
