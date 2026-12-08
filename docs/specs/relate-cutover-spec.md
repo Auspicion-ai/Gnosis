@@ -762,3 +762,40 @@ the `sha2` manifest cleanup; `gnosis_eval` still constructs the legacy store) an
 U5 (trackers/docs, legacy removal). Named U2 remainder: plain fact/triple/
 reference/embed/community mutations are not yet wire-reachable change rows; the
 409 `ConflictError` mapping and per-call token under contention remain.
+
+## 17. U4 landed (2026-12-08) — C-1: the crate-root `Store` is the adapter
+
+**`7857148`.** The legacy type is renamed `LegacyStore` (public, `#[doc(hidden)]`,
+behavior untouched) and the crate root flips:
+`pub use self::relate::PortStore as Store;` — `gnosis::Store` is now the
+relate-backed adapter, with `tests/u4_crate_root_witness.rs` proving the
+`RagStore` bound, the type identity and a construction smoke.
+
+**Test migration (mechanical, claims preserved):** 43 test files / **725** bare
+`Store` occurrences moved to `LegacyStore` (imports, type annotations,
+`Store::new`/`open_store`, census needles); 2 in `examples/relate_bench.rs`; the
+`relate_*` targets and `CrudResponseError::Store` sites were deliberately left
+alone. No test was deleted or skipped.
+
+**Production:** `gnosis-server` names the flipped `Store` (same adapter; wire
+bytes unmoved); `gnosis_eval` is adapter-based (`open_memory(dim)`, per-node
+`set_node_embedding`). **Eval parity:** the five labelled corpus cases produce
+byte-identical reports legacy-vs-adapter (aggregate cp 0.6000, recall 0.8000,
+ndcg 0.6000, mrr 0.6000).
+
+**Packaging:** the unused `sha2` dependency is removed (no source reference);
+manifest/lock coherent; no `[workspace]`. Two census needles were re-pointed
+(boot constructor name; eval install count 1→0 plus the `set_node_embedding`
+assertion) — forced by the rename, not by behaviour.
+
+**Totals:** **1,343 / 0 / 5** full (1,342 + the U4 witness), moved targets
+**282 / 0 / 5**; clippy/fmt green; no leftovers.
+
+**Remaining for U5:** tracker/doc reconciliation (DONE row in `next-steps.md`;
+supersede the D-2/D-3-era decisions; close/annotate `U5-ADV-*`, `U6-RESID-1`,
+`P-9`; `pending.md` GR-3; `HANDOFF.md` store-format asks; turn the rebase review's
+cutover queue into a landed record) and the **legacy removal** (`LegacyStore`,
+`src/store/durable.rs`, the legacy `VectorIndex` export) once the oracle's 43
+remaining consumers are re-homed. Named gaps from §16 (wire-reachable change rows
+for plain fact/triple/reference/embed/community mutations; 409 mapping; per-call
+token under contention) remain open.
