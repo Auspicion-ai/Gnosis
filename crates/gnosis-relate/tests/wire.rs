@@ -352,3 +352,32 @@ async fn crud_routes_match_the_landed_store() {
     let v: serde_json::Value = serde_json::from_str(&resp.body).expect("json");
     assert_eq!(v["code"], "unknown_method");
 }
+
+/// The landed status projection's three states: a wired-but-unreachable
+/// provider is `Degraded` (embedding wired, vector unusable, lastError set),
+/// nothing configured is `Unavailable`, a reachable provider is `Ready`.
+#[test]
+fn status_projection_distinguishes_degraded_from_unavailable() {
+    let store = RelateStore::open_memory(4).expect("store");
+    store.set_status_degraded(true);
+    let degraded = store.get_engine_status_with(true);
+    assert_eq!(degraded.state, gnosis::EngineState::Degraded);
+    assert!(degraded.subsystems.embedding, "wired capability stays true");
+    assert!(!degraded.subsystems.vector, "no usable vector leg");
+    assert!(
+        degraded.last_error.is_some(),
+        "the landed Degraded lastError"
+    );
+
+    let none = RelateStore::open_memory(4).expect("store");
+    let unavailable = none.get_engine_status_with(false);
+    assert_eq!(unavailable.state, gnosis::EngineState::Unavailable);
+    assert!(!unavailable.subsystems.embedding);
+    assert!(unavailable.last_error.is_none());
+
+    let wired = RelateStore::open_memory(4).expect("store");
+    assert_eq!(
+        wired.get_engine_status_with(true).state,
+        gnosis::EngineState::Ready
+    );
+}

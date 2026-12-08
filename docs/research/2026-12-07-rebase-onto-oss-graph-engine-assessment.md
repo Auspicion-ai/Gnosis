@@ -723,3 +723,11 @@ Absent `since` resumes at the floor; an explicit below-floor `since` is the 400
 `resync_required`. A pre-existing routing defect (literal `:id` placeholders on
 the POST document actions) was found and fixed. Live: a change committed after
 connect was framed without reconnecting. Suite 265 / 0 / 5.
+
+### Addendum 33 — phase-4 unit 12: the Degraded-wired provider (2026-12-08)
+
+A configured-but-unreachable provider is now kept wired and reported as the
+landed `Degraded` (embedding:true, vector:false, the pinned lastError); nothing
+configured is `Unavailable`; reachable is `Ready`. The flag is an adapter
+`set_status_degraded` read by `get_engine_status_with`, so the wire status
+handler is unchanged. Verified live against an unreachable URL.

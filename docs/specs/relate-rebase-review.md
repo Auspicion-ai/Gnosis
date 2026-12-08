@@ -938,6 +938,9 @@ host here **unwires** it, which is the stricter honest read; a later unit can
 adopt the Degraded-wired variant by threading a reachability flag into the status
 projection.
 
+**Superseded by unit 12:** the host now adopts the landed Degraded-wired
+semantics (below), so the divergence is closed.
+
 ### Phase-4 unit 10 — durable open, real change retention, the change floor
 
 **Landed.** The host now reads `GNOSIS_RELATE_STORE_PATH` (unset ⇒ in-memory,
@@ -1084,3 +1087,20 @@ untouched.
 **Effort to date on the branch:** 9 slices, ~2.5k lines of adapter + tests, all
 green. The remaining phase-1 items are the cursor/paged/changes surface and the
 token/embedding seams; the rest is phase 2–4.
+
+
+### Phase-4 unit 12 — the landed Degraded-wired provider
+
+**Landed.** A configured provider now stays **wired** on an unreachable probe
+(the capability semantics: `subsystems.embedding` reports the wired capability,
+not live reachability), and the status reads `Degraded` with the landed
+`lastError` (`"a non-core subsystem (embedding/reranker) is unavailable"`) and
+`vector:false` (no usable vector leg). Nothing configured is still
+`Unavailable`; a reachable provider is `Ready`. The flag lives on the adapter
+(`set_status_degraded`) and is read by `get_engine_status_with`, so the wire
+status handler stays the landed one.
+
+**Verified live** (`GNOSIS_RELATE_OLLAMA_URL=http://127.0.0.1:9`):
+`state:"Degraded"`, `embedding:true`, `vector:false`, `lastError` set. New target
+`wire::status_projection_distinguishes_degraded_from_unavailable` pins all three
+states. This closes the unit-9 divergence note.

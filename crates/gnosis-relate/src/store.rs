@@ -50,6 +50,10 @@ pub struct RelateStore {
     /// cheap wake check for an open subscription, never a substitute for the
     /// tail read that advances its cursor.
     change_epoch: std::sync::atomic::AtomicU64,
+    /// The transport sets this when a NON-CORE subsystem (the embedding
+    /// provider) is configured but unreachable: the landed `Degraded` state,
+    /// distinct from `Unavailable` (nothing configured).
+    status_degraded: std::sync::atomic::AtomicBool,
 }
 
 /// One retained change row, rendered as the landed 7-key `change` frame.
@@ -72,6 +76,7 @@ impl RelateStore {
             change_retention: std::sync::atomic::AtomicU64::new(0),
             change_floor: std::sync::atomic::AtomicU64::new(0),
             change_epoch: std::sync::atomic::AtomicU64::new(0),
+            status_degraded: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -83,6 +88,7 @@ impl RelateStore {
             change_retention: std::sync::atomic::AtomicU64::new(0),
             change_floor: std::sync::atomic::AtomicU64::new(0),
             change_epoch: std::sync::atomic::AtomicU64::new(0),
+            status_degraded: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -3210,9 +3216,21 @@ impl RelateStore {
         self.get_engine_status_with(false)
     }
 
+    /// The transport marks a configured-but-unreachable non-core subsystem
+    /// (the embedding provider): the landed `Degraded` state.
+    pub fn set_status_degraded(&self, degraded: bool) {
+        self.status_degraded
+            .store(degraded, std::sync::atomic::Ordering::Release);
+    }
+
     pub fn get_engine_status_with(&self, embedding: bool) -> EngineStatus {
+        let degraded = self
+            .status_degraded
+            .load(std::sync::atomic::Ordering::Acquire);
         EngineStatus {
-            state: if embedding {
+            state: if degraded {
+                EngineState::Degraded
+            } else if embedding {
                 EngineState::Ready
             } else {
                 EngineState::Unavailable
@@ -3222,11 +3240,14 @@ impl RelateStore {
                 store: true,
                 graph: true,
                 lexical: true,
-                vector: embedding,
+                // A Degraded boot has no usable vector leg: the provider is
+                // wired (capability) but unreachable (no index/embedding).
+                vector: embedding && !degraded,
                 embedding,
                 reranker: false,
             },
-            last_error: None,
+            last_error: degraded
+                .then(|| "a non-core subsystem (embedding/reranker) is unavailable".to_string()),
             durability: if self.engine.durability_disabled() {
                 "disabled"
             } else if self.durable {

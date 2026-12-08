@@ -122,14 +122,21 @@ async fn main() {
         store.set_change_retention(n);
     }
     let store = Arc::new(store);
-    // Optional local provider (D2): a configured-but-unreachable Ollama leaves
-    // the engine honest (`Unavailable`, no vector leg) rather than claiming a
-    // capability it cannot serve.
+    // Optional local provider (D2). A configured provider stays WIRED (the
+    // landed capability semantics: `embedding` reports the wired capability, not
+    // live reachability); an unreachable one flips the status to `Degraded` with
+    // the landed `lastError`, and the vector leg stays unusable. No provider
+    // configured is `Unavailable` (nothing to degrade).
     let provider: Option<Arc<dyn EmbeddingProvider>> = match OllamaProvider::from_env() {
-        Some(p) if p.is_available().await => Some(Arc::new(p)),
-        Some(_) => {
-            eprintln!("gnosis-relate-server: provider configured but unreachable; running without embeddings");
-            None
+        Some(p) => {
+            let reachable = p.is_available().await;
+            if !reachable {
+                eprintln!(
+                    "gnosis-relate-server: provider configured but unreachable; reporting Degraded"
+                );
+                store.set_status_degraded(true);
+            }
+            Some(Arc::new(p))
         }
         None => None,
     };
