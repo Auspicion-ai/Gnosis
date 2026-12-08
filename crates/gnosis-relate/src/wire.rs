@@ -272,7 +272,71 @@ pub async fn handle_async(
     match (verb, path) {
         ("POST", "/rag/query") => rag_post(store, body, provider).await,
         ("GET", "/rag/stream") => rag_sse(store, query.unwrap_or(""), provider).await,
+        ("GET", "/engine/status") => status_response_with(store, provider.is_some()),
+        ("POST", "/documents" | "/documents/:id/update") => {
+            crud_write_async(store, body, provider).await
+        }
         _ => handle(store, verb, path_and_query, body),
+    }
+}
+
+/// The two document writes: embed each node's text before the graph transaction
+/// so a wire-written document enters the ANN leg (slice 9's named gap).
+async fn crud_write_async(
+    store: &RelateStore,
+    body: &str,
+    provider: Option<&dyn EmbeddingProvider>,
+) -> WireResponse {
+    let env = match Envelope::from_json(body) {
+        Ok(env) => env,
+        Err(e) => return decode_error(&e),
+    };
+    let (method, args) = match decode_crud_request(&env) {
+        Ok(decoded) => decoded,
+        Err(e) => return decode_error(&e),
+    };
+    if let CrudRequestArgs::UpdateDocument {
+        document_id, body, ..
+    } = args
+    {
+        let mut vectors = Vec::new();
+        if let Some(p) = provider {
+            for node in &body.graph.nodes {
+                if let Some(text) = &node.value {
+                    match p.embed(text).await {
+                        Ok(v) => vectors.push((node.node_id.clone(), v)),
+                        Err(e) => return store_error_response(&e),
+                    }
+                }
+            }
+        }
+        match store.update_document_meta(
+            &document_id,
+            &body.graph,
+            &vectors,
+            body.base_revision,
+            body.title.as_deref(),
+            body.tags.as_deref(),
+        ) {
+            Ok(doc) => {
+                let result = CrudResult::Document(doc);
+                let body = encode_crud_response_with_token(method, result, store.last_token())
+                    .to_json()
+                    .unwrap_or_default();
+                let _ = store.record_change(method.method_str());
+                WireResponse {
+                    status: 200,
+                    content_type: JSON,
+                    body,
+                }
+            }
+            Err(e) => match e {
+                crate::SpikeError::Store(e) => store_error_response(&e),
+                _ => store_error_response(&StoreError::EngineError),
+            },
+        }
+    } else {
+        dispatch(store, method, args)
     }
 }
 
@@ -352,7 +416,11 @@ async fn rag_sse(
 }
 
 fn status_response(store: &RelateStore) -> WireResponse {
-    let report = gnosis::status::health(&store.get_engine_status());
+    status_response_with(store, false)
+}
+
+fn status_response_with(store: &RelateStore, embedding: bool) -> WireResponse {
+    let report = gnosis::status::health(&store.get_engine_status_with(embedding));
     WireResponse {
         status: 200,
         content_type: JSON,

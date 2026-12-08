@@ -1,7 +1,29 @@
 //! Wire slice: ragQuery, SSE, status, maintenance and an override route.
 
-use gnosis::{Edge, EdgeKind, Graph, Node, NodeId, NodeKind, Store};
+use std::future::Future;
+use std::pin::Pin;
+
+use gnosis::crud::{encode_crud_request, CrudRequestArgs};
+use gnosis::{
+    CrudMethod, Edge, EdgeKind, EmbeddingProvider, Graph, Node, NodeId, NodeKind, Store,
+    StoreError, UpdateDocumentRequest,
+};
 use gnosis_relate::{wire_handle, wire_handle_async, RelateStore};
+
+struct FixedProvider(Vec<f32>);
+
+impl EmbeddingProvider for FixedProvider {
+    fn embed(
+        &self,
+        _text: &str,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<f32>, StoreError>> + Send + '_>> {
+        let v = self.0.clone();
+        Box::pin(async move { Ok(v) })
+    }
+    fn is_available(&self) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        Box::pin(async { true })
+    }
+}
 
 fn node(doc: &gnosis::DocumentId, id: &str, text: &str) -> Node {
     Node {
@@ -140,6 +162,78 @@ async fn rag_query_sse_status_maintenance_and_override() {
     assert_eq!(
         store.community_state(&id).expect("state"),
         gnosis::CommunityState::Fresh
+    );
+
+    // Status honesty: a wired provider reads READY + embedding; none reads
+    // UNAVAILABLE with the vector leg unclaimed.
+    let provider = FixedProvider(vec![1.0, 0.31, 0.0, 0.0]);
+    let resp = wire_handle_async(&store, "GET", "/engine/status", "", Some(&provider)).await;
+    let v: serde_json::Value = serde_json::from_str(&resp.body).expect("json");
+    assert_eq!(v["state"], "Ready");
+    assert_eq!(v["subsystems"]["embedding"], true);
+    let resp = wire_handle(&store, "GET", "/engine/status", "");
+    let v: serde_json::Value = serde_json::from_str(&resp.body).expect("json");
+    assert_eq!(v["state"], "Unavailable");
+    assert_eq!(v["subsystems"]["vector"], false);
+
+    // A wire update with a provider embeds its nodes (the slice-9 gap).
+    let doc = gnosis::DocumentId("doc-1".into());
+    let graph = Graph {
+        nodes: vec![
+            node(&doc, "a1", "quartz crystal lattice"),
+            node(&doc, "a2", "granite feldspar"),
+            node(&doc, "a3", "obsidian glass"),
+        ],
+        edges: vec![
+            Edge {
+                source: (doc.clone(), NodeId("ROOT".into())),
+                target: (doc.clone(), NodeId("a1".into())),
+                kind: EdgeKind::DocHead,
+                state: None,
+                cross_wiki: false,
+                relation_type: None,
+            },
+            Edge {
+                source: (doc.clone(), NodeId("a3".into())),
+                target: (doc.clone(), NodeId("END".into())),
+                kind: EdgeKind::DocEnd,
+                state: None,
+                cross_wiki: false,
+                relation_type: None,
+            },
+        ],
+    };
+    let body = encode_crud_request(
+        CrudMethod::UpdateDocument,
+        CrudRequestArgs::UpdateDocument {
+            caller: "u".into(),
+            document_id: doc.clone(),
+            body: UpdateDocumentRequest {
+                base_revision: 1,
+                graph,
+                title: None,
+                tags: None,
+            },
+        },
+    )
+    .to_json()
+    .expect("encode");
+    let resp = wire_handle_async(
+        &store,
+        "POST",
+        "/documents/:id/update",
+        &body,
+        Some(&provider),
+    )
+    .await;
+    assert_eq!(resp.status, 200);
+    let hits = store
+        .engine()
+        .vector("wiki-0", &[1.0, 0.31, 0.0, 0.0], 10)
+        .expect("vector");
+    assert!(
+        hits.iter().any(|h| h.node_id == "a3"),
+        "the wire-written node is in the ANN leg"
     );
 }
 

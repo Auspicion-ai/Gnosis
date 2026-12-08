@@ -1986,10 +1986,16 @@ async fn rag_stream_and_status_match_shape() {
     }
     assert_eq!(gids, rids);
 
-    let status = r.get_engine_status();
+    let status = r.get_engine_status_with(true);
     assert_eq!(status.state, gnosis::EngineState::Ready);
     assert_eq!(status.version, env!("CARGO_PKG_VERSION"));
     assert_eq!(status.durability, "in-memory");
     assert!(status.subsystems.store && status.subsystems.lexical && status.subsystems.vector);
+    assert!(status.subsystems.embedding);
     assert!(!status.subsystems.reranker);
+    // Without a wired provider the landed boot is UNAVAILABLE and the vector
+    // leg is not claimed (the honesty rule).
+    let bare = r.get_engine_status();
+    assert_eq!(bare.state, gnosis::EngineState::Unavailable);
+    assert!(!bare.subsystems.vector && !bare.subsystems.embedding);
 }

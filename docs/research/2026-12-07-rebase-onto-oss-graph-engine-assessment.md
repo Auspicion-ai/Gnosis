@@ -584,3 +584,11 @@ the spine). The paged read uses the landed resume-token shape
 feed is a one-shot frame set (not a live subscription), the change row is a second
 commit after the mutation (crash window), the retention-floor refusal is not
 surfaced, and events omit the id sets.
+
+### Addendum 17 — slice 11: write-path embeddings and status honesty (2026-12-07)
+
+The wire `updateDocument` now embeds node text through the request provider before
+the graph transaction, so wire-written documents enter the ANN leg; and
+`getEngineStatus` applies the landed honesty rule (no provider ⇒ UNAVAILABLE,
+`vector`/`embedding` false; provider ⇒ READY, both true). Gaps 3 and 6 from the
+close-out table are closed; 31 tests green.

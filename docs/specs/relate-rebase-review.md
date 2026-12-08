@@ -687,8 +687,27 @@ a consumed cursor yields no frames.
 4. **Change events carry only `{cursor, kind}`**, not the landed entry's
    node/edge id sets.
 
-**Next slice:** embeddings on the write path, graph mode, the advanced query
-options, `status.embedding` honesty, then the landed-suite port (phase 4).
+### Slice 11 — the provider seam on the write path and status honesty
+
+**Landed.** `handle_async` intercepts the two document writes: `updateDocument`
+embeds every node text through the request's provider **before** the graph
+transaction, so a wire-written document enters the ANN leg; the rest of the CRUD
+mutations delegate to the synchronous dispatcher. `get_engine_status_with(
+embedding)` applies the landed honesty rule: no wired provider ⇒ `UNAVAILABLE`
+with `vector`/`embedding` false; a provider ⇒ `READY` with both true. The wire
+status route uses the request's provider.
+
+**Parity** (`tests/wire_rag.rs`): a wire `updateDocument` with a provider puts the
+new node in the vector leg; `GET /engine/status` reads `Ready`/`embedding:true`
+with a provider and `Unavailable`/`vector:false` without. The parity suite's
+status assertions now use `get_engine_status_with(true)`.
+
+**Gaps closed:** embeddings on the wire update (gap 3) and `status.embedding`
+honesty (gap 6).
+
+**Remaining:** graph mode + the hybrid graph leg, the advanced query options
+(`multiQuery`/`expand`/`compression`/`subTaskDag`), the live change feed and the
+retention-floor refusal, and the landed-suite port (phase 4).
 
 ---
 

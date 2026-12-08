@@ -2341,16 +2341,27 @@ impl RelateStore {
         self.engine.last_token()
     }
 
+    /// Without a wired provider the landed boot is `UNAVAILABLE` and the vector
+    /// leg is not usable (the honesty rule: `vector` is not claimed when the leg
+    /// cannot embed). `get_engine_status_with(true)` is the provider-wired read.
     pub fn get_engine_status(&self) -> EngineStatus {
+        self.get_engine_status_with(false)
+    }
+
+    pub fn get_engine_status_with(&self, embedding: bool) -> EngineStatus {
         EngineStatus {
-            state: EngineState::Ready,
+            state: if embedding {
+                EngineState::Ready
+            } else {
+                EngineState::Unavailable
+            },
             version: env!("CARGO_PKG_VERSION").to_string(),
             subsystems: EngineSubsystems {
                 store: true,
                 graph: true,
                 lexical: true,
-                vector: true,
-                embedding: false,
+                vector: embedding,
+                embedding,
                 reranker: false,
             },
             last_error: None,
