@@ -684,3 +684,10 @@ The host reuses the landed AUTH seam (generate → validate → wrap → hand-ov
 bind). Live: status is exempt (200), every other route is 401 without the boot
 token and 200 with it, and the 401 body is the pinned `unauthenticated` literal.
 Policy authorization remains shell-side.
+
+### Addendum 29 — phase-4 unit 9: the optional provider (2026-12-08)
+
+The host reads the Ollama env, probes `/api/tags`, and wires the provider only
+when reachable. The unreachable path was verified live: one boot warning and an
+honest `Unavailable`/`embedding:false` status. A reachable provider makes the
+wire write path embed and the status read `Ready`.

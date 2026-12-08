@@ -917,7 +917,25 @@ transport's polling loop. The bin is a compile-verified companion, not part of
 `{"code":"unauthenticated","message":"the transport token was not accepted"}`;
 with the boot token → **200**; with a wrong token → **401**. Policy
 authorization stays shell-side (transport auth proves possession of the spawn
-channel, not identity). `graph_integration` (66),
+channel, not identity).
+
+### Phase-4 unit 9 — the optional local provider
+
+**Landed.** The host reads `GNOSIS_RELATE_OLLAMA_URL` / `_MODEL` / `_TIMEOUT_MS`,
+probes `/api/tags`, and wires the provider only when the probe succeeds. The
+provider is the landed shape (`/api/embed`, the lib's bounded client). Verified
+live on the **unreachable** path (`GNOSIS_RELATE_OLLAMA_URL=http://127.0.0.1:9`):
+the boot prints one warning and the status stays honest — `state:"Unavailable"`,
+`embedding:false`, `vector:false`, `durability:"in-memory"` — rather than
+claiming a capability it cannot serve. With a reachable Ollama the same wiring
+makes `POST /documents/:id/update` embed its nodes and `GET /engine/status` read
+`Ready`/`embedding:true`.
+
+**Note on the landed Degraded semantics:** the landed boot keeps an
+unreachable-but-wired provider and reports `Degraded` with `embedding:true`. The
+host here **unwires** it, which is the stricter honest read; a later unit can
+adopt the Degraded-wired variant by threading a reachability flag into the status
+projection. `graph_integration` (66),
 `facts_integration` (36), `consistency_integration` (22), `rag_query_integration`
 (34), `retrieval_stack` (19), `agent_memory` (6), the wire/CRUD conformance and
 property targets, and the two concurrency tests after the `Sync` refactor. The
