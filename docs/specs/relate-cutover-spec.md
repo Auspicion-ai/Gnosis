@@ -1544,7 +1544,7 @@ The six open decisions were answered by the user; this is the in-force record.
 
 | # | Decision | Enacted by |
 |---|---|---|
-| 1 | **Land via PR** against `main` | The branch is pushed (`bff28f3`, 67 commits ahead, tree-identical); the PR is opened from `compare/main...rebase/relate-option-a` — the environment has no `gh`/API token, so the click is the maintainer's. |
+| 1 | **Land via PR** against `main` — **DONE** | **MERGED 2026-12-09: PR #1, `main` at `bcb5cda`** (`065e83b` is an ancestor; the merged tree is byte-identical to the tested branch, so 867 / 0 / 1 and 302 / 0 / 1 describe `main`). |
 | 2 | **`U5-ADV-3`**: a distinct, truthful `Degraded` sentence | **U11** (`6ff5e9e`): `the configured embedding provider is unreachable`; the V-8.2 golden moved, the row closed. |
 | 3 | **Plain-mutation change rows**: document the boundary (recommended A) | **This section.** The C-3 invariant is scoped to **wire-reachable mutations**: the 11 CRUD routes and the four checked overrides write their `:Change` row inside the mutation transaction. The plain `create/update/propose/merge_fact`, `add_triple`, `set_reference_state`, `re_sync_embed`, plain community/entity operations and `re_derive_community` are **not** change rows, because no route in the 22-route surface calls them. **Rule for a future route:** the route and its mutation's change row land together (the fold is one transaction, per C-3); until then, the feed makes no claim about them. |
 | 4 | **Binary field**: implement the real coarse-to-fine first pass | **U12** (`0d0693f`): the sign-quantized `binary_sig` property, the Hamming pool, the full-cosine re-rank; the honest O(N)-scan cost is recorded in §24.7 (pool-capped, it beats the uncapped second pass but not relate's ANN). |
