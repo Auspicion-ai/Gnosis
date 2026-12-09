@@ -774,8 +774,15 @@ impl RelateStore {
 
         // Edge states are derived for `state: None`, non-cross-wiki edges — the
         // landed rule (`derive_unstated_reference_states`).
+        // §4.2.7.5 / GRAPH-OWNS-RELATION-AND-MERGE: a `Relation` edge whose
+        // same-document endpoint vanished from the replaced graph is pruned, so a
+        // removed end-point removes the triple (never a zombie). A cross-document
+        // endpoint is left to the owning document's own pass (the landed rule).
         let mut edge_rows: Vec<Value> = Vec::new();
         for (ord, edge) in graph.edges.iter().enumerate() {
+            if relation_edge_is_pruned(edge, document_id, &graph.nodes) {
+                continue;
+            }
             let mut state = self.derive_edge_state(edge, document_id, &node_map)?;
             if let Some(s) = reconciled_states.get(&(
                 edge.source.0.clone(),
@@ -2787,7 +2794,10 @@ impl RelateStore {
         options: &DeclareCommunityOptions,
         authorship: &Authorship,
     ) -> SpikeResult<Community> {
-        self.require_wiki(&options.wiki_id)?;
+        // §3.7 route 1 (A2): an unknown `wikiId` is **accepted silently** — the
+        // wiki is never looked up (the legacy engine's measured behaviour; the
+        // contract pins it). `get_community_context` reads the wiki from the
+        // community record, so `WikiNotFound` cannot fire (F-2 / NEG-5).
         if node_ids.is_empty() {
             return Err(SpikeError::Store(StoreError::ValidationError(
                 "a community requires at least one member node".into(),
@@ -3215,7 +3225,8 @@ impl RelateStore {
         options: &DeclareCommunityOptions,
         authorship: &Authorship,
     ) -> SpikeResult<(Community, u64)> {
-        self.require_wiki(&options.wiki_id)?;
+        // §3.7 route 1 (A2): the same silent dangling-wiki acceptance as
+        // `declare_community` — the wiki is never looked up.
         if node_ids.is_empty() {
             return Err(SpikeError::Store(StoreError::ValidationError(
                 "a community requires at least one member node".into(),
@@ -5063,6 +5074,23 @@ fn edge_id(edge: &Edge) -> String {
         edge.target.1 .0,
         edge_kind_str(edge.kind)
     )
+}
+
+/// GRAPH-OWNS-RELATION-AND-MERGE (§4.2.7.5): a `Relation` edge whose subject or
+/// object node no longer exists in the (replaced) graph is pruned. A removed
+/// end-point removes the triple; an edge between two retained nodes survives.
+/// Only same-document endpoints are decided here — a cross-document endpoint is
+/// left to the owning document's own pruning pass (the landed rule).
+fn relation_edge_is_pruned(edge: &Edge, document_id: &DocumentId, nodes: &[Node]) -> bool {
+    if edge.kind != EdgeKind::Relation {
+        return false;
+    }
+    let source_vanished =
+        edge.source.0 == *document_id && !nodes.iter().any(|n| n.node_id == edge.source.1);
+    if source_vanished {
+        return true;
+    }
+    edge.target.0 == *document_id && !nodes.iter().any(|n| n.node_id == edge.target.1)
 }
 
 /// Decode one JSON-encoded id array written by `record_change`.

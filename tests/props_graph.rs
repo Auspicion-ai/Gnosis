@@ -36,9 +36,8 @@ use std::sync::Arc;
 
 use gnosis::{
     CreateDocumentRequest, DeclareCommunityOptions, DocumentId, Edge, EdgeKind, GetTriplesFilter,
-    Graph, LegacyStore, MergeFactsOptions, Node, NodeId, NodeKind, RagStore, ReferenceState,
-    ResolveEntitiesOptions, ResolveOptions, ResolvedFact, Store, Triple, TripleDirection,
-    UpdateDocumentRequest, WikiId,
+    Graph, MergeFactsOptions, Node, NodeId, NodeKind, ReferenceState, ResolveEntitiesOptions,
+    ResolveOptions, ResolvedFact, Store, Triple, TripleDirection, UpdateDocumentRequest, WikiId,
 };
 
 // ---------------------------------------------------------------------------
@@ -269,14 +268,6 @@ async fn new_doc(store: &Store, w: &WikiId, title: &str) -> gnosis::Document {
         .unwrap()
 }
 async fn apply_graph(store: &Store, doc: &gnosis::Document, graph: Graph) {
-    apply_graph_on(store, doc, graph).await;
-}
-
-/// U7 (`relate-cutover-spec.md` §19) — the same update, generic over the store,
-/// so the one LEGACY-ENGINE row (`p_sm1_cascade_survivor_over_prune_detector`)
-/// can still run on the oracle. Every other row reaches it through
-/// `apply_graph` on `gnosis::Store`.
-async fn apply_graph_on<S: RagStore + ?Sized>(store: &S, doc: &gnosis::Document, graph: Graph) {
     let cur = store.get_document(&doc.document_id).await.unwrap();
     store
         .update_document(
@@ -1731,13 +1722,11 @@ fn assert_topological(
 // that sub-assertion, but is caught here because a→b must SURVIVE.
 #[tokio::test]
 async fn p_sm1_cascade_survivor_over_prune_detector() {
-    // U7 (`relate-cutover-spec.md` §19) — **LEGACY-ENGINE row, kept on the
-    // oracle.** The claim is that a relation listed with a vanished endpoint
-    // (`c→b` after `c` is removed) is pruned by the update's cascade. The relate
-    // adapter keeps that dangling relation, so the claim is the legacy engine's
-    // own behaviour (a parity divergence recorded in §19, not weakened here).
-    // Every other row of this target runs on `gnosis::Store`.
-    let store = LegacyStore::new();
+    // U8 (`relate-cutover-spec.md` §20) — **migrated to the adapter.** §4.2.7.5
+    // and P-SM-1's generator note pin the legacy rule: a relation edge touching a
+    // REMOVED endpoint is pruned, an edge between RETAINED nodes survives. U8
+    // ported that cascade (`relation_edge_is_pruned`) to the adapter.
+    let store = Store::new();
     let w = store.create_wiki("w").await.unwrap().wiki_id;
     let doc = store
         .create_document(
@@ -1750,7 +1739,7 @@ async fn p_sm1_cascade_survivor_over_prune_detector() {
         )
         .await
         .unwrap();
-    apply_graph_on(
+    apply_graph(
         &store,
         &doc,
         content_only_graph(&doc.document_id, &["a", "b", "c"]),
@@ -1763,7 +1752,7 @@ async fn p_sm1_cascade_survivor_over_prune_detector() {
 
     // Seed the doc graph with relations a→b and c→b (as graph-owned Relation
     // edges, mirroring what `addTriple` records).
-    apply_graph_on(
+    apply_graph(
         &store,
         &doc,
         Graph {
@@ -1795,7 +1784,7 @@ async fn p_sm1_cascade_survivor_over_prune_detector() {
     // "Remove only c": replace the graph with a & b retained and all relations
     // STILL LISTED (the cascade must decide which to prune). c→b has a vanished
     // end-point and must be pruned; a→b has both endpoints retained and survives.
-    apply_graph_on(
+    apply_graph(
         &store,
         &doc,
         Graph {

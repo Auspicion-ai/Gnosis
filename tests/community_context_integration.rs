@@ -8,7 +8,7 @@
 //! every assertion below fails at runtime until the Implementer lands the real
 //! pre-joined read. *(U7, `relate-cutover-spec.md` §19: that RED-stage sentence
 //! is the dated record; the target now runs on the relate adapter
-//! `gnosis::Store`, except the two ghost-wiki rows kept on the oracle.)*
+//! `gnosis::Store`.)*
 //!
 //! ## State enumeration (from the contract)
 //!
@@ -34,8 +34,8 @@ use std::sync::Arc;
 
 use gnosis::{
     CommunityId, CreateDocumentRequest, DeclareCommunityOptions, DocumentId, Edge, EdgeKind, Graph,
-    LegacyStore, Node, NodeId, NodeKind, RagStore, ReferenceState, Store, StoreError,
-    UpdateDocumentRequest, WikiId,
+    Node, NodeId, NodeKind, RagStore, ReferenceState, Store, StoreError, UpdateDocumentRequest,
+    WikiId,
 };
 
 // ---------------------------------------------------------------------------
@@ -613,13 +613,11 @@ async fn f1_unknown_community_is_community_not_found() {
 // ---------------------------------------------------------------------------
 #[tokio::test]
 async fn f2_wiki_not_found_cannot_fire() {
-    // U7 (`relate-cutover-spec.md` §19) — **LEGACY-ENGINE row, kept on the
-    // oracle.** The claim below is that `declare_community` does not validate
-    // the wiki exists, so a ghost `wiki_id` is tolerated. That tolerance is the
-    // legacy engine's own behaviour: the relate adapter refuses the declaration
-    // with `WikiNotFound` (a parity divergence recorded in §19, not weakened
-    // here). The 13 other rows of this target run on `gnosis::Store`.
-    let store = Arc::new(LegacyStore::new());
+    // U8 (`relate-cutover-spec.md` §20) — **migrated to the adapter.** §3.7
+    // route 1 (A2) pins the legacy behaviour: `declare_community` never looks
+    // the wiki up, so a ghost `wiki_id` is accepted and the accessor answers
+    // `Ok` (F-2). U8 removed the adapter's wiki guard to honor that contract.
+    let store = Arc::new(Store::new());
     // Declare a community whose `wiki_id` is a wiki that was NEVER created as a
     // wiki. `declare_community` does not validate the wiki exists, so the
     // community record carries a `wiki_id` that is otherwise unknown. The
@@ -683,9 +681,9 @@ async fn neg4_unknown_community_not_found_with_others_present() {
 // ---------------------------------------------------------------------------
 #[tokio::test]
 async fn neg5_ghost_wiki_never_wiki_not_found() {
-    // U7 §19 — LEGACY-ENGINE row, kept on the oracle for the same reason as
-    // `f2_wiki_not_found_cannot_fire`: ghost-wiki tolerance is legacy-only.
-    let store = Arc::new(LegacyStore::new());
+    // U8 §20 — migrated to the adapter with `f2_wiki_not_found_cannot_fire`:
+    // ghost-wiki tolerance is now the adapter's behaviour too (§3.7 route 1).
+    let store = Arc::new(Store::new());
     // A community whose `wiki_id` is a wiki that was NEVER created as a wiki.
     // `declare_community` does not validate the wiki exists, so the community
     // record carries a `wiki_id` that is otherwise unknown. The accessor reads
