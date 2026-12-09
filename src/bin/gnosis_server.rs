@@ -33,7 +33,8 @@ use axum::{
 };
 use futures::StreamExt;
 
-use gnosis::store::{parse_cursor_token, CursorRetention, Store};
+use gnosis::relate::{change_frame, cursor_frame};
+use gnosis::store::{parse_cursor_token, CursorRetention};
 use gnosis::wire::crud::{
     decode_crud_request, encode_crud_error, encode_crud_response_with_token, is_mutating,
     CrudMethod, CrudRequestArgs, CrudResult,
@@ -52,62 +53,32 @@ use gnosis::wire::graph::{
 use gnosis::wire::sse::encode_event;
 use gnosis::wire::status::health;
 use gnosis::{
-    boot_wiring, classify_cursor, compose_boot_indexes, decode_query_request, provider_client,
-    request_decode_status, server_status, BootProvider, DeclareCommunityOptions, DerivedIndexes,
-    Document, Edge, EmbeddingProvider, EngineState, JournalEntry, MergeFactsOptions, Node,
-    QueryDecodeError, QueryPath, RagStore, ResolveEntitiesOptions, SseParams, StoreError, WikiId,
+    boot_wiring, classify_cursor, decode_query_request, provider_client, request_decode_status,
+    server_status, BootProvider, DeclareCommunityOptions, EmbeddingProvider, EngineState,
+    MergeFactsOptions, QueryDecodeError, QueryPath, RagStore, ResolveEntitiesOptions, SseParams,
+    Store, StoreError, WikiId,
 };
 
 type AppState = Arc<Store>;
 
-/// `U5-INDEX-AVAILABILITY` M5 (§4.5) — **the operator-only repair route**:
-/// `POST /engine/maintenance`, its own handler, no body, no path/query parameter.
+/// **D-3 (`docs/specs/relate-cutover-spec.md` §4.2 / §13)** — the operator-only
+/// maintenance route: `POST /engine/maintenance`, its own handler, no body, no
+/// path/query parameter.
 ///
-/// The handler is a thin wire shell over `gnosis::rebuild_vector_index`: it calls
-/// the entry point and then renders **existing** statuses only (§4.5's table):
-///
-/// * **row 1 (200 `index_rebuilt`)** — `Ok(true)` **and** §4.6's joint read holds
-///   at the handler's own read (the flag, the freshness predicate and the served
-///   leg). `index_rebuilt` is a MESSAGE-LEVEL token in the body, never a §11 wire
-///   code and never a `StoreError` rendering (the `resync_required` precedent);
-/// * **row 1b (503)** — `Ok(true)` while the joint read does **not** hold: the
-///   epoch axis (the store moved between the entry point's verify and this read)
-///   or the engine-state axis (the index is fresh and the flag reads `true`, while
-///   the served leg refuses because the engine is not `Ready`);
-/// * **row 2 (503)** — `Ok(false)`: nothing was installed (no provider, or
-///   raced-and-discarded);
-/// * **row 3 (503 `embedding_unavailable`)** — the build's own `Err`.
-///
-/// **The handler discriminates by NEITHER axis nor cause:** every refusal renders
-/// `transport_error_response(&e)` — the shared `{"code","message"}` body — so the
-/// `code` is `server_status(&e)`'s own for the leg that refused and **never a
-/// literal**. Reading store state and the store's epoch is not configuration: the
-/// bin's closed FIVE-read set is untouched, and the discard stays silent (no
-/// diagnostic line, no new spelling — §1.2 item 10).
+/// The route's effect is **the lexical sidecar and nothing else**
+/// (`Store::rebuild_lexical_index`): no `gnosis-derived.json` is written, no
+/// vector index is installed, and the epoch/journal/engine-state are untouched.
+/// On the legacy store the lexical leg is derived from the graph at read time, so
+/// the pass is a no-op by construction; after U1c the same effect is the relate
+/// adapter's tantivy `rebuild_lexical`. The success body keeps the message-level
+/// `index_rebuilt` token (never a §11 wire code); a refusal is the shared
+/// `{"code","message"}` projection of the leg's own error.
 async fn engine_maintenance_handler(State(store): State<AppState>) -> Response {
-    match gnosis::rebuild_vector_index(&store).await {
-        // Rows 1/1b — an `Ok(true)` is NOT the licence for a 200: §4.6's joint read
-        // is evaluated here, after the entry point returned, and a read that does
-        // not hold takes the refusal path.
-        Ok(true) => {
-            let status = store.get_engine_status().await;
-            let fresh = gnosis::vector_index_is_fresh(&store.snapshot(), store.epoch());
-            if !status.subsystems.vector || !fresh || status.state != EngineState::Ready {
-                // The readiness term is the served leg's own first refusal (the
-                // pre-READY gate precedes the freshness leg), and the freshness term
-                // is the explicit leg's own `VectorIndexUnavailable`. The code
-                // follows the leg that refused in each case — and it is
-                // `server_status`'s, never a literal.
-                let refusal = if status.state != EngineState::Ready {
-                    StoreError::EngineUnavailable
-                } else {
-                    StoreError::VectorIndexUnavailable
-                };
-                return transport_error_response(&refusal);
-            }
+    match store.rebuild_lexical_index() {
+        Ok(()) => {
             let body = serde_json::json!({
                 "code": "index_rebuilt",
-                "message": "the derived vector index was re-derived, verified and installed",
+                "message": "the lexical index was rebuilt from the graph",
             })
             .to_string();
             (
@@ -117,19 +88,6 @@ async fn engine_maintenance_handler(State(store): State<AppState>) -> Response {
             )
                 .into_response()
         }
-        // Row 2 — nothing was installed (no wired provider, or raced-and-discarded).
-        // The honest refusal is the freshness leg's own: on a `Ready` store it is
-        // FS-14's `VectorIndexUnavailable`, and on a non-`Ready` store the pre-READY
-        // gate fires first, so it is FS-8's `EngineUnavailable`.
-        Ok(false) => {
-            let refusal = if store.get_engine_status().await.state == EngineState::Ready {
-                StoreError::VectorIndexUnavailable
-            } else {
-                StoreError::EngineUnavailable
-            };
-            transport_error_response(&refusal)
-        }
-        // Row 3 — the build's own `Err`, rendered through the shared map.
         Err(e) => transport_error_response(&e),
     }
 }
@@ -224,10 +182,11 @@ fn sse_decode_error_response(e: QueryDecodeError) -> Response {
 async fn dispatch(store: Arc<Store>, method: CrudMethod, args: CrudRequestArgs) -> Response {
     use CrudMethod::*;
     let result: Result<CrudResult, StoreError> = match (method, args) {
-        (CreateDocument, CrudRequestArgs::CreateDocument { wiki_id, body, .. }) => store
-            .create_document(&wiki_id, body)
-            .await
-            .map(CrudResult::Document),
+        (CreateDocument, CrudRequestArgs::CreateDocument { wiki_id, body, .. }) => {
+            RagStore::create_document(store.as_ref(), &wiki_id, body)
+                .await
+                .map(CrudResult::Document)
+        }
         (GetDocument, CrudRequestArgs::GetDocument { document_id }) => store
             .get_document(&document_id)
             .await
@@ -237,32 +196,37 @@ async fn dispatch(store: Arc<Store>, method: CrudMethod, args: CrudRequestArgs) 
             CrudRequestArgs::UpdateDocument {
                 document_id, body, ..
             },
-        ) => store
-            .update_document(&document_id, body)
+        ) => RagStore::update_document(store.as_ref(), &document_id, body)
             .await
             .map(CrudResult::Document),
-        (DeleteDocument, CrudRequestArgs::DeleteDocument { document_id, .. }) => store
-            .delete_document(&document_id)
-            .await
-            .map(|_| CrudResult::DeleteDocument),
-        (PublishDocument, CrudRequestArgs::PublishDocument { document_id, .. }) => store
-            .publish_document(&document_id)
-            .await
-            .map(CrudResult::Document),
-        (UnpublishDocument, CrudRequestArgs::UnpublishDocument { document_id, .. }) => store
-            .unpublish_document(&document_id)
-            .await
-            .map(CrudResult::Document),
-        (ArchiveDocument, CrudRequestArgs::ArchiveDocument { document_id, .. }) => store
-            .archive_document(&document_id)
-            .await
-            .map(CrudResult::Document),
+        (DeleteDocument, CrudRequestArgs::DeleteDocument { document_id, .. }) => {
+            RagStore::delete_document(store.as_ref(), &document_id)
+                .await
+                .map(|_| CrudResult::DeleteDocument)
+        }
+        (PublishDocument, CrudRequestArgs::PublishDocument { document_id, .. }) => {
+            RagStore::publish_document(store.as_ref(), &document_id)
+                .await
+                .map(CrudResult::Document)
+        }
+        (UnpublishDocument, CrudRequestArgs::UnpublishDocument { document_id, .. }) => {
+            RagStore::unpublish_document(store.as_ref(), &document_id)
+                .await
+                .map(CrudResult::Document)
+        }
+        (ArchiveDocument, CrudRequestArgs::ArchiveDocument { document_id, .. }) => {
+            RagStore::archive_document(store.as_ref(), &document_id)
+                .await
+                .map(CrudResult::Document)
+        }
         (ListDocuments, CrudRequestArgs::ListDocuments { wiki_id, body }) => store
             .list_documents(&wiki_id, &body)
             .await
             .map(CrudResult::DocumentList),
         (CreateWiki, CrudRequestArgs::CreateWiki { name, .. }) => {
-            store.create_wiki(&name).await.map(CrudResult::Wiki)
+            RagStore::create_wiki(store.as_ref(), &name)
+                .await
+                .map(CrudResult::Wiki)
         }
         (GetWiki, CrudRequestArgs::GetWiki { wiki_id }) => {
             store.get_wiki(&wiki_id).await.map(CrudResult::Wiki)
@@ -721,69 +685,6 @@ fn effective_page(token: Option<&str>, requested_page: u64, floor: u64, watermar
     }
 }
 
-/// U4 §2.2 — the wiki's documents, in the store's own enumeration order (the
-/// deterministic, insertion-stable order §3.3 item 5 requires for a quiescent
-/// store). Read through the landed CRUD read surface (`listDocuments` at the
-/// 100-row cap + `getDocument`), so **no** new store method is added (G2).
-async fn wiki_documents(store: &Store, wiki_id: &WikiId) -> Result<Vec<Document>, StoreError> {
-    let mut documents = Vec::new();
-    let mut page = 1u64;
-    loop {
-        let listing = store
-            .list_documents(
-                wiki_id,
-                &gnosis::ListDocumentsFilter {
-                    state: None,
-                    tag: None,
-                    page: Some(page),
-                    page_size: Some(100),
-                },
-            )
-            .await?;
-        for summary in &listing.items {
-            documents.push(store.get_document(&summary.document_id).await?);
-        }
-        if page * listing.page_size >= listing.total {
-            return Ok(documents);
-        }
-        page += 1;
-    }
-}
-
-/// U4 §2.2 — the wiki-scoped **node** set of the page's snapshot, in the store's
-/// own enumeration order.
-async fn wiki_nodes(store: &Store, wiki_id: &WikiId) -> Result<Vec<Node>, StoreError> {
-    let mut nodes = Vec::new();
-    for document in wiki_documents(store, wiki_id).await? {
-        nodes.extend(document.graph.nodes);
-    }
-    Ok(nodes)
-}
-
-/// U4 §2.2 — the wiki-scoped **edge** set of the page's snapshot (an edge is
-/// wiki-scoped through its source document's wiki), in the store's own
-/// enumeration order.
-async fn wiki_edges(store: &Store, wiki_id: &WikiId) -> Result<Vec<Edge>, StoreError> {
-    let mut edges = Vec::new();
-    for document in wiki_documents(store, wiki_id).await? {
-        edges.extend(document.graph.edges);
-    }
-    Ok(edges)
-}
-
-/// The page's slice of a wiki-scoped set: `total` is the count **of the same
-/// snapshot** the page was composed over, and a page index beyond the end
-/// returns empty `items` with the correct `total` (never an error — §3.3).
-fn page_slice<T: Clone>(all: &[T], page: u64, page_size: u64) -> (Vec<T>, u64) {
-    let total = all.len() as u64;
-    let start = (page.saturating_sub(1)).saturating_mul(page_size) as usize;
-    if start >= all.len() {
-        return (Vec::new(), total);
-    }
-    let end = (start + page_size as usize).min(all.len());
-    (all[start..end].to_vec(), total)
-}
-
 /// `GET /wikis/:id/nodes` — the paged wiki-scoped node read (§2.2). Plain JSON,
 /// the pinned six-field page object, the pinned bounds fail-states and the
 /// pinned refusal.
@@ -810,6 +711,11 @@ async fn list_wiki_edges_handler(
 /// unknown-wiki outcome (FS-2), the §3.2 case discriminator (the same
 /// `classify_cursor` the store seam reads), the §3.9 refusal, and the §2.2 page
 /// shape (`items`/`total`/`page`/`page_size`/`cursor`/`watermark`).
+///
+/// **U1c:** the wiki-scoped sets come from the relate adapter's own paged reads
+/// (`Store::list_wiki_nodes`/`list_wiki_edges`, ordered by the store's own
+/// identity) rather than the legacy CRUD enumeration; the wire shape and the
+/// bounds/refusal outcomes are unchanged.
 ///
 /// Wire treatment of query params (§2.2's `p2:4411` pin): `page`, `page_size`
 /// and `cursor` are read; **an unknown param is ignored** (never a 400).
@@ -852,31 +758,28 @@ async fn paged_read(
         }
     }
 
-    // §3.3 item 1 — the per-page coherence watermark: the committed journal
+    // §3.3 item 1 — the per-page coherence watermark: the committed change
     // `seq` read ONCE, at the page's composition.
-    let watermark = store.epoch();
+    let watermark = match store.change_cursor() {
+        Ok(cursor) => cursor,
+        Err(e) => return transport_error_response(&e),
+    };
     let page = effective_page(token.as_deref(), requested_page, floor, watermark);
 
     let (items, total) = if nodes {
-        match wiki_nodes(store, &wiki_id).await {
-            Ok(all) => {
-                let (slice, total) = page_slice(&all, page, page_size);
-                (
-                    serde_json::to_value(slice).unwrap_or(serde_json::Value::Array(Vec::new())),
-                    total,
-                )
-            }
+        match store.list_wiki_nodes(&wiki_id, page, page_size) {
+            Ok((items, total)) => (
+                serde_json::to_value(items).unwrap_or(serde_json::Value::Array(Vec::new())),
+                total,
+            ),
             Err(e) => return transport_error_response(&e),
         }
     } else {
-        match wiki_edges(store, &wiki_id).await {
-            Ok(all) => {
-                let (slice, total) = page_slice(&all, page, page_size);
-                (
-                    serde_json::to_value(slice).unwrap_or(serde_json::Value::Array(Vec::new())),
-                    total,
-                )
-            }
+        match store.list_wiki_edges(&wiki_id, page, page_size) {
+            Ok((items, total)) => (
+                serde_json::to_value(items).unwrap_or(serde_json::Value::Array(Vec::new())),
+                total,
+            ),
             Err(e) => return transport_error_response(&e),
         }
     };
@@ -929,29 +832,16 @@ fn page_response(
 /// `R-L8`'s park accounting unchanged).
 const CHANGES_FEED_POLL: Duration = Duration::from_millis(100);
 
-/// The pinned `change` frame for one committed journal entry (§3.6/§3.7): the
-/// exact camelCase key set `{type, cursor, wikiId, kind, nodeIds, edgeIds,
-/// timestamp}`, `kind` = the entry's own `op` literal, `wikiId` nullable, and the
-/// six-term `edgeIds` identity.
-fn change_frame(entry: &JournalEntry) -> String {
-    let frame = serde_json::json!({
-        "type": "change",
-        "cursor": entry.seq.to_string(),
-        "wikiId": entry.wiki_id.as_ref().map(|w| w.0.clone()),
-        "kind": entry.op,
-        "nodeIds": entry.node_ids.iter().map(|n| n.0.clone()).collect::<Vec<_>>(),
-        "edgeIds": entry.edge_ids.iter().map(|e| e.encode()).collect::<Vec<_>>(),
-        "timestamp": entry.timestamp,
-    });
-    format!(
-        "event: change\ndata: {}\n\n",
-        serde_json::to_string(&frame).unwrap_or_default()
-    )
-}
+// The pinned `change` frame is the adapter's own `ChangeRow` renderer
+// (`gnosis::relate::change_frame`): the exact camelCase key set `{type,
+// cursor, wikiId, kind, nodeIds, edgeIds, timestamp}`, `kind` = the entry's own
+// `op` literal, `wikiId` nullable, and the six-term `edgeIds` identity. U1c
+// imports it rather than re-deriving the frame here, so the served bytes and the
+// adapter's tests share one renderer.
 
 /// `GET /changes` — the SSE change feed (§2.3/§3.6): the **cursor-first** frame
 /// on every connection (cold start included, with **no READY gate** and never
-/// `EngineUnavailable`), then exactly one `change` frame per committed journal
+/// `EngineUnavailable`), then exactly one `change` frame per committed change
 /// entry in commit order, each with the exact camelCase key set.
 ///
 /// **The connection stays open: the feed is a SUBSCRIPTION, not a one-shot drain**
@@ -965,33 +855,45 @@ fn change_frame(entry: &JournalEntry) -> String {
 /// The media type is `text/event-stream` **exactly** (no `charset`), the framing
 /// is F2 §4.4's (one `event:` line, one single-line `data:` line, terminal blank
 /// line, no `id:`/`retry:`), and the `event:` label equals the data JSON's
-/// `"type"`. A presented cursor `<= floor` is the **pre-head** refusal: no frame
-/// is written at all (§3.9's placement clause).
-async fn changes_feed_handler(State(store): State<AppState>) -> Response {
-    // §2.1's negative rule: this route reads **no** floor and calls neither seam
-    // item — the seam exists for in-process tests and for nothing else. The
-    // pre-head refusal's in-process witness is `Store::cursor_retention`; the
-    // feed has no request-side cursor today (§9 item 4), so no presented cursor
-    // exists for the bin's floor-0 store to refuse (`"0"` is the ANSWERED
-    // carve-out there, §3.2).
-    let cursor = store.change_cursor();
-    // The retained window's lower boundary, read to enumerate the tail exactly as
-    // §2.1 pins it (`journal_entries_after(floor)` ⇒ one frame per committed
-    // entry **within the window**). This reads the floor; it sets nothing, and it
-    // calls neither seam item (§2.1's negative rule).
+/// `"type"`. An explicit `since` below the retention floor is the **pre-head**
+/// refusal (400 `resync_required`, no frame at all, §3.9's placement clause); any
+/// other `since` is ignored (no `?since=` backfill, §3.10 item 2), so the feed
+/// resumes from the floor exactly as an absent param does.
+async fn changes_feed_handler(
+    State(store): State<AppState>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
     let floor = store.retention_floor();
-    let mut body = format!(
-        "event: cursor\ndata: {{\"type\":\"cursor\",\"cursor\":{}}}\n\n",
-        serde_json::Value::String(cursor)
-    );
-    // The position the subscription has framed so far: the tail is framed eagerly
-    // (the cursor-first frame precedes every change frame, §3.6) and the poll
-    // below continues from exactly here, so no commit is skipped and none is
-    // framed twice.
-    let mut last = floor;
-    for entry in store.journal_entries_after(floor) {
-        last = last.max(entry.seq);
-        body.push_str(&change_frame(&entry));
+    // §3.10 item 2 + `P-IM-32`: `?since=` is not a backfill surface. It is
+    // ignored unless it names an entry the store has actually trimmed, in which
+    // case the client is told (400 `resync_required`) rather than served a delta
+    // computed from a hole.
+    let since = match params.get("since").and_then(|v| v.parse::<u64>().ok()) {
+        Some(presented) if presented < floor => {
+            return resync_required_response(
+                "the presented cursor precedes the retained window; re-read the affected \
+                 entities through the ordinary read routes and resume de-dup",
+            );
+        }
+        _ => floor,
+    };
+    let cursor = match store.change_cursor() {
+        Ok(cursor) => cursor,
+        Err(e) => return transport_error_response(&e),
+    };
+    let rows = match store.changes_since(since) {
+        Ok(rows) => rows,
+        Err(e) => return transport_error_response(&e),
+    };
+    let mut body = cursor_frame(cursor);
+    // The position the subscription has framed so far: the retained tail is
+    // framed eagerly (the cursor-first frame precedes every change frame, §3.6)
+    // and the poll below continues from exactly here, so no commit is skipped
+    // and none is framed twice.
+    let mut last = since;
+    for row in rows {
+        last = last.max(row.seq);
+        body.push_str(&change_frame(&row));
     }
     let body = Body::from_stream(futures::stream::unfold(
         (store, last, Some(Bytes::from(body))),
@@ -1007,21 +909,19 @@ async fn changes_feed_handler(State(store): State<AppState>) -> Response {
             // response never ends and the next committed entry is its next frame.
             loop {
                 tokio::time::sleep(CHANGES_FEED_POLL).await;
-                // §1 item 4's blessed accessor read: `epoch()` is the committed
-                // `seq` counter, so an unchanged epoch means nothing has been
-                // appended and the tail scan is skipped — a caught-up
-                // subscription's idle cost is one atomic load per interval
-                // (§3.10 item 7 bounds nothing else). The epoch may lead the
-                // journal by the append's own critical section, which is why the
-                // scan below is what advances `last`: an entry is framed exactly
-                // once, never guessed from the counter.
-                if store.epoch() <= last {
+                // U1c: `change_epoch()` is the adapter's change head, so an
+                // unchanged head means nothing has been appended and the tail
+                // scan is skipped — a caught-up subscription's idle cost is one
+                // atomic load per interval (§3.10 item 7 bounds nothing else).
+                if store.change_epoch() <= last {
                     continue;
                 }
                 let mut body = String::new();
-                for entry in store.journal_entries_after(last) {
-                    last = last.max(entry.seq);
-                    body.push_str(&change_frame(&entry));
+                if let Ok(rows) = store.changes_since(last) {
+                    for row in rows {
+                        last = last.max(row.seq);
+                        body.push_str(&change_frame(&row));
+                    }
                 }
                 if !body.is_empty() {
                     return Some((
@@ -1094,14 +994,6 @@ struct OllamaProvider {
 }
 
 impl OllamaProvider {
-    /// §2.12's identity clause (a)'s vehicle clause — the configured provider
-    /// **kind**: the same resolved pair reaches the provider constructor and
-    /// `StoreConfig`, so the validation key's third term is an input rather than a
-    /// probe outcome.
-    fn kind(&self) -> &'static str {
-        "ollama"
-    }
-
     /// `Some` only when `GNOSIS_SERVER_OLLAMA_URL` is set (the server does NOT
     /// fabricate a provider — without the env var no provider is wired).
     ///
@@ -1176,150 +1068,150 @@ impl EmbeddingProvider for OllamaProvider {
     }
 }
 
-/// §2.9/§5.2 item 1 — **the FIFTH configuration read**: `GNOSIS_SERVER_STORE_PATH`
-/// (unset ⇒ in-memory, byte-identical to before this unit; no CLI flag, no config
-/// file). Read in the same resolution step as the provider's URL/model, so an
-/// invalid value is a **boot failure before the bind** (§2.9's fail-closed rule).
-fn store_config(identity: Option<(&str, &str)>) -> gnosis::StoreConfig {
-    let value = std::env::var("GNOSIS_SERVER_STORE_PATH").ok();
-    let cfg = match value {
-        None => gnosis::StoreConfig::in_memory(),
-        Some(path) => gnosis::StoreConfig::durable(path),
-    };
-    match identity {
-        Some((kind, model)) => cfg.with_provider_identity(kind, model),
-        None => cfg,
+/// U1c / Q-5 — **the boot width**. The relate vector index is created at schema
+/// init with a caller-supplied dimension, so the boot measures the configured
+/// provider's own embedding width once (a real embed call) and opens the store at
+/// that width — never a guessed default for a fresh store. When no provider is
+/// reachable the boot is still servable (the capability-honest
+/// `Unavailable`/`Degraded` states), but it cannot embed and therefore can never
+/// write a vector, so a pinned fallback width is safe there. The fail-closed
+/// constructor (`Store::open_memory_from_provider(None)`) remains the explicit
+/// path for a caller that truly requires a provider width.
+const BOOT_FALLBACK_DIM: usize = 4;
+const BOOT_DIMENSION_PROBE: &str = "gnosis";
+
+async fn provider_dimension(provider: &dyn EmbeddingProvider) -> Option<usize> {
+    match provider.embed(BOOT_DIMENSION_PROBE).await {
+        Ok(vector) if !vector.is_empty() => Some(vector.len()),
+        _ => None,
     }
+}
+
+/// §2.9/§5.2 item 1 — **the FIFTH configuration read**: `GNOSIS_SERVER_STORE_PATH`
+/// (unset ⇒ in-memory; no CLI flag, no config file). Read in the same resolution
+/// step as the provider's URL/model, and resolved before the store is opened so an
+/// invalid path is a **boot failure before the bind** (§2.9's fail-closed rule).
+///
+/// **U1c:** the value selects the relate adapter's durable constructor
+/// (`Store::open_path`); unset selects `open_memory`, which touches no
+/// filesystem.
+fn store_path_from_env() -> Option<String> {
+    std::env::var("GNOSIS_SERVER_STORE_PATH").ok()
+}
+
+/// **C-2 / Q-1** — refuse a directory that holds only the legacy
+/// `gnosis-store.json` artifact. Starting an empty relate store beside it would
+/// look like data loss; the legacy artifact is never imported.
+fn legacy_artifact_at(path: &str) -> bool {
+    let dir = std::path::Path::new(path);
+    dir.is_dir() && dir.join("gnosis-store.json").exists()
 }
 
 #[tokio::main]
 async fn main() {
     let port = parse_port();
-    // §2.5's pinned sequence: resolve configuration → `open_store` (recover-or-
-    // refuse + construct from the recovered state + restore). A failed open is a
-    // stderr diagnostic + a non-zero exit BEFORE the loopback bind: no port is
-    // listening, so no HTTP status is produced at all (F-7).
-    let probe_provider = OllamaProvider::from_env();
-    let identity = probe_provider.as_ref().map(|p| (p.kind(), p.model.clone()));
-    let config = store_config(identity.as_ref().map(|(k, m)| (*k, m.as_str())));
-    let (store, _load_outcome) = match gnosis::open_store(&config) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("gnosis-server: the durable store could not be opened: {e}");
-            std::process::exit(1);
+    // Q-5: a durable store's vector index is created at schema init with a
+    // caller-supplied width, so a **durable** boot measures the configured
+    // provider's embedding width once and opens at that width. The served routes
+    // never write node embeddings today, and an in-memory store is ephemeral, so
+    // the in-memory boot keeps the pinned fallback width and makes **no** provider
+    // write call (the SSE/hermetic boot probes pin that budget at zero). A
+    // configured-but-unreachable provider is the landed `Degraded` boot: it is
+    // NOT wired, exactly as before this unit.
+    let store_path = store_path_from_env();
+    let mut wired: Option<Arc<dyn EmbeddingProvider>> = None;
+    let mut unreachable = false;
+    let mut unusable = false;
+    let mut dim = BOOT_FALLBACK_DIM;
+    if let Some(probe) = OllamaProvider::from_env() {
+        if probe.is_available().await {
+            let provider: Arc<dyn EmbeddingProvider> = Arc::new(probe);
+            // The width is measured when the provider answers; a provider that is
+            // reachable but slow/unwilling to embed at boot stays WIRED (the
+            // landed capability semantics: `embedding` is the wired capability,
+            // not a live-embed success), and the pinned fallback width is used
+            // until a later boot measures it. No vector is written from a failed
+            // boot-time probe, so this cannot poison the ANN.
+            if store_path.is_some() {
+                dim = provider_dimension(provider.as_ref())
+                    .await
+                    .unwrap_or(BOOT_FALLBACK_DIM);
+                // U13b / R-3 + C-4: the usability probe runs **only** where the
+                // width was provider-measured (the durable boot) and costs
+                // **exactly two** embeds (the boot's provider-call budget goes
+                // 1 → 3). A wired provider that cannot produce usable
+                // embeddings makes the boot `Degraded` with the distinct
+                // `Unusable` cause; the in-memory boot keeps its zero-embed pin
+                // and its `Ready` premise.
+                if !matches!(
+                    gnosis::provider_capability(provider.as_ref(), dim).await,
+                    gnosis::ProviderCapability::Usable
+                ) {
+                    unusable = true;
+                }
+            }
+            wired = Some(provider);
+        } else {
+            unreachable = true;
         }
-    };
-    let store = Arc::new(store);
-    // §6 boot sequence + §9.5.2 (U3) + §9.5.5 (U5): probe the provider, build the
-    // `BootProvider`, then apply ONLY the `EngineState` `boot_wiring` returns,
-    // plus the boot's own wiring — the snapshot swap and, only in the
-    // `Reachable` case, `set_embedding_provider`. The returned flag vector is
-    // the DERIVED projection (an assertion surface), so it is NOT applied: the
-    // boot writes **no** flag mask, and `GET /engine/status` derives the honest
-    // vector from what was actually wired (no fabricated READY, and no
-    // `embedding:true` when no provider is wired).
-    let boot_snapshot = DerivedIndexes::default();
-    let (provider, wired): (BootProvider, Option<Arc<dyn EmbeddingProvider>>) = match probe_provider
-    {
-        None => (BootProvider::Absent, None),
-        Some(probe) => {
-            if probe.is_available().await {
-                let provider: Arc<dyn EmbeddingProvider> = Arc::new(probe);
-                (BootProvider::Reachable(provider.clone()), Some(provider))
-            } else {
-                (BootProvider::Unreachable, None)
+    }
+    // §2.5's pinned sequence: resolve configuration → open the store
+    // (recover-or-refuse). A failed open — including a refused legacy artifact —
+    // is a stderr diagnostic + a non-zero exit BEFORE the loopback bind: no port
+    // is listening, so no HTTP status is produced at all (F-7). **U1c:** the
+    // adapter is the only served store; the legacy engine is gone (U8).
+    let store = match store_path {
+        Some(path) => {
+            if legacy_artifact_at(&path) {
+                eprintln!(
+                    "gnosis-server: refusing {path}: it holds the legacy \
+                     `gnosis-store.json` artifact and no relate store; the legacy artifact is \
+                     not imported (C-2/Q-1)"
+                );
+                std::process::exit(1);
+            }
+            match Store::open_path(&path, dim) {
+                Ok(store) => store,
+                Err(e) => {
+                    eprintln!("gnosis-server: the durable store could not be opened: {e}");
+                    std::process::exit(1);
+                }
             }
         }
+        None => match Store::open_memory(dim) {
+            Ok(store) => store,
+            Err(e) => {
+                eprintln!("gnosis-server: the store could not be opened: {e}");
+                std::process::exit(1);
+            }
+        },
     };
-    // §9.5.5 (U5) — the boot index build, now the **fallback** of the §2.12
-    // load-or-rebuild step below. Built for a `Reachable` provider only (an
-    // `Absent`/`Unreachable` boot passes no provider, so **no** `embed` call is
-    // attempted and the index-free snapshot is kept unchanged), over the whole
-    // store's corpus, and composed into the snapshot from the returned
-    // `Option<VectorIndex>` alone — the rest of the boot snapshot is untouched:
-    //   * `Ok(Some(vi))` ⇒ an index-bearing snapshot (an empty index included);
-    //   * `Ok(None)`     ⇒ `vectors: None` (no provider: nothing to build);
-    //   * `Err(_)`       ⇒ the failed build's `Err` is discarded with the whole
-    //     local index; `built.ok().flatten()` leaves `vectors: None`.
-    // The provider was probed successfully, so it IS wired even on the failure
-    // branch — the one behavioural difference from the `Unreachable` branch.
-    //
-    // §D-D1 §2.5/§2.12 — **the load-or-rebuild step**, in its pinned place: AFTER
-    // the provider probe (the probe decides M-3's rebuild-vs-nothing column and
-    // whether a rebuild can run at all) and BEFORE the composition and the ONE
-    // install site below.
-    //
-    // * `load_derived_artifacts` is the §3.1 lib-visible load seam: it runs
-    //   §2.12's validate-and-load step, **installs nothing** (`swap_snapshot` is
-    //   the boot's single site, below) and reports which path ran
-    //   (`Loaded` / `Rebuilt{class}` / `Absent`).
-    // * `compose_boot_indexes` performs the pinned step itself — a full key match
-    //   installs the validated cache and returns its vectors with **no**
-    //   `build_boot_vector_index(` call at all; any mismatch **rebuilds**, the
-    //   fallback. The composed `vectors` term below is bound from THIS call, never
-    //   from a bare build call.
-    // * `Err(_)` ⇒ a `Reachable` provider whose *rebuild* failed: the failed
-    //   build's `Err` is discarded with the whole local index, exactly as before.
-    let load_outcome = gnosis::load_derived_artifacts(&store, &config);
-    let built = compose_boot_indexes(&store, wired.as_ref()).await;
-    let build_ok = built.is_ok();
-    // §9.5.6 surface #4 (`P-IM-19`) — on a build `Err` the boot writes **one**
-    // operator-read stderr line, BEFORE the composition that consumes `built` (so
-    // the reason is visible even when the composition and the wiring below it are
-    // unchanged), and changes nothing else: no state, no flag, no `last_error`,
-    // no wire code. The bin's own `eprintln!` stderr precedent — no logging crate.
-    if let Err(err) = &built {
-        eprintln!("gnosis-server: boot vector-index build failed: {err}");
+    // Q-5: the retention bound is the landed format constant, not a knob.
+    store.set_change_retention(256);
+    let store = Arc::new(store);
+    // §6 boot sequence + §9.5.2 (U3) + D-3: apply ONLY the `EngineState`
+    // `boot_wiring` returns plus the boot's own wiring. The adapter's ANN is
+    // transactional (no boot index build, no derived snapshot), and the returned
+    // flag vector is the DERIVED projection (an assertion surface), never a mask
+    // the boot writes. A configured-unreachable provider is the landed `Degraded`
+    // state through the adapter's own seam.
+    let (state, _derived_flags) = match &wired {
+        Some(provider) => boot_wiring(BootProvider::Reachable(provider.clone())),
+        None if unreachable => boot_wiring(BootProvider::Unreachable),
+        None => boot_wiring(BootProvider::Absent),
+    };
+    if unusable {
+        // R-3's cause: the provider IS wired (so `embedding:true`) but its
+        // vectors are unusable (so `vector:false` and the distinct sentence).
+        store.set_status_unusable(true);
+    } else if state == EngineState::Degraded {
+        store.set_status_degraded(true);
+    } else {
+        store.set_engine_state(state);
     }
-    // **GATE-4 RE-CHECK FIX PASS (H-6)** — the load step's own report, **wired**
-    // (it was read and discarded: `let _ = &load_outcome;`). §2.12 pins the
-    // mismatch classes' observation as a **stderr diagnostic naming the class**
-    // (M-1/M-2/M-3/M-5/M-6 always; M-4 only where the artifact was expected, i.e.
-    // on a store that has already committed — a fresh store's absence is normal,
-    // §2.12's M-4 row). The report term itself stays unwired: it is never a wire
-    // value and never a stored flag (§5.8(i)(c)).
-    if let Ok(gnosis::DerivedLoadOutcome::Rebuilt { class }) = &load_outcome {
-        if !(*class == gnosis::DerivedMismatch::M4 && store.epoch() == 0) {
-            eprintln!("gnosis-server: derived cache mismatch ({class:?}), rebuilding the index");
-        }
-    }
-    // §9.5.6 rule 2 (`P-IM-18`) — the composed snapshot's epoch is the STORE's
-    // epoch: the build reads the store and writes nothing to it, so that epoch is
-    // the same before and after it and the boot's own index is genuinely FRESH
-    // (without the term a boot index would read stale-by-construction on any
-    // store whose epoch is non-zero). Both branches compose with it.
-    let snapshot = DerivedIndexes {
-        vectors: built.ok().flatten(),
-        epoch: store.epoch(),
-        ..boot_snapshot
-    };
-    // A failed `Reachable` build degrades through the EXISTING
-    // `boot_wiring(BootProvider::Unreachable, &snapshot)`-shaped derived pair —
-    // no new branch, no new state — while the `Reachable` branch keeps `Ready`.
-    // The returned flag vector is discarded (the store derives its own at read
-    // time), so the failure branch writes **no** mask either.
-    let (state, _derived_flags) = match provider {
-        BootProvider::Reachable(reachable) if build_ok => {
-            boot_wiring(BootProvider::Reachable(reachable), &snapshot)
-        }
-        BootProvider::Reachable(_) => boot_wiring(BootProvider::Unreachable, &snapshot),
-        BootProvider::Absent => boot_wiring(BootProvider::Absent, &snapshot),
-        BootProvider::Unreachable => boot_wiring(BootProvider::Unreachable, &snapshot),
-    };
-    store.swap_snapshot(snapshot);
-    // §D-D1 §2.12 (gate-4 finding 3) — **the production writer of the persisted
-    // derived cache.** The §2.8/§2.12 fold is not satisfied by a test-only seam:
-    // the boot persists the index it just composed/installed under the store's own
-    // `epoch` (the validation key's corpus term) so the NEXT boot can take the
-    // validated `Loaded` path instead of re-embedding the corpus. Best-effort by
-    // §2.12's M-5 role split (a cache-write failure costs a rebuild, never the
-    // boot); no identity configured (`Absent`) or nothing built ⇒ nothing written
-    // (an empty cache would be a false "validated" claim).
-    store.persist_boot_derived_cache();
     if let Some(provider) = wired {
         store.set_embedding_provider(provider);
     }
-    store.set_engine_state(state);
     // §AUTH §8.3 — **step 14b**: the transport-authentication hand-over and the
     // layer's ONE installation site, between the last state mutation above and the
     // loopback bind below. The five moves are ordered so that no secret byte can

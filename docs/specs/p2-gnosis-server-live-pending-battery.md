@@ -344,7 +344,7 @@ reranker:false}` with `state:"Ready"` and `lastError:null` — exactly the regis
 precisely what `vector:false` claims — so the honest flag and the leg's outcome are consistent rather than
 contradictory. The **configured-but-unreachable** boot was verified in the same pass: `state:"Degraded"`,
 `subsystems.embedding == false`, `vector:false`, `reranker:false`, core `true`, with the pinned
-`lastError` (`"a non-core subsystem (embedding/reranker) is unavailable"`) — the `P-IM-8`/V-8.2 pair. **U3's
+`lastError` (`"a non-core subsystem (embedding/reranker) is unavailable"`) ***(U11, 2026-12-09 — the living literal moved to `"the configured embedding provider is unreachable"`; this paragraph is the battery's dated record.)*** — the `P-IM-8`/V-8.2 pair. **U3's
 live battery is therefore 9/9 rows PASS live**, and this row is no longer pending. **Residual recorded, not
 absorbed:** after a boot whose provider *was* reachable and then became unreachable, the status stays
 byte-identical (`state:"Ready"`, `embedding:true`, `lastError:null`), because nothing re-evaluates

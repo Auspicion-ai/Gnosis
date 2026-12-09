@@ -4,9 +4,11 @@
 //! (`docs/specs/f4-community-context-spec.md` §5.1/§5.2/§5.3) plus the F4 PBT
 //! register (`docs/specs/4-2-graph-property-register.md` F4 section). The
 //! `get_community_context` accessor + `CommunityContext` type are **RED-stage
-//! stubs** (the trait method + `Store` impl body are `unimplemented!()`), so
+//! stubs** (the trait method + the engine impl body are `unimplemented!()`), so
 //! every assertion below fails at runtime until the Implementer lands the real
-//! pre-joined read.
+//! pre-joined read. *(U7, `relate-cutover-spec.md` §19: that RED-stage sentence
+//! is the dated record; the target now runs on the relate adapter
+//! `gnosis::Store`.)*
 //!
 //! ## State enumeration (from the contract)
 //!
@@ -611,6 +613,10 @@ async fn f1_unknown_community_is_community_not_found() {
 // ---------------------------------------------------------------------------
 #[tokio::test]
 async fn f2_wiki_not_found_cannot_fire() {
+    // U8 (`relate-cutover-spec.md` §20) — **migrated to the adapter.** §3.7
+    // route 1 (A2) pins the legacy behaviour: `declare_community` never looks
+    // the wiki up, so a ghost `wiki_id` is accepted and the accessor answers
+    // `Ok` (F-2). U8 removed the adapter's wiki guard to honor that contract.
     let store = Arc::new(Store::new());
     // Declare a community whose `wiki_id` is a wiki that was NEVER created as a
     // wiki. `declare_community` does not validate the wiki exists, so the
@@ -675,6 +681,8 @@ async fn neg4_unknown_community_not_found_with_others_present() {
 // ---------------------------------------------------------------------------
 #[tokio::test]
 async fn neg5_ghost_wiki_never_wiki_not_found() {
+    // U8 §20 — migrated to the adapter with `f2_wiki_not_found_cannot_fire`:
+    // ghost-wiki tolerance is now the adapter's behaviour too (§3.7 route 1).
     let store = Arc::new(Store::new());
     // A community whose `wiki_id` is a wiki that was NEVER created as a wiki.
     // `declare_community` does not validate the wiki exists, so the community

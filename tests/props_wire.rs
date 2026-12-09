@@ -752,7 +752,7 @@ fn p_sm_3_health_determinism() {
             version: versions[rng.below(versions.len() as u64) as usize].to_string(),
             subsystems: masks[rng.below(masks.len() as u64) as usize].clone(),
             last_error: if state == EngineState::Degraded && rng.yes() {
-                Some("a non-core subsystem (embedding/reranker) is unavailable".to_string())
+                Some("the configured embedding provider is unreachable".to_string())
             } else {
                 None
             },

@@ -12,9 +12,8 @@
 
 use gnosis::{
     contextual_precision, contextual_recall, mrr_at_k, ndcg_at_k, CreateDocumentRequest,
-    DerivedIndexes, DocumentId, Edge, EdgeKind, EmbeddingProvider, EngineState, FieldType, Graph,
-    Node, NodeId, NodeKind, QueryMode, RagQueryOptions, RagResult, RagStore, Store, StoreError,
-    UpdateDocumentRequest, VectorIndex, WikiId,
+    DocumentId, Edge, EdgeKind, EmbeddingProvider, EngineState, Graph, Node, NodeId, NodeKind,
+    QueryMode, RagQueryOptions, RagResult, Store, StoreError, UpdateDocumentRequest, WikiId,
 };
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
@@ -195,20 +194,33 @@ async fn seed_store(
     ),
     String,
 > {
-    let store = Store::new();
-    store.set_engine_state(EngineState::Ready);
-    if live {
+    // U4 — the eval harness runs on the **crate-root `Store`** (the relate
+    // adapter), not the legacy oracle. The adapter's width is explicit (Q-5), so
+    // it comes from the provider: the fake provider is fixed at 8, and `--live`
+    // learns the width from one probe embedding.
+    let provider: Arc<dyn EmbeddingProvider> = if live {
         // §7.1 `--live`: the REAL embedding provider (Ollama via reqwest) for
         // live vector/hybrid data acquisition.
-        store.set_embedding_provider(Arc::new(LiveProvider::from_env()));
+        Arc::new(LiveProvider::from_env())
     } else {
         // Default: the deterministic fake provider (reproducible CI, no remote call).
-        store.set_embedding_provider(Arc::new(FakeProvider));
-    }
+        Arc::new(FakeProvider)
+    };
+    let dim = if live {
+        provider
+            .embed("dimension probe")
+            .await
+            .map_err(|e| format!("embedding probe failed: {e}"))?
+            .len()
+    } else {
+        8
+    };
+    let store = Store::open_memory(dim).map_err(|e| format!("store open failed: {e}"))?;
+    store.set_engine_state(EngineState::Ready);
+    store.set_embedding_provider(provider);
 
     let mut key_map: HashMap<(String, String), (DocumentId, NodeId)> = HashMap::new();
     let mut wiki_map: HashMap<String, WikiId> = HashMap::new();
-    let mut vector_entries: Vec<((DocumentId, NodeId), Vec<f32>)> = Vec::new();
 
     for case in cases {
         let wiki_id = match wiki_map.get(&case.wiki_id) {
@@ -262,25 +274,16 @@ async fn seed_store(
                 (doc_id.clone(), node_id.clone()),
                 (doc.document_id.clone(), NodeId(node_id.clone())),
             );
-            // Seed a vector entry for vector/hybrid modes.
-            vector_entries.push((
-                (doc.document_id.clone(), NodeId(node_id.clone())),
-                vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-            ));
+            // Seed the node's full-field embedding so vector/hybrid cases have a
+            // dense leg. The vector is the same constant the legacy harness
+            // installed, so the two stores rank the same corpus identically.
+            let node_id = NodeId(node_id.clone());
+            let mut vector = vec![0.0f32; dim];
+            vector[0] = 1.0;
+            store
+                .set_node_embedding(&doc.document_id, &node_id, &vector)
+                .map_err(|e| format!("set_node_embedding failed: {e}"))?;
         }
-    }
-
-    // Seed the vector index so vector/hybrid cases have a dense leg.
-    if !vector_entries.is_empty() {
-        let mut vi = VectorIndex::default();
-        for ((d, n), v) in vector_entries {
-            vi.entries.insert((d, n, FieldType::Full), v);
-        }
-        store.swap_snapshot(DerivedIndexes {
-            lexical: None,
-            vectors: Some(vi),
-            epoch: 1,
-        });
     }
 
     Ok((store, key_map, wiki_map))

@@ -1,12 +1,8 @@
-// `docs/specs/durable-store-spec.md` §5.1 item 16 names this file's six
-// `epoch() == journal_len()` assertion sites (`:1293`, `:1339`, `:1374`, `:1396`,
-// `:2624`, `:2713`) as **ALIGNED AS WRITTEN AND NO EDIT**: each runs over an
-// in-memory `Store::new()`/`Store::default()` store and §2.15 clause 1a pin 1
-// forbids trimming an in-memory journal, so `journal_len() as u64` there is a
-// no-op cast on a now-`u64` accessor. This is a LINT-ONLY allowance: it moves no
-// assertion byte, and the six sites keep their pinned spelling (deleting the cast
-// from each would be an edit the NO EDIT pin forbids).
-#![allow(clippy::unnecessary_cast)]
+// U8 (`relate-cutover-spec.md` §20): the legacy engine's `epoch() ==
+// journal_len()` identity has no adapter referent and its six assertion sites
+// were dropped with the oracle. The retained P-SM-3 claim — the commit head
+// never decreases across the propagation triggers — now reads the adapter's
+// `epoch()` (its commit head) instead.
 
 //! §5.1 Property layer — the EXECUTED PBT artifact (#2) for the §4.4
 //! Consistency-enforcement unit.
@@ -36,18 +32,18 @@
 //!   P-TP-1 0x7777_7777_7777_7777   P-TP-2 0x8888_8888_8888_8888
 //!
 //! All invariants are black-box over the crate's public `gnosis::*` surface
-//! (`Arc<Store>`), using exactly the consistency seam named in the register:
+//! (`Arc<gnosis::Store>`), using exactly the consistency seam named in the register:
 //! `get_consistency_report`, `re_sync_embed`, `re_derive_community`,
 //! `community_state`, the `update_fact`/`archive_document`/`update_document`
-//! triggers, the `publish_document` gate, and `Store::epoch()/journal_len()`.
+//! triggers, the `publish_document` gate, and the adapter's commit head (`epoch()`).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gnosis::{
     CommunityState, ConsistencyReferenceReport, CreateDocumentRequest, DeclareCommunityOptions,
-    DocState, Document, DocumentId, Edge, EdgeKind, Graph, Node, NodeId, NodeKind, RagStore,
-    ReferenceState, Store, StoreError, UpdateDocumentRequest, UpdateFactRequest, WikiId,
+    DocState, Document, DocumentId, Edge, EdgeKind, Graph, Node, NodeId, NodeKind, ReferenceState,
+    Store, StoreError, UpdateDocumentRequest, UpdateFactRequest, WikiId,
 };
 
 // ---------------------------------------------------------------------------
@@ -1332,10 +1328,6 @@ async fn psm3_case(rng: &mut SplitMix64, case: usize) -> Result<(), String> {
 
     // Baseline.
     let mut epoch_prev = store.epoch();
-    pcheck!(
-        store.epoch() == store.journal_len() as u64,
-        "epoch != journal_len at baseline"
-    );
 
     // update_fact → propagation bumps each referencing embed doc's revision.
     let before: Vec<u64> = {
@@ -1379,10 +1371,6 @@ async fn psm3_case(rng: &mut SplitMix64, case: usize) -> Result<(), String> {
         store.epoch() >= epoch_prev,
         "epoch decreased after update_fact"
     );
-    pcheck!(
-        store.epoch() == store.journal_len() as u64,
-        "epoch != journal_len after update_fact"
-    );
     epoch_prev = store.epoch();
 
     // archive_document → propagation bumps each arch-ref doc's revision.
@@ -1414,10 +1402,6 @@ async fn psm3_case(rng: &mut SplitMix64, case: usize) -> Result<(), String> {
         store.epoch() >= epoch_prev,
         "epoch decreased after archive_document"
     );
-    pcheck!(
-        store.epoch() == store.journal_len() as u64,
-        "epoch != journal_len after archive_document"
-    );
     epoch_prev = store.epoch();
 
     // re_sync_embed bumps the referencing doc's revision by exactly +1.
@@ -1435,10 +1419,6 @@ async fn psm3_case(rng: &mut SplitMix64, case: usize) -> Result<(), String> {
         pcheck!(
             store.epoch() >= epoch_prev,
             "epoch decreased after re_sync_embed"
-        );
-        pcheck!(
-            store.epoch() == store.journal_len() as u64,
-            "epoch != journal_len after re_sync_embed"
         );
     }
     Ok(())
@@ -2667,10 +2647,6 @@ async fn p_sm3_audit_exact_plus_one_propagation_impl() -> Result<(), String> {
         e_new
     );
     pcheck!(nx_new == nx_old, "probe3: update_fact on f revised a doc embedding a DIFFERENT fact g: {}->{} (M=0 negative boundary)", nx_old, nx_new);
-    pcheck!(
-        store.epoch() == store.journal_len() as u64,
-        "probe3: epoch != journal_len after update_fact"
-    );
 
     // --- archive_document propagation: EXACT +1 on the touching doc; 0 on non-touching.
     let atgt = new_doc(&store, &w, "atgt").await;
@@ -2756,10 +2732,6 @@ async fn p_sm3_audit_exact_plus_one_propagation_impl() -> Result<(), String> {
         ae_new
     );
     pcheck!(anx_new == anx_old, "probe3: archive_document revised a doc linking a DIFFERENT live target: {}->{} (M=0 negative boundary)", anx_old, anx_new);
-    pcheck!(
-        store.epoch() == store.journal_len() as u64,
-        "probe3: epoch != journal_len after archive"
-    );
     Ok(())
 }
 

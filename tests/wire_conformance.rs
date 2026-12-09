@@ -30,14 +30,6 @@ use gnosis::{
     HybridTrace, NodeId, QueryMode, RagChunk, RagResult, RagResultItem, RagTrace, ReferenceState,
     Source, StoreError, TraceDescriptor,
 };
-// §9.5.2 U3 additions (probe 6: the `boot_wiring`-vs-derived coupling).
-use gnosis::{
-    boot_wiring, BootProvider, DerivedIndexes, EmbeddingProvider, FieldType, RagStore, Store,
-    VectorIndex,
-};
-use std::future::Future;
-use std::pin::Pin;
-use std::sync::Arc;
 
 // ---------------------------------------------------------------------------
 // Fixtures / helpers
@@ -754,9 +746,10 @@ fn all_true_subsystems() -> EngineSubsystems {
 /// the **pre-U6 predicate**, superseded in place by U6's freshness term: the
 /// read-time derivation is `snapshot().vectors.is_some() ∧ snapshot().epoch ==
 /// epoch()` (the value does not move for this fixture: `boot_snapshot` is
-/// `DerivedIndexes::default()`-based, epoch `0`, swapped into a `Store::new()`,
-/// so `0 == 0` and V-8.1's `vector:true` stays true — **no value, literal byte,
-/// assertion or message moves**).
+/// `DerivedIndexes::default()`-based, epoch `0`, swapped into a store whose commit
+/// head is also `0`, so `0 == 0` and V-8.1's `vector:true` stays true — the
+/// legacy engine that sentence described is gone (U8, `relate-cutover-spec.md`
+/// §20); **no value, literal byte, assertion or message moves**).
 fn honest_ready_subsystems() -> EngineSubsystems {
     EngineSubsystems {
         store: true,
@@ -776,9 +769,15 @@ fn honest_ready_subsystems() -> EngineSubsystems {
 /// move table / `docs/specs/engine-wire-contract.md` §12's V-8.2 clause):** this
 /// fixture is the `Absent`/`Unreachable` instance only. U5's failed-`Reachable`-
 /// build branch is ALSO `Degraded` while it **wires** the provider — its honest
-/// mask is `vector:false`, `embedding:true`, `reranker:false` with the same fixed
-/// `lastError` — and that mask has no golden of its own (it is asserted at lib
-/// level by U5's `P-IM-15`).
+/// mask is `vector:false`, `embedding:true`, `reranker:false` with the same
+/// `lastError` sentence (U11: now the distinct provider-unreachable sentence) — and
+/// that mask has no golden of its own (it is asserted at lib level by U5's
+/// `P-IM-15`, and positively by `tests/relate_wire.rs`).
+///
+/// **U13b (2026-12-09) — the capability-degraded instance now HAS a golden:**
+/// **V-8.3** (`vector:false`, `embedding:true`) with the distinct
+/// `"the configured embedding provider cannot produce usable embeddings"`
+/// sentence. V-8.2's own bytes are unmoved.
 fn honest_degraded_subsystems() -> EngineSubsystems {
     EngineSubsystems {
         store: true,
@@ -832,7 +831,7 @@ fn health_degaded_last_error_present_and_mirrors_input() {
             embedding: false,
             reranker: true,
         },
-        last_error: Some("a non-core subsystem (embedding/reranker) is unavailable".to_string()),
+        last_error: Some("the configured embedding provider is unreachable".to_string()),
         durability: "in-memory".to_string(),
     };
     let h = status::health(&s);
@@ -847,7 +846,7 @@ fn health_degaded_last_error_present_and_mirrors_input() {
     );
     assert_eq!(
         h.last_error,
-        Some("a non-core subsystem (embedding/reranker) is unavailable".to_string())
+        Some("the configured embedding provider is unreachable".to_string())
     );
     // Faithful projection: `Some` iff input `Some`.
     assert_eq!(h.last_error.is_some(), s.last_error.is_some());
@@ -1117,8 +1116,9 @@ fn v7_wire_code_samples_exact() {
     );
 }
 
-/// V-8 / **V-8.1** / **V-8.2** — health reports (canonical camelCase
-/// `HealthReport` JSON) with the **amended (U3) literals**.
+/// V-8 / **V-8.1** / **V-8.2** / **V-8.3** — health reports (canonical camelCase
+/// `HealthReport` JSON) with the **amended (U3) literals** (V-8.3 added by U13b,
+/// the capability-degraded cause).
 ///
 /// The pre-U1 fixtures asserted the all-`true` masks (`vector: true`,
 /// `reranker: true`) — the literals `docs/specs/engine-wire-contract.md` §12
@@ -1132,8 +1132,9 @@ fn v7_wire_code_samples_exact() {
 ///   unconditionally `false` and `vector` `false` (the U3-stage variant — the
 ///   boot index build that flips that one value is U5's, §9.5.2's `vector` note);
 /// * **V-8.2 (DEGRADED)** — `{…vector:false, embedding:false, reranker:false}`
-///   with the store's fixed `lastError` string unchanged (rewording it is not
-///   authorized).
+///   with the distinct provider-unreachable `lastError` sentence (U11 moved the
+///   literal from the old generic sentence; the reason and the dated amendment
+///   are `docs/specs/engine-wire-contract.md` §12 V-8.2).
 ///
 /// V-8.1 is a **codec** vector: `health` is a faithful projection of whatever mask
 /// the fixture supplies — so the literals are exact projections of the fixtures
@@ -1167,147 +1168,45 @@ fn v8_health_reports_exact() {
         state: EngineState::Degraded,
         version: "…".to_string(),
         subsystems: honest_degraded_subsystems(),
-        last_error: Some("a non-core subsystem (embedding/reranker) is unavailable".to_string()),
+        last_error: Some("the configured embedding provider is unreachable".to_string()),
         durability: "in-memory".to_string(),
     };
     let degraded_json =
         serde_json::to_string(&status::health(&degraded)).expect("HealthReport is Serialize");
     assert_eq!(
         degraded_json,
-        r#"{"schemaVersion":1,"idFormat":"opaque-string-v1","state":"Degraded","version":"…","subsystems":{"store":true,"graph":true,"lexical":true,"vector":false,"embedding":false,"reranker":false},"lastError":"a non-core subsystem (embedding/reranker) is unavailable","durability":"in-memory"}"#,
+        r#"{"schemaVersion":1,"idFormat":"opaque-string-v1","state":"Degraded","version":"…","subsystems":{"store":true,"graph":true,"lexical":true,"vector":false,"embedding":false,"reranker":false},"lastError":"the configured embedding provider is unreachable","durability":"in-memory"}"#,
         "V-8.2 degraded report (amended U3 mask: no embedding claim, no index, no reranker; \
          D-D1 §2.11: the same one key, its value moved)"
     );
-}
 
-/// **Probe 6 (audit addition) — `boot_wiring_couples_to_the_derived_read`:** the
-/// V-8.1/V-8.2 literals cannot drift from the PRODUCER.
-///
-/// The `v8_health_reports_exact` golden above projects `honest_ready_subsystems()`
-/// / `honest_degraded_subsystems()` — fixtures, i.e. the TestWriter's hand-typed
-/// literals. `health` is a faithful projector, so that test pins the projection
-/// but says nothing about what the STORE actually derives. This test closes that
-/// seam: it applies the pinned wiring path (`boot_wiring`'s returned
-/// `EngineState` + its own snapshot swap, and the provider seam only in the
-/// `Reachable` case — never a `set_subsystems` mask write) to a real `Store` and
-/// asserts the store's own `get_engine_status().subsystems` **equals** the
-/// fixture — so a U5 change to the index build (or any flag-derivation
-/// regression) fails HERE, in the same file, instead of leaving the golden
-/// literals disagreeing with the producer.
-#[tokio::test]
-async fn boot_wiring_couples_to_the_derived_read() {
-    /// A deterministic in-memory provider: the seam's PRESENCE is what the
-    /// `embedding` flag tracks, so only constructibility matters here.
-    struct Provider {
-        available: bool,
-    }
-
-    impl EmbeddingProvider for Provider {
-        fn embed(
-            &self,
-            _text: &str,
-        ) -> Pin<Box<dyn Future<Output = Result<Vec<f32>, StoreError>> + Send + '_>> {
-            let available = self.available;
-            Box::pin(async move {
-                if available {
-                    Ok(vec![0.0, 1.0])
-                } else {
-                    Err(StoreError::EmbeddingUnavailable)
-                }
-            })
-        }
-        fn is_available(&self) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
-            let available = self.available;
-            Box::pin(async move { available })
-        }
-    }
-
-    /// A boot snapshot: traceless (`ready_vectors == false` — the
-    /// `Absent`/`Unreachable` shape and every non-boot-constructed store), or
-    /// index-bearing (`ready_vectors == true` — the post-U5 `Reachable` boot
-    /// shape, which the amended V-8.1 fixture projects).
-    fn boot_snapshot(ready_vectors: bool) -> DerivedIndexes {
-        let mut snapshot = DerivedIndexes::default();
-        if ready_vectors {
-            let mut vi = VectorIndex::default();
-            vi.entries.insert(
-                (
-                    DocumentId("d1".to_string()),
-                    NodeId("n1".to_string()),
-                    FieldType::Full,
-                ),
-                vec![1.0, 0.0],
-            );
-            snapshot.vectors = Some(vi);
-        }
-        snapshot
-    }
-
-    /// Apply the pinned wiring path (never a mask write) and read the store.
-    async fn derived_read(
-        provider: BootProvider,
-        wired: Option<Arc<dyn EmbeddingProvider>>,
-        snapshot: DerivedIndexes,
-    ) -> EngineSubsystems {
-        let (state, _flags) = boot_wiring(provider, &snapshot);
-        let store = Store::new();
-        store.swap_snapshot(snapshot);
-        if let Some(p) = wired {
-            store.set_embedding_provider(p);
-        }
-        store.set_engine_state(state);
-        store.get_engine_status().await.subsystems
-    }
-
-    // (1) V-8.1's producer: a REACHABLE provider is wired ⇒ `Ready` with an index
-    // (the post-U5 boot shape the amended fixture projects).
-    let reached = derived_read(
-        BootProvider::Reachable(Arc::new(Provider { available: true })),
-        Some(Arc::new(Provider { available: true })),
-        boot_snapshot(true),
-    )
-    .await;
+    // U13b / C-3 — **V-8.3**, the capability-degraded literal: the provider IS
+    // wired (`embedding:true`) but cannot produce usable embeddings
+    // (`vector:false`), with the distinct fixed sentence. V-8.1/V-8.2 above are
+    // byte-identical to their landed forms.
+    let unusable = EngineStatus {
+        state: EngineState::Degraded,
+        version: "…".to_string(),
+        subsystems: EngineSubsystems {
+            store: true,
+            graph: true,
+            lexical: true,
+            vector: false,
+            embedding: true,
+            reranker: false,
+        },
+        last_error: Some(
+            "the configured embedding provider cannot produce usable embeddings".to_string(),
+        ),
+        durability: "durable".to_string(),
+    };
+    let unusable_json =
+        serde_json::to_string(&status::health(&unusable)).expect("HealthReport is Serialize");
     assert_eq!(
-        reached,
-        honest_ready_subsystems(),
-        "V-8.1's literal must equal what the pinned wiring path actually derives"
-    );
-    assert!(
-        reached.embedding && reached.vector && !reached.reranker,
-        "the honest READY vector is the post-U5 `embedding:true` with an index and no \
-         reranker: {reached:?}"
-    );
-
-    // (2) V-8.2's producer: no provider at all ⇒ no `embedding` claim.
-    let absent = derived_read(BootProvider::Absent, None, boot_snapshot(false)).await;
-    assert_eq!(
-        absent,
-        honest_degraded_subsystems(),
-        "V-8.2's literal must equal what the provider-absent wiring actually derives"
-    );
-    // (3) …and the CONFIGURED-but-UNREACHABLE boot derives the same honest
-    // vector (the boot wires no provider in that branch), so the two boot
-    // outcomes of §9.5.2's table agree with one literal.
-    let unreachable = derived_read(BootProvider::Unreachable, None, boot_snapshot(false)).await;
-    assert_eq!(
-        unreachable,
-        honest_degraded_subsystems(),
-        "the Unreachable boot branch must derive the same honest vector as Absent"
-    );
-
-    // (4) the post-U5 shape (an index is wired): `vector` is `true` and nothing
-    // else moves — the one-value edit §12 promised for U5, now the fixture's own
-    // value, so this probe pins the same shape probe (1) exercises.
-    let u5 = derived_read(
-        BootProvider::Reachable(Arc::new(Provider { available: true })),
-        Some(Arc::new(Provider { available: true })),
-        boot_snapshot(true),
-    )
-    .await;
-    let u5_expected = honest_ready_subsystems();
-    assert_eq!(
-        u5, u5_expected,
-        "wiring a vector index must flip `vector` alone (the U5-time V-8.1 shape)"
+        unusable_json,
+        r#"{"schemaVersion":1,"idFormat":"opaque-string-v1","state":"Degraded","version":"…","subsystems":{"store":true,"graph":true,"lexical":true,"vector":false,"embedding":true,"reranker":false},"lastError":"the configured embedding provider cannot produce usable embeddings","durability":"durable"}"#,
+        "V-8.3 capability-degraded report (U13b: wired provider, unusable vectors; \
+         the one additive Degraded cause beside V-8.2's unreachable cause)"
     );
 }
 

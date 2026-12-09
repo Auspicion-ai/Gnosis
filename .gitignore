@@ -26,3 +26,10 @@
 # archival area (gitignored per the archival-loop convention — obsolete docs,
 # stale test data, findings reports, and historical review records move here)
 archive/
+
+# standalone crate build dirs (the Option A relate spike is not a workspace member)
+/crates/*/target/
+
+# local working clone of the relate fork (untracked; the product dependency
+# is a pinned git rev, never this directory)
+/relate/

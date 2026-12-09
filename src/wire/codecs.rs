@@ -92,9 +92,16 @@ pub fn decode_error(env: &Envelope) -> Result<StoreError, DecodeError> {
 
 /// Encode a `RagResult` into an envelope (payload = the serde result body).
 pub fn encode_result(res: &RagResult) -> Envelope {
-    // `to_value` cannot fail here: `res` is engine-produced (never untrusted),
-    // all fields serialize, and the property register excludes NaN/infinite f64
-    // scores, so serde has nothing to reject.
+    // INVARIANT (P-9, U10): every `RagResultItem.score` is **finite** before a
+    // `RagResult` reaches this encoder — `RelateStore::ensure_finite_scores`
+    // runs at both `rag_query`'s return and `rag_stream`'s `RagChunk::Result`
+    // emission and maps `NaN`/`±inf` to `StoreError::EngineError` (FS-9). The
+    // engine guard is what keeps `score` a JSON **number**: measured on
+    // serde_json 1.0.151, `to_value` does **not** error on a non-finite f64 — it
+    // coerces it to `null` (so this `expect` does not panic; the pre-U10 `P-9`
+    // "serde rejects it" premise is superseded), and the body would silently
+    // violate §4.5's `score: number` shape and fail decode-side. The guard is
+    // therefore the load-bearing invariant; this encoder stays shape-stable.
     Envelope::with_payload(serde_json::to_value(res).expect("RagResult is Serialize"))
 }
 

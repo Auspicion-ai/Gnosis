@@ -1,0 +1,1135 @@
+//! Phase 4 pilot: a landed-signature facade used to run the landed suite's
+//! document-store target against the adapter. It is deliberately **test-facing**
+//! (the same async method names/arguments as the `RagStore` CRUD subset) so a
+//! landed test body compiles with only its `Store` import swapped.
+
+use std::sync::{Arc, Mutex};
+
+use crate::{
+    Authorship, CandidateFact, Community, CommunityContext, CommunityId, CommunityState,
+    ConsistencyReferenceReport, CreateDocumentRequest, DeclareCommunityOptions, Document,
+    DocumentId, DocumentList, Edge, EdgeKind, EmbeddingProvider, EngineState, EngineStatus,
+    EngineSubsystems, Fact, FactList, FirstPassOptions, GetTriplesFilter, ListDocumentsFilter,
+    ListFactsFilter, MergeFactsOptions, Node, NodeId, ProfileSummary, ProposalOutcome,
+    QueryAuditEntry, QueryTriplesOptions, RagQueryOptions, RagResult, RagResultItem, RagStore,
+    RagStream, ResolutionResult, ResolveEntitiesOptions, ResolveOptions, ResolvedFact, StoreError,
+    Triple, TriplePattern, UpdateDocumentRequest, UpdateFactRequest, Wiki, WikiId,
+};
+
+use crate::relate::{ChangeRow, RelateStore, SpikeError, SpikeResult};
+
+/// A `Store`-shaped facade over [`RelateStore`] for the ported suite.
+pub struct PortStore {
+    inner: RelateStore,
+    provider: Mutex<Option<Arc<dyn EmbeddingProvider>>>,
+    state: Mutex<EngineState>,
+}
+
+impl Default for PortStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PortStore {
+    /// The ported-suite fixture: an in-memory store at the phase-4 width. This
+    /// is the ported tests' constructor, **not** the production boot path — the
+    /// production constructors take the dimension explicitly (Q-5), so no
+    /// silent default can poison the ANN.
+    pub fn new() -> Self {
+        Self::from_inner(RelateStore::open_memory(2).expect("adapter open"))
+    }
+
+    /// An in-memory adapter at the caller's dimension (the production shape).
+    pub fn open_memory(dim: usize) -> SpikeResult<Self> {
+        Ok(Self::from_inner(RelateStore::open_memory(dim)?))
+    }
+
+    /// A durable adapter at the caller's dimension.
+    pub fn open_path(path: &str, dim: usize) -> SpikeResult<Self> {
+        Ok(Self::from_inner(RelateStore::open_path(path, dim)?))
+    }
+
+    /// **Q-5, fail closed:** a fresh store's dimension comes from the provider
+    /// at boot; with no provider there is no width, so opening fails rather
+    /// than defaulting one (a wrong width poisons the ANN).
+    pub fn open_memory_from_provider(dim: Option<usize>) -> Result<Self, StoreError> {
+        let dim = dim.ok_or(StoreError::EmbeddingUnavailable)?;
+        Ok(Self::from_inner(
+            RelateStore::open_memory(dim).map_err(store_error)?,
+        ))
+    }
+
+    fn from_inner(inner: RelateStore) -> Self {
+        Self {
+            inner,
+            provider: Mutex::new(None),
+            state: Mutex::new(EngineState::Unavailable),
+        }
+    }
+
+    pub async fn create_wiki(&self, name: &str) -> Result<Wiki, StoreError> {
+        self.inner.create_wiki(name).map_err(store_error)
+    }
+
+    pub async fn create_document(
+        &self,
+        wiki_id: &WikiId,
+        request: CreateDocumentRequest,
+    ) -> Result<Document, StoreError> {
+        self.inner
+            .create_document(
+                wiki_id,
+                &request.title,
+                request.tags.as_deref().unwrap_or(&[]),
+                request.author.as_deref(),
+            )
+            .map_err(store_error)
+    }
+
+    pub async fn get_document(&self, document_id: &DocumentId) -> Result<Document, StoreError> {
+        self.inner
+            .get_document(document_id)
+            .map_err(store_error)?
+            .ok_or(StoreError::DocumentNotFound)
+    }
+
+    pub async fn update_document(
+        &self,
+        document_id: &DocumentId,
+        request: UpdateDocumentRequest,
+    ) -> Result<Document, StoreError> {
+        self.inner
+            .update_document_meta(
+                document_id,
+                &request.graph,
+                &[],
+                request.base_revision,
+                request.title.as_deref(),
+                request.tags.as_deref(),
+            )
+            .map_err(store_error)
+    }
+
+    pub async fn delete_document(&self, document_id: &DocumentId) -> Result<(), StoreError> {
+        self.inner.delete_document(document_id).map_err(store_error)
+    }
+
+    pub async fn publish_document(&self, document_id: &DocumentId) -> Result<Document, StoreError> {
+        self.inner
+            .publish_document(document_id)
+            .map_err(store_error)
+    }
+
+    pub async fn unpublish_document(
+        &self,
+        document_id: &DocumentId,
+    ) -> Result<Document, StoreError> {
+        self.inner
+            .unpublish_document(document_id)
+            .map_err(store_error)
+    }
+
+    pub async fn archive_document(&self, document_id: &DocumentId) -> Result<Document, StoreError> {
+        self.inner
+            .archive_document(document_id)
+            .map_err(store_error)
+    }
+
+    pub async fn list_documents(
+        &self,
+        wiki_id: &WikiId,
+        filter: &ListDocumentsFilter,
+    ) -> Result<DocumentList, StoreError> {
+        self.inner
+            .list_documents(wiki_id, filter)
+            .map_err(store_error)
+    }
+
+    pub async fn get_wiki(&self, wiki_id: &WikiId) -> Result<Wiki, StoreError> {
+        self.inner.get_wiki(wiki_id).map_err(store_error)
+    }
+
+    pub async fn list_wikis(&self) -> Result<Vec<Wiki>, StoreError> {
+        self.inner.list_wikis().map_err(store_error)
+    }
+
+    pub async fn create_fact(
+        &self,
+        wiki_id: &WikiId,
+        document_id: &DocumentId,
+        fact_key: &str,
+        value: &str,
+        citations: &[(DocumentId, crate::NodeId)],
+        authorship: &Authorship,
+    ) -> Result<Fact, StoreError> {
+        self.inner
+            .create_fact(wiki_id, document_id, fact_key, value, citations, authorship)
+            .map_err(store_error)
+    }
+
+    pub async fn get_fact(&self, wiki_id: &WikiId, fact_key: &str) -> Result<Fact, StoreError> {
+        self.inner.get_fact(wiki_id, fact_key).map_err(store_error)
+    }
+
+    pub async fn list_facts(
+        &self,
+        wiki_id: &WikiId,
+        filter: &ListFactsFilter,
+    ) -> Result<FactList, StoreError> {
+        self.inner.list_facts(wiki_id, filter).map_err(store_error)
+    }
+
+    pub async fn update_fact(
+        &self,
+        wiki_id: &WikiId,
+        fact_key: &str,
+        request: &UpdateFactRequest,
+        authorship: &Authorship,
+    ) -> Result<Fact, StoreError> {
+        self.inner
+            .update_fact(wiki_id, fact_key, request, authorship)
+            .map_err(store_error)
+    }
+
+    pub async fn propose_candidate_fact(
+        &self,
+        wiki_id: &WikiId,
+        candidate: &CandidateFact,
+        authorship: &Authorship,
+    ) -> Result<ProposalOutcome, StoreError> {
+        self.inner
+            .propose_candidate_fact(wiki_id, candidate, authorship)
+            .map_err(store_error)
+    }
+
+    pub async fn declare_community(
+        &self,
+        node_ids: &[(DocumentId, crate::NodeId)],
+        options: &DeclareCommunityOptions,
+        authorship: &Authorship,
+    ) -> Result<Community, StoreError> {
+        self.inner
+            .declare_community(node_ids, options, authorship)
+            .map_err(store_error)
+    }
+
+    pub async fn community_state(
+        &self,
+        community_id: &CommunityId,
+    ) -> Result<CommunityState, StoreError> {
+        self.inner
+            .community_state(community_id)
+            .map_err(store_error)
+    }
+
+    pub async fn re_derive_community(
+        &self,
+        community_id: &CommunityId,
+    ) -> Result<Community, StoreError> {
+        self.inner
+            .re_derive_community(community_id)
+            .map_err(store_error)
+    }
+
+    pub async fn re_sync_embed(
+        &self,
+        document_id: &DocumentId,
+        node_id: &crate::NodeId,
+    ) -> Result<Document, StoreError> {
+        self.inner
+            .re_sync_embed(document_id, node_id)
+            .map_err(store_error)
+    }
+
+    pub async fn get_consistency_report(
+        &self,
+        wiki_id: &WikiId,
+    ) -> Result<Vec<ConsistencyReferenceReport>, StoreError> {
+        self.inner
+            .get_consistency_report(wiki_id)
+            .map_err(store_error)
+    }
+
+    pub async fn get_profile_summary(
+        &self,
+        wiki_id: &WikiId,
+    ) -> Result<ProfileSummary, StoreError> {
+        self.inner.get_profile_summary(wiki_id).map_err(store_error)
+    }
+
+    pub async fn edges_for_document(
+        &self,
+        document_id: &DocumentId,
+    ) -> Result<Vec<Edge>, StoreError> {
+        self.inner
+            .edges_for_document(document_id)
+            .map_err(store_error)
+    }
+
+    pub async fn edges_from(
+        &self,
+        document_id: &DocumentId,
+        node_id: &NodeId,
+    ) -> Result<Vec<Edge>, StoreError> {
+        self.inner
+            .edges_from(document_id, node_id)
+            .map_err(store_error)
+    }
+
+    pub async fn edges_to(
+        &self,
+        document_id: &DocumentId,
+        node_id: &NodeId,
+    ) -> Result<Vec<Edge>, StoreError> {
+        self.inner
+            .edges_to(document_id, node_id)
+            .map_err(store_error)
+    }
+
+    pub async fn edges_by_kind(
+        &self,
+        document_id: &DocumentId,
+        node_id: &NodeId,
+        kind: EdgeKind,
+    ) -> Result<Vec<Edge>, StoreError> {
+        self.inner
+            .edges_by_kind(document_id, node_id, kind)
+            .map_err(store_error)
+    }
+
+    pub async fn doc_head_for_document(
+        &self,
+        document_id: &DocumentId,
+    ) -> Result<Node, StoreError> {
+        self.inner
+            .doc_head_for_document(document_id)
+            .map_err(store_error)
+    }
+
+    pub async fn set_reference_state(
+        &self,
+        document_id: &DocumentId,
+        source: &NodeId,
+        target: &NodeId,
+        state: &str,
+    ) -> Result<Edge, StoreError> {
+        self.inner
+            .set_reference_state(document_id, source, target, state)
+            .map_err(store_error)
+    }
+
+    pub async fn add_triple(
+        &self,
+        subject: &(DocumentId, NodeId),
+        relation: &str,
+        object: &(DocumentId, NodeId),
+        wiki_id: &WikiId,
+    ) -> Result<Triple, StoreError> {
+        self.inner
+            .add_triple(subject, relation, object, wiki_id)
+            .map_err(store_error)
+    }
+
+    pub async fn get_triples(
+        &self,
+        node: &(DocumentId, NodeId),
+        options: &GetTriplesFilter,
+    ) -> Result<Vec<Triple>, StoreError> {
+        self.inner.get_triples(node, options).map_err(store_error)
+    }
+
+    pub async fn query_triples(
+        &self,
+        pattern: &TriplePattern,
+        options: &QueryTriplesOptions,
+    ) -> Result<Vec<Triple>, StoreError> {
+        self.inner
+            .query_triples(pattern, options)
+            .map_err(store_error)
+    }
+
+    pub async fn resolve_entities(
+        &self,
+        entity_ids: &[(DocumentId, NodeId)],
+        options: &ResolveEntitiesOptions,
+        authorship: &Authorship,
+    ) -> Result<ResolutionResult, StoreError> {
+        self.inner
+            .resolve_entities(entity_ids, options, authorship)
+            .map_err(store_error)
+    }
+
+    pub async fn entity_alias_canonical(
+        &self,
+        entity: &(DocumentId, NodeId),
+    ) -> Result<Option<(DocumentId, NodeId)>, StoreError> {
+        self.inner
+            .entity_alias_canonical(entity)
+            .map_err(store_error)
+    }
+
+    pub async fn resolve_references(
+        &self,
+        roots: &[(DocumentId, NodeId)],
+        options: &ResolveOptions,
+    ) -> Result<Vec<ResolvedFact>, StoreError> {
+        self.inner
+            .resolve_references(roots, options)
+            .map_err(store_error)
+    }
+
+    pub async fn get_community(&self, community_id: &CommunityId) -> Result<Community, StoreError> {
+        self.inner.get_community(community_id).map_err(store_error)
+    }
+
+    pub async fn list_communities(&self, wiki_id: &WikiId) -> Result<Vec<Community>, StoreError> {
+        self.inner.list_communities(wiki_id).map_err(store_error)
+    }
+
+    pub async fn update_community_summary(
+        &self,
+        community_id: &CommunityId,
+        summary: &str,
+        authorship: &Authorship,
+    ) -> Result<Community, StoreError> {
+        self.inner
+            .update_community_summary(community_id, summary, authorship)
+            .map_err(store_error)
+    }
+
+    pub fn set_engine_state(&self, state: EngineState) {
+        *self.state.lock().unwrap() = state;
+    }
+
+    pub fn set_embedding_provider(&self, provider: Arc<dyn EmbeddingProvider>) {
+        *self.provider.lock().unwrap() = Some(provider);
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.inner.last_token().unwrap_or(0)
+    }
+
+    // -----------------------------------------------------------------------
+    // U1c — the minimal inherent wrappers the served `gnosis-server` needs.
+    // These are non-`RagStore` calls (the trait does not carry the cursor/feed,
+    // the paged reads, the maintenance effect or the boot's status seam), so the
+    // server reaches them here rather than through the trait. No wire byte moves.
+    // -----------------------------------------------------------------------
+
+    /// The committed **change sequence** (the wire `commitToken` / feed cursor),
+    /// restored across a durable reopen by the adapter's own persisted head.
+    pub fn committed_seq(&self) -> u64 {
+        self.inner.last_token().unwrap_or(0)
+    }
+
+    /// The retained-window floor (the highest discarded change `seq`; `0` when
+    /// nothing has been trimmed).
+    pub fn retention_floor(&self) -> u64 {
+        self.inner.retention_floor()
+    }
+
+    /// The current feed cursor: the latest recorded change sequence.
+    pub fn change_cursor(&self) -> Result<u64, StoreError> {
+        self.inner.change_cursor().map_err(store_error)
+    }
+
+    /// The change head (used by the live feed's idle check): one atomic load.
+    pub fn change_epoch(&self) -> u64 {
+        self.inner.change_epoch()
+    }
+
+    /// The retained change rows after `since` (exclusive), in sequence order.
+    pub fn changes_since(&self, since: u64) -> Result<Vec<ChangeRow>, StoreError> {
+        self.inner.changes_since(since).map_err(store_error)
+    }
+
+    /// Set the retained-change bound (`0` = unbounded); the boot pins `256`.
+    pub fn set_change_retention(&self, n: u64) {
+        self.inner.set_change_retention(n);
+    }
+
+    /// The paged wiki-scoped node read (U4's route surface). The adapter bounds
+    /// `page >= 1` and `page_size ∈ 1..=100` and returns `(items, total)`.
+    pub fn list_wiki_nodes(
+        &self,
+        wiki_id: &WikiId,
+        page: u64,
+        page_size: u64,
+    ) -> Result<(Vec<Node>, u64), StoreError> {
+        self.inner
+            .list_wiki_nodes(wiki_id, page, page_size)
+            .map_err(store_error)
+    }
+
+    /// The paged wiki-scoped edge read (U4's route surface).
+    pub fn list_wiki_edges(
+        &self,
+        wiki_id: &WikiId,
+        page: u64,
+        page_size: u64,
+    ) -> Result<(Vec<Edge>, u64), StoreError> {
+        self.inner
+            .list_wiki_edges(wiki_id, page, page_size)
+            .map_err(store_error)
+    }
+
+    /// `POST /engine/maintenance`'s whole effect: rebuild the tantivy lexical
+    /// sidecar from the graph. Nothing else moves (D-3).
+    pub fn rebuild_lexical_index(&self) -> Result<(), StoreError> {
+        self.inner.engine().rebuild_lexical().map_err(store_error)
+    }
+
+    /// The boot's `Degraded` seam for a configured-but-unreachable provider. The
+    /// status read below derives from this façade's state, so the latch is set on
+    /// both the adapter handle and the façade's `EngineState`.
+    pub fn set_status_degraded(&self, degraded: bool) {
+        self.inner.set_status_degraded(degraded);
+        if degraded {
+            *self.state.lock().unwrap() = EngineState::Degraded;
+        }
+    }
+
+    /// U13b / R-3 — the additive `Degraded` cause (`Unusable`): the wired
+    /// provider answered but cannot produce usable embeddings. It sets the same
+    /// `EngineState::Degraded` the `Unreachable` cause does; the adapter's own
+    /// latch carries the cause, which the status read projects into the fixed
+    /// sentence (`V-8.3`).
+    pub fn set_status_unusable(&self, unusable: bool) {
+        self.inner.set_status_unusable(unusable);
+        if unusable {
+            *self.state.lock().unwrap() = EngineState::Degraded;
+        }
+    }
+
+    /// The adapter's **real** embedding write (§4.5.3a): set one node's full-field
+    /// embedding on the graph. The relate ANN index is transactional, so the
+    /// vector leg sees the write immediately — there is no derived snapshot to
+    /// install, swap or validate (D-3, `relate-cutover-spec.md` §4.2). U3 removed
+    /// the phase-4 facade's `snapshot`/`swap_snapshot`/`vectors_indexed` shim; this
+    /// forwards to the engine's own write so a ported fixture can seed vectors the
+    /// way the boot's build does.
+    pub fn set_node_embedding(
+        &self,
+        document_id: &DocumentId,
+        node_id: &crate::NodeId,
+        vector: &[f32],
+    ) -> Result<(), StoreError> {
+        self.inner
+            .set_node_embedding(document_id, node_id, vector)
+            .map_err(store_error)
+    }
+
+    pub async fn bm25_search(
+        &self,
+        wiki_id: &WikiId,
+        query: &str,
+        top_k: u64,
+    ) -> Result<Vec<RagResultItem>, StoreError> {
+        // FS-15: a wiki with nothing to index is an unbuilt lexical leg. The
+        // adapter's tantivy sidecar exists from open, so the empty-corpus case is
+        // the one honest "nothing is indexed" state; every other read delegates to
+        // the sidecar's real BM25 leg.
+        let docs = self
+            .inner
+            .list_documents(wiki_id, &ListDocumentsFilter::default())
+            .map_err(store_error)?;
+        if docs.total == 0 {
+            return Err(StoreError::LexicalIndexUnavailable);
+        }
+        self.inner
+            .bm25(wiki_id, query, top_k as usize)
+            .map_err(store_error)
+    }
+
+    /// The **real** dense leg: validate the coarse-to-fine options, embed the
+    /// query through the provider seam, and delegate to relate's transactional ANN
+    /// (cosine, wiki-prefiltered). With `binaryFirstPass` the leg takes the
+    /// §4.5.3a.3 coarse-to-fine path (U12): Hamming over the node's packed
+    /// `binary_sig` narrows the candidate pool, then the full cosine re-ranks it.
+    /// Without it the full-field ANN is unchanged. An empty corpus is an empty
+    /// `Ok` (C-6/FS-14 reserved); a node without a signature is excluded from the
+    /// coarse pass, never a panic.
+    pub async fn vector_search(
+        &self,
+        wiki_id: &WikiId,
+        query: &str,
+        top_k: u64,
+        provider: &dyn EmbeddingProvider,
+        first_pass: &FirstPassOptions,
+    ) -> Result<Vec<RagResultItem>, StoreError> {
+        if first_pass.binary_first_pass && first_pass.binary_candidate_pool == 0 {
+            return Err(StoreError::ValidationError(
+                "binaryCandidatePool must be a positive integer".into(),
+            ));
+        }
+        let q = provider.embed(query).await?;
+        // U13b / R-1 + R-2: the façade's own embed site (it does not route
+        // through `embed_query`) is a provider→ANN crossing too, so the same
+        // width/usability law runs here before either pass. The binary first
+        // pass therefore never sees a provider width mismatch and cannot answer
+        // the silent empty `Ok`; the corrupt-signature skip inside it stays.
+        self.inner
+            .ensure_usable_embedding(&q)
+            .map_err(store_error)?;
+        if first_pass.binary_first_pass {
+            let pool = if first_pass.binary_candidate_pool == 0 {
+                (top_k as usize).saturating_mul(10)
+            } else {
+                usize::try_from(first_pass.binary_candidate_pool).unwrap_or(usize::MAX)
+            };
+            self.inner
+                .vector_binary_first_pass(Some(wiki_id), &q, top_k as usize, pool)
+                .map_err(store_error)
+        } else {
+            self.inner
+                .vector(wiki_id, &q, top_k as usize)
+                .map_err(store_error)
+        }
+    }
+
+    pub async fn rag_query(
+        &self,
+        query: &str,
+        options: &RagQueryOptions,
+    ) -> Result<RagResult, StoreError> {
+        // Parity with the landed engine: option validation (400) precedes the
+        // READY gate (503), so a malformed query on a not-ready engine is a
+        // validation error, not an availability error.
+        self.inner.validate_query(query, options)?;
+        let state = *self.state.lock().unwrap();
+        if options.mode.unwrap_or(crate::QueryMode::Flat) != crate::QueryMode::Graph
+            && state != EngineState::Ready
+        {
+            return Err(StoreError::EngineUnavailable);
+        }
+        let provider = self.provider.lock().unwrap().clone();
+        let out = self
+            .inner
+            .rag_query(query, options, provider.as_deref())
+            .await
+            .map_err(store_error);
+
+        out
+    }
+
+    pub async fn rag_stream(
+        &self,
+        query: &str,
+        options: &RagQueryOptions,
+    ) -> Result<RagStream, StoreError> {
+        // Parity with the landed engine: option validation (400) precedes the
+        // READY gate (503).
+        self.inner.validate_query(query, options)?;
+        let state = *self.state.lock().unwrap();
+        if options.mode.unwrap_or(crate::QueryMode::Flat) != crate::QueryMode::Graph
+            && state != EngineState::Ready
+        {
+            return Err(StoreError::EngineUnavailable);
+        }
+        let provider = self.provider.lock().unwrap().clone();
+        self.inner
+            .rag_stream(query, options, provider.as_deref())
+            .await
+            .map_err(store_error)
+    }
+
+    pub async fn get_engine_status(&self) -> EngineStatus {
+        let state = *self.state.lock().unwrap();
+        let embedding = self.provider.lock().unwrap().is_some();
+        EngineStatus {
+            state,
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            subsystems: EngineSubsystems {
+                store: true,
+                graph: true,
+                lexical: true,
+                // The relate capability: the transactional ANN always exists, so
+                // the vector leg can serve **iff** a provider is wired to embed
+                // the query **and** the engine is not `Degraded`. U13b / C-2:
+                // the `Degraded` latch is subtracted here so the `Unusable`
+                // cause (the one `Degraded` + `embedding:true` instance) never
+                // reports `vector:true` — the two emitters agree with the
+                // adapter's own read (`RelateStore::get_engine_status_with`).
+                // FS-14 (`VectorIndexUnavailable`) is reserved/unreachable on a
+                // ready store (C-6); no derived index is required.
+                vector: embedding && state != EngineState::Degraded,
+                embedding,
+                reranker: false,
+            },
+            // U11 (2026-12-09) + U13b (R-3): the same truthful cause as the
+            // adapter's read. The adapter's latch is the one authority for the
+            // fixed sentence (`Unreachable` vs `Unusable`); a `Degraded` state
+            // set directly through `set_engine_state` carries no latch and
+            // therefore no sentence.
+            last_error: if state == EngineState::Degraded {
+                self.inner.status_last_error()
+            } else {
+                None
+            },
+            // The three-valued axis comes from the relate handle exactly as
+            // `RelateStore::get_engine_status_with` derives it (D-2/§2.11):
+            // a fenced handle reads `disabled`, never a silent `durable`.
+            durability: self.inner.durability_axis().to_string(),
+        }
+    }
+
+    pub async fn get_query_audit_log(&self) -> Result<Vec<QueryAuditEntry>, StoreError> {
+        self.inner.get_query_audit_log().map_err(store_error)
+    }
+
+    pub async fn merge_facts(
+        &self,
+        fact_keys: &[String],
+        options: &MergeFactsOptions,
+        authorship: &Authorship,
+    ) -> Result<Fact, StoreError> {
+        self.inner
+            .merge_facts(fact_keys, options, authorship)
+            .map_err(store_error)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// U1b — the production `RagStore` seam (ADDITIVE; no name flip, no D-3 claim)
+//
+// The adapter is the **production** store's shape (`docs/specs/relate-cutover-spec.md`
+// §5 U1/U1b): it implements the landed `RagStore` trait so U1c can re-export it
+// as the crate-root `Store`. This impl is additive — the legacy `Store` and this
+// facade are both reachable, and nothing in the served path changes here.
+//
+// Every read body delegates to the inherent method of the same name (an
+// inherent method outranks a trait method in resolution, so
+// `self.create_document(…)` inside the trait impl is the inherent one). The
+// mutating bodies delegate to the adapter's **change-aware** counterparts
+// (`*_changed`), so a `RagStore` mutation also commits its `:Change` row and
+// returns that commit's token — the same surface the wire layer uses. The four
+// **checked** operations are new, and each delegates to its atomic counterpart
+// on `RelateStore` (`src/relate/store.rs`), where the equality guard and its
+// carrier write share ONE relate transaction.
+// ---------------------------------------------------------------------------
+impl RagStore for PortStore {
+    async fn create_document(
+        &self,
+        wiki_id: &WikiId,
+        request: CreateDocumentRequest,
+    ) -> Result<Document, StoreError> {
+        self.inner
+            .create_document_changed(
+                wiki_id,
+                &request.title,
+                request.tags.as_deref().unwrap_or(&[]),
+                request.author.as_deref(),
+            )
+            .map(|(doc, _)| doc)
+            .map_err(store_error)
+    }
+
+    async fn get_document(&self, document_id: &DocumentId) -> Result<Document, StoreError> {
+        self.get_document(document_id).await
+    }
+
+    async fn update_document(
+        &self,
+        document_id: &DocumentId,
+        request: UpdateDocumentRequest,
+    ) -> Result<Document, StoreError> {
+        self.inner
+            .update_document_meta_changed(
+                document_id,
+                &request.graph,
+                &[],
+                request.base_revision,
+                request.title.as_deref(),
+                request.tags.as_deref(),
+            )
+            .map(|(doc, _)| doc)
+            .map_err(store_error)
+    }
+
+    async fn delete_document(&self, document_id: &DocumentId) -> Result<(), StoreError> {
+        self.inner
+            .delete_document_changed(document_id)
+            .map(|_| ())
+            .map_err(store_error)
+    }
+
+    async fn publish_document(&self, document_id: &DocumentId) -> Result<Document, StoreError> {
+        self.inner
+            .publish_document_changed(document_id)
+            .map(|(doc, _)| doc)
+            .map_err(store_error)
+    }
+
+    async fn unpublish_document(&self, document_id: &DocumentId) -> Result<Document, StoreError> {
+        self.inner
+            .unpublish_document_changed(document_id)
+            .map(|(doc, _)| doc)
+            .map_err(store_error)
+    }
+
+    async fn archive_document(&self, document_id: &DocumentId) -> Result<Document, StoreError> {
+        self.inner
+            .archive_document_changed(document_id)
+            .map(|(doc, _)| doc)
+            .map_err(store_error)
+    }
+
+    async fn list_documents(
+        &self,
+        wiki_id: &WikiId,
+        filter: &ListDocumentsFilter,
+    ) -> Result<DocumentList, StoreError> {
+        self.list_documents(wiki_id, filter).await
+    }
+
+    async fn create_wiki(&self, name: &str) -> Result<Wiki, StoreError> {
+        self.inner
+            .create_wiki_changed(name)
+            .map(|(wiki, _)| wiki)
+            .map_err(store_error)
+    }
+
+    async fn get_wiki(&self, wiki_id: &WikiId) -> Result<Wiki, StoreError> {
+        self.get_wiki(wiki_id).await
+    }
+
+    async fn list_wikis(&self) -> Result<Vec<Wiki>, StoreError> {
+        self.list_wikis().await
+    }
+
+    async fn edges_from(
+        &self,
+        document_id: &DocumentId,
+        node_id: &NodeId,
+    ) -> Result<Vec<Edge>, StoreError> {
+        self.edges_from(document_id, node_id).await
+    }
+
+    async fn edges_to(
+        &self,
+        document_id: &DocumentId,
+        node_id: &NodeId,
+    ) -> Result<Vec<Edge>, StoreError> {
+        self.edges_to(document_id, node_id).await
+    }
+
+    async fn edges_by_kind(
+        &self,
+        document_id: &DocumentId,
+        node_id: &NodeId,
+        kind: EdgeKind,
+    ) -> Result<Vec<Edge>, StoreError> {
+        self.edges_by_kind(document_id, node_id, kind).await
+    }
+
+    async fn edges_for_document(&self, document_id: &DocumentId) -> Result<Vec<Edge>, StoreError> {
+        self.edges_for_document(document_id).await
+    }
+
+    async fn doc_head_for_document(&self, document_id: &DocumentId) -> Result<Node, StoreError> {
+        self.doc_head_for_document(document_id).await
+    }
+
+    async fn resolve_references(
+        &self,
+        roots: &[(DocumentId, NodeId)],
+        options: &ResolveOptions,
+    ) -> Result<Vec<ResolvedFact>, StoreError> {
+        self.resolve_references(roots, options).await
+    }
+
+    async fn add_triple(
+        &self,
+        subject: &(DocumentId, NodeId),
+        relation: &str,
+        object: &(DocumentId, NodeId),
+        wiki_id: &WikiId,
+    ) -> Result<Triple, StoreError> {
+        self.add_triple(subject, relation, object, wiki_id).await
+    }
+
+    async fn get_triples(
+        &self,
+        node: &(DocumentId, NodeId),
+        options: &GetTriplesFilter,
+    ) -> Result<Vec<Triple>, StoreError> {
+        self.get_triples(node, options).await
+    }
+
+    async fn query_triples(
+        &self,
+        pattern: &TriplePattern,
+        options: &QueryTriplesOptions,
+    ) -> Result<Vec<Triple>, StoreError> {
+        self.query_triples(pattern, options).await
+    }
+
+    async fn declare_community(
+        &self,
+        node_ids: &[(DocumentId, NodeId)],
+        options: &DeclareCommunityOptions,
+        authorship: &Authorship,
+    ) -> Result<Community, StoreError> {
+        self.declare_community(node_ids, options, authorship).await
+    }
+
+    async fn get_community(&self, community_id: &CommunityId) -> Result<Community, StoreError> {
+        self.get_community(community_id).await
+    }
+
+    async fn list_communities(&self, wiki_id: &WikiId) -> Result<Vec<Community>, StoreError> {
+        self.list_communities(wiki_id).await
+    }
+
+    async fn update_community_summary(
+        &self,
+        community_id: &CommunityId,
+        summary: &str,
+        authorship: &Authorship,
+    ) -> Result<Community, StoreError> {
+        self.update_community_summary(community_id, summary, authorship)
+            .await
+    }
+
+    async fn set_reference_state(
+        &self,
+        document_id: &DocumentId,
+        source: &NodeId,
+        target: &NodeId,
+        state: &str,
+    ) -> Result<Edge, StoreError> {
+        self.set_reference_state(document_id, source, target, state)
+            .await
+    }
+
+    async fn resolve_entities(
+        &self,
+        entity_ids: &[(DocumentId, NodeId)],
+        options: &ResolveEntitiesOptions,
+        authorship: &Authorship,
+    ) -> Result<ResolutionResult, StoreError> {
+        self.resolve_entities(entity_ids, options, authorship).await
+    }
+
+    async fn entity_alias_canonical(
+        &self,
+        alias: &(DocumentId, NodeId),
+    ) -> Result<Option<(DocumentId, NodeId)>, StoreError> {
+        self.entity_alias_canonical(alias).await
+    }
+
+    async fn entity_canonical_authorship(
+        &self,
+        canonical: &(DocumentId, NodeId),
+    ) -> Result<Option<Authorship>, StoreError> {
+        self.inner
+            .entity_canonical_authorship(canonical)
+            .map_err(store_error)
+    }
+
+    async fn merge_facts(
+        &self,
+        fact_keys: &[String],
+        options: &MergeFactsOptions,
+        authorship: &Authorship,
+    ) -> Result<Fact, StoreError> {
+        self.merge_facts(fact_keys, options, authorship).await
+    }
+
+    async fn get_fact(&self, wiki_id: &WikiId, fact_key: &str) -> Result<Fact, StoreError> {
+        self.get_fact(wiki_id, fact_key).await
+    }
+
+    async fn create_fact(
+        &self,
+        wiki_id: &WikiId,
+        document_id: &DocumentId,
+        fact_key: &str,
+        value: &str,
+        citations: &[(DocumentId, NodeId)],
+        authorship: &Authorship,
+    ) -> Result<Fact, StoreError> {
+        self.create_fact(wiki_id, document_id, fact_key, value, citations, authorship)
+            .await
+    }
+
+    async fn list_facts(
+        &self,
+        wiki_id: &WikiId,
+        filter: &ListFactsFilter,
+    ) -> Result<FactList, StoreError> {
+        self.list_facts(wiki_id, filter).await
+    }
+
+    async fn update_fact(
+        &self,
+        wiki_id: &WikiId,
+        fact_key: &str,
+        request: &UpdateFactRequest,
+        authorship: &Authorship,
+    ) -> Result<Fact, StoreError> {
+        self.update_fact(wiki_id, fact_key, request, authorship)
+            .await
+    }
+
+    async fn propose_candidate_fact(
+        &self,
+        wiki_id: &WikiId,
+        candidate: &CandidateFact,
+        authorship: &Authorship,
+    ) -> Result<ProposalOutcome, StoreError> {
+        self.propose_candidate_fact(wiki_id, candidate, authorship)
+            .await
+    }
+
+    async fn get_query_audit_log(&self) -> Result<Vec<QueryAuditEntry>, StoreError> {
+        self.get_query_audit_log().await
+    }
+
+    async fn get_consistency_report(
+        &self,
+        wiki_id: &WikiId,
+    ) -> Result<Vec<ConsistencyReferenceReport>, StoreError> {
+        self.get_consistency_report(wiki_id).await
+    }
+
+    async fn re_sync_embed(
+        &self,
+        document_id: &DocumentId,
+        node_id: &NodeId,
+    ) -> Result<Document, StoreError> {
+        self.re_sync_embed(document_id, node_id).await
+    }
+
+    async fn re_derive_community(
+        &self,
+        community_id: &CommunityId,
+    ) -> Result<Community, StoreError> {
+        self.re_derive_community(community_id).await
+    }
+
+    async fn community_state(
+        &self,
+        community_id: &CommunityId,
+    ) -> Result<CommunityState, StoreError> {
+        self.community_state(community_id).await
+    }
+
+    async fn rag_query(
+        &self,
+        query: &str,
+        options: &RagQueryOptions,
+    ) -> Result<RagResult, StoreError> {
+        self.rag_query(query, options).await
+    }
+
+    async fn rag_stream(
+        &self,
+        query: &str,
+        options: &RagQueryOptions,
+    ) -> Result<RagStream, StoreError> {
+        self.rag_stream(query, options).await
+    }
+
+    async fn get_engine_status(&self) -> EngineStatus {
+        self.get_engine_status().await
+    }
+
+    async fn get_profile_summary(&self, wiki_id: &WikiId) -> Result<ProfileSummary, StoreError> {
+        self.get_profile_summary(wiki_id).await
+    }
+
+    async fn bm25_search(
+        &self,
+        wiki_id: &WikiId,
+        query: &str,
+        top_k: u64,
+    ) -> Result<Vec<RagResultItem>, StoreError> {
+        self.bm25_search(wiki_id, query, top_k).await
+    }
+
+    async fn vector_search(
+        &self,
+        wiki_id: &WikiId,
+        query: &str,
+        top_k: u64,
+        provider: &dyn EmbeddingProvider,
+        first_pass: &FirstPassOptions,
+    ) -> Result<Vec<RagResultItem>, StoreError> {
+        self.vector_search(wiki_id, query, top_k, provider, first_pass)
+            .await
+    }
+
+    async fn get_community_context(
+        &self,
+        community_id: &CommunityId,
+    ) -> Result<CommunityContext, StoreError> {
+        self.inner
+            .get_community_context(community_id)
+            .map_err(store_error)
+    }
+
+    // -----------------------------------------------------------------------
+    // The four checked operations (§5.2) — each delegates to the adapter's
+    // atomic counterpart: the comparison and the carrier write share ONE relate
+    // transaction, so a differing presentation is `ValidationError` with
+    // nothing written.
+    // -----------------------------------------------------------------------
+
+    async fn declare_community_checked(
+        &self,
+        node_ids: &[(DocumentId, NodeId)],
+        options: &DeclareCommunityOptions,
+        authorship: &Authorship,
+    ) -> Result<(Community, u64), StoreError> {
+        self.inner
+            .declare_community_checked(node_ids, options, authorship)
+            .map_err(store_error)
+    }
+
+    async fn update_community_summary_checked(
+        &self,
+        community_id: &CommunityId,
+        summary: &str,
+        authorship: &Authorship,
+    ) -> Result<(Community, u64), StoreError> {
+        self.inner
+            .update_community_summary_checked(community_id, summary, authorship)
+            .map_err(store_error)
+    }
+
+    async fn resolve_entities_checked(
+        &self,
+        entity_ids: &[(DocumentId, NodeId)],
+        options: &ResolveEntitiesOptions,
+        authorship: &Authorship,
+    ) -> Result<(ResolutionResult, Authorship, u64), StoreError> {
+        self.inner
+            .resolve_entities_checked(entity_ids, options, authorship)
+            .map_err(store_error)
+    }
+
+    async fn merge_facts_checked(
+        &self,
+        fact_keys: &[String],
+        options: &MergeFactsOptions,
+        authorship: &Authorship,
+    ) -> Result<(Fact, u64), StoreError> {
+        self.inner
+            .merge_facts_checked(fact_keys, options, authorship)
+            .map_err(store_error)
+    }
+}
+
+fn store_error(e: SpikeError) -> StoreError {
+    match e {
+        SpikeError::Store(s) => s,
+        // C-4: a relate fence is the landed persistence-unavailable class (503),
+        // never the 502 engine-error over-approximation.
+        SpikeError::Relate(relate::Error::Storage(_)) => StoreError::PersistenceUnavailable,
+        // A relate commit conflict is a domain concurrency conflict (409).
+        SpikeError::Relate(relate::Error::Conflict) => StoreError::ConflictError,
+        _ => StoreError::EngineError,
+    }
+}

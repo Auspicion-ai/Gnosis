@@ -577,8 +577,7 @@ async fn a2g07_route2_refuses_a_differing_presentation_with_nothing_landing() {
         .await
         .expect("declare_community_checked");
 
-    let epoch_before = store.epoch();
-    let journal_before = store.journal_len();
+    let epoch_before = store.committed_seq();
     let cid = community.community_id.clone();
 
     let refused = store
@@ -593,14 +592,9 @@ async fn a2g07_route2_refuses_a_differing_presentation_with_nothing_landing() {
         "§5.3 item 1: the refusal is `StoreError::ValidationError` (no new variant), got {err:?}"
     );
     assert_eq!(
-        store.epoch(),
+        store.committed_seq(),
         epoch_before,
         "§5.3 item 2: a refused call advances `epoch()` not at all"
-    );
-    assert_eq!(
-        store.journal_len(),
-        journal_before,
-        "§5.3 item 2: a refused call appends no journal entry"
     );
 
     let after = store.get_community(&cid).await.expect("get_community");
@@ -705,7 +699,7 @@ async fn a2g10_route3_engine_chosen_branch_records_and_requires_system() {
     };
 
     // The refusing probe first, on untouched state.
-    let epoch_before = store.epoch();
+    let epoch_before = store.committed_seq();
     let refused = store
         .resolve_entities_checked(
             &ids,
@@ -721,7 +715,11 @@ async fn a2g10_route3_engine_chosen_branch_records_and_requires_system() {
         is_validation_error(&err),
         "§5.3 item 1's class, got {err:?}"
     );
-    assert_eq!(store.epoch(), epoch_before, "§5.3 item 2: nothing landed");
+    assert_eq!(
+        store.committed_seq(),
+        epoch_before,
+        "§5.3 item 2: nothing landed"
+    );
     assert_eq!(
         store
             .entity_canonical_authorship(&ids[0])
@@ -786,7 +784,7 @@ async fn a2g11_route3_named_canonical_is_write_once_then_frozen() {
         .await
         .expect("entity_alias_canonical");
 
-    let epoch_before = store.epoch();
+    let epoch_before = store.committed_seq();
     let refused = store
         .resolve_entities_checked(
             &ids,
@@ -803,7 +801,7 @@ async fn a2g11_route3_named_canonical_is_write_once_then_frozen() {
         "§5.3 item 1's class, got {err:?}"
     );
     assert_eq!(
-        store.epoch(),
+        store.committed_seq(),
         epoch_before,
         "§12 item 11: nothing lands on the refusal"
     );
@@ -867,7 +865,7 @@ async fn a2g12_route4_records_the_rc_max_and_refuses_a_higher_presentation() {
     };
 
     // A HIGHER-authority presentation that differs is refused (§5.3 item 5: no rank gate).
-    let epoch_before = store.epoch();
+    let epoch_before = store.committed_seq();
     let refused = store
         .merge_facts_checked(
             &keys,
@@ -883,7 +881,11 @@ async fn a2g12_route4_records_the_rc_max_and_refuses_a_higher_presentation() {
         is_validation_error(&err),
         "§5.3 item 1's class, got {err:?}"
     );
-    assert_eq!(store.epoch(), epoch_before, "§5.3 item 2: nothing landed");
+    assert_eq!(
+        store.committed_seq(),
+        epoch_before,
+        "§5.3 item 2: nothing landed"
+    );
 
     // The exact R-C max is accepted and is what the merged record carries.
     let (merged, _seq) = store
@@ -985,7 +987,7 @@ async fn a2g13_landed_argument_refusals_precede_the_guard_and_nothing_lands() {
         )
         .await
         .expect("create_fact");
-    let epoch_before = store.epoch();
+    let epoch_before = store.committed_seq();
     let e = store
         .merge_facts_checked(
             &[],
@@ -1001,7 +1003,11 @@ async fn a2g13_landed_argument_refusals_precede_the_guard_and_nothing_lands() {
         is_validation_error(&e),
         "§3.7 route 4 (empty factKeys), got {e:?}"
     );
-    assert_eq!(store.epoch(), epoch_before, "§5.3 item 2: nothing lands");
+    assert_eq!(
+        store.committed_seq(),
+        epoch_before,
+        "§5.3 item 2: nothing lands"
+    );
 
     let e = store
         .merge_facts_checked(
@@ -1036,7 +1042,7 @@ async fn a2g13_landed_argument_refusals_precede_the_guard_and_nothing_lands() {
          got {e:?}"
     );
     assert_eq!(
-        store.epoch(),
+        store.committed_seq(),
         epoch_before,
         "§5.3 item 2: nothing lands, again"
     );
@@ -1044,7 +1050,8 @@ async fn a2g13_landed_argument_refusals_precede_the_guard_and_nothing_lands() {
 
 /// **`a2g14`** — §6.2/§6.3 branch 1 + §13.1 `P-IM-42` (R-E): a repeated identical merge
 /// **converges element-wise**, while each call is a distinct committed mutation — `epoch()`
-/// advances, `journal_len()` grows by **one** per call, and the two calls' commit tokens differ.
+/// advances by exactly one, and the two calls' commit tokens differ. (U8 §20: the legacy
+/// `epoch()`/`journal_len()` pair is the adapter's single committed head.)
 /// `updated_at` is **not** asserted to differ (§6.3's clock caveat).
 #[tokio::test]
 async fn a2g14_merge_retry_converges_with_one_journal_entry_and_a_new_token_per_call() {
@@ -1079,22 +1086,19 @@ async fn a2g14_merge_retry_converges_with_one_journal_entry_and_a_new_token_per_
     };
     let presented = a(AuthorshipSource::Human, Authority::HumanJunior);
 
-    let epoch_before = store.epoch();
-    let journal_before = store.journal_len();
+    let epoch_before = store.committed_seq();
 
     let (first, token1) = store
         .merge_facts_checked(&keys, &opts, &presented)
         .await
         .expect("§6.3: call 1 returns Ok");
-    let epoch_mid = store.epoch();
-    let journal_mid = store.journal_len();
+    let epoch_mid = store.committed_seq();
 
     let (second, token2) = store
         .merge_facts_checked(&keys, &opts, &presented)
         .await
         .expect("§6.3: call 2 (the retry) is NOT an error and NOT a ConflictError");
-    let epoch_after = store.epoch();
-    let journal_after = store.journal_len();
+    let epoch_after = store.committed_seq();
 
     assert_eq!(
         first.value, second.value,
@@ -1119,16 +1123,6 @@ async fn a2g14_merge_retry_converges_with_one_journal_entry_and_a_new_token_per_
     assert!(
         epoch_after > epoch_mid,
         "§6.3: call 2 committed too (epoch advanced again)"
-    );
-    assert_eq!(
-        journal_mid - journal_before,
-        1,
-        "§6.3: the journal grows by exactly one entry per call (in-memory store)"
-    );
-    assert_eq!(
-        journal_after - journal_mid,
-        1,
-        "§6.3: one further entry per call — the retry is not suppressed"
     );
     assert_ne!(
         token1, token2,

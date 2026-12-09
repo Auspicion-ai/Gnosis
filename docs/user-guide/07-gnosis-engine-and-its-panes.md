@@ -163,8 +163,8 @@ does not send the query — in the search surface that refusal is shown to you a
 **`engine not ready: <state>`**, with the state filled in.
 
 When the engine is `Degraded` it also reports a reason, printed on the pane's `lastError` line. The
-engine's own wording for the non-core case is
-`a non-core subsystem (embedding/reranker) is unavailable`.
+engine's own wording for the configured-but-unreachable provider is
+`the configured embedding provider is unreachable`.
 
 ### The flag list
 
@@ -427,7 +427,7 @@ that carries a stale revision is what produces this state.
 | C07-018 | `src/renderer/pane-graph.ts` | `gnosisStatusContent` renders `'Gnosis engine'`, `` `Version: ${report.version}` `` and `` `lastError: ${report.lastError ?? 'null'}` `` | source-verified | n/a |
 | C07-019 | `src/renderer/pane-graph.ts` | `Engine unavailable — not connected or absent` (`gnosisStatusContent`, the `report == null` arm) | source-verified | n/a |
 | C07-020 | `docs/specs/engine-wire-contract.md` | §9.1 — a subsystem flag means "this subsystem's full query-time capability is wired and functional for the current store"; `reranker` row: **"no reranker implementation exists anywhere in `src/`"**; §9.1 note — `reranker:false` is **unconditional** in every reachable state | source-verified | n/a |
-| C07-021 | `docs/specs/engine-wire-contract.md` | §9 — `state` emits the PascalCase `EngineState` (`"Ready"`/`"Starting"`/`"Degraded"`/`"Unavailable"`); §9.1's degraded reading `Degraded` with `lastError` = `a non-core subsystem (embedding/reranker) is unavailable` | source-verified | n/a |
+| C07-021 | `docs/specs/engine-wire-contract.md` | §9 — `state` emits the PascalCase `EngineState` (`"Ready"`/`"Starting"`/`"Degraded"`/`"Unavailable"`); §9.1's degraded reading `Degraded` with `lastError` = `the configured embedding provider is unreachable` | source-verified | n/a |
 | C07-022 | `docs/specs/engine-wire-contract.md` | §9.1's `vector` row and the U6 note — the `vector` flag is the freshness predicate's, and a per-value comparison of the store's index is what turns it `down` while the state stays `Ready` | source-verified | n/a |
 | C07-023 | `docs/defects.md` | `P-8` — "the status surface is a boot-time snapshot": `GET /engine/status` after a post-boot provider loss still returns `state:"Ready"`, `embedding:true`, `lastError:null`, byte-identical to the healthy read; the row is **OPEN**, owner = a later transport/status unit | source-verified | n/a |
 | C07-024 | `docs/specs/engine-wire-contract.md` | §9.1 (additive amendment clause) — an additive `HealthReport` field or a documented value convention is what would express "capability wired vs index built"; no re-probe of `state`/`last_error` is promised | live-unverified | not driven (`C07-024`) |

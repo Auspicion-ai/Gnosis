@@ -1,0 +1,14 @@
+# Cap the compiler fan-out for this repo.
+#
+# The relate/tantivy dependency graph is large (arrow, parquet, tantivy,
+# openssl, zstd) and a full `cargo test` also builds the lib, the server bin and
+# 14 integration-test binaries. On a 7 GiB box with the desktop resident, cargo
+# scheduling many rustc/link jobs at once has been observed to trip the OOM
+# killer and restart the session.
+#
+# `jobs = 2` bounds concurrent compiler processes; environment overrides win
+# (`CARGO_BUILD_JOBS=…`), so CI or a bigger machine can raise it. Tests
+# themselves are serialized separately (`--test-threads=1`); this only caps the
+# build phase.
+[build]
+jobs = 2

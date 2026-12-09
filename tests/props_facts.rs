@@ -41,8 +41,7 @@ use std::sync::Arc;
 
 use gnosis::{
     CandidateFact, CreateDocumentRequest, DocState, DocumentId, Edge, EdgeKind, Graph,
-    ListFactsFilter, Node, NodeId, NodeKind, RagStore, Store, StoreError, UpdateFactRequest,
-    WikiId,
+    ListFactsFilter, Node, NodeId, NodeKind, Store, StoreError, UpdateFactRequest, WikiId,
 };
 
 // ---------------------------------------------------------------------------

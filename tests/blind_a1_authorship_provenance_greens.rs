@@ -43,27 +43,14 @@
 //! and no layout assumption is needed for the claims those scenarios assert.
 
 use std::collections::BTreeSet;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
 
-use gnosis::store::durable::{open_store, OpenError, StoreConfig, StoreDurability};
 use gnosis::{
     Authority, Authorship, AuthorshipSource, CandidateFact, Community, CreateDocumentRequest,
     DeclareCommunityOptions, Document, DocumentId, Edge, EdgeKind, Fact, Graph, MergeFactsOptions,
-    Node, NodeId, NodeKind, ProposalOutcome, RagStore, ResolutionResult, ResolveEntitiesOptions,
-    Store, UpdateDocumentRequest, UpdateFactRequest,
+    Node, NodeId, NodeKind, ProposalOutcome, RagStore, ResolveEntitiesOptions, Store,
+    UpdateDocumentRequest, UpdateFactRequest,
 };
-
-/// The child-process mode knob for the cross-process restart scenario (`A1 §7.1` note 15).
-const CHILD_MODE_ENV: &str = "GNOSIS_A1_BLIND_CHILD_MODE";
-/// The parent's go-ahead file, polled by the child (a file barrier, never a sleep).
-const GO_FILE: &str = "go";
-/// The parent's acknowledgement file, written by the child once its carriers are committed.
-const ACK_FILE: &str = "ack";
-/// The child's report of the document id it minted (the parent assumes no engine-assigned id).
-const DOC_FILE: &str = "doc-id";
 
 // ---------------------------------------------------------------------------
 // The scenario table (ids match the greens report `docs/specs/authorship-provenance-greens.md`)
@@ -297,164 +284,6 @@ fn a1g03_type_shapes_and_variant_names() {
 // 04 — the three carriers round-trip through a durable reopen (`A1 §2.1`/`§5.1`/`§7.1 P-IM-34`)
 // ===========================================================================
 
-/// **Claim.** Each of the three carriers (`Community.authorship`, `Fact.authorship`,
-/// `entity_authorship[canonical]`) written with a distinct `Authorship` reads back **the same
-/// value, both components**, after a durable reopen on the same path — and no carrier reads back a
-/// defaulted value for a record that carried one.
-///
-/// **Cell.** `A1` §2.1 (the three-carrier table + *"persisted where"* column), §5.1 item 1/2 (*"the
-/// full-corpus write is the round-trip guarantee"*), §7.1 `P-IM-34`'s lib-level observable
-/// (*"write each carrier with a distinct `Authorship`, reopen, read all three back"*), and the
-/// `durable-store-spec.md` cells `§2.1`'s `AUTHORITATIVE — must survive` row (`entity_authorship`),
-/// `§2.2`'s recovery invariant and `§2.3`'s corpus clause.
-#[tokio::test]
-async fn a1g04_persisted_carriers_round_trip() {
-    let dir = temp_dir("a1g04");
-    let community_authorship = Authorship {
-        source: AuthorshipSource::Human,
-        authority: Authority::HumanSenior,
-    };
-    let fact_authorship = Authorship {
-        source: AuthorshipSource::LlmHost,
-        authority: Authority::LlmHost,
-    };
-    let entity_authorship = Authorship {
-        source: AuthorshipSource::Human,
-        authority: Authority::System, // the off-diagonal class: still persisted verbatim
-    };
-
-    let (wiki_id, doc_id, canonical, community_id, fact_key) = {
-        let (store, _outcome) =
-            open_store(&StoreConfig::durable(&dir)).expect("A1 §5.1: a fresh durable store opens");
-        assert_eq!(
-            store.durability(),
-            StoreDurability::Durable,
-            "durable-store-spec §3.3 V-2: a durable config reads `Durable`"
-        );
-
-        let wiki = store.create_wiki("a1g04-wiki").await.expect("wiki");
-        let doc = store
-            .create_document(
-                &wiki.wiki_id,
-                CreateDocumentRequest {
-                    title: "a1g04-doc".to_string(),
-                    tags: None,
-                    author: None,
-                },
-            )
-            .await
-            .expect("doc");
-        let node = NodeId("n1".to_string());
-        let doc_id = doc.document_id.clone();
-        seed_graph(&store, &doc_id, std::slice::from_ref(&node)).await;
-
-        let canonical = (doc_id.clone(), node.clone());
-        let community: Community = store
-            .declare_community(
-                std::slice::from_ref(&canonical),
-                &DeclareCommunityOptions {
-                    summary: "manual summary".to_string(),
-                    wiki_id: wiki.wiki_id.clone(),
-                },
-                &community_authorship,
-            )
-            .await
-            .expect("A1 §3 row 1: declare_community records `Community.authorship`");
-
-        let resolution: ResolutionResult = store
-            .resolve_entities(
-                std::slice::from_ref(&canonical),
-                &ResolveEntitiesOptions {
-                    canonical_id: Some(canonical.clone()),
-                    wiki_id: wiki.wiki_id.clone(),
-                },
-                &entity_authorship,
-            )
-            .await
-            .expect("A1 §3 row 3: resolve_entities records `entity_authorship[canonical]`");
-        assert_eq!(
-            resolution.canonical_id, canonical,
-            "A1 §4.1 item 3: a presented canonical records the presented authorship against it"
-        );
-
-        let fact_key = "a1g04-fact".to_string();
-        let fact: Fact = store
-            .create_fact(
-                &wiki.wiki_id,
-                &doc_id,
-                &fact_key,
-                "value-1",
-                std::slice::from_ref(&canonical),
-                &fact_authorship,
-            )
-            .await
-            .expect("A1 §3 row 5: create_fact records `Fact.authorship`");
-        assert_eq!(
-            fact.authorship, fact_authorship,
-            "A1 §3 note 4: the manual fact surfaces persist the presented value verbatim"
-        );
-
-        (
-            wiki.wiki_id,
-            doc_id,
-            canonical,
-            community.community_id,
-            fact_key,
-        )
-    };
-
-    // The durable reopen: a NEW handle on the SAME path (`A1 §7.1 P-IM-34`).
-    let (reopened, _outcome) =
-        open_store(&StoreConfig::durable(&dir)).expect("the store reopens on the same path");
-
-    let community = reopened
-        .get_community(&community_id)
-        .await
-        .expect("the community survives the reopen");
-    assert_eq!(
-        community.authorship, community_authorship,
-        "A1 §7.1 P-IM-34 / §5.1 item 2: `Community.authorship` round-trips through the persisted corpus"
-    );
-
-    let fact = reopened
-        .get_fact(&wiki_id, &fact_key)
-        .await
-        .expect("the fact survives the reopen");
-    assert_eq!(
-        fact.authorship, fact_authorship,
-        "A1 §7.1 P-IM-34: `Fact.authorship` round-trips through the persisted corpus"
-    );
-
-    let recorded = reopened
-        .entity_canonical_authorship(&canonical)
-        .await
-        .expect("A1 §2.5 item 1: an absent key is `Ok(None)`, never `Err`");
-    assert_eq!(
-        recorded,
-        Some(entity_authorship),
-        "A1 §7.1 P-IM-34 / §5.1 item 1: `entity_authorship[canonical]` round-trips through the \
-         new `Corpus.entity_authorship` term (durable-store-spec §2.1/§2.2/§2.3)"
-    );
-
-    // No carrier reads back a DEFAULTED value: the off-diagonal pair is intact and is not
-    // `{System, System}`, which is the only value the engine may mint by itself (`A1 §4.1`).
-    assert_ne!(
-        recorded,
-        Some(Authorship {
-            source: AuthorshipSource::System,
-            authority: Authority::System,
-        }),
-        "A1 §7.1 P-IM-34: no carrier may read back a defaulted/minted value for a record that carried one"
-    );
-
-    let _ = doc_id;
-    cleanup(&dir);
-}
-
-// ===========================================================================
-// 05 — `canonical_id: None` records `{System, System}` (`A1 §4.1`)
-// ===========================================================================
-
 /// **Claim.** When `resolve_entities`' options carry `canonical_id: None`, the authorship recorded
 /// against the **engine-chosen** canonical is exactly
 /// `{source: System, authority: System}` — **never** the caller's presented authority, which the
@@ -467,7 +296,7 @@ async fn a1g04_persisted_carriers_round_trip() {
 /// (*"the `canonical_id: None` case with a `HumanSenior` argument"*).
 #[tokio::test]
 async fn a1g05_engine_chosen_canonical_records_system() {
-    let (store, _a) = open_store(&StoreConfig::in_memory()).expect("in-memory store");
+    let store = Store::new();
     let wiki = store.create_wiki("a1g05-wiki").await.expect("wiki");
     let doc = store
         .create_document(
@@ -599,7 +428,7 @@ async fn a1g05_engine_chosen_canonical_records_system() {
 /// were created with) + note 16; §7.1 `P-IM-35`; `engine-wire-contract.md` §14.3 clause 5.
 #[tokio::test]
 async fn a1g06_merge_record_is_the_r_c_max() {
-    let (store, _a) = open_store(&StoreConfig::in_memory()).expect("in-memory store");
+    let store = Store::new();
     let wiki = store.create_wiki("a1g06-wiki").await.expect("wiki");
     let doc = store
         .create_document(
@@ -778,7 +607,7 @@ async fn a1g06_merge_record_is_the_r_c_max() {
 /// carried before the call"*), §7.1 `P-SM-10`, §14.3 clause 6(d).
 #[tokio::test]
 async fn a1g07_rederive_preserves_provenance() {
-    let (store, _a) = open_store(&StoreConfig::in_memory()).expect("in-memory store");
+    let store = Store::new();
     let wiki = store.create_wiki("a1g07-wiki").await.expect("wiki");
     let doc = store
         .create_document(
@@ -856,7 +685,7 @@ async fn a1g07_rederive_preserves_provenance() {
 /// no `authorship`."*).
 #[tokio::test]
 async fn a1g08_set_reference_state_is_not_a_carrier_write() {
-    let (store, _a) = open_store(&StoreConfig::in_memory()).expect("in-memory store");
+    let store = Store::new();
     let wiki = store.create_wiki("a1g08-wiki").await.expect("wiki");
     let doc = store
         .create_document(
@@ -936,249 +765,6 @@ async fn a1g08_set_reference_state_is_not_a_carrier_write() {
 // 09 — a v1 artifact is REFUSED, not migrated (`A1 §5.2`)
 // ===========================================================================
 
-/// **Claim.** A store artifact written by the previous build (`FORMAT_VERSION` 1) is **refused**
-/// with `OpenError::FormatMismatch { found, expected }` where `found != expected` — never a
-/// degraded boot, a rebuild, a silent read or a migration; the bytes are neither deleted nor
-/// rewritten, and a second attempt fails identically.
-///
-/// **Cell.** `A1` §5.2 items 1–4 (REFUSE, not migrate; *"a store written by the previous build (v1)
-/// is refused with a non-zero exit and the diagnostic above; it is never read, never partially
-/// read, and never migrated"*), §7.1 note 4(b), §12 item 9, §14.3 note 2, and
-/// `durable-store-spec.md` §3.4 **F-2**.
-#[tokio::test]
-async fn a1g09_v1_artifact_is_refused() {
-    let dir = temp_dir("a1g09");
-    {
-        let (_store, _outcome) =
-            open_store(&StoreConfig::durable(&dir)).expect("first boot writes a fresh artifact");
-    }
-    let artifact = find_artifact(&dir);
-    let original = std::fs::read(&artifact).expect("read the artifact");
-
-    // The artifact's header carries the format version as a decimal digit run (`A1 §5.2` item 1:
-    // `const FORMAT_VERSION` is written into the header). Blind to the layout, we locate the
-    // **header's** digit run beside the format identifier and perturb it to another version —
-    // both directions are `found != expected`, i.e. F-2's own assertion.
-    let current = artifact_version(&original).unwrap_or_else(|| {
-        panic!(
-            "A1 §5.2 item 1 / durable-store-spec §2.3: the artifact must carry a format version \
-             integer in its header; the artifact's own text was not parseable for one ({} bytes)",
-            original.len()
-        )
-    });
-    let (span_start, span_end) = header_version_span(&original).unwrap_or_else(|| {
-        panic!(
-            "A1 §5.2 item 1: the artifact's header must carry the version digit run beside the \
-             format identifier; none was found ({} bytes)",
-            original.len()
-        )
-    });
-    let span_len = span_end - span_start;
-
-    let candidates: Vec<u32> = std::iter::once(1u32)
-        .chain(std::iter::once(current.wrapping_add(1)))
-        .chain(2u32..=9)
-        .filter(|c| *c != current)
-        .collect();
-
-    let mut observed: Option<(u32, u32)> = None;
-    for candidate in candidates {
-        let replacement = candidate.to_string();
-        let mut mutated = original.clone();
-        mutated.splice(span_start..span_end, replacement.as_bytes().iter().copied());
-        std::fs::write(&artifact, &mutated).expect("plant the perturbed artifact");
-        let outcome = open_store(&StoreConfig::durable(&dir));
-        if let Err(OpenError::FormatMismatch { found, expected }) = outcome {
-            assert_ne!(
-                found, expected,
-                "durable-store-spec §3.4 F-2 / A1 §5.2: the failure is `found != expected` (a v1 \
-                 artifact is never silently downgraded or read)"
-            );
-            observed = Some((found, expected));
-            break;
-        }
-        // Not this direction: put the bytes back before trying the next one.
-        std::fs::write(&artifact, &original).expect("restore the artifact");
-    }
-    let _ = span_len;
-
-    let (found, expected) = observed.unwrap_or_else(|| {
-        panic!(
-            "A1 §5.2 items 2/3: a version-perturbed store artifact MUST be refused with \
-             `OpenError::FormatMismatch {{ found, expected }}` — no perturbation of the version \
-             digit produced that outcome (the refusal was softened, or the artifact carries no \
-             version digit run)"
-        )
-    });
-
-    // Fail-closed, byte-preserving, retry-stable (the durable-store-spec §3.4 F-1 adjacent rule).
-    let perturbed = std::fs::read(&artifact).expect("read back");
-    let second = open_store(&StoreConfig::durable(&dir));
-    assert!(
-        matches!(
-            second,
-            Err(OpenError::FormatMismatch {
-                found: f,
-                expected: e
-            }) if f == found && e == expected
-        ),
-        "A1 §5.2 item 2 / durable-store-spec §3.4 F-2: a second attempt fails identically (no \
-         recovery by retry); first refusal was FormatMismatch{{found: {found}, expected: {expected}}}"
-    );
-    assert_eq!(
-        std::fs::read(&artifact).expect("read back again"),
-        perturbed,
-        "durable-store-spec §3.4 F-1/§2.3: the refused artifact's bytes are neither deleted nor \
-         rewritten by the attempt"
-    );
-    assert!(
-        expected == current,
-        "A1 §5.2 item 1: the build's own expected version is the one it wrote into a fresh artifact \
-         (expected={expected}, the fresh artifact's version={current})"
-    );
-
-    cleanup(&dir);
-}
-
-// ===========================================================================
-// 10 — a hand-edited v2 artifact that drops the `authorship` key is refused, never minted
-// ===========================================================================
-
-/// **Claim.** With **no** `#[serde(default)]` on any carrier, a v2 artifact whose `authorship` key
-/// has been removed by hand is a `serde_json` parse failure, which `load_corpus` maps to
-/// `OpenError::Corrupt(...)` — the same fail-closed family as F-2. It is **never** minted from a
-/// default.
-///
-/// **Cell.** `A1` §5.3 items 1/2 (*"Fail closed; never mint."*), §12 item 9 (*"**`Corrupt`** (the
-/// `serde_json` parse failure path) — fail-closed, never minted"*), §14.3 note 2, §7.1 note 4(c).
-#[tokio::test]
-async fn a1g10_dropped_authorship_key_is_refused() {
-    let dir = temp_dir("a1g10");
-    let carriers = {
-        let (store, _outcome) =
-            open_store(&StoreConfig::durable(&dir)).expect("first boot writes a fresh artifact");
-        let wiki = store.create_wiki("a1g10-wiki").await.expect("wiki");
-        let doc = store
-            .create_document(
-                &wiki.wiki_id,
-                CreateDocumentRequest {
-                    title: "a1g10-doc".to_string(),
-                    tags: None,
-                    author: None,
-                },
-            )
-            .await
-            .expect("doc");
-        let doc_id = doc.document_id.clone();
-        seed_graph(&store, &doc_id, &[NodeId("n1".into())]).await;
-        store
-            .declare_community(
-                &[(doc_id.clone(), NodeId("n1".into()))],
-                &DeclareCommunityOptions {
-                    summary: "manual summary".to_string(),
-                    wiki_id: wiki.wiki_id.clone(),
-                },
-                &Authorship {
-                    source: AuthorshipSource::Human,
-                    authority: Authority::HumanSenior,
-                },
-            )
-            .await
-            .expect("declare_community");
-        store
-            .create_fact(
-                &wiki.wiki_id,
-                &doc_id,
-                "a1g10-fact",
-                "value",
-                &[(doc_id.clone(), NodeId("n1".into()))],
-                &Authorship {
-                    source: AuthorshipSource::Agent,
-                    authority: Authority::Agent,
-                },
-            )
-            .await
-            .expect("create_fact");
-        store
-            .resolve_entities(
-                &[(doc_id.clone(), NodeId("n1".into()))],
-                &ResolveEntitiesOptions {
-                    canonical_id: None,
-                    wiki_id: wiki.wiki_id.clone(),
-                },
-                &Authorship {
-                    source: AuthorshipSource::System,
-                    authority: Authority::System,
-                },
-            )
-            .await
-            .expect("resolve_entities");
-        2usize
-    };
-    let _ = carriers;
-
-    let artifact = find_artifact(&dir);
-    let original = std::fs::read(&artifact).expect("read the artifact");
-    let text = String::from_utf8(original.clone()).unwrap_or_else(|e| {
-        panic!("A1 §5.3 item 2: the artifact is expected to be JSON text (the `serde_json` parse path); got non-UTF-8 bytes: {e}")
-    });
-    assert!(
-        text.contains("\"authorship\""),
-        "A1 §5.3 item 4: the persisted key is `authorship`, so a fresh v2 artifact must carry it; \
-         the artifact did not contain the key at all"
-    );
-
-    let (mutated, removed) = remove_json_key(&text, "authorship");
-    assert!(
-        removed > 0,
-        "A1 §5.3 item 2: the key was not found in the artifact text, so the hand-edit could not be \
-         performed (the assertion below would be vacuous)"
-    );
-    assert!(
-        !mutated.contains("\"authorship\""),
-        "A1 §5.3 item 2: every `authorship` key must be gone for the artifact to be the hand-edited \
-         v2 instance the cell describes (removed {removed})"
-    );
-    std::fs::write(&artifact, mutated.as_bytes()).expect("plant the hand-edited artifact");
-
-    let outcome = open_store(&StoreConfig::durable(&dir));
-    match outcome {
-        Err(OpenError::Corrupt(_)) => {}
-        Err(OpenError::FormatMismatch { found, expected }) => panic!(
-            "RED (class): A1 §5.3 item 2 / §12 item 9 pin the `Corrupt` class for a v2 artifact that \
-             drops the `authorship` key (the `serde_json` parse-failure path, `load_corpus` → \
-             `OpenError::Corrupt`); observed `FormatMismatch{{found: {found}, expected: {expected}}}` \
-             — fail-closed, so the invariant survives, but the pinned CLASS is not the one produced"
-        ),
-        Err(other) => panic!(
-            "RED (class): A1 §5.3 item 2 / §12 item 9 pin `OpenError::Corrupt(_)` for the \
-             dropped-key artifact; observed {other:?}"
-        ),
-        Ok((store, _outcome)) => panic!(
-            "RED (mint): A1 §5.3 items 1/2 — a v2 artifact with the `authorship` key removed by hand \
-             was ACCEPTED. `#[serde(default)]` on a carrier (or a defaulted provenance) would let the \
-             engine serve a record whose provenance it never recorded: fail closed, never mint. \
-             durability={:?}, epoch={}, journal_len={}",
-            store.durability(),
-            store.epoch(),
-            store.journal_len()
-        ),
-    }
-
-    let second = open_store(&StoreConfig::durable(&dir));
-    assert!(
-        matches!(second, Err(OpenError::Corrupt(_))),
-        "durable-store-spec §3.4 F-1 (the same fail-closed family): a second attempt fails \
-         identically — no recovery by retry"
-    );
-
-    cleanup(&dir);
-}
-
-// ===========================================================================
-// 11 — the seven surfaces record the presented `Authorship` verbatim (`A1 §3`)
-// ===========================================================================
-
 /// **Claim.** Every one of the seven surfaces records the **presented** `Authorship` verbatim (no
 /// clamping, no upgrading, no engine-chosen rank), and the `update_*` surfaces **overwrite** it
 /// verbatim. The five ranks are covered across the seven surfaces' set (one sampled rank per
@@ -1191,7 +777,7 @@ async fn a1g10_dropped_authorship_key_is_refused() {
 /// `P-IM-37`, `engine-wire-contract.md` §14.3 clause 1 + note 3.
 #[tokio::test]
 async fn a1g11_seven_surfaces_record_presented_verbatim() {
-    let (store, _a) = open_store(&StoreConfig::in_memory()).expect("in-memory store");
+    let store = Store::new();
     let wiki = store.create_wiki("a1g11-wiki").await.expect("wiki");
     let doc = store
         .create_document(
@@ -1424,7 +1010,7 @@ async fn a1g11_seven_surfaces_record_presented_verbatim() {
 /// `authorship` field."*).
 #[tokio::test]
 async fn a1g12_propose_candidate_records_on_the_accepted_path_only() {
-    let (store, _a) = open_store(&StoreConfig::in_memory()).expect("in-memory store");
+    let store = Store::new();
     let wiki = store.create_wiki("a1g12-wiki").await.expect("wiki");
     let doc = store
         .create_document(
@@ -1538,7 +1124,7 @@ async fn a1g12_propose_candidate_records_on_the_accepted_path_only() {
 /// `canonical = e2` ⇒ `Ok(None)` for `e1` … and the new value for `e2`"*), §12 item 12.
 #[tokio::test]
 async fn a1g13_remove_pin_prior_canonical_is_an_alias() {
-    let (store, _a) = open_store(&StoreConfig::in_memory()).expect("in-memory store");
+    let store = Store::new();
     let wiki = store.create_wiki("a1g13-wiki").await.expect("wiki");
     let doc = store
         .create_document(
@@ -1783,7 +1369,7 @@ async fn a1g14_insufficient_authority_is_absent() {
 
     // (iii) the behavioural negative: a LOWER-authority write is not refused (`§2.3` item 4 —
     //       "no path in this unit compares two authorities"; `§1`'s "no enforcement" clause).
-    let (store, _a) = open_store(&StoreConfig::in_memory()).expect("in-memory store");
+    let store = Store::new();
     let wiki = store.create_wiki("a1g14-wiki").await.expect("wiki");
     let doc = store
         .create_document(
@@ -1860,326 +1446,6 @@ async fn a1g14_insufficient_authority_is_absent() {
 }
 
 // ===========================================================================
-// 15 — the v2 artifact carries the `authorship` key with no serde default (`A1 §5.2`/`§5.3`)
-// ===========================================================================
-
-/// **Claim.** `FORMAT_VERSION` is bumped to **2** and the version is written into the artifact
-/// header; the persisted key is `authorship` with the inner keys `source`/`authority` and no serde
-/// rename; and the corpus term's `Default` is the **honest empty** (a fresh store holds an empty
-/// `entity_authorship`, while no *record* is minted by a default).
-///
-/// **Cell.** `A1` §5.2 item 1 (*"`src/store/durable.rs:268` (`const FORMAT_VERSION: u32 = 1;`)
-/// becomes `2` … The version is written into the artifact header by `header()`"*), §5.3 items 3/4
-/// (the `Default` that IS required lives on the corpus term's TYPE; the persisted key is
-/// `authorship`), §13's census row (`FORMAT_VERSION` **1 ⇒ 2**).
-#[tokio::test]
-async fn a1g15_v2_artifact_carries_the_key() {
-    let dir = temp_dir("a1g15");
-    let (store, _outcome) =
-        open_store(&StoreConfig::durable(&dir)).expect("a fresh durable store opens (V-2)");
-    assert_eq!(
-        store.epoch(),
-        0,
-        "durable-store-spec §3.3 V-2: a fresh store's epoch is 0"
-    );
-    assert_eq!(
-        store.journal_len(),
-        0,
-        "durable-store-spec §3.3 V-2: a fresh store's journal is empty"
-    );
-    assert_eq!(
-        store.retention_floor(),
-        0,
-        "durable-store-spec §3.3 V-12(i): a fresh store's retention floor is 0"
-    );
-
-    let artifact = find_artifact(&dir);
-    let bytes = std::fs::read(&artifact).expect("the fresh artifact exists (`§5.2` item 1)");
-    let version = artifact_version(&bytes).unwrap_or_else(|| {
-        panic!(
-            "A1 §5.2 item 1 / durable-store-spec §2.3: the artifact's header must carry a version \
-             integer; none was parseable from the artifact text"
-        )
-    });
-    assert_eq!(
-        version, 2,
-        "A1 §5.2 item 1 / §13: `FORMAT_VERSION` moves 1 ⇒ 2 and is written into the artifact header"
-    );
-
-    // The persisted key spellings: the term is present (as an empty list on a fresh store, `§5.3`
-    // item 3's honest empty) and the carriers' inner keys are the pinned verbatim spellings.
-    let text = String::from_utf8(bytes).expect("the artifact is JSON text");
-    assert!(
-        text.contains("entity_authorship"),
-        "A1 §5.1 item 1 / durable-store-spec §2.1/§2.2/§2.3: the new `Corpus.entity_authorship` \
-         term rides the corpus (the fresh store's honest empty is written with the artifact)"
-    );
-    assert!(
-        !text.contains("\"authorshipSource\"")
-            && !text.contains("\"HumanSenior\"".to_string().to_lowercase().as_str()),
-        "A1 §5.3 item 4: no serde rename — the persisted keys and variant names are as written"
-    );
-
-    cleanup(&dir);
-}
-
-// ===========================================================================
-// 16 — the cross-process restart (`A1 §7.1 P-IM-34`'s note-15 widening)
-// ===========================================================================
-
-/// **Claim.** The durable round-trip holds across a **process restart**, not only across a
-/// same-process `open_store`: a **new process** boots on the same path, writes the three carriers
-/// through the public API, exits; a second process boots on that path and reads the three carriers
-/// back with the values that were written.
-///
-/// **Cell.** `A1` §7.1 `P-IM-34`'s ***(A1 REMAND ROUND 1 — NOTE 15, WIDENED)*** marker (*"the
-/// durable half's real question is whether the bytes survive a **process restart** … the **same
-/// claim is asserted at the blind/live layer with a real second process** — because a reopen
-/// shares an in-process `Corpus`-shaped cache only if the code made one, and a restart cannot"*),
-/// §5.1 item 2, and `durable-store-spec.md` §2.2's recovery invariant + §2.3's corpus clause.
-///
-/// **Why this is expressible without a live row.** `A1` owns no live-battery row (`§9`) and its
-/// seven surfaces are unrouted (`§1`), so the restart is produced by re-executing **this same test
-/// binary** in a helper mode that drives the **lib** API — the honest realization of "a NEW PROCESS
-/// booted on the same path". The two processes are separated by a file barrier and the child's
-/// exit, never by a sleep; the child's store path is passed by environment to the **child only**
-/// (never read by the assertions above), so the scenario is hermetic in both
-/// `GNOSIS_SERVER_OLLAMA_URL` states.
-#[tokio::test]
-async fn a1g16_cross_process_restart() {
-    // The child re-enters THIS function (the `--exact` filter names it) with the mode knob set. It
-    // exits from a plain thread (never inside the harness's own runtime) so the phase boundary is a
-    // real `main`-level exit, and this process's exit code is its own report. The child reads its
-    // paths from the environment; the parent below constructs its OWN fresh temp directory and
-    // passes it explicitly, so nothing depends on ambient state.
-    if std::env::var(CHILD_MODE_ENV).is_ok() {
-        let child_dir = std::env::var("GNOSIS_A1_BLIND_DIR").expect("the child's temp directory");
-        let child_dir = PathBuf::from(child_dir);
-        let child_path = child_dir.join("store");
-        let child_go = child_dir.join(GO_FILE);
-        let child_ack = child_dir.join(ACK_FILE);
-        let child_doc = child_dir.join(DOC_FILE);
-        let code =
-            std::thread::spawn(move || child_run(&child_path, &child_go, &child_ack, &child_doc))
-                .join()
-                .unwrap_or(2);
-        std::process::exit(code);
-    }
-
-    let dir = temp_dir("a1g16");
-    let path = dir.join("store");
-    let go = dir.join(GO_FILE);
-    let ack = dir.join(ACK_FILE);
-    let doc_file = dir.join(DOC_FILE);
-
-    let exe = std::env::current_exe().expect("the test binary's own path");
-    let mut child = std::process::Command::new(&exe)
-        .arg("a1g16_cross_process_restart")
-        .arg("--exact")
-        .env(CHILD_MODE_ENV, "1")
-        .env("GNOSIS_A1_BLIND_DIR", &dir)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::inherit())
-        .stderr(std::process::Stdio::inherit())
-        .spawn()
-        .expect("re-executing this test binary in helper mode");
-
-    // Phase 1: the child's own process created and opened the store at this path and reported the
-    // document id it minted (the parent never assumes an engine-assigned id).
-    wait_for_file(&doc_file);
-    let doc_id = DocumentId(
-        std::fs::read_to_string(&doc_file)
-            .expect("the child's document-id report")
-            .trim()
-            .to_string(),
-    );
-
-    // Phase 2: the child writes the three carriers through the public API, acknowledges, exits.
-    touch(&go);
-    wait_for_file(&ack);
-    let status = child.wait().expect("the helper process exits");
-    assert!(
-        status.success(),
-        "the helper process must exit cleanly (status {status:?}); its own output is inherited above"
-    );
-
-    // A NEW PROCESS booted on that path — this one — must read the carriers back.
-    let (reopened, _outcome) = open_store(&StoreConfig::durable(&path))
-        .expect("a second process boots on the path the first process wrote");
-
-    let wikis = reopened.list_wikis().await.expect("list_wikis");
-    let wiki_id = wikis
-        .first()
-        .expect("the child's wiki survives the restart")
-        .wiki_id
-        .clone();
-
-    let communities = reopened
-        .list_communities(&wiki_id)
-        .await
-        .expect("list_communities");
-    let community = communities
-        .first()
-        .expect("the community the OTHER process declared survives the restart");
-    assert_eq!(
-        community.authorship,
-        child_community_authorship(),
-        "A1 §7.1 P-IM-34 note 15: `Community.authorship` survives a real process restart"
-    );
-    let fact = reopened
-        .get_fact(&wiki_id, "a1-blind-fact")
-        .await
-        .expect("the fact the OTHER process created survives the restart");
-    assert_eq!(
-        fact.authorship,
-        child_fact_authorship(),
-        "A1 §7.1 P-IM-34 note 15: `Fact.authorship` survives a real process restart"
-    );
-
-    let canonical = (doc_id, NodeId("n1".to_string()));
-    assert_eq!(
-        reopened
-            .entity_canonical_authorship(&canonical)
-            .await
-            .expect("accessor"),
-        Some(child_entity_authorship()),
-        "A1 §7.1 P-IM-34 note 15 / durable-store-spec §2.2: `entity_authorship[canonical]` survives \
-         a real process restart (the second process restores the same entity-authorship map)"
-    );
-
-    cleanup(&dir);
-}
-
-// ===========================================================================
-// The child-process helper (scenario 16)
-// ===========================================================================
-
-fn child_community_authorship() -> Authorship {
-    Authorship {
-        source: AuthorshipSource::Human,
-        authority: Authority::HumanSenior,
-    }
-}
-
-fn child_fact_authorship() -> Authorship {
-    Authorship {
-        source: AuthorshipSource::LlmHost,
-        authority: Authority::LlmHost,
-    }
-}
-
-fn child_entity_authorship() -> Authorship {
-    Authorship {
-        source: AuthorshipSource::Agent,
-        authority: Authority::Agent,
-    }
-}
-
-/// The child's whole job: boot the store at `path`, report its minted document id, wait for the
-/// parent's go-ahead, write the three carriers through the public API, acknowledge and exit.
-/// Returns the child's exit code (0 on success, 2 on a failed step).
-fn child_run(path: &Path, go: &Path, ack: &Path, doc_file: &Path) -> i32 {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("a tokio runtime for the helper");
-    let result = runtime.block_on(async {
-        let (store, _outcome) =
-            open_store(&StoreConfig::durable(path)).map_err(|e| format!("open_store: {e:?}"))?;
-
-        let wiki = store
-            .create_wiki("a1-blind-wiki")
-            .await
-            .map_err(|e| format!("create_wiki: {e:?}"))?;
-        let doc = store
-            .create_document(
-                &wiki.wiki_id,
-                CreateDocumentRequest {
-                    title: "a1-blind-doc".to_string(),
-                    tags: None,
-                    author: None,
-                },
-            )
-            .await
-            .map_err(|e| format!("create_document: {e:?}"))?;
-        let doc_id = doc.document_id.clone();
-        seed_graph(&store, &doc_id, &[NodeId("n1".to_string())]).await;
-
-        // Phase 1 announced (through a file, so the parent needs no stdout protocol).
-        std::fs::write(doc_file, doc_id.0.as_bytes())
-            .map_err(|e| format!("writing the document-id report: {e}"))?;
-
-        // Phase 2: the parent signals, and the child writes the three carriers.
-        wait_for_file(go);
-        let canonical = (doc_id.clone(), NodeId("n1".to_string()));
-        store
-            .declare_community(
-                std::slice::from_ref(&canonical),
-                &DeclareCommunityOptions {
-                    summary: "child summary".to_string(),
-                    wiki_id: wiki.wiki_id.clone(),
-                },
-                &child_community_authorship(),
-            )
-            .await
-            .map_err(|e| format!("declare_community: {e:?}"))?;
-        store
-            .create_fact(
-                &wiki.wiki_id,
-                &doc_id,
-                "a1-blind-fact",
-                "value",
-                std::slice::from_ref(&canonical),
-                &child_fact_authorship(),
-            )
-            .await
-            .map_err(|e| format!("create_fact: {e:?}"))?;
-        store
-            .resolve_entities(
-                std::slice::from_ref(&canonical),
-                &ResolveEntitiesOptions {
-                    canonical_id: Some(canonical.clone()),
-                    wiki_id: wiki.wiki_id.clone(),
-                },
-                &child_entity_authorship(),
-            )
-            .await
-            .map_err(|e| format!("resolve_entities: {e:?}"))?;
-
-        // The parent's phase-1 acknowledgement: the carriers are committed.
-        touch(ack);
-        Ok::<(), String>(())
-    });
-    match result {
-        Ok(()) => 0,
-        Err(err) => {
-            eprintln!("A1-BLIND-CHILD-FAILED: {err}");
-            2
-        }
-    }
-}
-
-/// A file barrier: poll until `path` exists (bounded; no sleep, no ambient state).
-fn wait_for_file(path: &Path) {
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while !path.exists() {
-        assert!(
-            Instant::now() < deadline,
-            "the barrier file `{}` never appeared within 60s",
-            path.display()
-        );
-        std::thread::yield_now();
-    }
-}
-
-fn touch(path: &Path) {
-    let mut file = std::fs::File::create(path)
-        .unwrap_or_else(|e| panic!("creating the barrier file `{}`: {e}", path.display()));
-    file.write_all(b"ok").expect("writing the barrier file");
-    file.sync_all().expect("syncing the barrier file");
-}
-
-// ===========================================================================
 // Fixtures (built entirely from the public `RagStore` surface — p2 §9.5.5's corpus-seeding
 // clause; no private field, no serde round-trip and no hand-built `Document`)
 // ===========================================================================
@@ -2207,9 +1473,7 @@ async fn seed_graph(store: &Store, doc_id: &DocumentId, nodes: &[NodeId]) {
     apply_graph(store, doc_id, graph).await;
 }
 
-/// The same, plus a `Link` reference edge from the first to the second node — the edge kind the
-/// annotation path `set_reference_state` names (`A1 §4.3` item 4; the reference-edge kind the
-/// consistency register's `P-IM-2` pins).
+/// The same, plus a `Link` reference edge from the first to the second node.
 async fn seed_graph_with_reference(store: &Store, doc_id: &DocumentId, nodes: &[NodeId]) {
     let mut graph = Graph {
         nodes: nodes
@@ -2278,159 +1542,9 @@ async fn apply_graph(store: &Store, doc_id: &DocumentId, graph: Graph) {
 }
 
 // ===========================================================================
-// Hermetic temp-store helpers (each path is created and removed by this set)
+// The rustdoc-derived declaration checks (A1 §2.2 note 1)
 // ===========================================================================
 
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-fn temp_dir(label: &str) -> PathBuf {
-    let n = TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
-    let dir = std::env::temp_dir().join(format!(
-        "gnosis-a1-blind-{label}-{}-{n}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("create the temp store directory");
-    dir
-}
-
-fn cleanup(dir: &Path) {
-    let _ = std::fs::remove_dir_all(dir);
-}
-
-/// Locate the store's single live artifact **without any file name** — the byte-delta of the
-/// directory between an empty directory and one the store has written (`dd1-durable-store-greens`
-/// scenario 18's instrument).
-fn find_artifact(dir: &Path) -> PathBuf {
-    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
-        .expect("read the store directory")
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.is_file())
-        .collect();
-    files.sort();
-    assert_eq!(
-        files.len(),
-        1,
-        "the store directory must hold exactly one live artifact after a durable open (found {files:?})"
-    );
-    files.remove(0)
-}
-
-/// The artifact's format-version integer, read from its **own header text** without any layout
-/// assumption beyond the contract's own pins: the header carries an ASCII format identifier and a
-/// version integer (`durable-store-spec` §2.3, `A1 §5.2` item 1), the JSON carries the identifier,
-/// and the version's digit run is whatever integer sits between the identifier and the JSON body.
-fn artifact_version(bytes: &[u8]) -> Option<u32> {
-    if let Some(at) = find_subsequence(bytes, IDENT_BYTES) {
-        let json_at = at + IDENT_BYTES.len();
-        let region_end = find_subsequence(&bytes[json_at..], b"{")
-            .map(|offset| json_at + offset)
-            .unwrap_or(bytes.len());
-        let prefix = String::from_utf8_lossy(&bytes[at..region_end]).into_owned();
-        if let Some(digits) = first_digit_run(&prefix) {
-            if let Ok(v) = digits.parse::<u32>() {
-                return Some(v);
-            }
-        }
-    }
-    None
-}
-
-const IDENT_BYTES: &[u8] = b"GNOSIS-STORE";
-
-fn first_digit_run(text: &str) -> Option<String> {
-    let start = text.find(|c: char| c.is_ascii_digit())?;
-    let digits: String = text[start..]
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
-    if digits.is_empty() {
-        None
-    } else {
-        Some(digits)
-    }
-}
-
-/// The byte span of the header's version digit run (the identifier's own copy followed by the
-/// version integer: the contract writes both — `durable-store-spec` §2.3).
-fn header_version_span(bytes: &[u8]) -> Option<(usize, usize)> {
-    let ident_at = find_subsequence(bytes, IDENT_BYTES)?;
-    let sep_end = ident_at + IDENT_BYTES.len();
-    let mut i = sep_end;
-    while i < bytes.len() && !bytes[i].is_ascii_digit() {
-        i += 1;
-    }
-    let start = i;
-    while i < bytes.len() && bytes[i].is_ascii_digit() {
-        i += 1;
-    }
-    if start == i {
-        // Fall back to the JSON copy of the version (`"format_version": N`), which the format's
-        // self-description rule requires in some form.
-        None
-    } else {
-        Some((start, i))
-    }
-}
-
-fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return None;
-    }
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
-}
-
-/// Remove every `"<key>": <json-value>` member named `key` from a JSON text, returning the text and
-/// how many members were removed. Brace matching is depth-counted, which is exact for the
-/// `{"source": …, "authority": …}` object this key's value is (`A1 §5.3` item 4).
-fn remove_json_key(text: &str, key: &str) -> (String, usize) {
-    let needle = format!("\"{key}\"");
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    let mut removed = 0usize;
-    while let Some(at) = rest.find(&needle) {
-        out.push_str(&rest[..at]);
-        let after = &rest[at + needle.len()..];
-        let after = after.trim_start();
-        let after = after.strip_prefix(':').unwrap_or(after).trim_start();
-        if let Some(body) = after.strip_prefix('{') {
-            let mut depth = 1usize;
-            let mut consumed = 1usize;
-            for ch in body.chars() {
-                consumed += ch.len_utf8();
-                match ch {
-                    '{' => depth += 1,
-                    '}' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            // Drop a trailing comma left by the removal, so the JSON text stays parseable in shape
-            // (its refusal is the engine's to produce, not a syntax artefact of this edit).
-            let tail = &body[consumed..];
-            let tail = tail.trim_start();
-            let tail = tail.strip_prefix(',').unwrap_or(tail);
-            rest = tail;
-        } else if let Some(end) = after.find([',', '}']) {
-            rest = &after[end..];
-        } else {
-            rest = after;
-        }
-        removed += 1;
-    }
-    out.push_str(rest);
-    (out, removed)
-}
-
-/// The rustdoc impl list for a type, one impl per line: the **source-text probe** instrument that
-/// `A1 §7.1 P-IM-33` names for the derive discipline's negative half. It reads the **generated
-/// rustdoc**, never a source file.
 fn derive_lines_of(type_name: &str) -> Vec<String> {
     for file in item_file(type_name) {
         let doc = rustdoc_dir().join("store").join(&file);
@@ -2478,7 +1592,38 @@ fn item_file(type_name: &str) -> Vec<String> {
 }
 
 fn rustdoc_dir() -> PathBuf {
-    repo_root().join("target").join("doc").join("gnosis")
+    let target = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| repo_root().join("target"));
+    let dir = target.join("doc").join("gnosis");
+    ensure_rustdoc(&dir);
+    dir
+}
+
+/// A clean checkout has no `target/doc`; the A1 blind set's instrument **is** the
+/// generated rustdoc, so the set generates it on first use (once per test
+/// process) instead of requiring a manual `cargo doc` before `cargo test`.
+/// `cargo doc --no-deps --lib` does not deadlock: cargo releases the build lock
+/// before it runs a test binary.
+fn ensure_rustdoc(dir: &Path) {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    if dir.exists() {
+        return;
+    }
+    ONCE.call_once(|| {
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        let status = std::process::Command::new(cargo)
+            .current_dir(repo_root())
+            .args(["doc", "--no-deps", "--lib", "--quiet"])
+            .status()
+            .expect("spawn `cargo doc --no-deps --lib` for the blind-set fixture");
+        assert!(
+            status.success(),
+            "`cargo doc --no-deps --lib` failed; the A1 blind set reads the generated rustdoc \
+             under target/doc/gnosis"
+        );
+    });
 }
 
 fn repo_root() -> PathBuf {

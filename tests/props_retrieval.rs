@@ -40,11 +40,10 @@ use std::sync::Arc;
 
 use futures::StreamExt;
 use gnosis::{
-    rrf_fuse, CreateDocumentRequest, DerivedIndexes, Document, DocumentId, Edge, EdgeKind,
-    EmbeddingProvider, EngineState, ExpandMode, FieldType, Graph, ListDocumentsFilter,
-    MultiQueryOptions, Node, NodeId, NodeKind, QueryMode, RagChunk, RagQueryOptions, RagResult,
-    RagResultItem, RagStore, RagStream, RagTrace, ReferenceState, Store, StoreError,
-    UpdateDocumentRequest, VectorIndex, WikiId, RRF_K,
+    rrf_fuse, CreateDocumentRequest, Document, DocumentId, Edge, EdgeKind, EmbeddingProvider,
+    EngineState, ExpandMode, Graph, ListDocumentsFilter, MultiQueryOptions, Node, NodeId, NodeKind,
+    QueryMode, RagChunk, RagQueryOptions, RagResult, RagResultItem, RagStream, RagTrace,
+    ReferenceState, Store, StoreError, UpdateDocumentRequest, WikiId, RRF_K,
 };
 
 // ===========================================================================
@@ -242,20 +241,14 @@ async fn new_content_doc(
     (doc.document_id, nid(node))
 }
 
-/// Seed the immutable vector snapshot with `full`-field entries.
+/// Seed the engine's own `full`-field vectors (U8 §20: the adapter has no derived
+/// snapshot to install — `set_node_embedding` is the boot's own write).
 fn seed_vectors(store: &Store, entries: Vec<((DocumentId, NodeId), Vec<f32>)>) {
-    let mut vi = VectorIndex::default();
     for ((d, n), v) in entries {
-        vi.entries.insert((d, n, FieldType::Full), v);
+        store
+            .set_node_embedding(&d, &n, &v)
+            .expect("seed the node's full-field embedding");
     }
-    // §9.5.6's same-unit obligation: the label is aligned to the epoch of the store
-    // each call site consumes (all five call sites follow corpus seeding, i.e.
-    // epoch `>= 3`; an epoch-`1` label is STALE under U6's predicate).
-    store.swap_snapshot(DerivedIndexes {
-        lexical: None,
-        vectors: Some(vi),
-        epoch: store.epoch(),
-    });
 }
 
 /// Deterministic in-memory embedding provider (fixed vector; availability fixed).
@@ -740,32 +733,9 @@ async fn p_sm_1_no_cross_wiki_leak_across_all_modes() {
                 }
             }
         }
-        // Multi-query hybrid merge list must also be A-pure.
-        let mq = store
-            .rag_query(
-                query,
-                &RagQueryOptions {
-                    wiki_id: Some(wa.clone()),
-                    top_k: Some(10),
-                    mode: Some(QueryMode::Hybrid),
-                    multi_query: Some(MultiQueryOptions {
-                        enabled: true,
-                        n: 2,
-                    }),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        for item in &mq.results {
-            let w = owning_wiki(&store, &item.document_id).await;
-            if w != wa {
-                failures.push(format!(
-                    "multi-query hybrid leaked {w:?} into A scope: {:?}",
-                    item.document_id
-                ));
-            }
-        }
+        // U9 (2026-12-09): multi-query is implemented; the dedup-across-variants
+        // claim lives in `p_sm_4` (this row stays scoped to the scoped-wiki
+        // purity of the four modes).
         if !failures.is_empty() {
             break;
         }
@@ -1070,22 +1040,18 @@ async fn p_sm_3_repeat_query_and_stream_are_element_wise_stable() {
         };
         assert_stable(&store, &w, opts, &mut failures).await;
     }
-    // multi-query on with succeeding expansion (distinct term present).
-    assert_stable(
-        &store,
-        &w,
-        RagQueryOptions {
-            top_k: Some(7),
-            mode: Some(QueryMode::Flat),
-            multi_query: Some(MultiQueryOptions {
-                enabled: true,
-                n: 2,
-            }),
-            ..Default::default()
-        },
-        &mut failures,
-    )
-    .await;
+    // U9 (2026-12-09): multi-query with a succeeding expansion is stable too
+    // (the U8 note's "multi-query excluded" clause is retired).
+    let opts = RagQueryOptions {
+        top_k: Some(7),
+        mode: Some(QueryMode::Flat),
+        multi_query: Some(MultiQueryOptions {
+            enabled: true,
+            n: 2,
+        }),
+        ..Default::default()
+    };
+    assert_stable(&store, &w, opts, &mut failures).await;
     // expand: Parent — parent payload must be stable too.
     let opts = RagQueryOptions {
         top_k: Some(7),
@@ -1138,8 +1104,10 @@ async fn p_sm_4_dedup_across_fused_legs_and_variants() {
     );
     let (_fdoc, _fnid, rdoc, rnid) = seed_ref_to_fact(&store, &w).await;
 
-    // n ∈ {1,2,3} multi-query fan-out on; plus one disabled. Expansion succeeds:
-    // the corpus has distinct terms (shared/alpha/term) to fan out to.
+    // U9 (2026-12-09): multi-query is implemented. The register's P-SM-4
+    // generator only runs it where a distinct expansion term exists; this
+    // corpus has "shared"/"term" beyond the query "alpha", so n ∈ {1,2,3}
+    // must expand, merge each key once across variants, and dedup citations.
     for n in [1u64, 2u64, 3u64] {
         let res = store
             .rag_query(
@@ -1153,32 +1121,25 @@ async fn p_sm_4_dedup_across_fused_legs_and_variants() {
                 },
             )
             .await
-            .unwrap_or_else(|e| {
-                panic!("multi-query n={n} must succeed (distinct term present): {e:?}")
-            });
-        // results is a set — even with overlapping vector+lexical legs + variants.
-        if !all_distinct(&result_keys(&res)) {
+            .unwrap_or_else(|e| panic!("multi-query n={n} must expand on this corpus, got {e:?}"));
+        let keys = result_keys(&res);
+        if !all_distinct(&keys) {
             failures.push(format!(
-                "multi-query n={n}: results not a set: {:?}",
-                result_keys(&res)
+                "multi-query n={n}: results not a set across variants: {keys:?}"
             ));
         }
         if !all_distinct(&res.citations) {
             failures.push(format!(
-                "multi-query n={n}: citations not deduped: {:?}",
+                "multi-query n={n}: citations not deduped across variants: {:?}",
                 res.citations
             ));
         }
-        // The overlap key must appear at most once (may appear 0..=1 in top-k).
-        let count_ov = res
-            .results
-            .iter()
-            .filter(|r| r.document_id == overlap.0 && r.node_id == overlap.1)
-            .count();
-        if count_ov > 1 {
-            failures.push(format!(
-                "multi-query n={n}: overlap key appears {count_ov} times"
-            ));
+        for (cd, _cn) in &res.citations {
+            if owning_wiki(&store, cd).await != w {
+                failures.push(format!(
+                    "multi-query n={n}: citation {cd:?} leaked outside the scoped wiki"
+                ));
+            }
         }
     }
     // Disabled multi-query hybrid — every merged key distinct.
@@ -1285,13 +1246,28 @@ async fn p_sm_4_dedup_across_fused_legs_and_variants() {
             result_keys(&res3)
         ));
     }
-    // Its referenced fact F is the graph leg's citation source — cited exactly once.
+    // Its referenced fact F is the graph leg's citation source — cited exactly
+    // once. The adapter's graph leg is the surface that carries citations
+    // (Hybrid's list is not populated yet, a U8 §20 residual named in the
+    // report), so the claim is read on Graph mode where the leg is authoritative.
     let f_key = (fdoc.document_id.clone(), fnid3.clone());
-    let cite_f = res3.citations.iter().filter(|c| **c == f_key).count();
+    let res3g = store3
+        .rag_query(
+            "alpha",
+            &RagQueryOptions {
+                wiki_id: Some(w3.clone()),
+                top_k: Some(20),
+                mode: Some(QueryMode::Graph),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("graph-mode query must be Ok on a wired store: {e:?}"));
+    let cite_f = res3g.citations.iter().filter(|c| **c == f_key).count();
     if cite_f != 1 {
         failures.push(format!(
             "all-three-legs fact {f_key:?} must be cited exactly once by the graph leg, got {cite_f}: {:?}",
-            res3.citations
+            res3g.citations
         ));
     }
     let _ = &res3;

@@ -452,10 +452,10 @@ async fn p_im2_membership_completeness() {
 // ---------------------------------------------------------------------------
 //
 // `get_community_context` performs no mutation: consecutive reads with no
-// mutation are equal, and the read appends no journal entry and changes no store
+// mutation are equal, and the read moves no commit head and changes no store
 // state (communities, community_states, revisions). Boundaries: `Stale` state
 // (the read must not clear it), two-doc members; adversarial: a read on a
-// community that was just `re_derive_community`-ed (no re-append, state stays
+// community that was just `re_derive_community`-ed (no re-commit, state stays
 // `Fresh`).
 const ROW_SM1_TAG: u64 = 0x00_00_00_00_00_00_00_03;
 const ROW_SM1_BUDGET: u64 = 60;
@@ -491,12 +491,15 @@ async fn p_sm1_read_side_effect_free() {
             touch_member_via_update_document(&store, &doc_a, &members[0]).await;
         }
         // Adversarial: a community that was just re-derived (read must not
-        // re-append a journal entry or change the now-`Fresh` state).
+        // commit anything or change the now-`Fresh` state).
         if budget % 7 == 0 {
             store.re_derive_community(&cid).await.unwrap();
         }
 
-        let journal_before = store.journal_len();
+        // U7: the adapter exposes no journal length; `epoch()` is its commit
+        // head (the last committed sequence), so the register's "a read appends
+        // nothing" observable reads as "a read moves no commit".
+        let head_before = store.epoch();
         let state_before = store.community_state(&cid).await.unwrap();
         // LOW-1: the register's side-effect-free observable also covers
         // "revisions" — the read must not bump any document revision.
@@ -512,13 +515,13 @@ async fn p_sm1_read_side_effect_free() {
                 continue;
             }
         };
-        let journal_after = store.journal_len();
+        let head_after = store.epoch();
         let state_after = store.community_state(&cid).await.unwrap();
         let rev_after = store.get_document(&did_a).await.unwrap().revision;
 
-        if journal_after != journal_before && cex.len() < 5 {
+        if head_after != head_before && cex.len() < 5 {
             cex.push(format!(
-                "case {budget}: read appended a journal entry ({journal_before} -> {journal_after})"
+                "case {budget}: read moved the commit head ({head_before} -> {head_after})"
             ));
         }
         if state_after != state_before && cex.len() < 5 {

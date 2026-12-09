@@ -36,9 +36,8 @@ use std::sync::Arc;
 
 use gnosis::{
     CreateDocumentRequest, DeclareCommunityOptions, DocumentId, Edge, EdgeKind, GetTriplesFilter,
-    Graph, MergeFactsOptions, Node, NodeId, NodeKind, RagStore, ReferenceState,
-    ResolveEntitiesOptions, ResolveOptions, ResolvedFact, Store, Triple, TripleDirection,
-    UpdateDocumentRequest, WikiId,
+    Graph, MergeFactsOptions, Node, NodeId, NodeKind, ReferenceState, ResolveEntitiesOptions,
+    ResolveOptions, ResolvedFact, Store, Triple, TripleDirection, UpdateDocumentRequest, WikiId,
 };
 
 // ---------------------------------------------------------------------------
@@ -1723,7 +1722,29 @@ fn assert_topological(
 // that sub-assertion, but is caught here because a→b must SURVIVE.
 #[tokio::test]
 async fn p_sm1_cascade_survivor_over_prune_detector() {
-    let (store, _w, doc) = fresh_doc(&["a", "b", "c"]).await;
+    // U8 (`relate-cutover-spec.md` §20) — **migrated to the adapter.** §4.2.7.5
+    // and P-SM-1's generator note pin the legacy rule: a relation edge touching a
+    // REMOVED endpoint is pruned, an edge between RETAINED nodes survives. U8
+    // ported that cascade (`relation_edge_is_pruned`) to the adapter.
+    let store = Store::new();
+    let w = store.create_wiki("w").await.unwrap().wiki_id;
+    let doc = store
+        .create_document(
+            &w,
+            CreateDocumentRequest {
+                title: "doc".to_string(),
+                tags: None,
+                author: None,
+            },
+        )
+        .await
+        .unwrap();
+    apply_graph(
+        &store,
+        &doc,
+        content_only_graph(&doc.document_id, &["a", "b", "c"]),
+    )
+    .await;
     let did = doc.document_id.clone();
     let a = (did.clone(), nid("a"));
     let b = (did.clone(), nid("b"));

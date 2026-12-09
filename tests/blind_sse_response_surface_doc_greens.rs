@@ -543,7 +543,12 @@ fn serve_stub(
             break;
         }
     }
-    let head = String::from_utf8_lossy(&buf).to_string();
+    let head_end = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|p| p + 4)
+        .unwrap_or(buf.len());
+    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
     let path = head
         .lines()
         .next()
@@ -555,8 +560,41 @@ fn serve_stub(
         r#"{"models":[{"name":"stub:latest","model":"stub:latest"}]}"#.to_string()
     } else if path.contains("/api/embed") {
         embed_calls.fetch_add(1, Ordering::SeqCst);
+        // U13b / C-6 — a **text-derived 4-coordinate** vector, never a constant.
+        // The in-memory boot opens at `BOOT_FALLBACK_DIM = 4`, so this stub is a
+        // width-correct, discriminating provider; the WIRED-BUT-UNUSABLE class
+        // R-3 refuses is no longer the premise of any SSE cell. The cell's own
+        // assertions (media type, frames, the absolute zero-embed counter) are
+        // unchanged because the capability probe runs only on the durable boot.
+        let content_length = head
+            .lines()
+            .find_map(|l| {
+                let lower = l.to_ascii_lowercase();
+                lower
+                    .strip_prefix("content-length:")
+                    .and_then(|n| n.trim().parse::<usize>().ok())
+            })
+            .unwrap_or(0);
+        let mut req_body = buf[head_end..].to_vec();
+        while req_body.len() < content_length {
+            let n = stream.read(&mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            req_body.extend_from_slice(&chunk[..n]);
+        }
+        let text = serde_json::from_slice::<serde_json::Value>(&req_body)
+            .ok()
+            .and_then(|v| v.get("input").and_then(|i| i.as_str()).map(str::to_string))
+            .unwrap_or_default();
         std::thread::sleep(embed_delay);
-        r#"{"embedding":[1.0,0.0,0.0],"embeddings":[[1.0,0.0,0.0]]}"#.to_string()
+        let axis = text.bytes().fold(0usize, |a, b| a.wrapping_add(b as usize)) % 4;
+        let mut v = [0.0f64; 4];
+        v[axis] = 1.0;
+        format!(
+            r#"{{"embedding":[{},{},{},{}],"embeddings":[[{},{},{},{}]]}}"#,
+            v[0], v[1], v[2], v[3], v[0], v[1], v[2], v[3]
+        )
     } else {
         "{}".to_string()
     };

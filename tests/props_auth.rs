@@ -184,7 +184,7 @@ use gnosis::wire::status::health;
 use gnosis::{
     generate_declared_secret, request_decode_code, request_decode_status, route_bijection,
     server_status, try_from_declared_bytes, wrap_with_transport_auth, write_secret_line, AuthToken,
-    CreateDocumentRequest, RagStore, Store, TransportAuthError,
+    CreateDocumentRequest, Store, TransportAuthError,
 };
 
 // ---------------------------------------------------------------------------
@@ -1570,8 +1570,7 @@ async fn p_im_45_auth_failure_is_byte_identical() {
         push_cex!(cexes, "§4.6/§13.1: the corpus must be the ELEVEN forms");
     }
 
-    let epoch_before = store.epoch();
-    let journal_before = store.journal_len();
+    let head_before = store.committed_seq();
 
     let mut probed: Vec<(String, Resp)> = Vec::new();
     for (name, headers) in &forms {
@@ -1801,15 +1800,9 @@ async fn p_im_45_auth_failure_is_byte_identical() {
         cases += 1;
     }
 
-    // §5.1's side-effect clause
-    if store.epoch() != epoch_before {
-        push_cex!(cexes, "§5.1: `epoch()` moved on a refused request");
-    }
-    if store.journal_len() != journal_before {
-        push_cex!(
-            cexes,
-            "§5.1: a journal entry was written on a refused request"
-        );
+    // §5.1's side-effect clause (U8 §20: the adapter's committed head).
+    if store.committed_seq() != head_before {
+        push_cex!(cexes, "§5.1: the commit head moved on a refused request");
     }
 
     verdict(
@@ -2491,10 +2484,10 @@ async fn p_im_47_auth_secret_lifecycle() {
             "§7.4: the engine's status render must carry no byte of the token"
         );
     }
-    if !store.journal_entries_after(0).is_empty() {
+    if !store.changes_since(0).expect("change rows").is_empty() {
         push_cex!(
             cexes,
-            "§7.4: no token-derived value is written into the journal"
+            "§7.4: no token-derived value is written into the change log"
         );
     }
     let token_artifacts = std::fs::read_dir(repo_root().join("src"))
@@ -2884,7 +2877,12 @@ async fn p_sm_12_auth_exempt_status_has_no_content() {
         .expect("the document is seeded");
     let wiki_id = wiki.wiki_id.to_string();
     let doc_id = doc.document_id.to_string();
-    if store.epoch() == 0 && store.journal_entries_after(0).is_empty() {
+    if store
+        .get_document(&doc.document_id)
+        .await
+        .map(|d| d.document_id)
+        != Ok(doc.document_id.clone())
+    {
         push_cex!(
             cexes,
             "§13.1 P-SM-12: the corpus must make the store non-empty before the predicate runs"
@@ -3004,14 +3002,19 @@ async fn p_sm_12_auth_exempt_status_has_no_content() {
     }
     cases += 1;
     let durability = obj["durability"].as_str().unwrap_or_default();
+    // U13b / C-3: the status surface admits **two** fixed diagnostic literals —
+    // the `Unreachable` cause (U11, byte-unchanged) and the `Unusable` cause
+    // (V-8.3). No other value is admitted; a third literal is a move, not a
+    // widening.
     let last_err_ok = obj["lastError"].is_null()
+        || obj["lastError"].as_str() == Some("the configured embedding provider is unreachable")
         || obj["lastError"].as_str()
-            == Some("a non-core subsystem (embedding/reranker) is unavailable");
+            == Some("the configured embedding provider cannot produce usable embeddings");
     if !["durable", "in-memory", "disabled"].contains(&durability) || !last_err_ok {
         push_cex!(
             cexes,
-            "§4.5: `durability` is one of the three literals and `lastError` is `null` or the ONE \
-             fixed diagnostic literal; measured {durability:?} / {:?}",
+            "§4.5: `durability` is one of the three literals and `lastError` is `null` or one of \
+             the two fixed diagnostic literals; measured {durability:?} / {:?}",
             obj["lastError"]
         );
     }
@@ -3037,13 +3040,13 @@ async fn p_sm_12_auth_exempt_status_has_no_content() {
         ("the seeded document id", &doc_id),
         (
             "a journal/`seq` value",
-            &format!("\"seq\":{}", store.journal_len()),
+            &format!("\"seq\":{}", store.committed_seq()),
         ),
         ("the seeded title", "auth-exempt-probe"),
         ("a file path", "src/"),
         (
             "a cursor value",
-            &format!("cursor:{}", store.change_cursor()),
+            &format!("cursor:{}", store.change_cursor().expect("cursor")),
         ),
         // The reach is a length-8 prefix — 32 bits of the secret — for the same
         // reason this layer's other sweeps use it: a one- or two-character needle
@@ -3114,11 +3117,7 @@ async fn p_sm_12_auth_exempt_status_has_no_content() {
             Err(e) => push_cex!(cexes, "§4.4: a generated wiki must seed: {e}"),
         }
     }
-    generated_needles.push((
-        "the generated corpus's journal length".to_string(),
-        format!("{}", corpus_store.journal_len()),
-    ));
-    if corpus_store.journal_len() == 0 && corpus_store.epoch() == 0 {
+    if corpus_store.get_wiki(&corpus_wiki.wiki_id).await.is_err() {
         push_cex!(
             cexes,
             "§13.1 P-SM-12: the generated corpus must leave the store NON-EMPTY, or the absence is \

@@ -887,7 +887,7 @@ element-wise assertion on that boot:
 | `subsystems.vector` | **`false`** |
 | `subsystems.embedding` | **`true`** — the probe succeeded, so the provider **is** wired even though the build failed |
 | `subsystems.reranker` | `false` |
-| `lastError` | the generic fixed V-8.2 sentence `a non-core subsystem (embedding/reranker) is unavailable` |
+| `lastError` | the generic fixed V-8.2 sentence `a non-core subsystem (embedding/reranker) is unavailable` ***(U11, 2026-12-09 — the living literal is now `the configured embedding provider is unreachable`; this table is the unit's dated record, and the in-force golden is `engine-wire-contract.md` §12 V-8.2's dated amendment.)*** |
 | `durability` | **NOT part of the element-wise pin — see the ⚠ block below.** On the Lane B boot the expected value is **`"durable"`**, and it is **DERIVED, not copied**: the durable-and-restorable path of §4.1 clause 4 is configured and the handle is healthy (`src/store/mod.rs:2728-2741`: `durable_path` `Some(_)` ⇒ `durable_healthy()` ⇒ `StoreDurability::Durable`; an unhealthy handle reads `"disabled"`; no path reads `"in-memory"`) |
 
 > **⚠ CORRECTION CARRIED FROM STAGE 4 (§3.6(b)) — DO NOT COPY THE `wire_conformance.rs:1177` GOLDEN.**

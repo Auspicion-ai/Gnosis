@@ -13,6 +13,7 @@ pub mod consistency; // §4.4 consistency enforcement
 pub mod facts; // §4.3 fact/citation tracking
 pub mod graph; // §4.2 knowledge graph (subject-relation model, entity resolution)
 pub mod provider; // §7.2 P2 §9.5.6 — the provider request bound + the knob's pure resolver
+pub mod relate; // relate-backed adapter (folded in from the former `gnosis-relate` package)
 pub mod retrieval; // §4.5 RAG/agent-memory retrieval (query modes + vector fields)
 pub mod server; // §7.2 P2 — pure server-side mapping fns (status / decode-outcome / routing)
 pub mod store; // §4.1 document store (persistence, RAG store interface)
@@ -61,8 +62,7 @@ pub use self::server::{request_decode_status, route_bijection, server_status};
 // **LANDED (U3).** The spec pins the lib-visible seam so the boot lifecycle's
 // flag obligation can be asserted without reaching the `[[bin]]` target:
 //
-// > `boot_wiring(provider: BootProvider, snapshot: &DerivedIndexes)
-// >      -> (EngineState, EngineSubsystems)`
+// > `boot_wiring(provider: BootProvider) -> (EngineState, EngineSubsystems)`
 // > where `BootProvider ∈ {Absent, Unreachable, Reachable(Arc<dyn EmbeddingProvider>)}`
 //
 // Contract (docs/specs/p2-gnosis-server.md §9.5.2 `P-IM-9`, §9.5.4's coverage
@@ -70,15 +70,19 @@ pub use self::server::{request_decode_status, route_bijection, server_status};
 //   * `Absent`      ⇒ `(EngineState::Unavailable, …)`
 //   * `Unreachable` ⇒ `(EngineState::Degraded, …)`
 //   * `Reachable(_)`⇒ `(EngineState::Ready, …)`
-//   * in all three: `vector == snapshot.vectors.is_some()`, `store`/`graph`/
-//     `lexical` `true`, `reranker` `false`, `embedding == (a provider was wired)`;
+//   * in all three: `store`/`graph`/`lexical` `true`, `reranker` `false`, and
+//     `vector == embedding == (a provider was wired)` — **D-3** made the vector
+//     flag the provider-wired capability, exactly as the relate adapter reports
+//     it; there is no index-presence/freshness term and no derived snapshot;
 //   * **the second element is the DERIVED vector, not a mask the boot writes**
 //     (BLOCKING item 4 of the second remand): the boot applies **only** the
-//     returned `EngineState` plus its own wiring (`set_engine_state`,
-//     `swap_snapshot`, and `set_embedding_provider` only in the `Reachable`
-//     case) and **never** calls `set_subsystems`; the returned `EngineSubsystems`
-//     exists as the **assertion surface** that a lib test compares against the
-//     store's own independent derived read (`get_engine_status().subsystems`).
+//     returned `EngineState` plus its own wiring (`set_engine_state` and
+//     `set_embedding_provider` only in the `Reachable` case) and **never** calls
+//     `set_subsystems`; the returned `EngineSubsystems` exists as the
+//     **assertion surface** that a lib test compares against the store's own
+//     independent read (`get_engine_status().subsystems`). U8: the legacy
+//     `install_vector_index` the sentence used to name retired with the
+//     derived index — the relate adapter's ANN is the graph's own.
 
 /// §7.2 P2 §9.5.2 U3 — what the boot's provider probe found (`P-IM-9`).
 pub enum BootProvider {
@@ -95,16 +99,12 @@ pub enum BootProvider {
 /// returned `EngineSubsystems` is the **derived** flag vector (written nowhere —
 /// the assertion surface only).
 ///
-/// A pure function of its two inputs: it consults **no** live network (the boot
-/// has already probed the provider) and derives the flags from the same three
-/// capability predicates `get_engine_status` uses (§9.5.2's flag table):
-/// `store`/`graph`/`lexical` always `true`, `reranker` always `false`,
-/// `vector == snapshot.vectors.is_some()`, and `embedding == (a provider was
-/// wired)` — i.e. `Reachable(_)` only.
-pub fn boot_wiring(
-    provider: BootProvider,
-    snapshot: &DerivedIndexes,
-) -> (EngineState, EngineSubsystems) {
+/// A pure function of its input: it consults **no** live network (the boot has
+/// already probed the provider) and derives the flags from the same capability
+/// predicates `get_engine_status` uses (§9.5.2's flag table, **D-3**-amended):
+/// `store`/`graph`/`lexical` always `true`, `reranker` always `false`, and
+/// `vector == embedding == (a provider was wired)` — i.e. `Reachable(_)` only.
+pub fn boot_wiring(provider: BootProvider) -> (EngineState, EngineSubsystems) {
     let (state, embedding) = match provider {
         BootProvider::Absent => (EngineState::Unavailable, false),
         BootProvider::Unreachable => (EngineState::Degraded, false),
@@ -116,11 +116,87 @@ pub fn boot_wiring(
             store: true,
             graph: true,
             lexical: true,
-            vector: snapshot.vectors.is_some(),
+            vector: embedding,
             embedding,
             reranker: false,
         },
     )
+}
+
+// ---------------------------------------------------------------------------
+// U13b / R-3, `P-SM-16` — the provider-capability probe (`P-TP-14`'s positive
+// control), the same lib-visible-seam precedent as `boot_wiring`.
+// ---------------------------------------------------------------------------
+//
+// **The contract** (`docs/specs/provider-capability-spec.md` §2 R-3): a boot may
+// not claim a usable vector leg until the wired provider has demonstrated that
+// it **discriminates**. The demonstration is one pure function over **exactly
+// two** provider calls on the fixed pair below — no store, no state, no I/O
+// beyond the provider, and the two vectors are transient (computed, compared,
+// dropped; no second store, no persisted capability artifact).
+//
+// It runs **only** on a durable boot, where the width was measured from the
+// provider (the in-memory boot's zero-embed budget is untouched, C-4).
+
+/// U13b / R-3 — the fixed probe pair: semantically maximally distant, so a real
+/// model's cosine margin is large and a constant provider collapses to `1.0`.
+pub const CAPABILITY_PROBE_A: &str = "a cat sat on a warm windowsill";
+/// U13b / R-3 — the second probe (see [`CAPABILITY_PROBE_A`]).
+pub const CAPABILITY_PROBE_B: &str = "quantum chromodynamics lattice gauge theory";
+
+/// U13b / R-3 — the capability-failure classes. Exactly the predicate's
+/// disjuncts: a width mismatch, an empty answer, a zero norm, or two distinct
+/// inputs collapsing to one direction. An embed failure (the provider stops
+/// answering mid-probe) is `Empty`: the provider produced no usable vector, the
+/// same capability failure as a zero-length answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderCapability {
+    Usable,
+    WrongWidth { expected: usize, got: usize },
+    Empty,
+    ZeroNorm,
+    NonDiscriminating,
+}
+
+/// U13b / R-3 — `discriminates(provider, width)`: **exactly two** embeds of
+/// [`CAPABILITY_PROBE_A`]/[`CAPABILITY_PROBE_B`], then the predicate
+/// `len == width ∧ finite ∧ ‖v‖ > 0 ∧ cos(vA, vB) < 1 − 1e-6`.
+pub async fn provider_capability(
+    provider: &dyn EmbeddingProvider,
+    width: usize,
+) -> ProviderCapability {
+    let va = match provider.embed(CAPABILITY_PROBE_A).await {
+        Ok(v) => v,
+        Err(_) => return ProviderCapability::Empty,
+    };
+    let vb = match provider.embed(CAPABILITY_PROBE_B).await {
+        Ok(v) => v,
+        Err(_) => return ProviderCapability::Empty,
+    };
+    for (expected, got) in [(width, va.len()), (width, vb.len())] {
+        if got != expected {
+            return ProviderCapability::WrongWidth { expected, got };
+        }
+    }
+    // Any non-finite coordinate is a capability failure (R-2's finite arm).
+    if va.iter().chain(vb.iter()).any(|v| !v.is_finite()) {
+        return ProviderCapability::Empty;
+    }
+    let norm2 = |v: &[f32]| -> f64 { v.iter().map(|x| (*x as f64) * (*x as f64)).sum() };
+    let (na, nb) = (norm2(&va), norm2(&vb));
+    if na == 0.0 || nb == 0.0 || !na.is_finite() || !nb.is_finite() {
+        return ProviderCapability::ZeroNorm;
+    }
+    let dot: f64 = va
+        .iter()
+        .zip(vb.iter())
+        .map(|(a, b)| (*a as f64) * (*b as f64))
+        .sum();
+    let cos = dot / (na.sqrt() * nb.sqrt());
+    if cos >= 1.0 - 1e-6 {
+        return ProviderCapability::NonDiscriminating;
+    }
+    ProviderCapability::Usable
 }
 
 // §4.5.3 retrieval-stack pure helpers (RRF fusion, §4.5.3 — k=60, EXACT rule).
@@ -131,11 +207,9 @@ pub use self::retrieval::{rrf_fuse, RRF_K};
 pub use self::retrieval::{contextual_precision, contextual_recall, mrr_at_k, ndcg_at_k};
 
 // §4.1 document-store public API surface (re-exported for the shell / tests).
-// `build_boot_vector_index` is §7.2 P2 §9.5.5 U5's boot index build: its **body**
-// lives in `src/store/`'s module (where `Store.shards`/`StoreShard.docs` are
-// visible, so no accessor or test hook is added) and only its **name** is
-// re-exported here — the F11 lib-seam precedent, exactly as `boot_wiring` is,
-// so the boot's `[[bin]]`-only path stays assertable from `tests/`.
+// U8 (`relate-cutover-spec.md` §20): the legacy engine's `build_vector_index`
+// and its `shards` internals retired with the engine; the types below are the
+// shared contract the relate adapter and the wire layers both speak.
 //
 // **A1** — the three authorship-provenance types (`Authorship`, `Authority`,
 // `AuthorshipSource`) join this re-export set: they are the carriers' payload,
@@ -144,27 +218,35 @@ pub use self::retrieval::{contextual_precision, contextual_recall, mrr_at_k, ndc
 // `gnosis::AuthorshipSource`. The read accessor (`entity_canonical_authorship`)
 // is a `RagStore` method and needs no separate re-export.
 pub use self::store::{
-    build_boot_vector_index, vector_index_is_fresh, Alias, Authority, Authorship, AuthorshipSource,
-    BlockedBy, CandidateFact, Community, CommunityContext, CommunityId, CommunityState,
-    CompressionMode, ConsistencyReferenceReport, CreateDocumentRequest, CursorRetention,
-    DeclareCommunityOptions, DerivedIndexes, DocState, Document, DocumentId, DocumentList,
-    DocumentSummary, Edge, EdgeIdRef, EdgeKind, EmbeddingCache, EmbeddingProvider, EngineState,
-    EngineStatus, EngineSubsystems, EntityPair, ExpandMode, Fact, FactList, FieldType,
-    FirstPassOptions, GetTriplesFilter, Graph, GraphTraceStep, HybridTrace, JournalEntry,
-    LexicalIndex, ListDocumentsFilter, ListFactsFilter, MergeFactsOptions, MultiQueryOptions, Node,
-    NodeId, NodeKind, ProfileSummary, ProposalOutcome, QueryAuditEntry, QueryAuditFilters,
-    QueryMode, QueryTriplesOptions, RagChunk, RagParent, RagQueryOptions, RagResult, RagResultItem,
-    RagStore, RagStream, RagTrace, ReferenceState, Rejection, ResolutionResult,
-    ResolveEntitiesOptions, ResolveOptions, ResolvedFact, Source, Store, StoreError,
-    SubTaskDagOptions, TraceDescriptor, Triple, TripleDirection, TriplePattern,
-    UpdateDocumentRequest, UpdateFactRequest, VectorIndex, Wiki, WikiId,
+    Alias, Authority, Authorship, AuthorshipSource, BlockedBy, CandidateFact, Community,
+    CommunityContext, CommunityId, CommunityState, CompressionMode, ConsistencyReferenceReport,
+    CreateDocumentRequest, CursorRetention, DeclareCommunityOptions, DocState, Document,
+    DocumentId, DocumentList, DocumentSummary, Edge, EdgeIdRef, EdgeKind, EmbeddingProvider,
+    EngineState, EngineStatus, EngineSubsystems, EntityPair, ExpandMode, Fact, FactList,
+    FirstPassOptions, GetTriplesFilter, Graph, GraphTraceStep, HybridTrace, ListDocumentsFilter,
+    ListFactsFilter, MergeFactsOptions, MultiQueryOptions, Node, NodeId, NodeKind, ProfileSummary,
+    ProposalOutcome, QueryAuditEntry, QueryAuditFilters, QueryMode, QueryTriplesOptions, RagChunk,
+    RagParent, RagQueryOptions, RagResult, RagResultItem, RagStore, RagStream, RagTrace,
+    ReferenceState, Rejection, ResolutionResult, ResolveEntitiesOptions, ResolveOptions,
+    ResolvedFact, Source, StoreError, SubTaskDagOptions, TraceDescriptor, Triple, TripleDirection,
+    TriplePattern, UpdateDocumentRequest, UpdateFactRequest, Wiki, WikiId,
 };
+
+// §5 U4 (`relate-cutover-spec.md`) — **the crate-root flip.** `gnosis::Store` is
+// the relate-backed adapter (`PortStore`); U8 retired the legacy in-memory/durable
+// engine that used to stand beside it. `PortStore` and `RelateStore` stay
+// reachable through `gnosis::relate`.
+//
+// The witness that the alias really is an `RagStore` implementation lives in
+// `tests/u4_crate_root_witness.rs` (a compile-time bound plus a construction
+// smoke), so no test target has to infer it from the import path alone.
+pub use self::relate::PortStore as Store;
 
 // §7.2 P2 §9.5.6 surface #6 + `(R1)`/`(R2)` — the provider request bound, the
 // knob's pure resolver and the client construction seam, re-exported at the
 // crate root so a `cargo test` target reaches them as `gnosis::provider_client`,
 // `gnosis::resolve_provider_timeout` and `gnosis::PROVIDER_REQUEST_TIMEOUT` (the
-// same F11 lib-seam precedent `boot_wiring`/`build_boot_vector_index` follow for
+// same F11 lib-seam precedent `boot_wiring`/`build_vector_index` follow for
 // `[[bin]]`-only obligations). The engine lib takes **no** new dependency:
 // `reqwest` is already its dependency and the items are total, side-effect-free
 // constructions.
@@ -175,30 +257,14 @@ pub use self::provider::{provider_client, resolve_provider_timeout, PROVIDER_REQ
 // lib-visible-seam precedent): `docs/specs/u4-cursor-paged-reads.md` §2.1.
 pub use self::store::classify_cursor;
 
-// §D-D1 §3.1 — the durable store's lib-visible surface, re-exported at the crate
-// root (`gnosis::open_store`, `gnosis::StoreConfig`, …): the same F11
-// lib-visible-seam precedent. `open_store` is the ONLY durable constructor and
-// `load_derived_artifacts` is the §2.12 load seam that makes every mismatch class
-// falsifiable in-process (§3.1's GAP-A row). **GATE-4 FIX PASS (findings 2/3/4):**
-// `compose_boot_indexes` is §2.5's boot step *validate-and-load-or-rebuild →
-// compose* as one callable step (the `build_boot_vector_index` F11 precedent), so
-// the boot's load path, its `Loaded` outcome and its cache-persist step are
-// assertable from a `cargo test` target — the bin remains a `[[bin]]` target no
-// test can reach.
-// **`U5-INDEX-AVAILABILITY` M3** — `rebuild_vector_index` joins the block: the
-// operator-triggered re-derivation (the runtime repair's entry point — the THIRD
-// item of the `load_derived_artifacts`/`compose_boot_indexes` step-function
-// family) is assertable from a `cargo test` target, and the bin's
-// `POST /engine/maintenance` handler is its only production caller.
-pub use self::store::durable::{
-    compose_boot_indexes, load_derived_artifacts, open_store, rebuild_vector_index, CommitFailure,
-    DerivedLoadOutcome, DerivedMismatch, OpenError, ProviderIdentity, StoreConfig, StoreDurability,
-    StoreMode,
-};
+// U8 (`relate-cutover-spec.md` §20) — the D-D1 durable store's lib-visible
+// surface (`open_store`, `StoreConfig`, the open taxonomy) retired with the
+// legacy engine. `gnosis::Store` is the relate adapter, whose own durable mode
+// (`Store::open_path`) is the one durable constructor.
 
 // §AUTH (`docs/specs/engine-transport-auth-spec.md` §4.4 / §6.1 row 1) — the
 // transport-authentication seam, re-exported at the crate root under the same
-// F11 lib-visible-seam precedent `boot_wiring`/`build_boot_vector_index`/
+// F11 lib-visible-seam precedent `boot_wiring`/`build_vector_index`/
 // `provider_client` follow for `[[bin]]`-only obligations:
 //
 //   * `AuthToken` — the opaque per-boot secret (no `Debug`/`Display`/`Clone`/

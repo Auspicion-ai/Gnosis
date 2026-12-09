@@ -1,0 +1,5855 @@
+//! Phase 1 (D-4): the **document-shaped adapter** over the spike engine.
+//!
+//! Slice 1: wikis, documents (metadata, revision, state), content/reference
+//! nodes, edges (with the reference-state derivation), the publish gate and the
+//! consistency report — returning the **landed** `gnosis` types so a parity test
+//! compares the two stores field by field.
+//!
+//! Not here yet (phase 2): facts/citations, communities, entity resolution,
+//! authorship, triples, `resolve_references`, the wire layer, durability modes.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use crate::{
+    Alias, Authority, Authorship, AuthorshipSource, BlockedBy, CandidateFact, Community,
+    CommunityContext, CommunityId, CommunityState, ConsistencyReferenceReport,
+    DeclareCommunityOptions, DocState, Document, DocumentId, DocumentList, DocumentSummary, Edge,
+    EdgeKind, EmbeddingProvider, EngineState, EngineStatus, EngineSubsystems, EntityPair, Fact,
+    FactList, GetTriplesFilter, Graph, GraphTraceStep, HybridTrace, ListDocumentsFilter,
+    ListFactsFilter, MergeFactsOptions, Node, NodeId, NodeKind, ProfileSummary, ProposalOutcome,
+    QueryAuditEntry, QueryAuditFilters, QueryMode, QueryTriplesOptions, RagChunk, RagQueryOptions,
+    RagResult, RagResultItem, RagStream, RagTrace, ReferenceState, Rejection, ResolutionResult,
+    ResolveEntitiesOptions, ResolveOptions, ResolvedFact, Source, StoreError, TraceDescriptor,
+    Triple, TripleDirection, TriplePattern, UpdateFactRequest, Wiki, WikiId,
+};
+use relate::Value;
+use time::OffsetDateTime;
+
+use crate::relate::{rrf, RelateEngine, SpikeError, SpikeResult};
+
+type GraphQueryOutcome = (
+    Vec<RagResultItem>,
+    Vec<GraphTraceStep>,
+    Vec<(DocumentId, NodeId)>,
+    Option<Vec<BlockedBy>>,
+);
+
+/// A per-query read snapshot of the graph leg's inputs, loaded once (two scans)
+/// instead of re-querying each reference node on every hop. The graph walk is a
+/// pure function of this view, so building it once per `ragQuery` (and reusing it
+/// across every multi-query variant / hybrid leg) removes the per-leg-per-variant
+/// O(roots × hops) scan the determinism fixture exposed.
+struct GraphSnapshot {
+    nodes: HashMap<(String, String), SnapshotNode>,
+    edges: HashMap<(String, String), Vec<SnapshotEdge>>,
+}
+
+struct SnapshotNode {
+    kind: NodeKind,
+    value: Option<String>,
+    target: Option<(DocumentId, NodeId)>,
+}
+
+struct SnapshotEdge {
+    target: (DocumentId, NodeId),
+    kind: EdgeKind,
+    state: Option<ReferenceState>,
+}
+
+/// A `RagStore`-shaped facade over [`RelateEngine`].
+pub struct RelateStore {
+    engine: RelateEngine,
+    durable: bool,
+    /// Per-document revisions produced by `set_reference_state` (state
+    /// annotations), so a concurrent `update_document` with a base that differs
+    /// only by annotations reconciles instead of conflicting.
+    annotations: std::sync::Mutex<HashMap<String, HashSet<u64>>>,
+    /// The number of `:Change` rows to retain (0 = unbounded).
+    change_retention: std::sync::atomic::AtomicU64,
+    /// The highest change sequence discarded by retention (the floor).
+    change_floor: std::sync::atomic::AtomicU64,
+    /// The latest recorded change sequence (the landed `epoch()` analogue): a
+    /// cheap wake check for an open subscription, never a substitute for the
+    /// tail read that advances its cursor.
+    change_epoch: std::sync::atomic::AtomicU64,
+    /// U2b (C-3): serializes change-aware mutations so the predicted commit
+    /// sequence stamped into the `:Change` row is the transaction's own
+    /// bookmark (the served path is one writer).
+    change_lock: std::sync::Mutex<()>,
+    /// A per-store unique id for a change row, so a post-commit mismatch can
+    /// repair **the** row it wrote (never another writer's).
+    change_uid: std::sync::atomic::AtomicU64,
+    /// One-shot test seam: fail the next explicit commit with relate's
+    /// `Error::Storage`, so the fenced-handle / 503 path is reachable
+    /// deterministically without a filesystem race.
+    fail_next_commit: std::sync::atomic::AtomicBool,
+    /// The transport sets this when a NON-CORE subsystem (the embedding
+    /// provider) is configured but unreachable: the landed `Degraded` state,
+    /// distinct from `Unavailable` (nothing configured).
+    status_degraded: std::sync::atomic::AtomicBool,
+    /// U13b / R-3 — the **additive** `Degraded` cause: the provider answered
+    /// the wiring probe but cannot produce usable embeddings (the boot's
+    /// capability probe failed). Kept distinct from `status_degraded` so the
+    /// two causes carry their own fixed `lastError` literal; a derived flag,
+    /// never data (the `durability` shape, `P-SM-16`).
+    status_unusable: std::sync::atomic::AtomicBool,
+}
+
+/// The metadata a `:Change` row carries (the landed frame's fields).
+#[derive(Debug, Clone)]
+struct ChangeSpec {
+    kind: String,
+    wiki_id: Option<String>,
+    node_ids: Vec<String>,
+    edge_ids: Vec<String>,
+}
+
+/// One change-aware mutation's stamping inputs: the row spec, its unique id,
+/// and the predicted commit sequence (the transaction's own bookmark, C-3).
+#[derive(Debug, Clone)]
+struct ChangeReq {
+    spec: ChangeSpec,
+    uid: u64,
+    predicted: u64,
+}
+
+/// The default retention window (the landed durable format's constant).
+const DEFAULT_CHANGE_RETENTION: u64 = 256;
+
+/// One retained change row, rendered as the landed 7-key `change` frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeRow {
+    pub seq: u64,
+    pub wiki_id: Option<String>,
+    pub kind: String,
+    pub node_ids: Vec<String>,
+    pub edge_ids: Vec<String>,
+    pub timestamp: String,
+}
+
+impl RelateStore {
+    pub fn open_memory(dim: usize) -> SpikeResult<Self> {
+        let store = Self {
+            engine: RelateEngine::open_memory(dim)?,
+            durable: false,
+            annotations: std::sync::Mutex::new(HashMap::new()),
+            change_retention: std::sync::atomic::AtomicU64::new(DEFAULT_CHANGE_RETENTION),
+            change_floor: std::sync::atomic::AtomicU64::new(0),
+            change_epoch: std::sync::atomic::AtomicU64::new(0),
+            change_lock: std::sync::Mutex::new(()),
+            change_uid: std::sync::atomic::AtomicU64::new(1),
+            fail_next_commit: std::sync::atomic::AtomicBool::new(false),
+            status_degraded: std::sync::atomic::AtomicBool::new(false),
+            status_unusable: std::sync::atomic::AtomicBool::new(false),
+        };
+        // Learn the live write epoch (schema-init commits have already consumed
+        // relate sequences) before any change-aware mutation predicts one.
+        store.engine.probe_sequence()?;
+        Ok(store)
+    }
+
+    pub fn open_path(path: &str, dim: usize) -> SpikeResult<Self> {
+        let store = Self {
+            engine: RelateEngine::open_path(path, dim)?,
+            durable: true,
+            annotations: std::sync::Mutex::new(HashMap::new()),
+            change_retention: std::sync::atomic::AtomicU64::new(DEFAULT_CHANGE_RETENTION),
+            change_floor: std::sync::atomic::AtomicU64::new(0),
+            change_epoch: std::sync::atomic::AtomicU64::new(0),
+            change_lock: std::sync::Mutex::new(()),
+            change_uid: std::sync::atomic::AtomicU64::new(1),
+            fail_next_commit: std::sync::atomic::AtomicBool::new(false),
+            status_degraded: std::sync::atomic::AtomicBool::new(false),
+            status_unusable: std::sync::atomic::AtomicBool::new(false),
+        };
+        // Learn the live write epoch before predicting the first change seq.
+        store.engine.probe_sequence()?;
+        // Restore the persisted retention floor and the change head, so a
+        // reopened durable store refuses a pre-floor cursor and a subscription
+        // resumes from the right epoch; the token is initialized from the head.
+        store.restore_change_meta()?;
+        Ok(store)
+    }
+
+    fn restore_change_meta(&self) -> SpikeResult<()> {
+        let mut c = self.engine.connection()?;
+        if let Ok(r) = self.engine.write(
+            &mut c,
+            "MATCH (m:Meta {name: 'change_floor'}) RETURN m.floor AS floor",
+            BTreeMap::new(),
+        ) {
+            if let Some(floor) = r.rows.first().and_then(|row| as_i64(&row[0])) {
+                self.change_floor
+                    .store(floor.max(0) as u64, std::sync::atomic::Ordering::Release);
+            }
+        }
+        // The change head is the max of the persisted head and the retained
+        // rows' own max: a row trimmed away must not rewind the cursor.
+        let mut head: u64 = 0;
+        if let Ok(r) = self.engine.write(
+            &mut c,
+            "MATCH (m:Meta {name: 'head'}) RETURN m.seq AS seq",
+            BTreeMap::new(),
+        ) {
+            if let Some(seq) = r.rows.first().and_then(|row| as_i64(&row[0])) {
+                head = head.max(seq.max(0) as u64);
+            }
+        }
+        if let Ok(r) = self.engine.write(
+            &mut c,
+            "MATCH (h:Change) RETURN coalesce(max(h.seq), 0) AS seq",
+            BTreeMap::new(),
+        ) {
+            if let Some(seq) = r.rows.first().and_then(|row| as_i64(&row[0])) {
+                head = head.max(seq.max(0) as u64);
+            }
+        }
+        self.change_epoch
+            .store(head, std::sync::atomic::Ordering::Release);
+        self.engine.record_token(head);
+        Ok(())
+    }
+
+    pub fn engine(&self) -> &RelateEngine {
+        &self.engine
+    }
+
+    // ------------------------------------------------------------------
+    // U2b — change rows, one-commit mutations, durability axis
+    // ------------------------------------------------------------------
+
+    /// The three-valued `durability` projection (D-2/§2.11): the fenced-handle
+    /// latch wins over the durable/in-memory construction.
+    pub fn durability_axis(&self) -> &'static str {
+        if self.engine.durability_disabled() {
+            "disabled"
+        } else if self.durable {
+            "durable"
+        } else {
+            "in-memory"
+        }
+    }
+
+    /// The retained-change bound in force (0 = unbounded).
+    pub fn change_retention(&self) -> u64 {
+        self.change_retention
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// One-shot test seam: fail the **next** explicit commit with relate's
+    /// `Error::Storage` (the fenced-handle class). `#[doc(hidden)] pub` and no
+    /// production caller, so the 503 mapping is reachable deterministically.
+    #[doc(hidden)]
+    pub fn fail_next_commit_for_test(&self) {
+        self.fail_next_commit
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn next_change_req(&self, spec: ChangeSpec) -> ChangeReq {
+        // U1c parity: the change cursor is a **journal-entry counter**, stepping
+        // by exactly one per recorded change (the wire contract's `(floor, head]`
+        // step-1 rule), not relate's global commit bookmark — that sequence also
+        // counts schema/constraint/probe/audit commits, so using it as the cursor
+        // would leave holes in the feed. The row is still written inside the
+        // mutation's own transaction (C-3); only the number it carries changes.
+        // Every caller holds `change_lock`, so the read-modify-write is serial.
+        ChangeReq {
+            spec,
+            uid: self
+                .change_uid
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            predicted: self
+                .change_epoch
+                .load(std::sync::atomic::Ordering::Acquire)
+                .saturating_add(1),
+        }
+    }
+
+    /// Commit an explicit transaction, latching the fenced-handle state on a
+    /// relate `Storage` failure. The one-shot test seam fails *before* the
+    /// commit and rolls the transaction back, so a failed commit moves nothing.
+    fn commit(&self, c: &mut relate::Connection) -> SpikeResult<Option<String>> {
+        if self
+            .fail_next_commit
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            let _ = c.rollback();
+            self.engine.fence();
+            return Err(SpikeError::Relate(relate::Error::Storage(
+                "injected commit failure (U2b test seam)".into(),
+            )));
+        }
+        match c.commit() {
+            Ok(bookmark) => Ok(bookmark),
+            Err(e) => {
+                if matches!(e, relate::Error::Storage(_)) {
+                    self.engine.fence();
+                }
+                Err(SpikeError::Relate(e))
+            }
+        }
+    }
+
+    /// Write the `:Change` row **and** the persisted head inside the caller's
+    /// open transaction (C-3). The row's `seq` is the transaction's predicted
+    /// commit bookmark.
+    fn write_change_on(&self, c: &mut relate::Connection, req: &ChangeReq) -> SpikeResult<()> {
+        let mut p = BTreeMap::new();
+        p.insert("uid".to_string(), Value::Int(req.uid as i64));
+        p.insert("seq".to_string(), Value::Int(req.predicted as i64));
+        p.insert(
+            "kind".to_string(),
+            Value::String(req.spec.kind.clone().into()),
+        );
+        p.insert("at".to_string(), Value::String(now().as_str().into()));
+        p.insert(
+            "wiki_id".to_string(),
+            match &req.spec.wiki_id {
+                Some(w) => Value::String(w.as_str().into()),
+                None => Value::Null,
+            },
+        );
+        p.insert(
+            "node_ids".to_string(),
+            Value::String(
+                serde_json::to_string(&req.spec.node_ids)
+                    .unwrap_or_else(|_| "[]".into())
+                    .into(),
+            ),
+        );
+        p.insert(
+            "edge_ids".to_string(),
+            Value::String(
+                serde_json::to_string(&req.spec.edge_ids)
+                    .unwrap_or_else(|_| "[]".into())
+                    .into(),
+            ),
+        );
+        self.engine.write(
+            c,
+            "CREATE (:Change {uid: $uid, seq: $seq, kind: $kind, at: $at, \
+             wiki_id: $wiki_id, node_ids: $node_ids, edge_ids: $edge_ids})",
+            p,
+        )?;
+        let mut ph = BTreeMap::new();
+        ph.insert("seq".to_string(), Value::Int(req.predicted as i64));
+        self.engine
+            .write(c, "MERGE (m:Meta {name: 'head'}) SET m.seq = $seq", ph)?;
+        Ok(())
+    }
+
+    /// Apply the retention bound inside the caller's open transaction: at most
+    /// one DELETE and one floor write, in the **same commit** as the mutation
+    /// (so no trim commit can move the relate sequence out from under the next
+    /// prediction). Returns the advanced floor, if any.
+    fn trim_changes_on(&self, c: &mut relate::Connection, head: u64) -> SpikeResult<Option<u64>> {
+        let bound = self
+            .change_retention
+            .load(std::sync::atomic::Ordering::Acquire);
+        if bound == 0 {
+            return Ok(None);
+        }
+        let rows = self.engine.write(
+            c,
+            "MATCH (h:Change) RETURN h.seq AS seq ORDER BY seq",
+            BTreeMap::new(),
+        )?;
+        let seqs: Vec<i64> = rows.rows.iter().filter_map(|r| as_i64(&r[0])).collect();
+        if seqs.len() as u64 <= bound {
+            return Ok(None);
+        }
+        let drop_n = seqs.len() - bound as usize;
+        let cut = seqs[drop_n - 1].max(0) as u64;
+        let mut p = BTreeMap::new();
+        p.insert("cut".to_string(), Value::Int(cut as i64));
+        self.engine
+            .write(c, "MATCH (h:Change) WHERE h.seq <= $cut DELETE h", p)?;
+        let mut pm = BTreeMap::new();
+        pm.insert("floor".to_string(), Value::Int(cut as i64));
+        self.engine.write(
+            c,
+            "MERGE (m:Meta {name: 'change_floor'}) SET m.floor = $floor",
+            pm,
+        )?;
+        let _ = head;
+        Ok(Some(cut))
+    }
+
+    /// Finish a change-aware commit: record the relate bookmark (for the durable
+    /// fence/handle health), advance the floor, and return the **change sequence**
+    /// (the row's own `seq`, C-3). Since U1c the sequence is independent of
+    /// relate's commit bookmark, so no repair step is needed: the row written
+    /// under `change_lock` is already numbered correctly.
+    fn finish_change(
+        &self,
+        req: &ChangeReq,
+        bookmark: Option<String>,
+        cut: Option<u64>,
+    ) -> SpikeResult<u64> {
+        self.engine.record_bookmark(bookmark);
+        if let Some(cut) = cut {
+            self.change_floor
+                .store(cut, std::sync::atomic::Ordering::Release);
+        }
+        let seq = req.predicted;
+        self.change_epoch
+            .store(seq, std::sync::atomic::Ordering::Release);
+        Ok(seq)
+    }
+
+    /// The wiki that owns a document, if it exists (a read; commits nothing).
+    fn doc_wiki_of(&self, doc: &DocumentId) -> SpikeResult<Option<String>> {
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert("doc".to_string(), Value::String(doc.0.as_str().into()));
+        let r = self.engine.write(
+            &mut c,
+            "MATCH (d:Doc {doc_id: $doc}) RETURN d.wiki_id AS wiki",
+            p,
+        )?;
+        Ok(r.rows.first().and_then(|row| as_str(&row[0])))
+    }
+
+    // ------------------------------------------------------------------
+    // Wikis and documents
+    // ------------------------------------------------------------------
+
+    pub fn get_wiki(&self, wiki_id: &WikiId) -> SpikeResult<Wiki> {
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
+        let r = self.engine.write(
+            &mut c,
+            "MATCH (w:Wiki {wiki_id: $wiki}) RETURN w.wiki_id AS id, w.name AS name",
+            p,
+        )?;
+        r.rows
+            .first()
+            .map(|row| Wiki {
+                wiki_id: WikiId(as_str(&row[0]).unwrap_or_default()),
+                name: as_str(&row[1]).unwrap_or_default(),
+            })
+            .ok_or(SpikeError::Store(StoreError::WikiNotFound))
+    }
+
+    pub fn list_wikis(&self) -> SpikeResult<Vec<Wiki>> {
+        let mut c = self.engine.connection()?;
+        let r = c.query("MATCH (w:Wiki) RETURN w.wiki_id AS id, w.name AS name ORDER BY id")?;
+        Ok(r.rows
+            .iter()
+            .map(|row| Wiki {
+                wiki_id: WikiId(as_str(&row[0]).unwrap_or_default()),
+                name: as_str(&row[1]).unwrap_or_default(),
+            })
+            .collect())
+    }
+
+    pub fn create_wiki(&self, name: &str) -> SpikeResult<Wiki> {
+        let (wiki, _) = self.create_wiki_inner(name, None)?;
+        Ok(wiki)
+    }
+
+    /// U2b (C-3): `createWiki` with the `:Change` row inside the same commit.
+    pub fn create_wiki_changed(&self, name: &str) -> SpikeResult<(Wiki, u64)> {
+        let _guard = self.change_lock.lock().unwrap();
+        let req = self.next_change_req(ChangeSpec {
+            kind: "create_wiki".to_string(),
+            wiki_id: None,
+            node_ids: Vec::new(),
+            edge_ids: Vec::new(),
+        });
+        self.create_wiki_inner(name, Some(req))
+    }
+
+    fn create_wiki_inner(&self, name: &str, change: Option<ChangeReq>) -> SpikeResult<(Wiki, u64)> {
+        if name.is_empty() || name.chars().count() > 100 {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "wiki name must be non-empty and at most 100 chars".into(),
+            )));
+        }
+        let mut c = self.engine.connection()?;
+        c.begin()?;
+        let outcome = (|| -> SpikeResult<String> {
+            let n = self.engine.next_id_on(&mut c, "id")?;
+            let wiki_id = format!("wiki-{n}");
+            let mut p = BTreeMap::new();
+            p.insert("id".to_string(), Value::String(wiki_id.as_str().into()));
+            p.insert("name".to_string(), Value::String(name.into()));
+            self.engine.write(
+                &mut c,
+                "CREATE (w:Wiki {wiki_id: $id, name: $name}) RETURN w.wiki_id AS id",
+                p,
+            )?;
+            Ok(wiki_id)
+        })();
+        let wiki_id = match outcome {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = c.rollback();
+                return Err(e);
+            }
+        };
+        let mut req = change;
+        if let Some(r) = req.as_mut() {
+            r.spec.wiki_id = Some(wiki_id.clone());
+        }
+        if let Some(r) = req.as_ref() {
+            self.write_change_on(&mut c, r)?;
+        }
+        let cut = match req.as_ref() {
+            Some(r) => self.trim_changes_on(&mut c, r.predicted)?,
+            None => None,
+        };
+        let bookmark = self.commit(&mut c)?;
+        let seq = match req.as_ref() {
+            Some(r) => self.finish_change(r, bookmark, cut)?,
+            None => {
+                self.engine.record_bookmark(bookmark);
+                0
+            }
+        };
+        Ok((
+            Wiki {
+                wiki_id: WikiId(wiki_id),
+                name: name.to_string(),
+            },
+            seq,
+        ))
+    }
+
+    pub fn create_document(
+        &self,
+        wiki_id: &WikiId,
+        title: &str,
+        tags: &[String],
+        author: Option<&str>,
+    ) -> SpikeResult<Document> {
+        let (doc, _) = self.create_document_inner(wiki_id, title, tags, author, None)?;
+        Ok(doc)
+    }
+
+    /// U2b (C-3): `createDocument` with the `:Change` row inside the same commit.
+    pub fn create_document_changed(
+        &self,
+        wiki_id: &WikiId,
+        title: &str,
+        tags: &[String],
+        author: Option<&str>,
+    ) -> SpikeResult<(Document, u64)> {
+        let _guard = self.change_lock.lock().unwrap();
+        let req = self.next_change_req(ChangeSpec {
+            kind: "create_document".to_string(),
+            wiki_id: Some(wiki_id.0.clone()),
+            node_ids: Vec::new(),
+            edge_ids: Vec::new(),
+        });
+        self.create_document_inner(wiki_id, title, tags, author, Some(req))
+    }
+
+    fn create_document_inner(
+        &self,
+        wiki_id: &WikiId,
+        title: &str,
+        tags: &[String],
+        author: Option<&str>,
+        change: Option<ChangeReq>,
+    ) -> SpikeResult<(Document, u64)> {
+        self.require_wiki(wiki_id)?;
+        if title.is_empty() || title.chars().count() > 200 {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "title must be non-empty and at most 200 chars".into(),
+            )));
+        }
+        let now = now();
+        let mut c = self.engine.connection()?;
+        c.begin()?;
+        let outcome = (|| -> SpikeResult<String> {
+            let n = self.engine.next_id_on(&mut c, "id")?;
+            let doc_id = format!("doc-{n}");
+            let mut p = BTreeMap::new();
+            p.insert("doc".to_string(), Value::String(doc_id.as_str().into()));
+            p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
+            p.insert("title".to_string(), Value::String(title.into()));
+            let r = self.engine.write(
+                &mut c,
+                "MATCH (w:Wiki {wiki_id: $wiki}) \
+                 CREATE (d:Doc {doc_id: $doc, wiki_id: $wiki, title: $title, \
+                                revision: 0, state: 'Draft'}) \
+                 RETURN d.doc_id AS id",
+                p,
+            )?;
+            if r.rows.is_empty() {
+                return Err(SpikeError::Store(StoreError::WikiNotFound));
+            }
+            let mut p = BTreeMap::new();
+            p.insert("doc".to_string(), Value::String(doc_id.as_str().into()));
+            p.insert(
+                "tags".to_string(),
+                Value::List(
+                    tags.iter()
+                        .map(|t| Value::String(t.as_str().into()))
+                        .collect::<Vec<_>>()
+                        .into(),
+                ),
+            );
+            p.insert(
+                "author".to_string(),
+                Value::String(author.unwrap_or("").into()),
+            );
+            p.insert("now".to_string(), Value::String(now.as_str().into()));
+            self.engine.write(
+                &mut c,
+                "MATCH (d:Doc {doc_id: $doc}) \
+                 SET d.tags = $tags, d.author = $author, d.created_at = $now, d.updated_at = $now",
+                p,
+            )?;
+            Ok(doc_id)
+        })();
+        let doc_id = match outcome {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = c.rollback();
+                return Err(e);
+            }
+        };
+        if let Some(r) = change.as_ref() {
+            self.write_change_on(&mut c, r)?;
+        }
+        let cut = match change.as_ref() {
+            Some(r) => self.trim_changes_on(&mut c, r.predicted)?,
+            None => None,
+        };
+        let bookmark = self.commit(&mut c)?;
+        let seq = match change.as_ref() {
+            Some(r) => self.finish_change(r, bookmark, cut)?,
+            None => {
+                self.engine.record_bookmark(bookmark);
+                0
+            }
+        };
+        let doc = self
+            .get_document(&DocumentId(doc_id))?
+            .ok_or(SpikeError::Store(StoreError::DocumentNotFound))?;
+        Ok((doc, seq))
+    }
+
+    /// `updateDocument`: replace the node + edge set, bump the revision, and
+    /// refresh the lexical sidecar.
+    pub fn update_document(
+        &self,
+        document_id: &DocumentId,
+        graph: &Graph,
+        vectors: &[(NodeId, Vec<f32>)],
+        base_revision: u64,
+    ) -> SpikeResult<Document> {
+        self.update_document_meta(document_id, graph, vectors, base_revision, None, None)
+    }
+
+    /// The wire shape: `updateDocument` may also set `title` / `tags` in the same
+    /// mutation.
+    pub fn update_document_meta(
+        &self,
+        document_id: &DocumentId,
+        graph: &Graph,
+        vectors: &[(NodeId, Vec<f32>)],
+        base_revision: u64,
+        title: Option<&str>,
+        tags: Option<&[String]>,
+    ) -> SpikeResult<Document> {
+        let (doc, _) = self.retry_on_conflict(|| {
+            self.try_update_document_meta(
+                document_id,
+                graph,
+                vectors,
+                base_revision,
+                title,
+                tags,
+                None,
+            )
+        })?;
+        Ok(doc)
+    }
+
+    /// U2b (C-3): `updateDocument` with the `:Change` row inside the same
+    /// commit. The returned `u64` is that commit's own bookmark.
+    pub fn update_document_meta_changed(
+        &self,
+        document_id: &DocumentId,
+        graph: &Graph,
+        vectors: &[(NodeId, Vec<f32>)],
+        base_revision: u64,
+        title: Option<&str>,
+        tags: Option<&[String]>,
+    ) -> SpikeResult<(Document, u64)> {
+        let _guard = self.change_lock.lock().unwrap();
+        let wiki = self
+            .doc_wiki_of(document_id)?
+            .ok_or(SpikeError::Store(StoreError::DocumentNotFound))?;
+        let req = self.next_change_req(ChangeSpec {
+            kind: "update_document".to_string(),
+            wiki_id: Some(wiki),
+            node_ids: graph.nodes.iter().map(|n| n.node_id.0.clone()).collect(),
+            edge_ids: graph
+                .edges
+                .iter()
+                .map(|e| crate::EdgeIdRef::of(e).encode())
+                .collect(),
+        });
+        let (doc, seq) = self.retry_on_conflict(|| {
+            self.try_update_document_meta(
+                document_id,
+                graph,
+                vectors,
+                base_revision,
+                title,
+                tags,
+                Some(req.clone()),
+            )
+        })?;
+        Ok((doc, seq.unwrap_or(0)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_update_document_meta(
+        &self,
+        document_id: &DocumentId,
+        graph: &Graph,
+        vectors: &[(NodeId, Vec<f32>)],
+        base_revision: u64,
+        title: Option<&str>,
+        tags: Option<&[String]>,
+        change: Option<ChangeReq>,
+    ) -> SpikeResult<(Document, Option<u64>)> {
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert(
+            "doc".to_string(),
+            Value::String(document_id.0.as_str().into()),
+        );
+        let head = self.engine.write(
+            &mut c,
+            "MATCH (d:Doc {doc_id: $doc}) RETURN d.revision AS rev, d.wiki_id AS wiki",
+            p.clone(),
+        )?;
+        if head.rows.is_empty() {
+            return Err(SpikeError::Store(StoreError::DocumentNotFound));
+        }
+        let revision = as_i64(&head.rows[0][0]).unwrap_or(-1);
+        let reconcile = if revision != base_revision as i64 {
+            let anns = self.annotations.lock().unwrap();
+            match anns.get(&document_id.0) {
+                Some(set) => (base_revision + 1..=revision.max(0) as u64).all(|r| set.contains(&r)),
+                None => false,
+            }
+        } else {
+            false
+        };
+        if revision != base_revision as i64 && !reconcile {
+            return Err(SpikeError::Store(StoreError::ConflictError));
+        }
+        let reconciled_states: HashMap<
+            (DocumentId, NodeId, DocumentId, NodeId, EdgeKind),
+            ReferenceState,
+        > = if reconcile {
+            match self.get_document(document_id)? {
+                Some(current) => current
+                    .graph
+                    .edges
+                    .iter()
+                    .filter_map(|e| {
+                        e.state.map(|s| {
+                            (
+                                (
+                                    e.source.0.clone(),
+                                    e.source.1.clone(),
+                                    e.target.0.clone(),
+                                    e.target.1.clone(),
+                                    e.kind,
+                                ),
+                                s,
+                            )
+                        })
+                    })
+                    .collect(),
+                None => HashMap::new(),
+            }
+        } else {
+            HashMap::new()
+        };
+        // §4.1.3: exactly one doc-head and one doc-end.
+        let heads = graph
+            .edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::DocHead)
+            .count();
+        let ends = graph
+            .edges
+            .iter()
+            .filter(|e| e.kind == EdgeKind::DocEnd)
+            .count();
+        if heads != 1 || ends != 1 {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "graph must be a valid Provident graph (exactly one doc-head and one doc-end)"
+                    .into(),
+            )));
+        }
+        let wiki_id = as_str(&head.rows[0][1]).unwrap_or_default();
+
+        // The new node set, for self-referential target resolution.
+        let node_map: HashMap<NodeId, (Option<String>, NodeKind)> = graph
+            .nodes
+            .iter()
+            .map(|n| (n.node_id.clone(), (n.value.clone(), n.kind)))
+            .collect();
+
+        // Edge states are derived for `state: None`, non-cross-wiki edges — the
+        // landed rule (`derive_unstated_reference_states`).
+        // §4.2.7.5 / GRAPH-OWNS-RELATION-AND-MERGE: a `Relation` edge whose
+        // same-document endpoint vanished from the replaced graph is pruned, so a
+        // removed end-point removes the triple (never a zombie). A cross-document
+        // endpoint is left to the owning document's own pass (the landed rule).
+        let mut edge_rows: Vec<Value> = Vec::new();
+        for (ord, edge) in graph.edges.iter().enumerate() {
+            if relation_edge_is_pruned(edge, document_id, &graph.nodes) {
+                continue;
+            }
+            let mut state = self.derive_edge_state(edge, document_id, &node_map)?;
+            if let Some(s) = reconciled_states.get(&(
+                edge.source.0.clone(),
+                edge.source.1.clone(),
+                edge.target.0.clone(),
+                edge.target.1.clone(),
+                edge.kind,
+            )) {
+                state = Some(*s);
+            }
+            let mut m = BTreeMap::new();
+            m.insert("id".to_string(), Value::String(edge_id(edge).into()));
+            m.insert(
+                "sd".to_string(),
+                Value::String(edge.source.0 .0.as_str().into()),
+            );
+            m.insert(
+                "sn".to_string(),
+                Value::String(edge.source.1 .0.as_str().into()),
+            );
+            m.insert(
+                "td".to_string(),
+                Value::String(edge.target.0 .0.as_str().into()),
+            );
+            m.insert(
+                "tn".to_string(),
+                Value::String(edge.target.1 .0.as_str().into()),
+            );
+            m.insert(
+                "kind".to_string(),
+                Value::String(edge_kind_str(edge.kind).into()),
+            );
+            m.insert(
+                "state".to_string(),
+                match state {
+                    Some(s) => Value::String(state_str(s).into()),
+                    None => Value::Null,
+                },
+            );
+            m.insert("cross".to_string(), Value::Bool(edge.cross_wiki));
+            m.insert(
+                "rt".to_string(),
+                match &edge.relation_type {
+                    Some(s) => Value::String(s.as_str().into()),
+                    None => Value::Null,
+                },
+            );
+            m.insert("ord".to_string(), Value::Int(ord as i64));
+            m.insert("created".to_string(), Value::String(now().as_str().into()));
+            edge_rows.push(Value::Map(m.into()));
+        }
+
+        // Node rows, split by the presence of an embedding.
+        let mut with_vec: Vec<Value> = Vec::new();
+        let mut without_vec: Vec<Value> = Vec::new();
+        for (ord, node) in graph.nodes.iter().enumerate() {
+            let mut m = BTreeMap::new();
+            m.insert(
+                "key".to_string(),
+                Value::String(format!("{}/{}", document_id.0, node.node_id.0).into()),
+            );
+            m.insert(
+                "nid".to_string(),
+                Value::String(node.node_id.0.as_str().into()),
+            );
+            m.insert(
+                "kind".to_string(),
+                Value::String(node_kind_str(node.kind).into()),
+            );
+            m.insert(
+                "value".to_string(),
+                match &node.value {
+                    Some(v) => Value::String(v.as_str().into()),
+                    None => Value::Null,
+                },
+            );
+            m.insert(
+                "fk".to_string(),
+                match &node.fact_key {
+                    Some(s) => Value::String(s.as_str().into()),
+                    None => Value::Null,
+                },
+            );
+            let (td, tn) = match &node.target {
+                Some((d, n)) => (
+                    Value::String(d.0.as_str().into()),
+                    Value::String(n.0.as_str().into()),
+                ),
+                None => (Value::Null, Value::Null),
+            };
+            m.insert("td".to_string(), td);
+            m.insert("tn".to_string(), tn);
+            m.insert("ord".to_string(), Value::Int(ord as i64));
+            match vectors.iter().find(|(id, _)| id == &node.node_id) {
+                Some((_, vec)) => {
+                    m.insert(
+                        "vec".to_string(),
+                        Value::List(
+                            vec.iter()
+                                .map(|f| Value::Float(*f as f64))
+                                .collect::<Vec<_>>()
+                                .into(),
+                        ),
+                    );
+                    // §4.5.3a.2: the binary field is derived at write time, so
+                    // every embedded write path carries it (the same rule as
+                    // `set_node_embedding`).
+                    m.insert(
+                        "sig".to_string(),
+                        Value::String(crate::relate::binary_signature(vec).as_str().into()),
+                    );
+                    with_vec.push(Value::Map(m.into()));
+                }
+                None => without_vec.push(Value::Map(m.into())),
+            }
+        }
+
+        c.begin()?;
+        let outcome = (|| -> SpikeResult<()> {
+            self.engine
+                .write(&mut c, "MATCH (e:Edge {doc_id: $doc}) DELETE e", p.clone())?;
+            self.engine.write(
+                &mut c,
+                "MATCH (n:N {doc_id: $doc}) DETACH DELETE n",
+                p.clone(),
+            )?;
+            let mut pw = p.clone();
+            pw.insert("wiki".to_string(), Value::String(wiki_id.as_str().into()));
+            if !with_vec.is_empty() {
+                let mut pw = pw.clone();
+                pw.insert("rows".to_string(), Value::List(with_vec.clone().into()));
+                self.engine.write(
+                    &mut c,
+                    &format!(
+                        "UNWIND $rows AS r \
+                         CREATE (n:N {{key: r.key, wiki_id: $wiki, doc_id: $doc, node_id: r.nid, \
+                                      kind: r.kind, value: r.value, fact_key: r.fk, \
+                                      target_doc: r.td, target_node: r.tn, ord: r.ord, \
+                                      embedding: vector(r.vec, {}, FLOAT32), \
+                                      binary_sig: r.sig}})",
+                        self.engine.dim()
+                    ),
+                    pw,
+                )?;
+            }
+            if !without_vec.is_empty() {
+                let mut pw = pw.clone();
+                pw.insert("rows".to_string(), Value::List(without_vec.clone().into()));
+                self.engine.write(
+                    &mut c,
+                    "UNWIND $rows AS r \
+                     CREATE (n:N {key: r.key, wiki_id: $wiki, doc_id: $doc, node_id: r.nid, \
+                                  kind: r.kind, value: r.value, fact_key: r.fk, \
+                                  target_doc: r.td, target_node: r.tn, ord: r.ord})",
+                    pw,
+                )?;
+            }
+            let mut pk = p.clone();
+            pk.insert(
+                "nodes".to_string(),
+                Value::List(
+                    graph
+                        .nodes
+                        .iter()
+                        .map(|n| Value::String(n.node_id.0.as_str().into()))
+                        .collect::<Vec<_>>()
+                        .into(),
+                ),
+            );
+            c.query_with_params(
+                "UNWIND $nodes AS nid MERGE (k:Known {key: $doc + '\u{1f}' + nid}) \
+                 SET k.doc_id = $doc, k.node_id = nid",
+                pk,
+            )?;
+            if !edge_rows.is_empty() {
+                let mut pe = p.clone();
+                pe.insert("wiki".to_string(), Value::String(wiki_id.as_str().into()));
+                pe.insert("edges".to_string(), Value::List(edge_rows.clone().into()));
+                self.engine.write(
+                    &mut c,
+                    "UNWIND $edges AS e \
+                     CREATE (:Edge {edge_id: e.id, doc_id: $doc, wiki_id: $wiki, \
+                                    src_doc: e.sd, src_node: e.sn, tgt_doc: e.td, \
+                                    tgt_node: e.tn, kind: e.kind, state: e.state, \
+                                    cross_wiki: e.cross, relation_type: e.rt, ord: e.ord, \
+                                    created_at: e.created})",
+                    pe,
+                )?;
+            }
+            let mut pn = p.clone();
+            pn.insert("now".to_string(), Value::String(now().as_str().into()));
+            self.engine.write(
+                &mut c,
+                "MATCH (d:Doc {doc_id: $doc}) SET d.revision = d.revision + 1, d.updated_at = $now",
+                pn.clone(),
+            )?;
+            if title.is_some() || tags.is_some() {
+                let mut pm = pn.clone();
+                pm.insert(
+                    "title".to_string(),
+                    match title {
+                        Some(t) => Value::String(t.into()),
+                        None => Value::Null,
+                    },
+                );
+                pm.insert(
+                    "tags".to_string(),
+                    match tags {
+                        Some(ts) => Value::List(
+                            ts.iter()
+                                .map(|t| Value::String(t.as_str().into()))
+                                .collect::<Vec<_>>()
+                                .into(),
+                        ),
+                        None => Value::Null,
+                    },
+                );
+                self.engine.write(
+                    &mut c,
+                    "MATCH (d:Doc {doc_id: $doc}) \
+                     SET d.title = coalesce($title, d.title), d.tags = coalesce($tags, d.tags)",
+                    pm,
+                )?;
+            }
+            Ok(())
+        })();
+        if let Some(r) = change.as_ref() {
+            self.write_change_on(&mut c, r)?;
+        }
+        let cut = match change.as_ref() {
+            Some(r) => self.trim_changes_on(&mut c, r.predicted)?,
+            None => None,
+        };
+        let bookmark = match outcome {
+            Ok(()) => self.commit(&mut c)?,
+            Err(e) => {
+                let _ = c.rollback();
+                return Err(e);
+            }
+        };
+        let seq = match change.as_ref() {
+            Some(r) => Some(self.finish_change(r, bookmark, cut)?),
+            None => {
+                self.engine.record_bookmark(bookmark);
+                None
+            }
+        };
+
+        // The landed lexical leg indexes the document's title/tags as part of
+        // every node's text (a doc is retrievable by its title).
+        let (doc_title, doc_tags) = {
+            let mut c = self.engine.connection()?;
+            let mut p = BTreeMap::new();
+            p.insert(
+                "doc".to_string(),
+                Value::String(document_id.0.as_str().into()),
+            );
+            let r = self.engine.write(
+                &mut c,
+                "MATCH (d:Doc {doc_id: $doc}) RETURN d.title AS title, d.tags AS tags",
+                p,
+            )?;
+            match r.rows.first() {
+                Some(row) => (
+                    as_str(&row[0]).unwrap_or_default(),
+                    as_str_list(&row[1]).join(" "),
+                ),
+                None => (String::new(), String::new()),
+            }
+        };
+        let pairs: Vec<(String, String)> = graph
+            .nodes
+            .iter()
+            .map(|n| {
+                let value = n.value.clone().unwrap_or_default();
+                (
+                    n.node_id.0.clone(),
+                    format!("{value} {doc_title} {doc_tags}").trim().to_string(),
+                )
+            })
+            .collect();
+        self.engine
+            .replace_lexical_doc(&wiki_id, &document_id.0, &pairs)?;
+
+        // §4.4.1a on-community-member-change: every new node of this document
+        // that is a community member flips that community STALE (the landed
+        // `member_locs` predicate uses the updated graph's node set).
+        let member_locs: Vec<String> = graph
+            .nodes
+            .iter()
+            .map(|n| loc_key(document_id, &n.node_id))
+            .collect();
+        self.mark_communities_stale(&member_locs)?;
+
+        let doc = self
+            .get_document(document_id)?
+            .ok_or(SpikeError::Store(StoreError::DocumentNotFound))?;
+        Ok((doc, seq))
+    }
+
+    pub fn get_document(&self, document_id: &DocumentId) -> SpikeResult<Option<Document>> {
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert(
+            "doc".to_string(),
+            Value::String(document_id.0.as_str().into()),
+        );
+        let head = self.engine.write(
+            &mut c,
+            "MATCH (d:Doc {doc_id: $doc}) \
+             RETURN d.wiki_id AS wiki, d.title AS title, d.revision AS rev, d.state AS state, \
+                    d.tags AS tags, d.author AS author, d.created_at AS created, \
+                    d.updated_at AS updated",
+            p.clone(),
+        )?;
+        if head.rows.is_empty() {
+            return Ok(None);
+        }
+        let row = &head.rows[0];
+        let nodes = self.engine.write(
+            &mut c,
+            "MATCH (n:N {doc_id: $doc}) \
+             RETURN n.node_id AS id, n.kind AS kind, n.value AS value, n.fact_key AS fk, \
+                    n.target_doc AS td, n.target_node AS tn ORDER BY n.ord",
+            p.clone(),
+        )?;
+        let edges = self.engine.write(
+            &mut c,
+            "MATCH (e:Edge {doc_id: $doc}) \
+             RETURN e.src_doc AS sd, e.src_node AS sn, e.tgt_doc AS td, e.tgt_node AS tn, \
+                    e.kind AS kind, e.state AS state, e.cross_wiki AS cross, \
+                    e.relation_type AS rt ORDER BY e.ord",
+            p,
+        )?;
+        Ok(Some(Document {
+            document_id: document_id.clone(),
+            wiki_id: WikiId(as_str(&row[0]).unwrap_or_default()),
+            revision: as_i64(&row[2]).unwrap_or(0).max(0) as u64,
+            state: parse_doc_state(&as_str(&row[3]).unwrap_or_default()),
+            graph: Graph {
+                nodes: nodes
+                    .rows
+                    .iter()
+                    .map(|r| node_from_row(r, document_id))
+                    .collect(),
+                edges: edges.rows.iter().map(|r| edge_from_row(r)).collect(),
+            },
+            title: as_str(&row[1]).unwrap_or_default(),
+            created_at: as_str(&row[6]).unwrap_or_default(),
+            updated_at: as_str(&row[7]).unwrap_or_default(),
+            tags: as_str_list(&row[4]),
+            author: Some(as_str(&row[5]).unwrap_or_default()).filter(|s| !s.is_empty()),
+        }))
+    }
+
+    pub fn list_documents(
+        &self,
+        wiki_id: &WikiId,
+        filter: &ListDocumentsFilter,
+    ) -> SpikeResult<DocumentList> {
+        self.require_wiki(wiki_id)?;
+        let page = filter.page.unwrap_or(1);
+        let page_size = filter.page_size.unwrap_or(20);
+        if page < 1 || !(1..=100).contains(&page_size) {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "page must be >= 1 and page_size must be in 1..=100".into(),
+            )));
+        }
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
+        let r = self.engine.write(
+            &mut c,
+            "MATCH (d:Doc {wiki_id: $wiki}) \
+             RETURN d.doc_id AS id, d.title AS title, d.state AS state, d.revision AS rev, \
+                    d.updated_at AS updated, d.tags AS tags ORDER BY id",
+            p,
+        )?;
+        let mut matched: Vec<DocumentSummary> = r
+            .rows
+            .iter()
+            .filter(|row| {
+                filter
+                    .state
+                    .map(|wanted| parse_doc_state(&as_str(&row[2]).unwrap_or_default()) == wanted)
+                    .unwrap_or(true)
+            })
+            .filter(|row| {
+                filter
+                    .tag
+                    .as_ref()
+                    .map(|tag| as_str_list(&row[5]).contains(tag))
+                    .unwrap_or(true)
+            })
+            .map(|row| DocumentSummary {
+                document_id: DocumentId(as_str(&row[0]).unwrap_or_default()),
+                wiki_id: wiki_id.clone(),
+                title: as_str(&row[1]).unwrap_or_default(),
+                state: parse_doc_state(&as_str(&row[2]).unwrap_or_default()),
+                revision: as_i64(&row[3]).unwrap_or_default().max(0) as u64,
+                updated_at: as_str(&row[4]).unwrap_or_default(),
+            })
+            .collect();
+        matched.sort_by(|a, b| a.document_id.0.cmp(&b.document_id.0));
+        let total = matched.len();
+        let start = (page as usize - 1).saturating_mul(page_size as usize);
+        let items = if start >= total {
+            Vec::new()
+        } else {
+            matched
+                .into_iter()
+                .skip(start)
+                .take(page_size as usize)
+                .collect()
+        };
+        Ok(DocumentList {
+            items,
+            total: total as u64,
+            page,
+            page_size,
+        })
+    }
+
+    // ------------------------------------------------------------------
+    // Edges and reference states
+    // ------------------------------------------------------------------
+
+    pub fn edges_for_document(&self, document_id: &DocumentId) -> SpikeResult<Vec<Edge>> {
+        if !self.doc_exists(document_id)? {
+            return Err(SpikeError::Store(StoreError::DocumentNotFound));
+        }
+        self.query_edges(
+            "MATCH (e:Edge {doc_id: $doc}) RETURN e.src_doc AS sd, e.src_node AS sn, \
+             e.tgt_doc AS td, e.tgt_node AS tn, e.kind AS kind, e.state AS state, \
+             e.cross_wiki AS cross, e.relation_type AS rt ORDER BY e.ord",
+            [("doc", document_id.0.clone())],
+        )
+    }
+
+    pub fn edges_from(&self, document_id: &DocumentId, node_id: &NodeId) -> SpikeResult<Vec<Edge>> {
+        if !self.doc_exists(document_id)? {
+            return Err(SpikeError::Store(StoreError::DocumentNotFound));
+        }
+        if !self.node_exists(document_id, node_id)? {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "node does not exist in document".into(),
+            )));
+        }
+        self.query_edges(
+            "MATCH (e:Edge {doc_id: $doc, src_node: $node}) \
+             RETURN e.src_doc AS sd, e.src_node AS sn, e.tgt_doc AS td, e.tgt_node AS tn, \
+                    e.kind AS kind, e.state AS state, e.cross_wiki AS cross, \
+                    e.relation_type AS rt ORDER BY e.ord",
+            [("doc", document_id.0.clone()), ("node", node_id.0.clone())],
+        )
+    }
+
+    pub fn edges_to(&self, document_id: &DocumentId, node_id: &NodeId) -> SpikeResult<Vec<Edge>> {
+        if !self.doc_exists(document_id)? {
+            return Err(SpikeError::Store(StoreError::DocumentNotFound));
+        }
+        if !self.node_exists(document_id, node_id)? {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "node does not exist in document".into(),
+            )));
+        }
+        self.query_edges(
+            "MATCH (e:Edge {tgt_doc: $doc, tgt_node: $node}) \
+             RETURN e.src_doc AS sd, e.src_node AS sn, e.tgt_doc AS td, e.tgt_node AS tn, \
+                    e.kind AS kind, e.state AS state, e.cross_wiki AS cross, \
+                    e.relation_type AS rt ORDER BY e.ord",
+            [("doc", document_id.0.clone()), ("node", node_id.0.clone())],
+        )
+    }
+
+    pub fn edges_by_kind(
+        &self,
+        document_id: &DocumentId,
+        node_id: &NodeId,
+        kind: EdgeKind,
+    ) -> SpikeResult<Vec<Edge>> {
+        if !self.doc_exists(document_id)? {
+            return Err(SpikeError::Store(StoreError::DocumentNotFound));
+        }
+        if !self.node_exists(document_id, node_id)? {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "node does not exist in document".into(),
+            )));
+        }
+        self.query_edges(
+            "MATCH (e:Edge {doc_id: $doc, src_node: $node, kind: $kind}) \
+             RETURN e.src_doc AS sd, e.src_node AS sn, e.tgt_doc AS td, e.tgt_node AS tn, \
+                    e.kind AS kind, e.state AS state, e.cross_wiki AS cross, \
+                    e.relation_type AS rt ORDER BY e.ord",
+            [
+                ("doc", document_id.0.clone()),
+                ("node", node_id.0.clone()),
+                ("kind", edge_kind_str(kind).to_string()),
+            ],
+        )
+    }
+
+    pub fn doc_head_for_document(&self, document_id: &DocumentId) -> SpikeResult<Node> {
+        if !self.doc_exists(document_id)? {
+            return Err(SpikeError::Store(StoreError::DocumentNotFound));
+        }
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert(
+            "doc".to_string(),
+            Value::String(document_id.0.as_str().into()),
+        );
+        let r = self.engine.write(
+            &mut c,
+            "MATCH (e:Edge {doc_id: $doc, kind: 'DocHead'}) RETURN e.tgt_node AS n LIMIT 1",
+            p,
+        )?;
+        if r.rows.is_empty() {
+            return Err(SpikeError::Store(StoreError::InvalidState));
+        }
+        let node_id = as_str(&r.rows[0][0]).unwrap_or_default();
+        let mut pn = BTreeMap::new();
+        pn.insert(
+            "doc".to_string(),
+            Value::String(document_id.0.as_str().into()),
+        );
+        pn.insert("node".to_string(), Value::String(node_id.as_str().into()));
+        let n = self.engine.write(
+            &mut c,
+            "MATCH (n:N {doc_id: $doc, node_id: $node}) \
+             RETURN n.node_id AS id, n.kind AS kind, n.value AS value, n.fact_key AS fk, \
+                    n.target_doc AS td, n.target_node AS tn",
+            pn,
+        )?;
+        if n.rows.is_empty() {
+            return Err(SpikeError::Store(StoreError::InvalidState));
+        }
+        Ok(node_from_row(&n.rows[0], document_id))
+    }
+
+    /// §4.4.3 — the publish gate: a `BROKEN`/`STALE` stored reference, or a
+    /// non-cross-wiki reference whose target is not live, blocks publication.
+    pub fn publish_document(&self, document_id: &DocumentId) -> SpikeResult<Document> {
+        self.retry_on_conflict(|| self.try_publish_document(document_id, None))
+            .map(|(doc, _)| doc)
+    }
+
+    /// U2b (C-3): `publishDocument` with the `:Change` row in the same commit.
+    pub fn publish_document_changed(
+        &self,
+        document_id: &DocumentId,
+    ) -> SpikeResult<(Document, u64)> {
+        let _guard = self.change_lock.lock().unwrap();
+        let wiki = self
+            .doc_wiki_of(document_id)?
+            .ok_or(SpikeError::Store(StoreError::DocumentNotFound))?;
+        let req = self.next_change_req(ChangeSpec {
+            kind: "publish_document".to_string(),
+            wiki_id: Some(wiki),
+            node_ids: Vec::new(),
+            edge_ids: Vec::new(),
+        });
+        let (doc, seq) =
+            self.retry_on_conflict(|| self.try_publish_document(document_id, Some(req.clone())))?;
+        Ok((doc, seq.unwrap_or(0)))
+    }
+
+    fn try_publish_document(
+        &self,
+        document_id: &DocumentId,
+        change: Option<ChangeReq>,
+    ) -> SpikeResult<(Document, Option<u64>)> {
+        let current = self
+            .get_document(document_id)?
+            .ok_or(SpikeError::Store(StoreError::DocumentNotFound))?;
+        for edge in &current.graph.edges {
+            if !matches!(
+                edge.kind,
+                EdgeKind::Link | EdgeKind::Embed | EdgeKind::Crosslink
+            ) {
+                continue;
+            }
+            if matches!(
+                edge.state,
+                Some(ReferenceState::Broken) | Some(ReferenceState::Stale)
+            ) {
+                return Err(SpikeError::Store(StoreError::UnresolvedReference));
+            }
+            if !edge.cross_wiki && !self.target_is_live(&edge.target.0 .0, &edge.target.1 .0)? {
+                return Err(SpikeError::Store(StoreError::UnresolvedReference));
+            }
+        }
+        // §4.4.1a: a node of this document that is a member of a STALE community
+        // blocks publication until the community is re-derived.
+        {
+            let mut c = self.engine.connection()?;
+            let comms = self.engine.write(
+                &mut c,
+                "MATCH (c:Community) RETURN c.members AS members, c.state AS state",
+                BTreeMap::new(),
+            )?;
+            for row in &comms.rows {
+                if as_str(&row[1]).as_deref() != Some("Stale") {
+                    continue;
+                }
+                let members = as_str_list(&row[0]);
+                if current
+                    .graph
+                    .nodes
+                    .iter()
+                    .any(|n| members.contains(&loc_key(document_id, &n.node_id)))
+                {
+                    return Err(SpikeError::Store(StoreError::UnresolvedReference));
+                }
+            }
+        }
+        if !current.state.can_transition_to(DocState::Published) {
+            return Err(SpikeError::Store(StoreError::InvalidState));
+        }
+        self.transition_mutation(document_id, DocState::Published, change, false)
+    }
+
+    pub fn unpublish_document(&self, document_id: &DocumentId) -> SpikeResult<Document> {
+        let current = self
+            .get_document(document_id)?
+            .ok_or(SpikeError::Store(StoreError::DocumentNotFound))?;
+        if !current.state.can_transition_to(DocState::Draft) {
+            return Err(SpikeError::Store(StoreError::InvalidState));
+        }
+        self.transition_mutation(document_id, DocState::Draft, None, false)
+            .map(|(doc, _)| doc)
+    }
+
+    /// U2b (C-3): `unpublishDocument` with the `:Change` row in the same commit.
+    pub fn unpublish_document_changed(
+        &self,
+        document_id: &DocumentId,
+    ) -> SpikeResult<(Document, u64)> {
+        let _guard = self.change_lock.lock().unwrap();
+        let current = self
+            .get_document(document_id)?
+            .ok_or(SpikeError::Store(StoreError::DocumentNotFound))?;
+        if !current.state.can_transition_to(DocState::Draft) {
+            return Err(SpikeError::Store(StoreError::InvalidState));
+        }
+        let req = self.next_change_req(ChangeSpec {
+            kind: "unpublish_document".to_string(),
+            wiki_id: Some(current.wiki_id.0.clone()),
+            node_ids: Vec::new(),
+            edge_ids: Vec::new(),
+        });
+        let (doc, seq) =
+            self.transition_mutation(document_id, DocState::Draft, Some(req), false)?;
+        Ok((doc, seq.unwrap_or(0)))
+    }
+
+    pub fn archive_document(&self, document_id: &DocumentId) -> SpikeResult<Document> {
+        let current = self
+            .get_document(document_id)?
+            .ok_or(SpikeError::Store(StoreError::DocumentNotFound))?;
+        if !current.state.can_transition_to(DocState::Archived) {
+            return Err(SpikeError::Store(StoreError::InvalidState));
+        }
+        self.transition_mutation(document_id, DocState::Archived, None, true)
+            .map(|(doc, _)| doc)
+    }
+
+    /// U2b (C-3): `archiveDocument` — the state transition, the incoming-edge
+    /// propagation and the `:Change` row all share one commit.
+    pub fn archive_document_changed(
+        &self,
+        document_id: &DocumentId,
+    ) -> SpikeResult<(Document, u64)> {
+        let _guard = self.change_lock.lock().unwrap();
+        let current = self
+            .get_document(document_id)?
+            .ok_or(SpikeError::Store(StoreError::DocumentNotFound))?;
+        if !current.state.can_transition_to(DocState::Archived) {
+            return Err(SpikeError::Store(StoreError::InvalidState));
+        }
+        let req = self.next_change_req(ChangeSpec {
+            kind: "archive_document".to_string(),
+            wiki_id: Some(current.wiki_id.0.clone()),
+            node_ids: Vec::new(),
+            edge_ids: Vec::new(),
+        });
+        let (doc, seq) =
+            self.transition_mutation(document_id, DocState::Archived, Some(req), true)?;
+        Ok((doc, seq.unwrap_or(0)))
+    }
+
+    /// One transaction: the state transition, the optional archive propagation,
+    /// the optional `:Change` row and the retention trim.
+    fn transition_mutation(
+        &self,
+        document_id: &DocumentId,
+        to: DocState,
+        change: Option<ChangeReq>,
+        propagate_archive: bool,
+    ) -> SpikeResult<(Document, Option<u64>)> {
+        let mut c = self.engine.connection()?;
+        c.begin()?;
+        let outcome = (|| -> SpikeResult<()> {
+            self.transition_on(&mut c, document_id, to)?;
+            if propagate_archive {
+                self.propagate_target_archive_on(&mut c, document_id)?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = outcome {
+            let _ = c.rollback();
+            return Err(e);
+        }
+        if let Some(r) = change.as_ref() {
+            self.write_change_on(&mut c, r)?;
+        }
+        let cut = match change.as_ref() {
+            Some(r) => self.trim_changes_on(&mut c, r.predicted)?,
+            None => None,
+        };
+        let bookmark = self.commit(&mut c)?;
+        let seq = match change.as_ref() {
+            Some(r) => Some(self.finish_change(r, bookmark, cut)?),
+            None => {
+                self.engine.record_bookmark(bookmark);
+                None
+            }
+        };
+        let doc = self
+            .get_document(document_id)?
+            .ok_or(SpikeError::Store(StoreError::DocumentNotFound))?;
+        Ok((doc, seq))
+    }
+
+    /// Archiving a target flips every incoming link/crosslink to BROKEN and every
+    /// incoming embed to STALE, bumping each referencing document.
+    fn propagate_target_archive_on(
+        &self,
+        c: &mut relate::Connection,
+        document_id: &DocumentId,
+    ) -> SpikeResult<()> {
+        let mut p = BTreeMap::new();
+        p.insert(
+            "doc".to_string(),
+            Value::String(document_id.0.as_str().into()),
+        );
+        let rows = self.engine.write(
+            c,
+            "MATCH (e:Edge {tgt_doc: $doc}) \
+             WHERE e.kind IN ['Link', 'Embed', 'Crosslink'] AND e.doc_id <> $doc \
+             RETURN e.doc_id AS src_doc, e.src_node AS sn, e.tgt_node AS tn, e.kind AS kind",
+            p,
+        )?;
+        let mut docs: Vec<String> = Vec::new();
+        for row in &rows.rows {
+            let src_doc = as_str(&row[0]).unwrap_or_default();
+            let sn = as_str(&row[1]).unwrap_or_default();
+            let tn = as_str(&row[2]).unwrap_or_default();
+            let kind = as_str(&row[3]).unwrap_or_default();
+            let new_state = if kind == "Embed" { "Stale" } else { "Broken" };
+            let mut pe = BTreeMap::new();
+            pe.insert("doc".to_string(), Value::String(src_doc.as_str().into()));
+            pe.insert("sn".to_string(), Value::String(sn.as_str().into()));
+            pe.insert("tn".to_string(), Value::String(tn.as_str().into()));
+            pe.insert("kind".to_string(), Value::String(kind.as_str().into()));
+            pe.insert("state".to_string(), Value::String(new_state.into()));
+            self.engine.write(
+                c,
+                "MATCH (e:Edge {doc_id: $doc, src_node: $sn, tgt_node: $tn, kind: $kind}) \
+                 SET e.state = $state",
+                pe,
+            )?;
+            if !docs.contains(&src_doc) {
+                docs.push(src_doc);
+            }
+        }
+        for doc in docs {
+            let mut pd = BTreeMap::new();
+            pd.insert("doc".to_string(), Value::String(doc.as_str().into()));
+            pd.insert("now".to_string(), Value::String(now().as_str().into()));
+            self.engine.write(
+                c,
+                "MATCH (d:Doc {doc_id: $doc}) SET d.revision = d.revision + 1, d.updated_at = $now",
+                pd,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn transition_on(
+        &self,
+        c: &mut relate::Connection,
+        document_id: &DocumentId,
+        to: DocState,
+    ) -> SpikeResult<()> {
+        let mut p = BTreeMap::new();
+        p.insert(
+            "doc".to_string(),
+            Value::String(document_id.0.as_str().into()),
+        );
+        p.insert("state".to_string(), Value::String(doc_state_str(to).into()));
+        p.insert("now".to_string(), Value::String(now().as_str().into()));
+        self.engine.write(
+            c,
+            "MATCH (d:Doc {doc_id: $doc}) \
+             SET d.state = $state, d.revision = d.revision + 1, d.updated_at = $now",
+            p,
+        )?;
+        Ok(())
+    }
+
+    /// §4.4.5 — a document is in use when another document references it.
+    pub fn delete_document(&self, document_id: &DocumentId) -> SpikeResult<()> {
+        self.delete_document_inner(document_id, None).map(|_| ())
+    }
+
+    /// U2b (C-3): `deleteDocument` with the `:Change` row in the same commit.
+    pub fn delete_document_changed(&self, document_id: &DocumentId) -> SpikeResult<u64> {
+        let _guard = self.change_lock.lock().unwrap();
+        let wiki = self
+            .doc_wiki_of(document_id)?
+            .ok_or(SpikeError::Store(StoreError::DocumentNotFound))?;
+        let req = self.next_change_req(ChangeSpec {
+            kind: "delete_document".to_string(),
+            wiki_id: Some(wiki),
+            node_ids: Vec::new(),
+            edge_ids: Vec::new(),
+        });
+        self.delete_document_inner(document_id, Some(req))
+            .map(|seq| seq.unwrap_or(0))
+    }
+
+    fn delete_document_inner(
+        &self,
+        document_id: &DocumentId,
+        change: Option<ChangeReq>,
+    ) -> SpikeResult<Option<u64>> {
+        let mut c = self.engine.connection()?;
+        c.begin()?;
+        let outcome = (|| -> SpikeResult<()> {
+            let mut p = BTreeMap::new();
+            p.insert(
+                "doc".to_string(),
+                Value::String(document_id.0.as_str().into()),
+            );
+            let exists = self.engine.write(
+                &mut c,
+                "MATCH (d:Doc {doc_id: $doc}) RETURN 1 AS ok",
+                p.clone(),
+            )?;
+            if exists.rows.is_empty() {
+                return Err(SpikeError::Store(StoreError::DocumentNotFound));
+            }
+            let incoming = self.engine.write(
+                &mut c,
+                "MATCH (e:Edge {tgt_doc: $doc}) \
+                 WHERE e.doc_id <> $doc AND e.kind IN ['Link', 'Embed', 'Crosslink'] \
+                 RETURN count(e) AS n",
+                p.clone(),
+            )?;
+            let n = incoming
+                .rows
+                .first()
+                .and_then(|r| as_i64(&r[0]))
+                .unwrap_or(0);
+            if n > 0 {
+                return Err(SpikeError::Store(StoreError::DocumentInUse));
+            }
+            // A committed fact citing a node of this document also blocks the
+            // delete (the landed delete gate scans the fact store, not only edges).
+            let prefix = format!("{}\u{1f}", document_id.0);
+            let facts = self.engine.write(
+                &mut c,
+                "MATCH (f:Fact) RETURN f.citations AS cites",
+                BTreeMap::new(),
+            )?;
+            for row in &facts.rows {
+                if as_str_list(&row[0]).iter().any(|c| c.starts_with(&prefix)) {
+                    return Err(SpikeError::Store(StoreError::DocumentInUse));
+                }
+            }
+            self.engine
+                .write(&mut c, "MATCH (e:Edge {doc_id: $doc}) DELETE e", p.clone())?;
+            self.engine.write(
+                &mut c,
+                "MATCH (n:N {doc_id: $doc}) DETACH DELETE n",
+                p.clone(),
+            )?;
+            self.engine
+                .write(&mut c, "MATCH (k:Known {doc_id: $doc}) DELETE k", p.clone())?;
+            self.engine
+                .write(&mut c, "MATCH (d:Doc {doc_id: $doc}) DELETE d", p)?;
+            Ok(())
+        })();
+        if let Err(e) = outcome {
+            let _ = c.rollback();
+            return Err(e);
+        }
+        if let Some(r) = change.as_ref() {
+            self.write_change_on(&mut c, r)?;
+        }
+        let cut = match change.as_ref() {
+            Some(r) => self.trim_changes_on(&mut c, r.predicted)?,
+            None => None,
+        };
+        let bookmark = self.commit(&mut c)?;
+        let seq = match change.as_ref() {
+            Some(r) => Some(self.finish_change(r, bookmark, cut)?),
+            None => {
+                self.engine.record_bookmark(bookmark);
+                None
+            }
+        };
+        self.engine.replace_lexical_doc("", &document_id.0, &[])?;
+        Ok(seq)
+    }
+
+    /// §4.4.2 — a targeted reference-state edit (`FRESH`/`STALE`/`RESOLVED`/`BROKEN`).
+    pub fn set_reference_state(
+        &self,
+        document_id: &DocumentId,
+        source: &NodeId,
+        target: &NodeId,
+        state: &str,
+    ) -> SpikeResult<Edge> {
+        self.retry_on_conflict(|| self.try_set_reference_state(document_id, source, target, state))
+    }
+
+    fn try_set_reference_state(
+        &self,
+        document_id: &DocumentId,
+        source: &NodeId,
+        target: &NodeId,
+        state: &str,
+    ) -> SpikeResult<Edge> {
+        let new_state = parse_reference_state(state).ok_or_else(|| {
+            SpikeError::Store(StoreError::ValidationError(
+                "invalid reference state".into(),
+            ))
+        })?;
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert(
+            "doc".to_string(),
+            Value::String(document_id.0.as_str().into()),
+        );
+        p.insert("src".to_string(), Value::String(source.0.as_str().into()));
+        p.insert("tgt".to_string(), Value::String(target.0.as_str().into()));
+        p.insert(
+            "state".to_string(),
+            Value::String(state_str(new_state).into()),
+        );
+        self.engine.write(
+            &mut c,
+            "MATCH (e:Edge {doc_id: $doc, src_node: $src, tgt_node: $tgt}) SET e.state = $state",
+            p.clone(),
+        )?;
+        let mut pn = p.clone();
+        pn.insert("now".to_string(), Value::String(now().as_str().into()));
+        let bumped = self.engine.write(
+            &mut c,
+            "MATCH (d:Doc {doc_id: $doc}) SET d.revision = d.revision + 1, d.updated_at = $now \
+             RETURN d.revision AS rev",
+            pn,
+        )?;
+        if let Some(row) = bumped.rows.first() {
+            if let Some(rev) = as_i64(&row[0]) {
+                self.annotations
+                    .lock()
+                    .unwrap()
+                    .entry(document_id.0.clone())
+                    .or_default()
+                    .insert(rev.max(0) as u64);
+            }
+        }
+        let edges = self.edges_from(document_id, source)?;
+        let edge = edges
+            .into_iter()
+            .find(|e| e.target.1 == *target)
+            .ok_or_else(|| {
+                SpikeError::Store(StoreError::ValidationError(
+                    "reference edge not found".into(),
+                ))
+            })?;
+        Ok(edge)
+    }
+
+    /// §4.4.4 — every reference edge in the wiki.
+    pub fn get_consistency_report(
+        &self,
+        wiki_id: &WikiId,
+    ) -> SpikeResult<Vec<ConsistencyReferenceReport>> {
+        self.require_wiki(wiki_id)?;
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
+        let r = self.engine.write(
+            &mut c,
+            "MATCH (e:Edge {wiki_id: $wiki}) \
+             WHERE e.kind IN ['Link', 'Embed', 'Crosslink'] \
+             RETURN e.doc_id AS doc, e.src_node AS node, e.kind AS kind, e.state AS state, \
+                    e.tgt_doc AS td, e.tgt_node AS tn, e.cross_wiki AS cross \
+             ORDER BY doc, node, kind, td, tn",
+            p,
+        )?;
+        let mut out = Vec::new();
+        for row in &r.rows {
+            let kind = parse_edge_kind(&as_str(&row[2]).unwrap_or_default());
+            let cross = matches!(&row[6], Value::Bool(true));
+            let td = as_str(&row[4]).unwrap_or_default();
+            let tn = as_str(&row[5]).unwrap_or_default();
+            let state = match parse_reference_state(&as_str(&row[3]).unwrap_or_default()) {
+                Some(s) => s,
+                None => {
+                    let live = self.target_is_live(&td, &tn)?;
+                    if matches!(kind, EdgeKind::Embed) {
+                        if live {
+                            ReferenceState::Fresh
+                        } else {
+                            ReferenceState::Stale
+                        }
+                    } else if live {
+                        ReferenceState::Resolved
+                    } else {
+                        ReferenceState::Broken
+                    }
+                }
+            };
+            out.push(ConsistencyReferenceReport {
+                document_id: DocumentId(as_str(&row[0]).unwrap_or_default()),
+                node_id: NodeId(as_str(&row[1]).unwrap_or_default()),
+                kind,
+                state,
+                target: (DocumentId(td), NodeId(tn)),
+                cross_wiki: cross,
+            });
+        }
+        Ok(out)
+    }
+
+    // ------------------------------------------------------------------
+    // Facts and citations
+    // ------------------------------------------------------------------
+
+    pub fn create_fact(
+        &self,
+        wiki_id: &WikiId,
+        document_id: &DocumentId,
+        fact_key: &str,
+        value: &str,
+        citations: &[(DocumentId, NodeId)],
+        authorship: &Authorship,
+    ) -> SpikeResult<Fact> {
+        self.require_wiki(wiki_id)?;
+        if fact_key.trim().is_empty() || value.trim().is_empty() {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "fact key and value must be non-empty".into(),
+            )));
+        }
+        if citations.is_empty() {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "fact requires at least one citation".into(),
+            )));
+        }
+        for (cdoc, cnode) in citations {
+            if !self.node_exists(cdoc, cnode)? {
+                return Err(SpikeError::Store(StoreError::ValidationError(
+                    "citation does not resolve".into(),
+                )));
+            }
+        }
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
+        p.insert(
+            "key".to_string(),
+            Value::String(fact_key.to_string().as_str().into()),
+        );
+        let existing = self.engine.write(
+            &mut c,
+            "MATCH (f:Fact {wiki_id: $wiki, fact_key: $key}) RETURN f.fact_key AS k",
+            p,
+        )?;
+        if !existing.rows.is_empty() {
+            return Err(SpikeError::Store(StoreError::ConflictError));
+        }
+        let deduped = dedup(citations);
+        let now = now();
+        let mut p = BTreeMap::new();
+        p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
+        p.insert(
+            "key".to_string(),
+            Value::String(fact_key.to_string().as_str().into()),
+        );
+        p.insert(
+            "value".to_string(),
+            Value::String(value.to_string().as_str().into()),
+        );
+        p.insert(
+            "doc".to_string(),
+            Value::String(document_id.0.as_str().into()),
+        );
+        p.insert(
+            "node".to_string(),
+            Value::String(format!("fact-{fact_key}").as_str().into()),
+        );
+        p.insert(
+            "uid".to_string(),
+            Value::String(format!("{}\u{1f}{}", wiki_id.0, fact_key).as_str().into()),
+        );
+        p.insert("now".to_string(), Value::String(now.as_str().into()));
+        p.insert("cites".to_string(), citations_value(&deduped));
+        p.insert(
+            "auth_source".to_string(),
+            Value::String(authorship_source_str(authorship.source).into()),
+        );
+        p.insert(
+            "auth_authority".to_string(),
+            Value::String(authorship_authority_str(authorship.authority).into()),
+        );
+        let created = self.engine.write(
+            &mut c,
+            "CREATE (f:Fact {uid: $uid, wiki_id: $wiki, fact_key: $key, value: $value, \
+                             document_id: $doc, node_id: $node, updated_at: $now, \
+                             citations: $cites, auth_source: $auth_source, \
+                             auth_authority: $auth_authority})",
+            p,
+        );
+        if let Err(e) = created {
+            let conflicted = matches!(e, SpikeError::Relate(relate::Error::Conflict))
+                || e.to_string().to_lowercase().contains("constraint");
+            if conflicted {
+                return Err(SpikeError::Store(StoreError::ConflictError));
+            }
+            return Err(e);
+        }
+        self.get_fact(wiki_id, fact_key)
+    }
+
+    pub fn get_fact(&self, wiki_id: &WikiId, fact_key: &str) -> SpikeResult<Fact> {
+        self.require_wiki(wiki_id)?;
+        if fact_key.trim().is_empty() {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "fact key must be non-empty".into(),
+            )));
+        }
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
+        p.insert(
+            "key".to_string(),
+            Value::String(fact_key.to_string().as_str().into()),
+        );
+        let r = self.engine.write(
+            &mut c,
+            "MATCH (f:Fact {wiki_id: $wiki, fact_key: $key}) \
+             RETURN f.fact_key AS key, f.value AS value, f.document_id AS doc, \
+                    f.node_id AS node, f.updated_at AS updated, f.citations AS cites, \
+                    f.auth_source AS src, f.auth_authority AS auth",
+            p,
+        )?;
+        r.rows
+            .first()
+            .map(|row| fact_from_row(row))
+            .ok_or(SpikeError::Store(StoreError::DocumentNotFound))
+    }
+
+    pub fn list_facts(&self, wiki_id: &WikiId, filter: &ListFactsFilter) -> SpikeResult<FactList> {
+        self.require_wiki(wiki_id)?;
+        let page = filter.page.unwrap_or(1);
+        let page_size = filter.page_size.unwrap_or(20);
+        if page < 1 || !(1..=100).contains(&page_size) {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "page must be >= 1 and page_size must be in 1..=100".into(),
+            )));
+        }
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
+        let r = self.engine.write(
+            &mut c,
+            "MATCH (f:Fact {wiki_id: $wiki}) MATCH (d:Doc {doc_id: f.document_id}) \
+             RETURN f.fact_key AS key, f.value AS value, f.document_id AS doc, \
+                    f.node_id AS node, f.updated_at AS updated, f.citations AS cites, \
+                    f.auth_source AS src, f.auth_authority AS auth, d.state AS state \
+             ORDER BY f.fact_key",
+            p,
+        )?;
+        let mut matched: Vec<(Fact, String)> = r
+            .rows
+            .iter()
+            .map(|row| (fact_from_row(row), as_str(&row[8]).unwrap_or_default()))
+            .filter(|(_, state)| {
+                filter
+                    .state
+                    .map(|wanted| parse_doc_state(state) == wanted)
+                    .unwrap_or(true)
+            })
+            .collect();
+        matched.sort_by(|a, b| a.0.fact_key.cmp(&b.0.fact_key));
+        let total = matched.len();
+        let start = (page as usize - 1).saturating_mul(page_size as usize);
+        let items = if start >= total {
+            Vec::new()
+        } else {
+            matched
+                .into_iter()
+                .skip(start)
+                .take(page_size as usize)
+                .map(|(f, _)| f)
+                .collect()
+        };
+        Ok(FactList {
+            items,
+            total: total as u64,
+            page,
+            page_size,
+        })
+    }
+
+    pub fn update_fact(
+        &self,
+        wiki_id: &WikiId,
+        fact_key: &str,
+        request: &UpdateFactRequest,
+        authorship: &Authorship,
+    ) -> SpikeResult<Fact> {
+        self.retry_on_conflict(|| self.try_update_fact(wiki_id, fact_key, request, authorship))
+    }
+
+    fn try_update_fact(
+        &self,
+        wiki_id: &WikiId,
+        fact_key: &str,
+        request: &UpdateFactRequest,
+        authorship: &Authorship,
+    ) -> SpikeResult<Fact> {
+        self.require_wiki(wiki_id)?;
+        if request.value.trim().is_empty() {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "fact value must be non-empty".into(),
+            )));
+        }
+        if request.citations.is_empty() {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "fact requires at least one citation".into(),
+            )));
+        }
+        for (cdoc, cnode) in &request.citations {
+            if !self.node_exists(cdoc, cnode)? {
+                return Err(SpikeError::Store(StoreError::ValidationError(
+                    "citation does not resolve".into(),
+                )));
+            }
+        }
+        let existing = self.get_fact(wiki_id, fact_key)?;
+        let deduped = dedup(&request.citations);
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
+        p.insert(
+            "key".to_string(),
+            Value::String(fact_key.to_string().as_str().into()),
+        );
+        p.insert(
+            "value".to_string(),
+            Value::String(request.value.as_str().into()),
+        );
+        p.insert("cites".to_string(), citations_value(&deduped));
+        p.insert("now".to_string(), Value::String(now().as_str().into()));
+        p.insert(
+            "auth_source".to_string(),
+            Value::String(authorship_source_str(authorship.source).into()),
+        );
+        p.insert(
+            "auth_authority".to_string(),
+            Value::String(authorship_authority_str(authorship.authority).into()),
+        );
+        self.engine.write(
+            &mut c,
+            "MATCH (f:Fact {wiki_id: $wiki, fact_key: $key}) \
+             SET f.value = $value, f.citations = $cites, f.updated_at = $now, \
+                 f.auth_source = $auth_source, f.auth_authority = $auth_authority",
+            p,
+        )?;
+
+        // §4.4.3 on-fact-update: every snapshot embed to the changed fact's
+        // location is STALE; each referencing document's revision bumps.
+        self.propagate_fact_staleness(&existing.document_id, &existing.node_id)?;
+        // §4.4.1a: a community incorporating the fact location flips STALE.
+        self.mark_communities_stale(&[loc_key(&existing.document_id, &existing.node_id)])?;
+        self.get_fact(wiki_id, fact_key)
+    }
+
+    fn propagate_fact_staleness(
+        &self,
+        fact_doc: &DocumentId,
+        fact_node: &NodeId,
+    ) -> SpikeResult<()> {
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert("doc".to_string(), Value::String(fact_doc.0.as_str().into()));
+        p.insert(
+            "node".to_string(),
+            Value::String(fact_node.0.as_str().into()),
+        );
+        let r = self.engine.write(
+            &mut c,
+            "MATCH (e:Edge {tgt_doc: $doc, tgt_node: $node}) \
+             WHERE e.kind IN ['Embed', 'Crosslink'] \
+             RETURN e.doc_id AS doc, e.src_node AS src, e.kind AS kind ORDER BY doc, src",
+            p,
+        )?;
+        let mut docs: Vec<String> = Vec::new();
+        for row in &r.rows {
+            let doc = as_str(&row[0]).unwrap_or_default();
+            let src = as_str(&row[1]).unwrap_or_default();
+            let kind = as_str(&row[2]).unwrap_or_default();
+            let snapshot = self.node_value_opt(&doc, &src)?;
+            let is_snapshot = kind == "Embed" || snapshot.is_some();
+            if !is_snapshot {
+                continue;
+            }
+            let mut pe = BTreeMap::new();
+            pe.insert("doc".to_string(), Value::String(doc.as_str().into()));
+            pe.insert("src".to_string(), Value::String(src.as_str().into()));
+            pe.insert("td".to_string(), Value::String(fact_doc.0.as_str().into()));
+            pe.insert("tn".to_string(), Value::String(fact_node.0.as_str().into()));
+            self.engine.write(
+                &mut c,
+                "MATCH (e:Edge {doc_id: $doc, src_node: $src, tgt_doc: $td, tgt_node: $tn}) \
+                 SET e.state = 'Stale'",
+                pe,
+            )?;
+            if !docs.contains(&doc) {
+                docs.push(doc);
+            }
+        }
+        for doc in docs {
+            let mut pd = BTreeMap::new();
+            pd.insert("doc".to_string(), Value::String(doc.as_str().into()));
+            pd.insert("now".to_string(), Value::String(now().as_str().into()));
+            self.engine.write(
+                &mut c,
+                "MATCH (d:Doc {doc_id: $doc}) SET d.revision = d.revision + 1, d.updated_at = $now",
+                pd,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// U13b / R-1 + R-2 — **the usability law** at this store's configured
+    /// width (`RelateEngine::dim`). A provider-produced vector enters the graph
+    /// or the ANN only if its length equals the width and every coordinate is
+    /// finite with a non-zero norm; anything else is the named
+    /// `StoreError::EmbeddingUnavailable` (FS-13, 503) — never a silent empty
+    /// `Ok`, never a panic. This is the one predicate every boundary calls
+    /// (`set_node_embedding`, the served CRUD embed loop, `embed_query`, and
+    /// the façade's `vector_search`), so the rule cannot drift per site.
+    pub fn ensure_usable_embedding(&self, vector: &[f32]) -> SpikeResult<()> {
+        check_provider_vector(vector, self.engine.dim()).map_err(SpikeError::Store)
+    }
+
+    /// Set one node's embedding (the phase-4 facade's `swap_snapshot` path).
+    pub fn set_node_embedding(
+        &self,
+        document_id: &DocumentId,
+        node_id: &NodeId,
+        vector: &[f32],
+    ) -> SpikeResult<()> {
+        // U13b / R-1 + R-2: the width/finite/non-zero law runs **before** any
+        // write, so a provider-produced vector that fails it names the outcome
+        // (`EmbeddingUnavailable`) instead of being stored verbatim or reaching
+        // relate's coercion as an anonymous 502.
+        self.ensure_usable_embedding(vector)?;
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert(
+            "doc".to_string(),
+            Value::String(document_id.0.as_str().into()),
+        );
+        p.insert("node".to_string(), Value::String(node_id.0.as_str().into()));
+        p.insert(
+            "vec".to_string(),
+            Value::List(
+                vector
+                    .iter()
+                    .map(|f| Value::Float(*f as f64))
+                    .collect::<Vec<_>>()
+                    .into(),
+            ),
+        );
+        // §4.5.3a.2/U12: the `binary` field is derived from the full vector at
+        // write time and stored beside it (one string property, `dim:hex`), so
+        // the coarse pass never has to rebuild it from the vector at query time.
+        p.insert(
+            "sig".to_string(),
+            Value::String(crate::relate::binary_signature(vector).as_str().into()),
+        );
+        self.engine.write(
+            &mut c,
+            &format!(
+                "MATCH (n:N {{doc_id: $doc, node_id: $node}}) \
+                 SET n.embedding = vector($vec, {}, FLOAT32), n.binary_sig = $sig",
+                self.engine.dim()
+            ),
+            p,
+        )?;
+        Ok(())
+    }
+
+    /// §4.5.3a.2 — read one node's derived `binary` field (the `dim:hex` sign
+    /// code). `None` when the node carries no signature (a legacy row or a node
+    /// without an embedding).
+    pub fn binary_signature_of(
+        &self,
+        document_id: &DocumentId,
+        node_id: &NodeId,
+    ) -> SpikeResult<Option<String>> {
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert(
+            "doc".to_string(),
+            Value::String(document_id.0.as_str().into()),
+        );
+        p.insert("node".to_string(), Value::String(node_id.0.as_str().into()));
+        let r = self.engine.write(
+            &mut c,
+            "MATCH (n:N {doc_id: $doc, node_id: $node}) RETURN n.binary_sig AS sig",
+            p,
+        )?;
+        Ok(r.rows.first().and_then(|row| as_str(&row[0])))
+    }
+
+    /// §4.5.3a.2 — drop one node's derived `binary` field. The field is a
+    /// rebuildable index, so this is the maintenance seam for a stale/legacy
+    /// row; [`Self::rebuild_binary_signatures`] restores it from the full vector.
+    pub fn clear_binary_signature(
+        &self,
+        document_id: &DocumentId,
+        node_id: &NodeId,
+    ) -> SpikeResult<()> {
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert(
+            "doc".to_string(),
+            Value::String(document_id.0.as_str().into()),
+        );
+        p.insert("node".to_string(), Value::String(node_id.0.as_str().into()));
+        self.engine.write(
+            &mut c,
+            "MATCH (n:N {doc_id: $doc, node_id: $node}) SET n.binary_sig = null",
+            p,
+        )?;
+        Ok(())
+    }
+
+    /// §4.5.3a.2 — rebuild the derived `binary` field for every node that has a
+    /// full embedding, from that embedding. Returns the number of signatures
+    /// written. The binary field is never a second source of truth: this pure
+    /// projection is always sufficient to restore it.
+    pub fn rebuild_binary_signatures(&self) -> SpikeResult<u64> {
+        let mut c = self.engine.connection()?;
+        let r = self.engine.write(
+            &mut c,
+            "MATCH (n:N) RETURN n.doc_id AS doc, n.node_id AS node, n.embedding AS vec",
+            BTreeMap::new(),
+        )?;
+        let mut rows: Vec<Value> = Vec::new();
+        for row in &r.rows {
+            let (Some(doc), Some(node)) = (as_str(&row[0]), as_str(&row[1])) else {
+                continue;
+            };
+            let Some(vector) = crate::relate::vector_coords(&row[2]) else {
+                continue;
+            };
+            let mut m = BTreeMap::new();
+            m.insert("doc".to_string(), Value::String(doc.as_str().into()));
+            m.insert("node".to_string(), Value::String(node.as_str().into()));
+            m.insert(
+                "sig".to_string(),
+                Value::String(crate::relate::binary_signature(&vector).as_str().into()),
+            );
+            rows.push(Value::Map(m.into()));
+        }
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let mut p = BTreeMap::new();
+        p.insert("rows".to_string(), Value::List(rows.clone().into()));
+        self.engine.write(
+            &mut c,
+            "UNWIND $rows AS r MATCH (n:N {doc_id: r.doc, node_id: r.node}) \
+             SET n.binary_sig = r.sig",
+            p,
+        )?;
+        Ok(rows.len() as u64)
+    }
+
+    /// §4.4.3 re-sync: point the reference node's snapshot at its target's
+    /// canonical value, flip the embed fresh, and bump the document. The body is
+    /// one transaction with a bounded retry on relate's write-write conflict, so
+    /// concurrent re-syncs of the same embed all succeed.
+    pub fn re_sync_embed(
+        &self,
+        document_id: &DocumentId,
+        node_id: &NodeId,
+    ) -> SpikeResult<Document> {
+        for _ in 0..16 {
+            match self.try_re_sync_embed(document_id, node_id) {
+                Ok(doc) => return Ok(doc),
+                Err(SpikeError::Relate(relate::Error::Conflict)) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(SpikeError::Store(StoreError::ConflictError))
+    }
+
+    fn try_re_sync_embed(
+        &self,
+        document_id: &DocumentId,
+        node_id: &NodeId,
+    ) -> SpikeResult<Document> {
+        let mut c = self.engine.connection()?;
+        {
+            let mut p = BTreeMap::new();
+            p.insert(
+                "doc".to_string(),
+                Value::String(document_id.0.as_str().into()),
+            );
+            let exists =
+                self.engine
+                    .write(&mut c, "MATCH (d:Doc {doc_id: $doc}) RETURN 1 AS ok", p)?;
+            if exists.rows.is_empty() {
+                return Err(SpikeError::Store(StoreError::DocumentNotFound));
+            }
+        }
+        c.begin()?;
+        let outcome = (|| -> SpikeResult<()> {
+            let mut p = BTreeMap::new();
+            p.insert(
+                "doc".to_string(),
+                Value::String(document_id.0.as_str().into()),
+            );
+            p.insert("node".to_string(), Value::String(node_id.0.as_str().into()));
+            let edge = self.engine.write(
+                &mut c,
+                "MATCH (e:Edge {doc_id: $doc, src_node: $node}) \
+                 WHERE e.kind IN ['Embed', 'Crosslink'] \
+                 RETURN e.tgt_doc AS td, e.tgt_node AS tn ORDER BY e.ord LIMIT 1",
+                p.clone(),
+            )?;
+            let row = edge
+                .rows
+                .first()
+                .ok_or(SpikeError::Store(StoreError::ValidationError(
+                    "reference node has no embed edge".into(),
+                )))?;
+            let td = as_str(&row[0]).unwrap_or_default();
+            let tn = as_str(&row[1]).unwrap_or_default();
+            let canonical = self.target_canonical(&td, &tn)?.ok_or(SpikeError::Store(
+                StoreError::ValidationError("embed target has no canonical value".into()),
+            ))?;
+            let mut pv = BTreeMap::new();
+            pv.insert(
+                "doc".to_string(),
+                Value::String(document_id.0.as_str().into()),
+            );
+            pv.insert("node".to_string(), Value::String(node_id.0.as_str().into()));
+            pv.insert(
+                "value".to_string(),
+                Value::String(canonical.as_str().into()),
+            );
+            self.engine.write(
+                &mut c,
+                "MATCH (n:N {doc_id: $doc, node_id: $node}) SET n.value = $value",
+                pv,
+            )?;
+            let mut pe = BTreeMap::new();
+            pe.insert(
+                "doc".to_string(),
+                Value::String(document_id.0.as_str().into()),
+            );
+            pe.insert("src".to_string(), Value::String(node_id.0.as_str().into()));
+            pe.insert("td".to_string(), Value::String(td.as_str().into()));
+            pe.insert("tn".to_string(), Value::String(tn.as_str().into()));
+            self.engine.write(
+                &mut c,
+                "MATCH (e:Edge {doc_id: $doc, src_node: $src, tgt_doc: $td, tgt_node: $tn}) \
+                 SET e.state = 'Fresh'",
+                pe,
+            )?;
+            let mut pd = BTreeMap::new();
+            pd.insert(
+                "doc".to_string(),
+                Value::String(document_id.0.as_str().into()),
+            );
+            pd.insert("now".to_string(), Value::String(now().as_str().into()));
+            self.engine.write(
+                &mut c,
+                "MATCH (d:Doc {doc_id: $doc}) SET d.revision = d.revision + 1, d.updated_at = $now",
+                pd,
+            )?;
+            Ok(())
+        })();
+        match outcome {
+            Ok(()) => {
+                let bookmark = c.commit()?;
+                self.engine.record_bookmark(bookmark);
+            }
+            Err(e) => {
+                let _ = c.rollback();
+                return Err(e);
+            }
+        }
+        self.get_document(document_id)?
+            .ok_or(SpikeError::Store(StoreError::DocumentNotFound))
+    }
+
+    // ------------------------------------------------------------------
+    // Reference resolution (§4.2.6)
+    // ------------------------------------------------------------------
+
+    pub fn resolve_references(
+        &self,
+        roots: &[(DocumentId, NodeId)],
+        options: &ResolveOptions,
+    ) -> SpikeResult<Vec<ResolvedFact>> {
+        self.require_wiki(&options.wiki_id)?;
+        if !(1..=5).contains(&options.max_hops) {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "maxHops must be in 1..=5".into(),
+            )));
+        }
+        let mut result = Vec::new();
+        let mut order = 0u64;
+        let mut memo: HashMap<(DocumentId, NodeId), String> = HashMap::new();
+        for root in roots {
+            let mut path = Vec::new();
+            self.resolve_node(
+                root,
+                0,
+                options.max_hops,
+                &mut path,
+                &mut order,
+                &mut result,
+                &mut memo,
+            )?;
+        }
+        Ok(result)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_node(
+        &self,
+        node: &(DocumentId, NodeId),
+        hops: u64,
+        max_hops: u64,
+        path: &mut Vec<(DocumentId, NodeId)>,
+        order: &mut u64,
+        result: &mut Vec<ResolvedFact>,
+        memo: &mut HashMap<(DocumentId, NodeId), String>,
+    ) -> SpikeResult<String> {
+        if hops > max_hops {
+            return Err(SpikeError::Store(StoreError::HopLimitExceeded));
+        }
+        if path.contains(node) {
+            return Err(SpikeError::Store(StoreError::CycleDetected));
+        }
+        if let Some(v) = memo.get(node) {
+            return Ok(v.clone());
+        }
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert("doc".to_string(), Value::String(node.0 .0.as_str().into()));
+        p.insert("node".to_string(), Value::String(node.1 .0.as_str().into()));
+        let r = self.engine.write(
+            &mut c,
+            "MATCH (n:N {doc_id: $doc, node_id: $node}) \
+             RETURN n.kind AS kind, n.value AS value, n.target_doc AS td, n.target_node AS tn",
+            p,
+        )?;
+        let row = r
+            .rows
+            .first()
+            .ok_or(SpikeError::Store(StoreError::DocumentNotFound))?;
+        let kind = parse_node_kind(&as_str(&row[0]).unwrap_or_default());
+        path.push(node.clone());
+        let value = if kind == NodeKind::Reference {
+            let (td, tn) = match (as_str(&row[2]), as_str(&row[3])) {
+                (Some(d), Some(n)) if !d.is_empty() && !n.is_empty() => (d, n),
+                _ => {
+                    path.pop();
+                    return Err(SpikeError::Store(StoreError::ValidationError(
+                        "reference node has no target".into(),
+                    )));
+                }
+            };
+            self.resolve_node(
+                &(DocumentId(td), NodeId(tn)),
+                hops + 1,
+                max_hops,
+                path,
+                order,
+                result,
+                memo,
+            )?
+        } else {
+            as_str(&row[1]).unwrap_or_default()
+        };
+        *order += 1;
+        result.push(ResolvedFact {
+            node: node.clone(),
+            value: value.clone(),
+            resolution_order: *order,
+        });
+        memo.insert(node.clone(), value.clone());
+        path.pop();
+        Ok(value)
+    }
+
+    pub fn propose_candidate_fact(
+        &self,
+        wiki_id: &WikiId,
+        candidate: &CandidateFact,
+        authorship: &Authorship,
+    ) -> SpikeResult<ProposalOutcome> {
+        self.require_wiki(wiki_id)?;
+        let reject = |field: &str, message: &str| ProposalOutcome {
+            accepted: false,
+            fact: None,
+            rejection: Some(Rejection {
+                code: "schema".into(),
+                field: field.into(),
+                message: message.into(),
+            }),
+        };
+        if candidate.fact_key.trim().is_empty() {
+            return Ok(reject("fact_key", "fact key must be non-empty"));
+        }
+        if candidate.value.trim().is_empty() {
+            return Ok(reject("value", "fact value must be non-empty"));
+        }
+        if candidate.citations.is_empty() {
+            return Ok(reject("citations", "fact requires at least one citation"));
+        }
+        for (cdoc, cnode) in &candidate.citations {
+            if !self.node_exists(cdoc, cnode)? {
+                return Err(SpikeError::Store(StoreError::ValidationError(
+                    "citation does not resolve".into(),
+                )));
+            }
+        }
+        let fact = self.create_fact(
+            wiki_id,
+            &candidate.citations[0].0,
+            &candidate.fact_key,
+            &candidate.value,
+            &candidate.citations,
+            authorship,
+        )?;
+        Ok(ProposalOutcome {
+            accepted: true,
+            fact: Some(fact),
+            rejection: None,
+        })
+    }
+
+    /// `mergeFacts`: the canonical fact keeps its key/value/location, gains the
+    /// union of the members' citations, a fresh `updated_at`, and the
+    /// **highest-authority member's whole `Authorship`** (ties by first
+    /// appearance in `fact_keys`). The presented argument is required but never
+    /// sets the record's provenance (the landed surface ignores it).
+    pub fn merge_facts(
+        &self,
+        fact_keys: &[String],
+        options: &MergeFactsOptions,
+        _authorship: &Authorship,
+    ) -> SpikeResult<Fact> {
+        if fact_keys.is_empty() {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "factKeys must be non-empty".into(),
+            )));
+        }
+        if !fact_keys.contains(&options.canonical_key) {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "canonicalKey must be among factKeys".into(),
+            )));
+        }
+        // §3.7 route 4 (A2): an unknown wiki is NOT `WikiNotFound` — the landed
+        // contract pins the `fact_store` map's missing-wiki arm, 400
+        // `validation_error` ("no facts exist in this wiki"), which the count
+        // check below answers. The legacy engine's measured behaviour.
+        let mut c = self.engine.connection()?;
+        let mut pw = BTreeMap::new();
+        pw.insert(
+            "wiki".to_string(),
+            Value::String(options.wiki_id.0.as_str().into()),
+        );
+        let count = self.engine.write(
+            &mut c,
+            "MATCH (f:Fact {wiki_id: $wiki}) RETURN count(f) AS n",
+            pw,
+        )?;
+        if count
+            .rows
+            .first()
+            .and_then(|row| as_i64(&row[0]))
+            .unwrap_or(0)
+            == 0
+        {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "no facts exist in this wiki".into(),
+            )));
+        }
+
+        let mut members = Vec::new();
+        for key in fact_keys {
+            members.push(self.get_fact(&options.wiki_id, key)?);
+        }
+        let canonical = members
+            .iter()
+            .find(|f| f.fact_key == options.canonical_key)
+            .cloned()
+            .ok_or(SpikeError::Store(StoreError::DocumentNotFound))?;
+        for f in &members {
+            if f.value != canonical.value {
+                return Err(SpikeError::Store(StoreError::ConflictError));
+            }
+        }
+        let mut citations: Vec<(DocumentId, NodeId)> = Vec::new();
+        for f in &members {
+            for cite in &f.citations {
+                if !citations.contains(cite) {
+                    citations.push(cite.clone());
+                }
+            }
+        }
+        if citations.is_empty() {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "fact requires at least one citation".into(),
+            )));
+        }
+        let merged_authorship = members
+            .iter()
+            .map(|f| f.authorship)
+            .reduce(|best, cand| {
+                if cand.authority > best.authority {
+                    cand
+                } else {
+                    best
+                }
+            })
+            .unwrap_or(canonical.authorship);
+
+        let mut p = BTreeMap::new();
+        p.insert(
+            "wiki".to_string(),
+            Value::String(options.wiki_id.0.as_str().into()),
+        );
+        p.insert(
+            "key".to_string(),
+            Value::String(options.canonical_key.as_str().into()),
+        );
+        p.insert("cites".to_string(), citations_value(&citations));
+        p.insert("now".to_string(), Value::String(now().as_str().into()));
+        p.insert(
+            "src".to_string(),
+            Value::String(authorship_source_str(merged_authorship.source).into()),
+        );
+        p.insert(
+            "auth".to_string(),
+            Value::String(authorship_authority_str(merged_authorship.authority).into()),
+        );
+        self.engine.write(
+            &mut c,
+            "MATCH (f:Fact {wiki_id: $wiki, fact_key: $key}) \
+             SET f.citations = $cites, f.updated_at = $now, \
+                 f.auth_source = $src, f.auth_authority = $auth",
+            p,
+        )?;
+        self.get_fact(&options.wiki_id, &options.canonical_key)
+    }
+
+    // ------------------------------------------------------------------
+    // Triples
+    // ------------------------------------------------------------------
+
+    pub fn add_triple(
+        &self,
+        subject: &(DocumentId, NodeId),
+        relation: &str,
+        object: &(DocumentId, NodeId),
+        wiki_id: &WikiId,
+    ) -> SpikeResult<Triple> {
+        self.require_wiki(wiki_id)?;
+        if relation.is_empty() {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "relation must be non-empty".into(),
+            )));
+        }
+        if !self.doc_exists(&subject.0)? || !self.doc_exists(&object.0)? {
+            return Err(SpikeError::Store(StoreError::DocumentNotFound));
+        }
+        if !self.node_exists(&subject.0, &subject.1)? || !self.node_exists(&object.0, &object.1)? {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "node does not exist in document".into(),
+            )));
+        }
+        let now = now();
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert(
+            "doc".to_string(),
+            Value::String(subject.0 .0.as_str().into()),
+        );
+        let ord = c
+            .query_with_params(
+                "MATCH (e:Edge {doc_id: $doc}) RETURN coalesce(max(e.ord), -1) + 1 AS n",
+                p,
+            )?
+            .rows
+            .first()
+            .and_then(|row| as_i64(&row[0]))
+            .unwrap_or(0);
+        let mut p = BTreeMap::new();
+        p.insert(
+            "id".to_string(),
+            Value::String(
+                format!(
+                    "{}/{}->{}/{}:Relation",
+                    subject.0 .0, subject.1 .0, object.0 .0, object.1 .0
+                )
+                .as_str()
+                .into(),
+            ),
+        );
+        p.insert(
+            "doc".to_string(),
+            Value::String(subject.0 .0.as_str().into()),
+        );
+        p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
+        p.insert(
+            "sd".to_string(),
+            Value::String(subject.0 .0.as_str().into()),
+        );
+        p.insert(
+            "sn".to_string(),
+            Value::String(subject.1 .0.as_str().into()),
+        );
+        p.insert("td".to_string(), Value::String(object.0 .0.as_str().into()));
+        p.insert("tn".to_string(), Value::String(object.1 .0.as_str().into()));
+        p.insert("rt".to_string(), Value::String(relation.into()));
+        p.insert("ord".to_string(), Value::Int(ord));
+        p.insert("now".to_string(), Value::String(now.as_str().into()));
+        p.insert("cross".to_string(), Value::Bool(subject.0 != object.0));
+        self.engine.write(
+            &mut c,
+            "CREATE (:Edge {edge_id: $id, doc_id: $doc, wiki_id: $wiki, \
+                            src_doc: $sd, src_node: $sn, tgt_doc: $td, tgt_node: $tn, \
+                            kind: 'Relation', state: null, cross_wiki: $cross, \
+                            relation_type: $rt, ord: $ord, created_at: $now})",
+            p,
+        )?;
+        let mut pd = BTreeMap::new();
+        pd.insert(
+            "doc".to_string(),
+            Value::String(subject.0 .0.as_str().into()),
+        );
+        pd.insert("now".to_string(), Value::String(now.as_str().into()));
+        self.engine.write(
+            &mut c,
+            "MATCH (d:Doc {doc_id: $doc}) SET d.revision = d.revision + 1, d.updated_at = $now",
+            pd,
+        )?;
+        Ok(Triple {
+            subject: subject.clone(),
+            relation: relation.to_string(),
+            object: object.clone(),
+            relation_type: relation.to_string(),
+            created_at: now,
+        })
+    }
+
+    pub fn get_triples(
+        &self,
+        node: &(DocumentId, NodeId),
+        options: &GetTriplesFilter,
+    ) -> SpikeResult<Vec<Triple>> {
+        self.require_wiki(&options.wiki_id)?;
+        if !self.node_exists(&node.0, &node.1)? && !self.known_exists(&node.0, &node.1)? {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "node does not exist in document".into(),
+            )));
+        }
+        if let Some(rt) = &options.relation_type {
+            if rt.is_empty() {
+                return Err(SpikeError::Store(StoreError::ValidationError(
+                    "relationType must be non-empty".into(),
+                )));
+            }
+        }
+        let mut out = Vec::new();
+        if matches!(
+            options.direction,
+            TripleDirection::Out | TripleDirection::Both
+        ) {
+            out.extend(self.query_triple_rows(
+                "MATCH (e:Edge {wiki_id: $wiki, kind: 'Relation', src_doc: $doc, src_node: $node}) \
+                 RETURN e.src_doc AS sd, e.src_node AS sn, e.tgt_doc AS td, e.tgt_node AS tn, \
+                        e.relation_type AS rt, e.created_at AS created \
+                 ORDER BY e.ord",
+                [
+                    ("wiki", options.wiki_id.0.clone()),
+                    ("doc", node.0.0.clone()),
+                    ("node", node.1.0.clone()),
+                ],
+            )?);
+        }
+        if matches!(
+            options.direction,
+            TripleDirection::In | TripleDirection::Both
+        ) {
+            out.extend(self.query_triple_rows(
+                "MATCH (e:Edge {wiki_id: $wiki, kind: 'Relation', tgt_doc: $doc, tgt_node: $node}) \
+                 RETURN e.src_doc AS sd, e.src_node AS sn, e.tgt_doc AS td, e.tgt_node AS tn, \
+                        e.relation_type AS rt, e.created_at AS created \
+                 ORDER BY e.doc_id, e.ord",
+                [
+                    ("wiki", options.wiki_id.0.clone()),
+                    ("doc", node.0.0.clone()),
+                    ("node", node.1.0.clone()),
+                ],
+            )?);
+        }
+        if let Some(rt) = &options.relation_type {
+            out.retain(|t| &t.relation_type == rt);
+        }
+        Ok(out)
+    }
+
+    pub fn query_triples(
+        &self,
+        pattern: &TriplePattern,
+        options: &QueryTriplesOptions,
+    ) -> SpikeResult<Vec<Triple>> {
+        self.require_wiki(&options.wiki_id)?;
+        if let Some(limit) = options.limit {
+            if !(1..=100).contains(&limit) {
+                return Err(SpikeError::Store(StoreError::ValidationError(
+                    "limit must be in 1..=100".into(),
+                )));
+            }
+        }
+        let mut out = self.query_triple_rows(
+            "MATCH (e:Edge {wiki_id: $wiki, kind: 'Relation'}) \
+             RETURN e.src_doc AS sd, e.src_node AS sn, e.tgt_doc AS td, e.tgt_node AS tn, \
+                    e.relation_type AS rt, e.created_at AS created \
+             ORDER BY e.doc_id, e.ord",
+            [("wiki", options.wiki_id.0.clone())],
+        )?;
+        if let Some(s) = &pattern.subject {
+            out.retain(|t| &t.subject == s);
+        }
+        if let Some(r) = &pattern.relation {
+            out.retain(|t| &t.relation_type == r);
+        }
+        if let Some(o) = &pattern.object {
+            out.retain(|t| &t.object == o);
+        }
+        if let Some(limit) = options.limit {
+            out.truncate(limit as usize);
+        }
+        Ok(out)
+    }
+
+    fn query_triple_rows<const N: usize>(
+        &self,
+        query: &str,
+        params: [(&str, String); N],
+    ) -> SpikeResult<Vec<Triple>> {
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        for (k, v) in params {
+            p.insert(k.to_string(), Value::String(v.as_str().into()));
+        }
+        let r = self.engine.write(&mut c, query, p)?;
+        Ok(r.rows.iter().map(|row| triple_from_row(row)).collect())
+    }
+
+    // ------------------------------------------------------------------
+    // Agent-memory surface
+    // ------------------------------------------------------------------
+
+    pub fn get_profile_summary(&self, wiki_id: &WikiId) -> SpikeResult<ProfileSummary> {
+        self.require_wiki(wiki_id)?;
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
+        let r = self.engine.write(
+            &mut c,
+            "MATCH (f:Fact {wiki_id: $wiki}) RETURN f.fact_key AS k, f.value AS v ORDER BY k",
+            p,
+        )?;
+        let summary = r
+            .rows
+            .iter()
+            .map(|row| {
+                format!(
+                    "{}: {}",
+                    as_str(&row[0]).unwrap_or_default(),
+                    as_str(&row[1]).unwrap_or_default()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        Ok(ProfileSummary {
+            wiki_id: wiki_id.clone(),
+            summary,
+            regenerated_at: now(),
+            fact_count: r.rows.len() as u64,
+        })
+    }
+
+    // ------------------------------------------------------------------
+    // Communities
+    // ------------------------------------------------------------------
+
+    pub fn declare_community(
+        &self,
+        node_ids: &[(DocumentId, NodeId)],
+        options: &DeclareCommunityOptions,
+        authorship: &Authorship,
+    ) -> SpikeResult<Community> {
+        // §3.7 route 1 (A2): an unknown `wikiId` is **accepted silently** — the
+        // wiki is never looked up (the legacy engine's measured behaviour; the
+        // contract pins it). `get_community_context` reads the wiki from the
+        // community record, so `WikiNotFound` cannot fire (F-2 / NEG-5).
+        if node_ids.is_empty() {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "a community requires at least one member node".into(),
+            )));
+        }
+        if options.summary.is_empty() {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "community summary must be non-empty".into(),
+            )));
+        }
+        let n = self.engine.next_id("id")?;
+        let community_id = format!("comm-{n}");
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert(
+            "id".to_string(),
+            Value::String(community_id.as_str().into()),
+        );
+        p.insert(
+            "wiki".to_string(),
+            Value::String(options.wiki_id.0.as_str().into()),
+        );
+        p.insert(
+            "summary".to_string(),
+            Value::String(options.summary.as_str().into()),
+        );
+        p.insert("members".to_string(), members_value(node_ids));
+        p.insert(
+            "src".to_string(),
+            Value::String(authorship_source_str(authorship.source).into()),
+        );
+        p.insert(
+            "auth".to_string(),
+            Value::String(authorship_authority_str(authorship.authority).into()),
+        );
+        self.engine.write(
+            &mut c,
+            "CREATE (c:Community {community_id: $id, wiki_id: $wiki, summary: $summary, \
+                                  state: 'Fresh', members: $members, auth_source: $src, \
+                                  auth_authority: $auth})",
+            p,
+        )?;
+        self.get_community(&CommunityId(community_id))
+    }
+
+    pub fn get_community(&self, community_id: &CommunityId) -> SpikeResult<Community> {
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert(
+            "id".to_string(),
+            Value::String(community_id.0.as_str().into()),
+        );
+        let r = self.engine.write(
+            &mut c,
+            "MATCH (c:Community {community_id: $id}) \
+             RETURN c.community_id AS id, c.wiki_id AS wiki, c.summary AS summary, \
+                    c.members AS members, c.state AS state, c.auth_source AS src, \
+                    c.auth_authority AS auth",
+            p,
+        )?;
+        r.rows
+            .first()
+            .map(|row| community_from_row(row))
+            .ok_or(SpikeError::Store(StoreError::CommunityNotFound))
+    }
+
+    pub fn list_communities(&self, wiki_id: &WikiId) -> SpikeResult<Vec<Community>> {
+        self.require_wiki(wiki_id)?;
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
+        let r = self.engine.write(
+            &mut c,
+            "MATCH (c:Community {wiki_id: $wiki}) \
+             RETURN c.community_id AS id, c.wiki_id AS wiki, c.summary AS summary, \
+                    c.members AS members, c.state AS state, c.auth_source AS src, \
+                    c.auth_authority AS auth ORDER BY id",
+            p,
+        )?;
+        Ok(r.rows.iter().map(|row| community_from_row(row)).collect())
+    }
+
+    pub fn update_community_summary(
+        &self,
+        community_id: &CommunityId,
+        summary: &str,
+        authorship: &Authorship,
+    ) -> SpikeResult<Community> {
+        if summary.is_empty() {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "community summary must be non-empty".into(),
+            )));
+        }
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert(
+            "id".to_string(),
+            Value::String(community_id.0.as_str().into()),
+        );
+        p.insert("summary".to_string(), Value::String(summary.into()));
+        p.insert(
+            "src".to_string(),
+            Value::String(authorship_source_str(authorship.source).into()),
+        );
+        p.insert(
+            "auth".to_string(),
+            Value::String(authorship_authority_str(authorship.authority).into()),
+        );
+        let r = self.engine.write(
+            &mut c,
+            "MATCH (c:Community {community_id: $id}) \
+             SET c.summary = $summary, c.auth_source = $src, c.auth_authority = $auth \
+             RETURN c.community_id AS id",
+            p,
+        )?;
+        if r.rows.is_empty() {
+            return Err(SpikeError::Store(StoreError::CommunityNotFound));
+        }
+        self.get_community(community_id)
+    }
+
+    pub fn community_state(&self, community_id: &CommunityId) -> SpikeResult<CommunityState> {
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert(
+            "id".to_string(),
+            Value::String(community_id.0.as_str().into()),
+        );
+        let r = self.engine.write(
+            &mut c,
+            "MATCH (c:Community {community_id: $id}) RETURN c.state AS state",
+            p,
+        )?;
+        match r.rows.first() {
+            None => Err(SpikeError::Store(StoreError::CommunityNotFound)),
+            Some(row) => Ok(parse_community_state(&as_str(&row[0]).unwrap_or_default())),
+        }
+    }
+
+    pub fn re_derive_community(&self, community_id: &CommunityId) -> SpikeResult<Community> {
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert(
+            "id".to_string(),
+            Value::String(community_id.0.as_str().into()),
+        );
+        let r = self.engine.write(
+            &mut c,
+            "MATCH (c:Community {community_id: $id}) SET c.state = 'Fresh' \
+             RETURN c.community_id AS id",
+            p,
+        )?;
+        if r.rows.is_empty() {
+            return Err(SpikeError::Store(StoreError::CommunityNotFound));
+        }
+        self.get_community(community_id)
+    }
+
+    pub fn get_community_context(
+        &self,
+        community_id: &CommunityId,
+    ) -> SpikeResult<CommunityContext> {
+        let community = self.get_community(community_id)?;
+        let state = self.community_state(community_id)?;
+        Ok(CommunityContext {
+            community_id: community.community_id,
+            wiki_id: community.wiki_id,
+            summary: community.summary,
+            members: community.members,
+            state,
+        })
+    }
+
+    fn mark_communities_stale(&self, locs: &[String]) -> SpikeResult<()> {
+        if locs.is_empty() {
+            return Ok(());
+        }
+        let mut c = self.engine.connection()?;
+        let r = c.query("MATCH (c:Community) RETURN c.community_id AS id, c.members AS members")?;
+        for row in &r.rows {
+            let members = as_str_list(&row[1]);
+            if !members.iter().any(|m| locs.contains(m)) {
+                continue;
+            }
+            let id = as_str(&row[0]).unwrap_or_default();
+            let mut p = BTreeMap::new();
+            p.insert("id".to_string(), Value::String(id.as_str().into()));
+            self.engine.write(
+                &mut c,
+                "MATCH (c:Community {community_id: $id}) SET c.state = 'Stale'",
+                p,
+            )?;
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------
+    // Entity resolution
+    // ------------------------------------------------------------------
+
+    pub fn resolve_entities(
+        &self,
+        entity_ids: &[(DocumentId, NodeId)],
+        options: &ResolveEntitiesOptions,
+        authorship: &Authorship,
+    ) -> SpikeResult<ResolutionResult> {
+        if entity_ids.is_empty() {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "entityIds must be non-empty".into(),
+            )));
+        }
+        for (doc, _) in entity_ids {
+            let mut c = self.engine.connection()?;
+            let mut p = BTreeMap::new();
+            p.insert("doc".to_string(), Value::String(doc.0.as_str().into()));
+            let r = self
+                .engine
+                .write(&mut c, "MATCH (d:Doc {doc_id: $doc}) RETURN 1 AS ok", p)?;
+            if r.rows.is_empty() {
+                return Err(SpikeError::Store(StoreError::DocumentNotFound));
+            }
+        }
+        let canonical = match &options.canonical_id {
+            Some(c) => {
+                if !entity_ids.contains(c) {
+                    return Err(SpikeError::Store(StoreError::ValidationError(
+                        "canonicalId must be among entityIds".into(),
+                    )));
+                }
+                c.clone()
+            }
+            None => entity_ids[0].clone(),
+        };
+        let recorded = match &options.canonical_id {
+            Some(_) => *authorship,
+            None => Authorship {
+                source: AuthorshipSource::System,
+                authority: Authority::System,
+            },
+        };
+
+        let mut merged = Vec::new();
+        let mut aliases = Vec::new();
+        let mut c = self.engine.connection()?;
+        c.begin()?;
+        let outcome = (|| -> SpikeResult<()> {
+            let canonical_key = loc_key(&canonical.0, &canonical.1);
+            let mut p = BTreeMap::new();
+            p.insert(
+                "key".to_string(),
+                Value::String(canonical_key.as_str().into()),
+            );
+            self.engine
+                .write(&mut c, "MATCH (a:Alias {key: $key}) DELETE a", p)?;
+
+            for e in entity_ids {
+                if *e == canonical {
+                    continue;
+                }
+                merged.push(EntityPair {
+                    from: e.clone(),
+                    to: canonical.clone(),
+                });
+                aliases.push(Alias {
+                    alias: e.clone(),
+                    canonical: canonical.clone(),
+                });
+                let key = loc_key(&e.0, &e.1);
+                // Path compression: every alias that pointed at `e` now points
+                // directly at the canonical.
+                let mut pr = BTreeMap::new();
+                pr.insert("from".to_string(), Value::String(key.as_str().into()));
+                pr.insert(
+                    "to".to_string(),
+                    Value::String(canonical_key.as_str().into()),
+                );
+                self.engine.write(
+                    &mut c,
+                    "MATCH (a:Alias {canonical: $from}) SET a.canonical = $to",
+                    pr,
+                )?;
+                let mut pe = BTreeMap::new();
+                pe.insert("key".to_string(), Value::String(key.as_str().into()));
+                pe.insert(
+                    "canonical".to_string(),
+                    Value::String(canonical_key.as_str().into()),
+                );
+                self.engine.write(
+                    &mut c,
+                    "MERGE (a:Alias {key: $key}) SET a.canonical = $canonical",
+                    pe,
+                )?;
+                // A node that stops being canonical loses its authorship entry.
+                let mut pc = BTreeMap::new();
+                pc.insert("key".to_string(), Value::String(key.as_str().into()));
+                self.engine
+                    .write(&mut c, "MATCH (n:Canonical {key: $key}) DELETE n", pc)?;
+            }
+
+            let mut pk = BTreeMap::new();
+            pk.insert(
+                "key".to_string(),
+                Value::String(canonical_key.as_str().into()),
+            );
+            pk.insert(
+                "src".to_string(),
+                Value::String(authorship_source_str(recorded.source).into()),
+            );
+            pk.insert(
+                "auth".to_string(),
+                Value::String(authorship_authority_str(recorded.authority).into()),
+            );
+            self.engine.write(
+                &mut c,
+                "MERGE (n:Canonical {key: $key}) \
+                 SET n.auth_source = $src, n.auth_authority = $auth",
+                pk,
+            )?;
+            Ok(())
+        })();
+        match outcome {
+            Ok(()) => {
+                let bookmark = c.commit()?;
+                self.engine.record_bookmark(bookmark);
+            }
+            Err(e) => {
+                let _ = c.rollback();
+                return Err(e);
+            }
+        }
+        Ok(ResolutionResult {
+            merged,
+            aliases,
+            canonical_id: canonical,
+        })
+    }
+
+    pub fn entity_alias_canonical(
+        &self,
+        entity: &(DocumentId, NodeId),
+    ) -> SpikeResult<Option<(DocumentId, NodeId)>> {
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert(
+            "key".to_string(),
+            Value::String(loc_key(&entity.0, &entity.1).as_str().into()),
+        );
+        let r = self.engine.write(
+            &mut c,
+            "MATCH (a:Alias {key: $key}) RETURN a.canonical AS canonical",
+            p,
+        )?;
+        Ok(r.rows.first().and_then(|row| {
+            as_str(&row[0]).and_then(|s| {
+                let (d, n) = s.split_once('\u{1f}')?;
+                Some((DocumentId(d.to_string()), NodeId(n.to_string())))
+            })
+        }))
+    }
+
+    pub fn entity_canonical_authorship(
+        &self,
+        canonical: &(DocumentId, NodeId),
+    ) -> SpikeResult<Option<Authorship>> {
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert(
+            "key".to_string(),
+            Value::String(loc_key(&canonical.0, &canonical.1).as_str().into()),
+        );
+        let r = self.engine.write(
+            &mut c,
+            "MATCH (n:Canonical {key: $key}) \
+             RETURN n.auth_source AS src, n.auth_authority AS auth",
+            p,
+        )?;
+        Ok(r.rows.first().map(|row| Authorship {
+            source: parse_authorship_source(&as_str(&row[0]).unwrap_or_default()),
+            authority: parse_authorship_authority(&as_str(&row[1]).unwrap_or_default()),
+        }))
+    }
+
+    // ------------------------------------------------------------------
+    // §A2 — the four CHECKED operations over the adapter (U1b, ADDITIVE)
+    //
+    // `docs/specs/a2-override-routes-spec.md` §5.2 pins the four checked
+    // operations and their body-level requirement: the `presented` `Authorship`
+    // is compared with the value the record will carry, and the comparison and
+    // the carrier mutation share **one critical section**, so a differing
+    // presentation is refused before anything is written.
+    //
+    // The adapter's critical section is a **relate explicit transaction**
+    // (`Connection::begin()` … `commit()` / `rollback()`): the capture, the
+    // comparison and every carrier statement run on the one connection inside
+    // the one transaction, so a concurrent committed change that would
+    // invalidate the comparison surfaces as relate's `Error::Conflict` at
+    // commit (retryable) rather than as a silent lost update, and a refusal
+    // `rollback`s — no carrier write survives, no revision moves, no bookmark
+    // advances and no `:Change` row is recorded. **Named gap:** the adapter's
+    // plain surfaces above are per-statement auto-commit reads-then-writes; the
+    // checked copies are the ones that carry the atomicity, which is why they
+    // are separate entry points (the landed `Store` split is the same).
+    //
+    // These are called ONLY from the adapter's `RagStore` impl
+    // (`src/relate/port.rs`) and mirror the landed `Store`'s four checked
+    // operations (`src/store/mod.rs`). The plain surfaces are untouched, so
+    // every moved `relate_*` test keeps its behaviour. The returned `u64` is
+    // the `seq` of THIS call's own commit (the `relate:<n>` bookmark), never a
+    // re-read of the store head.
+    // ------------------------------------------------------------------
+
+    /// Record a commit's bookmark and return the `seq` it published — the
+    /// `u64` the four checked operations return. `relate`'s bookmark is
+    /// `relate:<n>`; a commit that reports no bookmark (defensive: both the
+    /// in-memory and the durable stores do report one) falls back to the store
+    /// head rather than inventing a value.
+    /// §5.2 route 1 — `declare_community_checked`, the **vacuous** guard: the
+    /// community id is store-generated, so there is no pre-image and
+    /// `would_record` **is** `presented`. The declaration therefore cannot
+    /// refuse; the equality is stated so a reader does not have to infer the
+    /// route's vacuity from a missing comparison.
+    pub fn declare_community_checked(
+        &self,
+        node_ids: &[(DocumentId, NodeId)],
+        options: &DeclareCommunityOptions,
+        authorship: &Authorship,
+    ) -> SpikeResult<(Community, u64)> {
+        // §3.7 route 1 (A2): the same silent dangling-wiki acceptance as
+        // `declare_community` — the wiki is never looked up.
+        if node_ids.is_empty() {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "a community requires at least one member node".into(),
+            )));
+        }
+        if options.summary.is_empty() {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "community summary must be non-empty".into(),
+            )));
+        }
+        // §5.2 route 1: no comparison operand — the record does not exist yet.
+        let would_record = *authorship;
+        debug_assert!(
+            would_record == *authorship,
+            "route 1 is vacuous by absence of a pre-image: `would_record` is `presented`"
+        );
+        let _guard = self.change_lock.lock().unwrap();
+        let req = self.next_change_req(ChangeSpec {
+            kind: "declare_community".to_string(),
+            wiki_id: Some(options.wiki_id.0.clone()),
+            node_ids: node_ids.iter().map(|(_, n)| n.0.clone()).collect(),
+            edge_ids: Vec::new(),
+        });
+        let mut c = self.engine.connection()?;
+        c.begin()?;
+        let outcome = (|| -> SpikeResult<String> {
+            let n = self.engine.next_id_on(&mut c, "id")?;
+            let community_id = format!("comm-{n}");
+            let mut p = BTreeMap::new();
+            p.insert(
+                "id".to_string(),
+                Value::String(community_id.as_str().into()),
+            );
+            p.insert(
+                "wiki".to_string(),
+                Value::String(options.wiki_id.0.as_str().into()),
+            );
+            p.insert(
+                "summary".to_string(),
+                Value::String(options.summary.as_str().into()),
+            );
+            p.insert("members".to_string(), members_value(node_ids));
+            p.insert(
+                "src".to_string(),
+                Value::String(authorship_source_str(would_record.source).into()),
+            );
+            p.insert(
+                "auth".to_string(),
+                Value::String(authorship_authority_str(would_record.authority).into()),
+            );
+            self.engine.write(
+                &mut c,
+                "CREATE (c:Community {community_id: $id, wiki_id: $wiki, summary: $summary, \
+                                      state: 'Fresh', members: $members, auth_source: $src, \
+                                      auth_authority: $auth})",
+                p,
+            )?;
+            Ok(community_id)
+        })();
+        let community_id = match outcome {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = c.rollback();
+                return Err(e);
+            }
+        };
+        self.write_change_on(&mut c, &req)?;
+        let cut = self.trim_changes_on(&mut c, req.predicted)?;
+        let bookmark = self.commit(&mut c)?;
+        let seq = self.finish_change(&req, bookmark, cut)?;
+        let community = self.get_community(&CommunityId(community_id))?;
+        Ok((community, seq))
+    }
+
+    /// §5.2 route 2 — `update_community_summary_checked`: `would_record` is the
+    /// record's **CURRENT** `authorship`, captured and compared against
+    /// `presented` in the same transaction that writes the summary. A
+    /// differing presentation is `ValidationError` before any write; the
+    /// transaction is rolled back, so nothing lands.
+    pub fn update_community_summary_checked(
+        &self,
+        community_id: &CommunityId,
+        summary: &str,
+        authorship: &Authorship,
+    ) -> SpikeResult<(Community, u64)> {
+        if summary.is_empty() {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "community summary must be non-empty".into(),
+            )));
+        }
+        let _guard = self.change_lock.lock().unwrap();
+        let current_community = self.get_community(community_id)?;
+        let req = self.next_change_req(ChangeSpec {
+            kind: "update_community_summary".to_string(),
+            wiki_id: Some(current_community.wiki_id.0.clone()),
+            node_ids: current_community
+                .members
+                .iter()
+                .map(|(_, n)| n.0.clone())
+                .collect(),
+            edge_ids: Vec::new(),
+        });
+        let mut c = self.engine.connection()?;
+        c.begin()?;
+        let outcome = (|| -> SpikeResult<()> {
+            let mut p = BTreeMap::new();
+            p.insert(
+                "id".to_string(),
+                Value::String(community_id.0.as_str().into()),
+            );
+            let current = self.engine.write(
+                &mut c,
+                "MATCH (c:Community {community_id: $id}) \
+                 RETURN c.auth_source AS src, c.auth_authority AS auth",
+                p,
+            )?;
+            let row = current
+                .rows
+                .first()
+                .ok_or(SpikeError::Store(StoreError::CommunityNotFound))?;
+            // §5.2 route 2 / §5.3 item 6: the record's CURRENT value is the
+            // comparison operand, and equality is on BOTH components.
+            let would_record = Authorship {
+                source: parse_authorship_source(&as_str(&row[0]).unwrap_or_default()),
+                authority: parse_authorship_authority(&as_str(&row[1]).unwrap_or_default()),
+            };
+            if would_record != *authorship {
+                return Err(SpikeError::Store(StoreError::ValidationError(
+                    "presented authorship does not match the record's authorship".into(),
+                )));
+            }
+            let mut pw = BTreeMap::new();
+            pw.insert(
+                "id".to_string(),
+                Value::String(community_id.0.as_str().into()),
+            );
+            pw.insert("summary".to_string(), Value::String(summary.into()));
+            pw.insert(
+                "src".to_string(),
+                Value::String(authorship_source_str(authorship.source).into()),
+            );
+            pw.insert(
+                "auth".to_string(),
+                Value::String(authorship_authority_str(authorship.authority).into()),
+            );
+            self.engine.write(
+                &mut c,
+                "MATCH (c:Community {community_id: $id}) \
+                 SET c.summary = $summary, c.auth_source = $src, c.auth_authority = $auth \
+                 RETURN c.community_id AS id",
+                pw,
+            )?;
+            Ok(())
+        })();
+        if let Err(e) = outcome {
+            let _ = c.rollback();
+            return Err(e);
+        }
+        self.write_change_on(&mut c, &req)?;
+        let cut = self.trim_changes_on(&mut c, req.predicted)?;
+        let bookmark = self.commit(&mut c)?;
+        let seq = self.finish_change(&req, bookmark, cut)?;
+        let community = self.get_community(community_id)?;
+        Ok((community, seq))
+    }
+
+    /// §5.2 route 3 — `resolve_entities_checked`: on `canonicalId: Some(c)` the
+    /// canonical key's CURRENT entry is captured and compared
+    /// (`Some(a) ⇒ a`, `None ⇒ presented`); on the engine-chosen `None` branch
+    /// the operand is the pinned `{System, System}` constant. The capture, the
+    /// comparison and every alias/canonical write share the one transaction, so
+    /// a refusal leaves no alias mapping repointed and no canonical written.
+    pub fn resolve_entities_checked(
+        &self,
+        entity_ids: &[(DocumentId, NodeId)],
+        options: &ResolveEntitiesOptions,
+        authorship: &Authorship,
+    ) -> SpikeResult<(ResolutionResult, Authorship, u64)> {
+        if entity_ids.is_empty() {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "entityIds must be non-empty".into(),
+            )));
+        }
+        let canonical = match &options.canonical_id {
+            Some(c) => {
+                if !entity_ids.contains(c) {
+                    return Err(SpikeError::Store(StoreError::ValidationError(
+                        "canonicalId must be among entityIds".into(),
+                    )));
+                }
+                c.clone()
+            }
+            None => entity_ids[0].clone(),
+        };
+        let _guard = self.change_lock.lock().unwrap();
+        let wiki = match entity_ids.first() {
+            Some((doc, _)) => self.doc_wiki_of(doc)?,
+            None => None,
+        };
+        let req = self.next_change_req(ChangeSpec {
+            kind: "resolve_entities".to_string(),
+            wiki_id: wiki,
+            node_ids: entity_ids.iter().map(|(_, n)| n.0.clone()).collect(),
+            edge_ids: Vec::new(),
+        });
+        let mut c = self.engine.connection()?;
+        c.begin()?;
+        let outcome = (|| -> SpikeResult<(ResolutionResult, Authorship)> {
+            for (doc, _) in entity_ids {
+                let mut p = BTreeMap::new();
+                p.insert("doc".to_string(), Value::String(doc.0.as_str().into()));
+                let r =
+                    self.engine
+                        .write(&mut c, "MATCH (d:Doc {doc_id: $doc}) RETURN 1 AS ok", p)?;
+                if r.rows.is_empty() {
+                    return Err(SpikeError::Store(StoreError::DocumentNotFound));
+                }
+            }
+            let canonical_key = loc_key(&canonical.0, &canonical.1);
+            let mut pc = BTreeMap::new();
+            pc.insert(
+                "key".to_string(),
+                Value::String(canonical_key.as_str().into()),
+            );
+            let current = self.engine.write(
+                &mut c,
+                "MATCH (n:Canonical {key: $key}) \
+                 RETURN n.auth_source AS src, n.auth_authority AS auth",
+                pc,
+            )?;
+            let entry: Option<Authorship> = current.rows.first().map(|row| Authorship {
+                source: parse_authorship_source(&as_str(&row[0]).unwrap_or_default()),
+                authority: parse_authorship_authority(&as_str(&row[1]).unwrap_or_default()),
+            });
+            let recorded = match &options.canonical_id {
+                Some(_) => entry.unwrap_or(*authorship),
+                None => Authorship {
+                    source: AuthorshipSource::System,
+                    authority: Authority::System,
+                },
+            };
+            if recorded != *authorship {
+                return Err(SpikeError::Store(StoreError::ValidationError(
+                    "presented authorship does not match the record's authorship".into(),
+                )));
+            }
+            let mut merged = Vec::new();
+            let mut aliases = Vec::new();
+            let mut p = BTreeMap::new();
+            p.insert(
+                "key".to_string(),
+                Value::String(canonical_key.as_str().into()),
+            );
+            self.engine
+                .write(&mut c, "MATCH (a:Alias {key: $key}) DELETE a", p)?;
+            for e in entity_ids {
+                if *e == canonical {
+                    continue;
+                }
+                merged.push(EntityPair {
+                    from: e.clone(),
+                    to: canonical.clone(),
+                });
+                aliases.push(Alias {
+                    alias: e.clone(),
+                    canonical: canonical.clone(),
+                });
+                let key = loc_key(&e.0, &e.1);
+                // Path compression: every alias that pointed at `e` now points
+                // directly at the canonical.
+                let mut pr = BTreeMap::new();
+                pr.insert("from".to_string(), Value::String(key.as_str().into()));
+                pr.insert(
+                    "to".to_string(),
+                    Value::String(canonical_key.as_str().into()),
+                );
+                self.engine.write(
+                    &mut c,
+                    "MATCH (a:Alias {canonical: $from}) SET a.canonical = $to",
+                    pr,
+                )?;
+                let mut pe = BTreeMap::new();
+                pe.insert("key".to_string(), Value::String(key.as_str().into()));
+                pe.insert(
+                    "canonical".to_string(),
+                    Value::String(canonical_key.as_str().into()),
+                );
+                self.engine.write(
+                    &mut c,
+                    "MERGE (a:Alias {key: $key}) SET a.canonical = $canonical",
+                    pe,
+                )?;
+                // A node that stops being canonical loses its authorship entry.
+                let mut pd = BTreeMap::new();
+                pd.insert("key".to_string(), Value::String(key.as_str().into()));
+                self.engine
+                    .write(&mut c, "MATCH (n:Canonical {key: $key}) DELETE n", pd)?;
+            }
+            let mut pk = BTreeMap::new();
+            pk.insert(
+                "key".to_string(),
+                Value::String(canonical_key.as_str().into()),
+            );
+            pk.insert(
+                "src".to_string(),
+                Value::String(authorship_source_str(recorded.source).into()),
+            );
+            pk.insert(
+                "auth".to_string(),
+                Value::String(authorship_authority_str(recorded.authority).into()),
+            );
+            self.engine.write(
+                &mut c,
+                "MERGE (n:Canonical {key: $key}) \
+                 SET n.auth_source = $src, n.auth_authority = $auth",
+                pk,
+            )?;
+            Ok((
+                ResolutionResult {
+                    merged,
+                    aliases,
+                    canonical_id: canonical.clone(),
+                },
+                recorded,
+            ))
+        })();
+        let (result, recorded) = match outcome {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = c.rollback();
+                return Err(e);
+            }
+        };
+        self.write_change_on(&mut c, &req)?;
+        let cut = self.trim_changes_on(&mut c, req.predicted)?;
+        let bookmark = self.commit(&mut c)?;
+        let seq = self.finish_change(&req, bookmark, cut)?;
+        Ok((result, recorded, seq))
+    }
+
+    /// §5.2 route 4 — `merge_facts_checked`: the R-C `max` is **recomputed from
+    /// the members and compared inside the same transaction that carries the
+    /// canonical fact's write** (one critical section over the re-read, the
+    /// `max`, the comparison and the write). The merge's older refusals — the
+    /// empty/unknown wiki arms, the members' existence, the conflicting-values
+    /// `ConflictError` and the zero-citation invariant — keep their landed
+    /// order ahead of the guard, so the equality guard is the LAST refusal.
+    pub fn merge_facts_checked(
+        &self,
+        fact_keys: &[String],
+        options: &MergeFactsOptions,
+        authorship: &Authorship,
+    ) -> SpikeResult<(Fact, u64)> {
+        if fact_keys.is_empty() {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "factKeys must be non-empty".into(),
+            )));
+        }
+        if !fact_keys.contains(&options.canonical_key) {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "canonicalKey must be among factKeys".into(),
+            )));
+        }
+        // §3.7 route 4 (A2): an unknown wiki is NOT `WikiNotFound` — the landed
+        // contract pins the `fact_store` map's missing-wiki arm, 400
+        // `validation_error` ("no facts exist in this wiki"), which the count
+        // check below answers. The legacy engine's measured behaviour.
+        let mutated_at = now();
+        let _guard = self.change_lock.lock().unwrap();
+        let mut req = self.next_change_req(ChangeSpec {
+            kind: "merge_facts".to_string(),
+            wiki_id: Some(options.wiki_id.0.clone()),
+            node_ids: Vec::new(),
+            edge_ids: Vec::new(),
+        });
+        let mut c = self.engine.connection()?;
+        c.begin()?;
+        let outcome = (|| -> SpikeResult<String> {
+            let mut pw = BTreeMap::new();
+            pw.insert(
+                "wiki".to_string(),
+                Value::String(options.wiki_id.0.as_str().into()),
+            );
+            let count = self.engine.write(
+                &mut c,
+                "MATCH (f:Fact {wiki_id: $wiki}) RETURN count(f) AS n",
+                pw,
+            )?;
+            if count
+                .rows
+                .first()
+                .and_then(|row| as_i64(&row[0]))
+                .unwrap_or(0)
+                == 0
+            {
+                return Err(SpikeError::Store(StoreError::ValidationError(
+                    "no facts exist in this wiki".into(),
+                )));
+            }
+            // The members are re-read INSIDE this transaction: the `max` the
+            // guard compares is recomputed from these rows, never from the
+            // caller's argument and never from a read outside the critical
+            // section.
+            let mut members: Vec<Fact> = Vec::new();
+            for key in fact_keys {
+                let mut p = BTreeMap::new();
+                p.insert(
+                    "wiki".to_string(),
+                    Value::String(options.wiki_id.0.as_str().into()),
+                );
+                p.insert("key".to_string(), Value::String(key.as_str().into()));
+                let r = self.engine.write(
+                    &mut c,
+                    "MATCH (f:Fact {wiki_id: $wiki, fact_key: $key}) \
+                     RETURN f.fact_key AS key, f.value AS value, f.document_id AS doc, \
+                            f.node_id AS node, f.updated_at AS updated, f.citations AS cites, \
+                            f.auth_source AS src, f.auth_authority AS auth",
+                    p,
+                )?;
+                let row = r
+                    .rows
+                    .first()
+                    .ok_or(SpikeError::Store(StoreError::DocumentNotFound))?;
+                members.push(fact_from_row(row));
+            }
+            let canonical = members
+                .iter()
+                .find(|f| f.fact_key == options.canonical_key)
+                .cloned()
+                .ok_or(SpikeError::Store(StoreError::DocumentNotFound))?;
+            for f in &members {
+                if f.value != canonical.value {
+                    return Err(SpikeError::Store(StoreError::ConflictError));
+                }
+            }
+            let mut citations: Vec<(DocumentId, NodeId)> = Vec::new();
+            for f in &members {
+                for cite in &f.citations {
+                    if !citations.contains(cite) {
+                        citations.push(cite.clone());
+                    }
+                }
+            }
+            if citations.is_empty() {
+                return Err(SpikeError::Store(StoreError::ValidationError(
+                    "fact requires at least one citation".into(),
+                )));
+            }
+            // The guard's operand, in the same critical section: the R-C `max`
+            // over the members' whole `Authorship` (ties keep the first
+            // appearance), compared with `presented`.
+            let would_record = members
+                .iter()
+                .map(|f| f.authorship)
+                .reduce(|best, cand| {
+                    if cand.authority > best.authority {
+                        cand
+                    } else {
+                        best
+                    }
+                })
+                .unwrap_or(canonical.authorship);
+            if would_record != *authorship {
+                return Err(SpikeError::Store(StoreError::ValidationError(
+                    "presented authorship does not match the record's authorship".into(),
+                )));
+            }
+            let mut p = BTreeMap::new();
+            p.insert(
+                "wiki".to_string(),
+                Value::String(options.wiki_id.0.as_str().into()),
+            );
+            p.insert(
+                "key".to_string(),
+                Value::String(options.canonical_key.as_str().into()),
+            );
+            p.insert("cites".to_string(), citations_value(&citations));
+            p.insert("now".to_string(), Value::String(mutated_at.as_str().into()));
+            p.insert(
+                "src".to_string(),
+                Value::String(authorship_source_str(would_record.source).into()),
+            );
+            p.insert(
+                "auth".to_string(),
+                Value::String(authorship_authority_str(would_record.authority).into()),
+            );
+            self.engine.write(
+                &mut c,
+                "MATCH (f:Fact {wiki_id: $wiki, fact_key: $key}) \
+                 SET f.citations = $cites, f.updated_at = $now, \
+                     f.auth_source = $src, f.auth_authority = $auth",
+                p,
+            )?;
+            Ok(canonical.node_id.0.clone())
+        })();
+        let node_id = match outcome {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = c.rollback();
+                return Err(e);
+            }
+        };
+        req.spec.node_ids = vec![node_id];
+        self.write_change_on(&mut c, &req)?;
+        let cut = self.trim_changes_on(&mut c, req.predicted)?;
+        let bookmark = self.commit(&mut c)?;
+        let seq = self.finish_change(&req, bookmark, cut)?;
+        let fact = self.get_fact(&options.wiki_id, &options.canonical_key)?;
+        Ok((fact, seq))
+    }
+
+    // ------------------------------------------------------------------
+    // Graph mode (§4.5.2)
+    // ------------------------------------------------------------------
+
+    /// Resolved reference roots (the graph leg's ranked list, score 1.0).
+    pub fn graph_leg(
+        &self,
+        wiki: Option<&WikiId>,
+        max_hops: u64,
+        top_k: usize,
+    ) -> SpikeResult<Vec<(DocumentId, NodeId)>> {
+        Ok(self
+            .graph_query(wiki, max_hops, top_k)?
+            .0
+            .into_iter()
+            .map(|r| (r.document_id, r.node_id))
+            .collect())
+    }
+
+    /// Load the graph leg's inputs once per query: every node (kind/value/embedded
+    /// target) and every reference edge (in `ord` order, so the first edge for a
+    /// reference node is the landed `ORDER BY e.ord LIMIT 1` choice). Two scans
+    /// replace the per-root/per-hop re-queries in `graph_walk`.
+    fn load_graph_snapshot(&self) -> SpikeResult<GraphSnapshot> {
+        let mut c = self.engine.connection()?;
+        let nodes_r = self.engine.write(
+            &mut c,
+            "MATCH (n:N) RETURN n.doc_id AS doc, n.node_id AS id, n.kind AS kind, \
+             n.value AS value, n.target_doc AS td, n.target_node AS tn",
+            BTreeMap::new(),
+        )?;
+        let mut nodes: HashMap<(String, String), SnapshotNode> = HashMap::new();
+        for row in &nodes_r.rows {
+            let doc = as_str(&row[0]).unwrap_or_default();
+            let id = as_str(&row[1]).unwrap_or_default();
+            let target = match (as_str(&row[4]), as_str(&row[5])) {
+                (Some(td), Some(tn)) if !td.is_empty() && !tn.is_empty() => {
+                    Some((DocumentId(td), NodeId(tn)))
+                }
+                _ => None,
+            };
+            nodes.insert(
+                (doc, id),
+                SnapshotNode {
+                    kind: parse_node_kind(&as_str(&row[2]).unwrap_or_default()),
+                    value: as_str(&row[3]),
+                    target,
+                },
+            );
+        }
+
+        let edges_r = self.engine.write(
+            &mut c,
+            "MATCH (e:Edge) WHERE e.kind IN ['Link', 'Embed', 'Crosslink'] \
+             RETURN e.doc_id AS doc, e.src_node AS sn, e.tgt_doc AS td, e.tgt_node AS tn, \
+             e.kind AS kind, e.state AS state ORDER BY e.ord",
+            BTreeMap::new(),
+        )?;
+        let mut edges: HashMap<(String, String), Vec<SnapshotEdge>> = HashMap::new();
+        for row in &edges_r.rows {
+            let doc = as_str(&row[0]).unwrap_or_default();
+            let src = as_str(&row[1]).unwrap_or_default();
+            edges.entry((doc, src)).or_default().push(SnapshotEdge {
+                target: (
+                    DocumentId(as_str(&row[2]).unwrap_or_default()),
+                    NodeId(as_str(&row[3]).unwrap_or_default()),
+                ),
+                kind: parse_edge_kind(&as_str(&row[4]).unwrap_or_default()),
+                state: parse_reference_state(&as_str(&row[5]).unwrap_or_default()),
+            });
+        }
+        Ok(GraphSnapshot { nodes, edges })
+    }
+
+    pub fn graph_query(
+        &self,
+        wiki: Option<&WikiId>,
+        max_hops: u64,
+        top_k: usize,
+    ) -> SpikeResult<GraphQueryOutcome> {
+        let snapshot = self.load_graph_snapshot()?;
+        self.graph_query_from_snapshot(&snapshot, wiki, max_hops, top_k)
+    }
+
+    fn graph_query_from_snapshot(
+        &self,
+        snapshot: &GraphSnapshot,
+        wiki: Option<&WikiId>,
+        max_hops: u64,
+        top_k: usize,
+    ) -> SpikeResult<GraphQueryOutcome> {
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        let roots_q = match wiki {
+            Some(w) => {
+                p.insert("wiki".to_string(), Value::String(w.0.as_str().into()));
+                "MATCH (n:N {wiki_id: $wiki}) WHERE n.kind = 'Reference' \
+                 RETURN n.doc_id AS doc, n.node_id AS id ORDER BY doc, id"
+            }
+            None => {
+                "MATCH (n:N) WHERE n.kind = 'Reference' \
+                     RETURN n.doc_id AS doc, n.node_id AS id ORDER BY doc, id"
+            }
+        };
+        let r = self.engine.write(&mut c, roots_q, p)?;
+        let roots: Vec<(DocumentId, NodeId)> = r
+            .rows
+            .iter()
+            .map(|row| {
+                (
+                    DocumentId(as_str(&row[0]).unwrap_or_default()),
+                    NodeId(as_str(&row[1]).unwrap_or_default()),
+                )
+            })
+            .collect();
+
+        let mut steps = Vec::new();
+        let mut citations: Vec<(DocumentId, NodeId)> = Vec::new();
+        let mut blocked: Vec<BlockedBy> = Vec::new();
+        let mut resolved: Vec<(DocumentId, NodeId)> = Vec::new();
+        for root in &roots {
+            let mut path = Vec::new();
+            if self
+                .graph_walk(
+                    snapshot,
+                    root,
+                    max_hops,
+                    0,
+                    &mut path,
+                    &mut steps,
+                    &mut citations,
+                    &mut blocked,
+                )?
+                .is_some()
+            {
+                resolved.push(root.clone());
+            }
+        }
+        let mut seen_c = std::collections::HashSet::new();
+        citations.retain(|c| seen_c.insert(c.clone()));
+        let mut seen_b = std::collections::HashSet::new();
+        blocked.retain(|b| seen_b.insert((b.document_id.clone(), b.node_id.clone())));
+        resolved.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        resolved.truncate(top_k);
+        let empty = resolved.is_empty();
+        let results = resolved
+            .into_iter()
+            .map(|(d, n)| RagResultItem {
+                snippet: snapshot
+                    .nodes
+                    .get(&(d.0.clone(), n.0.clone()))
+                    .and_then(|node| node.value.clone())
+                    .unwrap_or_default(),
+                document_id: d,
+                node_id: n,
+                score: 1.0,
+                source: Source::Local,
+                parent: None,
+                stale: None,
+            })
+            .collect();
+        let blocked_by = if empty && !blocked.is_empty() {
+            Some(blocked)
+        } else {
+            None
+        };
+        Ok((results, steps, citations, blocked_by))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn graph_walk(
+        &self,
+        snapshot: &GraphSnapshot,
+        node: &(DocumentId, NodeId),
+        max_hops: u64,
+        hops: u64,
+        path: &mut Vec<(DocumentId, NodeId)>,
+        steps: &mut Vec<GraphTraceStep>,
+        citations: &mut Vec<(DocumentId, NodeId)>,
+        blocked: &mut Vec<BlockedBy>,
+    ) -> SpikeResult<Option<String>> {
+        if hops > max_hops {
+            return Err(SpikeError::Store(StoreError::HopLimitExceeded));
+        }
+        if path.contains(node) {
+            return Err(SpikeError::Store(StoreError::CycleDetected));
+        }
+        let row = snapshot
+            .nodes
+            .get(&(node.0 .0.clone(), node.1 .0.clone()))
+            .ok_or(SpikeError::Store(StoreError::DocumentNotFound))?;
+        match row.kind {
+            NodeKind::Reference => {
+                let edge = snapshot
+                    .edges
+                    .get(&(node.0 .0.clone(), node.1 .0.clone()))
+                    .and_then(|edges| edges.first());
+                let (target, edge_kind, state) = match edge {
+                    Some(edge) => (
+                        edge.target.clone(),
+                        edge.kind,
+                        edge.state.unwrap_or(ReferenceState::Resolved),
+                    ),
+                    None => match row.target.clone() {
+                        Some(target) => (target, EdgeKind::Link, ReferenceState::Resolved),
+                        None => {
+                            blocked.push(BlockedBy {
+                                document_id: node.0.clone(),
+                                node_id: node.1.clone(),
+                                state: ReferenceState::Broken,
+                            });
+                            return Ok(None);
+                        }
+                    },
+                };
+                if matches!(state, ReferenceState::Broken | ReferenceState::Stale) {
+                    blocked.push(BlockedBy {
+                        document_id: node.0.clone(),
+                        node_id: node.1.clone(),
+                        state,
+                    });
+                    return Ok(None);
+                }
+                path.push(node.clone());
+                steps.push(GraphTraceStep {
+                    from: node.clone(),
+                    to: target.clone(),
+                    edge: edge_kind,
+                    state,
+                });
+                let value = self.graph_walk(
+                    snapshot,
+                    &target,
+                    max_hops,
+                    hops + 1,
+                    path,
+                    steps,
+                    citations,
+                    blocked,
+                )?;
+                path.pop();
+                Ok(value)
+            }
+            NodeKind::Fact | NodeKind::Content => {
+                if row.kind == NodeKind::Fact && !citations.contains(node) {
+                    citations.push(node.clone());
+                }
+                Ok(row.value.clone())
+            }
+            NodeKind::Community => Ok(None),
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Paged wiki reads and the change feed (phase-1 cursor surface)
+    // ------------------------------------------------------------------
+
+    /// `GET /wikis/:id/nodes` — ordered by `(documentId, nodeId)`, cursor =
+    /// the last returned key. Returns `(items, total, next_cursor)`.
+    pub fn list_wiki_nodes(
+        &self,
+        wiki_id: &WikiId,
+        page: u64,
+        page_size: u64,
+    ) -> SpikeResult<(Vec<Node>, u64)> {
+        self.require_wiki(wiki_id)?;
+        if page < 1 || !(1..=100).contains(&page_size) {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "page must be >= 1 and page_size must be in 1..=100".into(),
+            )));
+        }
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
+        let r = self.engine.write(
+            &mut c,
+            "MATCH (n:N {wiki_id: $wiki}) \
+             RETURN n.doc_id AS doc, n.node_id AS id, n.kind AS kind, n.value AS value, \
+                    n.fact_key AS fk, n.target_doc AS td, n.target_node AS tn \
+             ORDER BY doc, id",
+            p,
+        )?;
+        let mut rows: Vec<(String, String, Node)> = r
+            .rows
+            .iter()
+            .map(|row| {
+                let doc = as_str(&row[0]).unwrap_or_default();
+                let id = as_str(&row[1]).unwrap_or_default();
+                let node = Node {
+                    document_id: DocumentId(doc.clone()),
+                    node_id: NodeId(id.clone()),
+                    kind: parse_node_kind(&as_str(&row[2]).unwrap_or_default()),
+                    value: as_str(&row[3]),
+                    fact_key: as_str(&row[4]),
+                    target: match (as_str(&row[5]), as_str(&row[6])) {
+                        (Some(d), Some(n)) if !d.is_empty() && !n.is_empty() => {
+                            Some((DocumentId(d), NodeId(n)))
+                        }
+                        _ => None,
+                    },
+                };
+                (doc, id, node)
+            })
+            .collect();
+        rows.sort_by(|a, b| (a.0.as_str(), a.1.as_str()).cmp(&(b.0.as_str(), b.1.as_str())));
+        let total = rows.len() as u64;
+        let start = (page.saturating_sub(1) as usize).saturating_mul(page_size as usize);
+        let items = rows
+            .into_iter()
+            .skip(start)
+            .take(page_size as usize)
+            .map(|(_, _, node)| node)
+            .collect();
+        Ok((items, total))
+    }
+
+    /// `GET /wikis/:id/edges` — ordered by the edge identity, same page shape.
+    pub fn list_wiki_edges(
+        &self,
+        wiki_id: &WikiId,
+        page: u64,
+        page_size: u64,
+    ) -> SpikeResult<(Vec<Edge>, u64)> {
+        self.require_wiki(wiki_id)?;
+        if page < 1 || !(1..=100).contains(&page_size) {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "page must be >= 1 and page_size must be in 1..=100".into(),
+            )));
+        }
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
+        let r = self.engine.write(
+            &mut c,
+            "MATCH (e:Edge {wiki_id: $wiki}) \
+             RETURN e.edge_id AS id, e.src_doc AS sd, e.src_node AS sn, e.tgt_doc AS td, \
+                    e.tgt_node AS tn, e.kind AS kind, e.state AS state, \
+                    e.cross_wiki AS cross, e.relation_type AS rt ORDER BY id",
+            p,
+        )?;
+        let mut rows: Vec<(String, Edge)> = r
+            .rows
+            .iter()
+            .map(|row| {
+                (
+                    as_str(&row[0]).unwrap_or_default(),
+                    edge_from_row(&row[1..]),
+                )
+            })
+            .collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        let total = rows.len() as u64;
+        let start = (page.saturating_sub(1) as usize).saturating_mul(page_size as usize);
+        let items = rows
+            .into_iter()
+            .skip(start)
+            .take(page_size as usize)
+            .map(|(_, edge)| edge)
+            .collect();
+        Ok((items, total))
+    }
+
+    /// Record one change event carrying the landed frame's metadata (`wikiId`,
+    /// `nodeIds`, `edgeIds`, ISO `timestamp`). U2b: the row is written in its
+    /// **own** transaction with its `seq` stamped from that commit's bookmark,
+    /// so the returned value equals the row's `seq` and the feed's cursor.
+    ///
+    /// relate rejects nested list properties, so the two id arrays are stored as
+    /// JSON text and parsed back on read.
+    pub fn record_change(
+        &self,
+        kind: &str,
+        wiki_id: Option<&str>,
+        node_ids: &[String],
+        edge_ids: &[String],
+    ) -> SpikeResult<u64> {
+        let _guard = self.change_lock.lock().unwrap();
+        let req = self.next_change_req(ChangeSpec {
+            kind: kind.to_string(),
+            wiki_id: wiki_id.map(str::to_string),
+            node_ids: node_ids.to_vec(),
+            edge_ids: edge_ids.to_vec(),
+        });
+        let mut c = self.engine.connection()?;
+        c.begin()?;
+        let outcome = (|| -> SpikeResult<()> {
+            self.write_change_on(&mut c, &req)?;
+            Ok(())
+        })();
+        if let Err(e) = outcome {
+            let _ = c.rollback();
+            return Err(e);
+        }
+        let cut = self.trim_changes_on(&mut c, req.predicted)?;
+        let bookmark = self.commit(&mut c)?;
+        self.finish_change(&req, bookmark, cut)
+    }
+
+    /// The landed `epoch()` analogue: the latest recorded change sequence. An
+    /// unchanged value means nothing was appended, so an open subscription can
+    /// skip its tail scan (one atomic load per interval while caught up).
+    pub fn change_epoch(&self) -> u64 {
+        self.change_epoch.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The retained change rows after `since` (exclusive), in sequence order,
+    /// with the landed frame's metadata.
+    pub fn changes_since(&self, since: u64) -> SpikeResult<Vec<ChangeRow>> {
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert("since".to_string(), Value::Int(since as i64));
+        let r = self.engine.write(
+            &mut c,
+            "MATCH (h:Change) WHERE h.seq > $since RETURN h.seq AS seq, h.wiki_id AS wiki_id, \
+             h.kind AS kind, h.node_ids AS node_ids, h.edge_ids AS edge_ids, h.at AS at \
+             ORDER BY seq",
+            p,
+        )?;
+        Ok(r.rows
+            .iter()
+            .filter_map(|row| {
+                Some(ChangeRow {
+                    seq: as_i64(&row[0])? as u64,
+                    wiki_id: as_str(&row[1]),
+                    kind: as_str(&row[2]).unwrap_or_default(),
+                    node_ids: parse_id_array(as_str(&row[3]).as_deref()),
+                    edge_ids: parse_id_array(as_str(&row[4]).as_deref()),
+                    timestamp: as_str(&row[5]).unwrap_or_default(),
+                })
+            })
+            .collect())
+    }
+
+    /// The retained-window floor: the highest change sequence discarded by the
+    /// retention policy (0 when nothing has been trimmed).
+    pub fn retention_floor(&self) -> u64 {
+        self.change_floor.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Retain at most `n` change rows (0 = unbounded). The bound is applied by
+    /// the mutation's own transaction (C-3), never by a separate commit.
+    pub fn set_change_retention(&self, n: u64) {
+        self.change_retention
+            .store(n, std::sync::atomic::Ordering::Release);
+    }
+
+    /// The current change cursor (the latest recorded change's sequence).
+    pub fn change_cursor(&self) -> SpikeResult<u64> {
+        let mut c = self.engine.connection()?;
+        let r = self.engine.write(
+            &mut c,
+            "MATCH (h:Change) RETURN coalesce(max(h.seq), 0) AS seq",
+            BTreeMap::new(),
+        )?;
+        Ok(r.rows.first().and_then(|row| as_i64(&row[0])).unwrap_or(0) as u64)
+    }
+
+    // ------------------------------------------------------------------
+    // ragQuery / ragStream / audit / status
+    // ------------------------------------------------------------------
+
+    /// The landed option validation, exposed for the `RagStore` façade: the
+    /// validation errors (400) must surface **before** the READY gate (503), the
+    /// same order the legacy store applies. Total over the landed option set.
+    pub fn validate_query(&self, query: &str, options: &RagQueryOptions) -> Result<(), StoreError> {
+        match validate_rag_options(query, options) {
+            Ok(()) => Ok(()),
+            Err(SpikeError::Store(e)) => Err(e),
+            Err(_) => Err(StoreError::EngineError),
+        }
+    }
+
+    /// FS-9 / §11 **malformed result**: no `RagResultItem.score` may leave the
+    /// engine unless it is finite. A `NaN`/`±inf` score would serialize as JSON
+    /// `null` (measured on serde_json 1.0.151 — `to_value` coerces non-finite
+    /// f64 rather than erroring), silently violating §4.5's `score: number`
+    /// shape; the engine boundary rejects it here as `StoreError::EngineError`
+    /// (502 / `engine_error`) instead (P-9). This is the one pre-emission check
+    /// every mode/leg runs — flat/vector scores come from relate's hit rows (a
+    /// zero-norm or under/overflowing cosine is non-finite), graph/hybrid
+    /// literals are finite by construction. O(n) over the already-merged result
+    /// set, outside every per-item hot loop.
+    fn ensure_finite_scores(results: &[RagResultItem]) -> SpikeResult<()> {
+        if results.iter().any(|r| !r.score.is_finite()) {
+            return Err(SpikeError::Store(StoreError::EngineError));
+        }
+        Ok(())
+    }
+
+    pub async fn rag_query(
+        &self,
+        query: &str,
+        options: &RagQueryOptions,
+        provider: Option<&dyn EmbeddingProvider>,
+    ) -> SpikeResult<RagResult> {
+        validate_rag_options(query, options)?;
+        let mode = options.mode.unwrap_or(QueryMode::Flat);
+        let top_k = options.top_k.unwrap_or(10) as usize;
+
+        // §4.5.3 multi-query fan-out (HIGH-4): when `multiQuery: {enabled, n}` is
+        // on, deterministically expand the query into `n` variants and run the
+        // chosen mode for each. The merge is by stable `(documentId, nodeId)`
+        // identity in first-seen order; citations are merged and deduped by the
+        // same rule; the trace is the first variant's. This is the landed legacy
+        // algorithm (git 7cd23b8^:src/store/mod.rs, `expand_query_variants` /
+        // `term_popularity` and `rag_query`'s fan-out/merge) ported to the
+        // adapter's graph/vector/lexical legs.
+        let variants: Vec<String> = match options.multi_query {
+            Some(mq) if mq.enabled => self.expand_query_variants(query, mq.n, options)?,
+            _ => vec![query.to_string()],
+        };
+
+        // The graph leg's inputs do not depend on the query text, so build the
+        // read snapshot once per `ragQuery` and reuse it across every variant and
+        // across the hybrid leg — never once per leg-per-variant.
+        let graph_snapshot = if matches!(mode, QueryMode::Graph | QueryMode::Hybrid) {
+            Some(self.load_graph_snapshot()?)
+        } else {
+            None
+        };
+
+        let mut merged_results: Vec<RagResultItem> = Vec::new();
+        let mut merged_citations: Vec<(DocumentId, NodeId)> = Vec::new();
+        let mut seen: HashSet<(DocumentId, NodeId)> = HashSet::new();
+        let mut seen_citations: HashSet<(DocumentId, NodeId)> = HashSet::new();
+        let mut blocked_any: Vec<BlockedBy> = Vec::new();
+        let mut trace: Option<RagTrace> = None;
+
+        for variant in &variants {
+            let (results, variant_trace, citations, blocked) = self
+                .run_query_variant(
+                    variant,
+                    mode,
+                    top_k,
+                    options,
+                    provider,
+                    graph_snapshot.as_ref(),
+                )
+                .await?;
+            if trace.is_none() {
+                trace = Some(variant_trace);
+            }
+            for item in results {
+                if seen.insert((item.document_id.clone(), item.node_id.clone())) {
+                    merged_results.push(item);
+                }
+            }
+            for citation in citations {
+                if seen_citations.insert(citation.clone()) {
+                    merged_citations.push(citation);
+                }
+            }
+            blocked_any.extend(blocked);
+        }
+        let trace = trace.expect("every mode produces a trace");
+
+        // §4.5.3 compression is applied **once**, after the merge, against the
+        // caller's query (never per variant), exactly as the legacy pipeline.
+        let results = self.apply_compression(
+            merged_results,
+            query,
+            options.compression.unwrap_or(crate::CompressionMode::None),
+        );
+        // `blocked_by` only surfaces when the merged (compressed) result set is
+        // empty and at least one variant was blocked (§4.5.2).
+        let blocked_by = if results.is_empty() && !blocked_any.is_empty() {
+            Some(blocked_any)
+        } else {
+            None
+        };
+        let results = self.apply_expand(results, options);
+        let result = RagResult {
+            query: query.to_string(),
+            results,
+            engine: "gnosis".into(),
+            citations: merged_citations,
+            trace,
+            blocked_by,
+        };
+        // FS-9: reject a malformed (non-finite-score) result before it is
+        // audited or returned — never a panic in `encode_result`.
+        Self::ensure_finite_scores(&result.results)?;
+        self.append_audit(query, options, mode, result.results.len() as u64)?;
+        Ok(result)
+    }
+
+    /// Run exactly one query variant for the chosen mode, returning its results,
+    /// trace, citations and blocked set. `mode: Hybrid` populates `citations`
+    /// from its graph leg (the union of the legs' cited `(documentId, nodeId)`;
+    /// the lexical/vector legs cite nothing), matching Graph mode's dedup rule.
+    #[allow(clippy::type_complexity)]
+    async fn run_query_variant(
+        &self,
+        query: &str,
+        mode: QueryMode,
+        top_k: usize,
+        options: &RagQueryOptions,
+        provider: Option<&dyn EmbeddingProvider>,
+        graph_snapshot: Option<&GraphSnapshot>,
+    ) -> SpikeResult<(
+        Vec<RagResultItem>,
+        RagTrace,
+        Vec<(DocumentId, NodeId)>,
+        Vec<BlockedBy>,
+    )> {
+        let wiki = options.wiki_id.as_ref();
+        let wiki_str = wiki.map(|w| w.0.as_str());
+        match mode {
+            QueryMode::Graph => {
+                let snapshot = graph_snapshot.expect("graph mode builds its snapshot");
+                let (results, steps, citations, blocked_by) = self.graph_query_from_snapshot(
+                    snapshot,
+                    wiki,
+                    options.max_hops.unwrap_or(3),
+                    top_k,
+                )?;
+                Ok((
+                    results,
+                    RagTrace::Graph(steps),
+                    citations,
+                    blocked_by.unwrap_or_default(),
+                ))
+            }
+            QueryMode::Flat => {
+                let hits = self.engine.bm25_opt(wiki_str, query, top_k)?;
+                let results = hits
+                    .into_iter()
+                    .map(|h| self.item_with_snippet(h))
+                    .collect();
+                let trace = RagTrace::Flat(TraceDescriptor {
+                    mode,
+                    engine: "gnosis".into(),
+                    top_k: top_k as u64,
+                    source: Source::Local,
+                });
+                Ok((results, trace, Vec::new(), Vec::new()))
+            }
+            QueryMode::Vector => {
+                let provider =
+                    provider.ok_or(SpikeError::Store(StoreError::EmbeddingUnavailable))?;
+                let qvec = embed_query(query, options, provider, self.engine.dim()).await?;
+                // §4.5.3a.3: `binaryFirstPass` takes the coarse-to-fine path —
+                // Hamming over the `binary` field narrows the pool, then the full
+                // cosine re-ranks it. The default path is unchanged.
+                let hits = if options.binary_first_pass == Some(true) {
+                    self.engine.vector_binary_first_pass(
+                        wiki_str,
+                        &qvec,
+                        top_k,
+                        binary_candidate_pool(options, top_k),
+                    )?
+                } else {
+                    self.engine.vector_opt(wiki_str, &qvec, top_k)?
+                };
+                let results = hits
+                    .into_iter()
+                    .map(|h| self.item_with_snippet(h))
+                    .collect();
+                let trace = RagTrace::Vector(TraceDescriptor {
+                    mode,
+                    engine: "gnosis".into(),
+                    top_k: top_k as u64,
+                    source: Source::Local,
+                });
+                Ok((results, trace, Vec::new(), Vec::new()))
+            }
+            QueryMode::Hybrid => {
+                let snapshot = graph_snapshot.expect("hybrid mode builds its snapshot");
+                let (graph_results, _steps, graph_citations, graph_blocked) = self
+                    .graph_query_from_snapshot(
+                        snapshot,
+                        wiki,
+                        options.max_hops.unwrap_or(3),
+                        top_k,
+                    )?;
+                let graph: Vec<(String, String)> = graph_results
+                    .iter()
+                    .map(|r| (r.document_id.0.clone(), r.node_id.0.clone()))
+                    .collect();
+                let lexical = self.engine.bm25_opt(wiki_str, query, top_k)?;
+                let mut lists = vec![
+                    graph,
+                    lexical
+                        .iter()
+                        .map(|h| (h.document_id.clone(), h.node_id.clone()))
+                        .collect(),
+                ];
+                // The landed hybrid degrades the vector leg to empty when the
+                // provider is absent; it is not a query failure.
+                if let Some(p) = provider {
+                    let qvec = embed_query(query, options, p, self.engine.dim()).await?;
+                    let dense = if options.binary_first_pass == Some(true) {
+                        self.engine.vector_binary_first_pass(
+                            wiki_str,
+                            &qvec,
+                            top_k,
+                            binary_candidate_pool(options, top_k),
+                        )?
+                    } else {
+                        self.engine.vector_opt(wiki_str, &qvec, top_k)?
+                    };
+                    lists.push(
+                        dense
+                            .iter()
+                            .map(|h| (h.document_id.clone(), h.node_id.clone()))
+                            .collect(),
+                    );
+                }
+                let fused = rrf(&lists, top_k);
+                let score = 1.0 / 61.0;
+                let results = fused
+                    .into_iter()
+                    .map(|(d, n)| RagResultItem {
+                        snippet: self
+                            .node_value_opt(&d, &n)
+                            .unwrap_or_default()
+                            .unwrap_or_default(),
+                        document_id: DocumentId(d),
+                        node_id: NodeId(n),
+                        score,
+                        source: Source::Local,
+                        parent: None,
+                        stale: None,
+                    })
+                    .collect();
+                let trace = RagTrace::Hybrid(HybridTrace {
+                    mode,
+                    engine: "gnosis".into(),
+                    legs: vec!["graph".into(), "vector".into(), "lexical".into()],
+                    top_k: top_k as u64,
+                    source: Source::Local,
+                });
+                Ok((
+                    results,
+                    trace,
+                    graph_citations,
+                    graph_blocked.unwrap_or_default(),
+                ))
+            }
+        }
+    }
+
+    /// §4.5.3 multi-query expansion (HIGH-4) — the landed legacy algorithm
+    /// (`git 7cd23b8^:src/store/mod.rs`, `expand_query_variants`): fan the query
+    /// out into `n` variants (the query + successive document-popularity
+    /// expansion terms), excluding terms already present. An expansion with
+    /// nothing distinct to add (`n > 1`) → `MultiQueryExpansionFailed` (FS-19);
+    /// otherwise the last variant pads to `n`.
+    fn expand_query_variants(
+        &self,
+        query: &str,
+        n: u64,
+        options: &RagQueryOptions,
+    ) -> SpikeResult<Vec<String>> {
+        let n = n.max(1) as usize;
+        let mut variants = vec![query.to_string()];
+        if n <= 1 {
+            return Ok(variants);
+        }
+        let mut used: HashSet<String> = tokenize(query).into_iter().collect();
+        let ranked =
+            self.term_popularity(options.wiki_id.as_ref(), options.filters.as_ref(), &used)?;
+        let mut current = query.to_string();
+        let mut added = false;
+        for (term, _) in ranked {
+            if variants.len() >= n {
+                break;
+            }
+            current = format!("{} {}", current, term);
+            used.insert(term);
+            variants.push(current.clone());
+            added = true;
+        }
+        // Real multi-query failure path: with n > 1 and no distinct term to fan
+        // out to, the expansion cannot run → `MultiQueryExpansionFailed` (FS-19).
+        if !added {
+            return Err(SpikeError::Store(StoreError::MultiQueryExpansionFailed));
+        }
+        while variants.len() < n {
+            variants.push(current.clone());
+        }
+        Ok(variants)
+    }
+
+    /// §4.5.3 — the deterministically-ranked indexable terms of the (optional)
+    /// wiki's candidate docs (title/tags/node value/factKey), descending by
+    /// frequency (ties alphabetical), excluding `exclude`. The port of the
+    /// legacy `term_popularity`; the wiki predicate keeps the expansion honest
+    /// (only terms held by documents in the scoped wiki). `filters` is applied
+    /// as `node_matches_filters` did: a node participates when its kind matches
+    /// and (for edge filters) it owns at least one matching reference edge.
+    fn term_popularity(
+        &self,
+        wiki: Option<&WikiId>,
+        filters: Option<&QueryAuditFilters>,
+        exclude: &HashSet<String>,
+    ) -> SpikeResult<Vec<(String, usize)>> {
+        let mut c = self.engine.connection()?;
+
+        // Documents (title + tags), wiki-scoped.
+        let mut dp = BTreeMap::new();
+        let docs_q = match wiki {
+            Some(_) => {
+                dp.insert(
+                    "wiki".to_string(),
+                    Value::String(wiki.map(|w| w.0.clone()).unwrap_or_default().into()),
+                );
+                "MATCH (d:Doc {wiki_id: $wiki}) RETURN d.doc_id AS id, d.title AS title, d.tags AS tags"
+            }
+            None => "MATCH (d:Doc) RETURN d.doc_id AS id, d.title AS title, d.tags AS tags",
+        };
+        let docs = self.engine.write(&mut c, docs_q, dp)?;
+        let mut by_doc: HashMap<String, String> = HashMap::new();
+        for row in &docs.rows {
+            let id = as_str(&row[0]).unwrap_or_default();
+            let title = as_str(&row[1]).unwrap_or_default();
+            let tags = as_str_list(&row[2]).join(" ");
+            by_doc.insert(id, format!("{title} {tags}"));
+        }
+
+        // Nodes (kind/value/factKey), wiki-scoped.
+        let mut np = BTreeMap::new();
+        let nodes_q = match wiki {
+            Some(_) => {
+                np.insert(
+                    "wiki".to_string(),
+                    Value::String(wiki.map(|w| w.0.clone()).unwrap_or_default().into()),
+                );
+                "MATCH (n:N {wiki_id: $wiki}) RETURN n.doc_id AS doc, n.node_id AS id, \
+                 n.kind AS kind, n.value AS value, n.fact_key AS fk"
+            }
+            None => {
+                "MATCH (n:N) RETURN n.doc_id AS doc, n.node_id AS id, \
+                 n.kind AS kind, n.value AS value, n.fact_key AS fk"
+            }
+        };
+        let nodes = self.engine.write(&mut c, nodes_q, np)?;
+
+        // Edges, wiki-scoped: only needed when an edge filter is set.
+        let needs_edges = filters
+            .map(|f| f.edge_type.is_some() || f.state.is_some() || f.target.is_some())
+            .unwrap_or(false);
+        let mut matching_edge_sources: HashSet<(String, String)> = HashSet::new();
+        if needs_edges {
+            let mut ep = BTreeMap::new();
+            let edges_q = match wiki {
+                Some(_) => {
+                    ep.insert(
+                        "wiki".to_string(),
+                        Value::String(wiki.map(|w| w.0.clone()).unwrap_or_default().into()),
+                    );
+                    "MATCH (e:Edge {wiki_id: $wiki}) RETURN e.src_doc AS sd, e.src_node AS sn, \
+                     e.tgt_doc AS td, e.tgt_node AS tn, e.kind AS kind, e.state AS state"
+                }
+                None => {
+                    "MATCH (e:Edge) RETURN e.src_doc AS sd, e.src_node AS sn, \
+                     e.tgt_doc AS td, e.tgt_node AS tn, e.kind AS kind, e.state AS state"
+                }
+            };
+            let edges = self.engine.write(&mut c, edges_q, ep)?;
+            for row in &edges.rows {
+                let kind = parse_edge_kind(&as_str(&row[4]).unwrap_or_default());
+                if !matches!(kind, EdgeKind::Link | EdgeKind::Embed | EdgeKind::Crosslink) {
+                    continue;
+                }
+                let state = parse_reference_state(&as_str(&row[5]).unwrap_or_default());
+                let ok = filters
+                    .map(|f| {
+                        f.edge_type.map(|et| et == kind).unwrap_or(true)
+                            && f.state.map(|st| Some(st) == state).unwrap_or(true)
+                            && f.target
+                                .as_ref()
+                                .map(|(td, tn)| {
+                                    as_str(&row[2]).as_deref() == Some(td.0.as_str())
+                                        && as_str(&row[3]).as_deref() == Some(tn.0.as_str())
+                                })
+                                .unwrap_or(true)
+                    })
+                    .unwrap_or(true);
+                if ok {
+                    matching_edge_sources.insert((
+                        as_str(&row[0]).unwrap_or_default(),
+                        as_str(&row[1]).unwrap_or_default(),
+                    ));
+                }
+            }
+        }
+
+        let node_kind_filter = filters.and_then(|f| f.node_kind);
+        let mut freq: HashMap<String, usize> = HashMap::new();
+        for row in &nodes.rows {
+            let doc = as_str(&row[0]).unwrap_or_default();
+            let id = as_str(&row[1]).unwrap_or_default();
+            let Some(text) = by_doc.get_mut(&doc) else {
+                continue;
+            };
+            let kind = parse_node_kind(&as_str(&row[2]).unwrap_or_default());
+            if let Some(wanted) = node_kind_filter {
+                if kind != wanted {
+                    continue;
+                }
+            }
+            if needs_edges && !matching_edge_sources.contains(&(doc.clone(), id)) {
+                continue;
+            }
+            if let Some(v) = as_str(&row[3]) {
+                text.push(' ');
+                text.push_str(&v);
+            }
+            if let Some(f) = as_str(&row[4]) {
+                text.push(' ');
+                text.push_str(&f);
+            }
+        }
+
+        for text in by_doc.values() {
+            for token in tokenize(text) {
+                if exclude.contains(&token) {
+                    continue;
+                }
+                *freq.entry(token).or_insert(0) += 1;
+            }
+        }
+        let mut ranked: Vec<(String, usize)> = freq.into_iter().collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        Ok(ranked)
+    }
+
+    pub async fn rag_stream(
+        &self,
+        query: &str,
+        options: &RagQueryOptions,
+        provider: Option<&dyn EmbeddingProvider>,
+    ) -> SpikeResult<RagStream> {
+        // Validation errors surface before the stream (the landed shape), while a
+        // per-query failure becomes an `Error` chunk + `Done`.
+        validate_rag_options(query, options)?;
+        let outcome = self.rag_query(query, options, provider).await;
+        let chunks = match outcome {
+            // FS-9: the guard also sits at the emission site, so a `Result`
+            // chunk can never carry a non-finite score (the stream contract is
+            // an `Error` chunk, never a panic and never a partially-emitted
+            // result). `rag_query` already rejects this; the check is the
+            // stream's own invariant, not a duplicate path.
+            Ok(result) => match Self::ensure_finite_scores(&result.results) {
+                Ok(()) => vec![RagChunk::Result(result), RagChunk::Done],
+                Err(e) => vec![RagChunk::Error(store_error_of(e)), RagChunk::Done],
+            },
+            Err(e) => vec![RagChunk::Error(store_error_of(e)), RagChunk::Done],
+        };
+        Ok(Box::pin(futures::stream::iter(chunks)))
+    }
+
+    pub fn get_query_audit_log(&self) -> SpikeResult<Vec<QueryAuditEntry>> {
+        let mut c = self.engine.connection()?;
+        let r = c.query(
+            "MATCH (a:Audit) RETURN a.query AS query, a.filters AS filters, a.mode AS mode, \
+             a.result_count AS count, a.timestamp AS ts, a.requester AS requester \
+             ORDER BY a.ord",
+        )?;
+        Ok(r.rows
+            .iter()
+            .map(|row| QueryAuditEntry {
+                query: as_str(&row[0]).unwrap_or_default(),
+                filters: as_str(&row[1])
+                    .and_then(|s| serde_json::from_str::<QueryAuditFilters>(&s).ok()),
+                mode: parse_query_mode(&as_str(&row[2]).unwrap_or_default()),
+                result_count: as_i64(&row[3]).unwrap_or(0).max(0) as u64,
+                timestamp: as_str(&row[4]).unwrap_or_default(),
+                requester: as_str(&row[5]).unwrap_or_default(),
+            })
+            .collect())
+    }
+
+    fn append_audit(
+        &self,
+        query: &str,
+        options: &RagQueryOptions,
+        mode: QueryMode,
+        result_count: u64,
+    ) -> SpikeResult<()> {
+        let mut c = self.engine.connection()?;
+        let ord = c
+            .query("MATCH (a:Audit) RETURN coalesce(max(a.ord), -1) + 1 AS n")?
+            .rows
+            .first()
+            .and_then(|row| as_i64(&row[0]))
+            .unwrap_or(0);
+        let filters = options
+            .filters
+            .as_ref()
+            .and_then(|f| serde_json::to_string(f).ok())
+            .unwrap_or_default();
+        let mut p = BTreeMap::new();
+        p.insert("q".to_string(), Value::String(query.into()));
+        p.insert("f".to_string(), Value::String(filters.as_str().into()));
+        p.insert("m".to_string(), Value::String(query_mode_str(mode).into()));
+        p.insert("n".to_string(), Value::Int(result_count as i64));
+        p.insert("ts".to_string(), Value::String(now().as_str().into()));
+        p.insert(
+            "r".to_string(),
+            Value::String(
+                options
+                    .requester
+                    .clone()
+                    .unwrap_or_default()
+                    .as_str()
+                    .into(),
+            ),
+        );
+        p.insert("ord".to_string(), Value::Int(ord));
+        self.engine.write(
+            &mut c,
+            "CREATE (:Audit {query: $q, filters: $f, mode: $m, result_count: $n, \
+                             timestamp: $ts, requester: $r, ord: $ord})",
+            p,
+        )?;
+        Ok(())
+    }
+
+    /// The latest recorded **change** sequence (D-2's commit token / the feed's
+    /// cursor), if any change landed. Since U1c this is the dedicated journal-entry
+    /// counter, not relate's global commit bookmark (which also counts
+    /// schema/probe/audit commits and would make the cursor holey).
+    pub fn last_token(&self) -> Option<u64> {
+        let v = self.change_epoch.load(std::sync::atomic::Ordering::Acquire);
+        if v == 0 {
+            None
+        } else {
+            Some(v)
+        }
+    }
+
+    /// Without a wired provider the landed boot is `UNAVAILABLE` and the vector
+    /// leg is not usable (the honesty rule: `vector` is not claimed when the leg
+    /// cannot embed). `get_engine_status_with(true)` is the provider-wired read.
+    pub fn get_engine_status(&self) -> EngineStatus {
+        self.get_engine_status_with(false)
+    }
+
+    /// The transport marks a configured-but-unreachable non-core subsystem
+    /// (the embedding provider): the landed `Degraded` state, cause
+    /// `Unreachable`.
+    pub fn set_status_degraded(&self, degraded: bool) {
+        self.status_degraded
+            .store(degraded, std::sync::atomic::Ordering::Release);
+    }
+
+    /// U13b / R-3 — the **additive** `Degraded` cause: the wired provider
+    /// answered but failed the boot's capability probe. Kept as its own latch
+    /// (rather than folded into `set_status_degraded`) so the two causes carry
+    /// distinct, byte-stable `lastError` sentences and no existing call site or
+    /// assertion moves. Both latches are derived flags, never data.
+    pub fn set_status_unusable(&self, unusable: bool) {
+        self.status_unusable
+            .store(unusable, std::sync::atomic::Ordering::Release);
+    }
+
+    /// The one authority for the `Degraded` sentence. Cause precedence:
+    /// `Unusable` (a wired provider that cannot embed) over `Unreachable` (a
+    /// configured provider that does not answer); `None` on a non-degraded
+    /// store. The two literals are fixed and byte-stable (`V-8.2`/`V-8.3`).
+    pub fn status_last_error(&self) -> Option<String> {
+        let unusable = self
+            .status_unusable
+            .load(std::sync::atomic::Ordering::Acquire);
+        let degraded = self
+            .status_degraded
+            .load(std::sync::atomic::Ordering::Acquire);
+        if unusable {
+            Some("the configured embedding provider cannot produce usable embeddings".to_string())
+        } else if degraded {
+            Some("the configured embedding provider is unreachable".to_string())
+        } else {
+            None
+        }
+    }
+
+    pub fn get_engine_status_with(&self, embedding: bool) -> EngineStatus {
+        let degraded = self
+            .status_degraded
+            .load(std::sync::atomic::Ordering::Acquire);
+        let unusable = self
+            .status_unusable
+            .load(std::sync::atomic::Ordering::Acquire);
+        let not_usable = degraded || unusable;
+        EngineStatus {
+            state: if not_usable {
+                EngineState::Degraded
+            } else if embedding {
+                EngineState::Ready
+            } else {
+                EngineState::Unavailable
+            },
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            subsystems: EngineSubsystems {
+                store: true,
+                graph: true,
+                lexical: true,
+                // A Degraded boot has no usable vector leg: the provider may be
+                // wired (capability) but is unreachable or cannot produce
+                // usable embeddings (no index/embedding).
+                vector: embedding && !not_usable,
+                embedding,
+                reranker: false,
+            },
+            // U11 (2026-12-09) + U13b (R-3): the truthful cause, one authority.
+            // `Degraded` has two producers on the served path — the provider
+            // probe (`Unreachable`) and the boot's capability probe
+            // (`Unusable`) — and `status_last_error` picks the fixed literal by
+            // cause precedence. The old generic sentence blamed a subsystem this
+            // projection can report as wired (`embedding:true` in the
+            // provider-wired read below).
+            last_error: self.status_last_error(),
+            durability: self.durability_axis().to_string(),
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Retrieval
+    // ------------------------------------------------------------------
+
+    pub fn bm25(
+        &self,
+        wiki_id: &WikiId,
+        query: &str,
+        top_k: usize,
+    ) -> SpikeResult<Vec<RagResultItem>> {
+        let hits = self.engine.bm25(&wiki_id.0, query, top_k)?;
+        Ok(hits
+            .into_iter()
+            .map(|h| self.item_with_snippet(h))
+            .collect())
+    }
+
+    pub fn vector(
+        &self,
+        wiki_id: &WikiId,
+        query_vector: &[f32],
+        top_k: usize,
+    ) -> SpikeResult<Vec<RagResultItem>> {
+        let hits = self.engine.vector(&wiki_id.0, query_vector, top_k)?;
+        Ok(hits
+            .into_iter()
+            .map(|h| self.item_with_snippet(h))
+            .collect())
+    }
+
+    /// §4.5.3a.3 — the coarse-to-fine binary first pass (U12): Hamming over the
+    /// `binary` field narrows the pool, then the full cosine re-ranks it. The
+    /// returned set is the full-cosine top-`top_k` **restricted to the pool**;
+    /// nodes without a signature are excluded, never a panic.
+    pub fn vector_binary_first_pass(
+        &self,
+        wiki_id: Option<&WikiId>,
+        query_vector: &[f32],
+        top_k: usize,
+        candidate_pool: usize,
+    ) -> SpikeResult<Vec<RagResultItem>> {
+        let hits = self.engine.vector_binary_first_pass(
+            wiki_id.map(|w| w.0.as_str()),
+            query_vector,
+            top_k,
+            candidate_pool,
+        )?;
+        Ok(hits
+            .into_iter()
+            .map(|h| self.item_with_snippet(h))
+            .collect())
+    }
+
+    pub fn hybrid(
+        &self,
+        wiki_id: &WikiId,
+        query: &str,
+        query_vector: &[f32],
+        top_k: usize,
+    ) -> SpikeResult<Vec<(DocumentId, NodeId)>> {
+        let graph: Vec<(String, String)> = self
+            .graph_leg(Some(wiki_id), 3, top_k)?
+            .into_iter()
+            .map(|(d, n)| (d.0, n.0))
+            .collect();
+        let lexical = self.engine.bm25(&wiki_id.0, query, top_k)?;
+        let dense = self.engine.vector(&wiki_id.0, query_vector, top_k)?;
+        let lists = vec![
+            graph,
+            lexical
+                .iter()
+                .map(|h| (h.document_id.clone(), h.node_id.clone()))
+                .collect(),
+            dense
+                .iter()
+                .map(|h| (h.document_id.clone(), h.node_id.clone()))
+                .collect(),
+        ];
+        Ok(rrf(&lists, top_k)
+            .into_iter()
+            .map(|(d, n)| (DocumentId(d), NodeId(n)))
+            .collect())
+    }
+
+    // ------------------------------------------------------------------
+    // Internals
+    // ------------------------------------------------------------------
+
+    fn item_with_snippet(&self, h: crate::relate::Hit) -> RagResultItem {
+        let snippet = self
+            .node_value_opt(&h.document_id, &h.node_id)
+            .unwrap_or_default()
+            .unwrap_or_default();
+        RagResultItem {
+            document_id: DocumentId(h.document_id),
+            node_id: NodeId(h.node_id),
+            score: h.score,
+            snippet,
+            source: Source::Local,
+            parent: None,
+            stale: None,
+        }
+    }
+
+    fn parent_for(&self, doc: &DocumentId, node: &NodeId) -> crate::RagParent {
+        let mut c = self.engine.connection().ok();
+        let mut title = String::new();
+        if let Some(c) = c.as_mut() {
+            let mut p = BTreeMap::new();
+            p.insert("doc".to_string(), Value::String(doc.0.as_str().into()));
+            if let Ok(r) =
+                self.engine
+                    .write(c, "MATCH (d:Doc {doc_id: $doc}) RETURN d.title AS title", p)
+            {
+                title = r
+                    .rows
+                    .first()
+                    .and_then(|row| as_str(&row[0]))
+                    .unwrap_or_default();
+            }
+        }
+        let stale = self.reference_is_stale(doc, node).unwrap_or(false);
+        crate::RagParent {
+            document_id: doc.clone(),
+            title,
+            snippet: self
+                .node_value_opt(&doc.0, &node.0)
+                .unwrap_or_default()
+                .unwrap_or_default(),
+            stale,
+        }
+    }
+
+    fn reference_is_stale(&self, doc: &DocumentId, node: &NodeId) -> SpikeResult<bool> {
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert("doc".to_string(), Value::String(doc.0.as_str().into()));
+        p.insert("node".to_string(), Value::String(node.0.as_str().into()));
+        let r = self.engine.write(
+            &mut c,
+            "MATCH (e:Edge {doc_id: $doc, src_node: $node}) \
+             WHERE e.kind IN ['Embed', 'Crosslink'] AND e.state = 'Stale' \
+             RETURN count(e) AS n",
+            p,
+        )?;
+        Ok(r.rows.first().and_then(|row| as_i64(&row[0])).unwrap_or(0) > 0)
+    }
+
+    fn apply_compression(
+        &self,
+        results: Vec<RagResultItem>,
+        query: &str,
+        mode: crate::CompressionMode,
+    ) -> Vec<RagResultItem> {
+        match mode {
+            crate::CompressionMode::None => results,
+            crate::CompressionMode::Filter => {
+                let terms: std::collections::HashSet<String> =
+                    tokenize(query).into_iter().collect();
+                results
+                    .into_iter()
+                    .filter(|r| {
+                        let tokens = tokenize(&r.snippet);
+                        if tokens.is_empty() {
+                            return false;
+                        }
+                        let hits = tokens.iter().filter(|t| terms.contains(*t)).count() as f64;
+                        hits / tokens.len() as f64 >= 0.25
+                    })
+                    .collect()
+            }
+            crate::CompressionMode::Extract | crate::CompressionMode::Graph => results,
+        }
+    }
+
+    fn apply_expand(
+        &self,
+        mut results: Vec<RagResultItem>,
+        options: &RagQueryOptions,
+    ) -> Vec<RagResultItem> {
+        if options.expand != Some(crate::ExpandMode::Parent) {
+            return results;
+        }
+        let cap = options.max_parent_context.unwrap_or(5) as usize;
+        for (i, r) in results.iter_mut().enumerate() {
+            if i < cap {
+                r.parent = Some(self.parent_for(&r.document_id, &r.node_id));
+            }
+        }
+        results
+    }
+
+    fn retry_on_conflict<T>(&self, mut f: impl FnMut() -> SpikeResult<T>) -> SpikeResult<T> {
+        for _ in 0..16 {
+            match f() {
+                Ok(v) => return Ok(v),
+                Err(SpikeError::Relate(relate::Error::Conflict)) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(SpikeError::Store(StoreError::ConflictError))
+    }
+
+    fn require_wiki(&self, wiki_id: &WikiId) -> SpikeResult<()> {
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
+        let r = self.engine.write(&mut c, require_wiki_query(), p)?;
+        if r.rows.is_empty() {
+            return Err(SpikeError::Store(StoreError::WikiNotFound));
+        }
+        Ok(())
+    }
+
+    fn known_exists(&self, doc: &DocumentId, node: &NodeId) -> SpikeResult<bool> {
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert(
+            "key".to_string(),
+            Value::String(loc_key(doc, node).as_str().into()),
+        );
+        let r = self
+            .engine
+            .write(&mut c, "MATCH (k:Known {key: $key}) RETURN 1 AS ok", p)?;
+        Ok(!r.rows.is_empty())
+    }
+
+    fn doc_exists(&self, doc: &DocumentId) -> SpikeResult<bool> {
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert("doc".to_string(), Value::String(doc.0.as_str().into()));
+        let r = self
+            .engine
+            .write(&mut c, "MATCH (d:Doc {doc_id: $doc}) RETURN 1 AS ok", p)?;
+        Ok(!r.rows.is_empty())
+    }
+
+    fn node_exists(&self, doc: &DocumentId, node: &NodeId) -> SpikeResult<bool> {
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert("doc".to_string(), Value::String(doc.0.as_str().into()));
+        p.insert("node".to_string(), Value::String(node.0.as_str().into()));
+        let r = self.engine.write(
+            &mut c,
+            "MATCH (n:N {doc_id: $doc, node_id: $node}) RETURN 1 AS ok",
+            p,
+        )?;
+        Ok(!r.rows.is_empty())
+    }
+
+    fn node_value_opt(&self, doc: &str, node: &str) -> SpikeResult<Option<String>> {
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert("doc".to_string(), Value::String(doc.into()));
+        p.insert("node".to_string(), Value::String(node.into()));
+        let r = self.engine.write(
+            &mut c,
+            "MATCH (n:N {doc_id: $doc, node_id: $node}) RETURN n.value AS v",
+            p,
+        )?;
+        Ok(r.rows.first().and_then(|row| as_str(&row[0])))
+    }
+
+    fn query_edges<const N: usize>(
+        &self,
+        query: &str,
+        params: [(&str, String); N],
+    ) -> SpikeResult<Vec<Edge>> {
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        for (k, v) in params {
+            p.insert(k.to_string(), Value::String(v.as_str().into()));
+        }
+        let r = self.engine.write(&mut c, query, p)?;
+        Ok(r.rows.iter().map(|row| edge_from_row(row)).collect())
+    }
+
+    fn target_is_live(&self, doc: &str, node: &str) -> SpikeResult<bool> {
+        if doc.is_empty() || node.is_empty() {
+            return Ok(false);
+        }
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert("td".to_string(), Value::String(doc.into()));
+        p.insert("tn".to_string(), Value::String(node.into()));
+        // A committed fact location is live even when the hosting graph carries
+        // no such node (the landed `target_is_live` checks the fact map first).
+        let fact = self.engine.write(
+            &mut c,
+            "MATCH (f:Fact {document_id: $td, node_id: $tn}) RETURN 1 AS live",
+            p.clone(),
+        )?;
+        if !fact.rows.is_empty() {
+            return Ok(true);
+        }
+        let r = self.engine.write(
+            &mut c,
+            "MATCH (n:N {doc_id: $td, node_id: $tn}) MATCH (d:Doc {doc_id: $td}) \
+             RETURN d.state AS state",
+            p,
+        )?;
+        Ok(r.rows
+            .first()
+            .map(|row| as_str(&row[0]).as_deref() != Some("Archived"))
+            .unwrap_or(false))
+    }
+
+    fn target_canonical(&self, doc: &str, node: &str) -> SpikeResult<Option<String>> {
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert("td".to_string(), Value::String(doc.into()));
+        p.insert("tn".to_string(), Value::String(node.into()));
+        let fact = self.engine.write(
+            &mut c,
+            "MATCH (f:Fact {document_id: $td, node_id: $tn}) RETURN f.value AS v",
+            p.clone(),
+        )?;
+        if let Some(row) = fact.rows.first() {
+            return Ok(as_str(&row[0]));
+        }
+        let r = self.engine.write(
+            &mut c,
+            "MATCH (n:N {doc_id: $td, node_id: $tn}) RETURN n.value AS v",
+            p,
+        )?;
+        Ok(r.rows.first().and_then(|row| as_str(&row[0])))
+    }
+
+    fn derive_edge_state(
+        &self,
+        edge: &Edge,
+        self_doc: &DocumentId,
+        nodes: &HashMap<NodeId, (Option<String>, NodeKind)>,
+    ) -> SpikeResult<Option<ReferenceState>> {
+        if !matches!(
+            edge.kind,
+            EdgeKind::Link | EdgeKind::Embed | EdgeKind::Crosslink
+        ) || edge.cross_wiki
+            || edge.state.is_some()
+        {
+            return Ok(edge.state);
+        }
+        let source_value = nodes.get(&edge.source.1).and_then(|(v, _)| v.clone());
+        let is_embed = matches!(edge.kind, EdgeKind::Embed)
+            || (matches!(edge.kind, EdgeKind::Crosslink) && source_value.is_some());
+        let (live, canonical) = if &edge.target.0 == self_doc {
+            match nodes.get(&edge.target.1) {
+                Some((v, _)) => (true, v.clone()),
+                None => (false, None),
+            }
+        } else {
+            (
+                self.target_is_live(&edge.target.0 .0, &edge.target.1 .0)?,
+                self.target_canonical(&edge.target.0 .0, &edge.target.1 .0)?,
+            )
+        };
+        let state = if is_embed {
+            if !live {
+                ReferenceState::Stale
+            } else {
+                match (source_value, canonical) {
+                    (Some(s), Some(c)) if s == c => ReferenceState::Fresh,
+                    (Some(_), Some(_)) => ReferenceState::Stale,
+                    _ => ReferenceState::Fresh,
+                }
+            }
+        } else if live {
+            ReferenceState::Resolved
+        } else {
+            ReferenceState::Broken
+        };
+        Ok(Some(state))
+    }
+}
+
+/// §4.5.3a.3 — the resolved coarse-pass candidate-pool cap. `binaryCandidatePool`
+/// absent ⇒ the spec default 10×`top_k`; a present positive value is honored
+/// (clamped only by the candidate count at the call site). `Some(0)` is already
+/// an FS-3 `ValidationError` when `binaryFirstPass` is on, so the fallback here
+/// is defensive.
+fn binary_candidate_pool(options: &RagQueryOptions, top_k: usize) -> usize {
+    match options.binary_candidate_pool {
+        Some(n) if n > 0 => usize::try_from(n).unwrap_or(usize::MAX),
+        _ => top_k.saturating_mul(10).max(top_k),
+    }
+}
+
+fn validate_rag_options(query: &str, options: &RagQueryOptions) -> SpikeResult<()> {
+    if query.trim().is_empty() {
+        return Err(SpikeError::Store(StoreError::ValidationError(
+            "query must be non-empty".into(),
+        )));
+    }
+    if let Some(top_k) = options.top_k {
+        if !(1..=50).contains(&top_k) {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "topK must be in 1..=50".into(),
+            )));
+        }
+    }
+    if let Some(hops) = options.max_hops {
+        if !(1..=5).contains(&hops) {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "maxHops must be in 1..=5".into(),
+            )));
+        }
+    }
+    if let Some(filters) = &options.filters {
+        if let Some(edge_type) = filters.edge_type {
+            if !matches!(
+                edge_type,
+                EdgeKind::Link | EdgeKind::Embed | EdgeKind::Crosslink
+            ) {
+                return Err(SpikeError::Store(StoreError::ValidationError(
+                    "filters.edgeType must be link, embed, or crosslink".into(),
+                )));
+            }
+        }
+    }
+    if let Some(mq) = &options.multi_query {
+        if mq.enabled && mq.n == 0 {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "multiQuery.n must be a positive integer".into(),
+            )));
+        }
+        // `n == 1` is a legal no-op fan-out (one variant); expansion itself
+        // reports `MultiQueryExpansionFailed` when `n > 1` and there is no
+        // distinct term to append (§4.5.3 / FS-19).
+    }
+    if let Some(true) = options.binary_first_pass {
+        if options.binary_candidate_pool == Some(0) {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "binaryCandidatePool must be a positive integer".into(),
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// R-1 + R-2 (U13b) — the one width/usability predicate. `width == 0` with an
+/// empty vector is rejected by the norm term, so the zero-length provider is R-1
+/// with `len == 0` on every non-zero store and R-2 on a (never-configured) zero
+/// store. Non-finite and all-zero are the same named outcome as a width
+/// mismatch: the provider produced something the vector leg cannot use.
+pub(crate) fn check_provider_vector(vector: &[f32], width: usize) -> Result<(), StoreError> {
+    if vector.len() != width || vector.iter().any(|v| !v.is_finite()) {
+        return Err(StoreError::EmbeddingUnavailable);
+    }
+    let norm2: f64 = vector.iter().map(|v| (*v as f64) * (*v as f64)).sum();
+    if norm2 == 0.0 || !norm2.is_finite() {
+        return Err(StoreError::EmbeddingUnavailable);
+    }
+    Ok(())
+}
+
+async fn embed_query(
+    query: &str,
+    options: &RagQueryOptions,
+    provider: &dyn EmbeddingProvider,
+    width: usize,
+) -> SpikeResult<Vec<f32>> {
+    let text = if options.hyde == Some(true) {
+        format!("{query} relevant passage")
+    } else {
+        query.to_string()
+    };
+    let vector = provider.embed(&text).await?;
+    // R-1/R-2 at the query planner's one ingest point (vector mode, the hybrid
+    // dense leg, and `hyde` alike): a bad provider vector never reaches the ANN.
+    check_provider_vector(&vector, width)?;
+    Ok(vector)
+}
+
+fn store_error_of(e: SpikeError) -> StoreError {
+    match e {
+        SpikeError::Store(s) => s,
+        _ => StoreError::EngineError,
+    }
+}
+
+fn query_mode_str(m: QueryMode) -> &'static str {
+    match m {
+        QueryMode::Flat => "Flat",
+        QueryMode::Graph => "Graph",
+        QueryMode::Vector => "Vector",
+        QueryMode::Hybrid => "Hybrid",
+    }
+}
+
+fn parse_query_mode(s: &str) -> QueryMode {
+    match s {
+        "Graph" => QueryMode::Graph,
+        "Vector" => QueryMode::Vector,
+        "Hybrid" => QueryMode::Hybrid,
+        _ => QueryMode::Flat,
+    }
+}
+
+fn triple_from_row(row: &[Value]) -> Triple {
+    let relation = as_str(&row[4]).unwrap_or_default();
+    Triple {
+        subject: (
+            DocumentId(as_str(&row[0]).unwrap_or_default()),
+            NodeId(as_str(&row[1]).unwrap_or_default()),
+        ),
+        relation: relation.clone(),
+        object: (
+            DocumentId(as_str(&row[2]).unwrap_or_default()),
+            NodeId(as_str(&row[3]).unwrap_or_default()),
+        ),
+        relation_type: relation,
+        created_at: as_str(&row[5]).unwrap_or_default(),
+    }
+}
+
+fn tokenize(s: &str) -> Vec<String> {
+    s.split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(|t| t.to_lowercase())
+        .collect()
+}
+
+fn loc_key(doc: &DocumentId, node: &NodeId) -> String {
+    format!("{}\u{1f}{}", doc.0, node.0)
+}
+
+fn members_value(members: &[(DocumentId, NodeId)]) -> Value {
+    Value::List(
+        members
+            .iter()
+            .map(|(d, n)| Value::String(loc_key(d, n).as_str().into()))
+            .collect::<Vec<_>>()
+            .into(),
+    )
+}
+
+fn members_from_value(v: &Value) -> Vec<(DocumentId, NodeId)> {
+    as_str_list(v)
+        .into_iter()
+        .filter_map(|key| {
+            let (d, n) = key.split_once('\u{1f}')?;
+            Some((DocumentId(d.to_string()), NodeId(n.to_string())))
+        })
+        .collect()
+}
+
+fn community_from_row(row: &[Value]) -> Community {
+    Community {
+        community_id: CommunityId(as_str(&row[0]).unwrap_or_default()),
+        members: members_from_value(&row[3]),
+        summary: as_str(&row[2]).unwrap_or_default(),
+        wiki_id: WikiId(as_str(&row[1]).unwrap_or_default()),
+        authorship: Authorship {
+            source: parse_authorship_source(&as_str(&row[5]).unwrap_or_default()),
+            authority: parse_authorship_authority(&as_str(&row[6]).unwrap_or_default()),
+        },
+    }
+}
+
+fn parse_community_state(s: &str) -> CommunityState {
+    match s {
+        "Stale" => CommunityState::Stale,
+        _ => CommunityState::Fresh,
+    }
+}
+
+fn require_wiki_query() -> &'static str {
+    "MATCH (w:Wiki {wiki_id: $wiki}) RETURN 1 AS ok"
+}
+
+fn dedup(citations: &[(DocumentId, NodeId)]) -> Vec<(DocumentId, NodeId)> {
+    let mut out = Vec::new();
+    for c in citations {
+        if !out.contains(c) {
+            out.push(c.clone());
+        }
+    }
+    out
+}
+
+/// Property values are lists of scalars in relate, so a citation is encoded as
+/// `"<doc>\u{1f}<node>"` (the unit separator cannot occur in the id scheme).
+fn citations_value(citations: &[(DocumentId, NodeId)]) -> Value {
+    Value::List(
+        citations
+            .iter()
+            .map(|(d, n)| Value::String(format!("{}\u{1f}{}", d.0, n.0).as_str().into()))
+            .collect::<Vec<_>>()
+            .into(),
+    )
+}
+
+fn citations_from_value(v: &Value) -> Vec<(DocumentId, NodeId)> {
+    match v {
+        Value::List(items) => items
+            .iter()
+            .filter_map(|item| {
+                let s = as_str(item)?;
+                let (d, n) = s.split_once('\u{1f}')?;
+                Some((DocumentId(d.to_string()), NodeId(n.to_string())))
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn fact_from_row(row: &[Value]) -> Fact {
+    Fact {
+        fact_key: as_str(&row[0]).unwrap_or_default(),
+        value: as_str(&row[1]).unwrap_or_default(),
+        document_id: DocumentId(as_str(&row[2]).unwrap_or_default()),
+        node_id: NodeId(as_str(&row[3]).unwrap_or_default()),
+        updated_at: as_str(&row[4]).unwrap_or_default(),
+        citations: citations_from_value(&row[5]),
+        authorship: Authorship {
+            source: parse_authorship_source(&as_str(&row[6]).unwrap_or_default()),
+            authority: parse_authorship_authority(&as_str(&row[7]).unwrap_or_default()),
+        },
+    }
+}
+
+fn authorship_source_str(s: AuthorshipSource) -> &'static str {
+    match s {
+        AuthorshipSource::Human => "Human",
+        AuthorshipSource::Agent => "Agent",
+        AuthorshipSource::LlmHost => "LlmHost",
+        AuthorshipSource::System => "System",
+    }
+}
+
+fn parse_authorship_source(s: &str) -> AuthorshipSource {
+    match s {
+        "Agent" => AuthorshipSource::Agent,
+        "LlmHost" => AuthorshipSource::LlmHost,
+        "System" => AuthorshipSource::System,
+        _ => AuthorshipSource::Human,
+    }
+}
+
+fn authorship_authority_str(a: Authority) -> &'static str {
+    match a {
+        Authority::System => "System",
+        Authority::Agent => "Agent",
+        Authority::LlmHost => "LlmHost",
+        Authority::HumanJunior => "HumanJunior",
+        Authority::HumanSenior => "HumanSenior",
+    }
+}
+
+fn parse_authorship_authority(s: &str) -> Authority {
+    match s {
+        "Agent" => Authority::Agent,
+        "LlmHost" => Authority::LlmHost,
+        "HumanJunior" => Authority::HumanJunior,
+        "HumanSenior" => Authority::HumanSenior,
+        _ => Authority::System,
+    }
+}
+
+fn node_from_row(row: &[Value], document_id: &DocumentId) -> Node {
+    let td = as_str(&row[4]);
+    let tn = as_str(&row[5]);
+    Node {
+        document_id: document_id.clone(),
+        node_id: NodeId(as_str(&row[0]).unwrap_or_default()),
+        kind: parse_node_kind(&as_str(&row[1]).unwrap_or_default()),
+        value: as_str(&row[2]),
+        fact_key: as_str(&row[3]),
+        target: match (td, tn) {
+            (Some(d), Some(n)) if !d.is_empty() && !n.is_empty() => {
+                Some((DocumentId(d), NodeId(n)))
+            }
+            _ => None,
+        },
+    }
+}
+
+fn edge_from_row(row: &[Value]) -> Edge {
+    Edge {
+        source: (
+            DocumentId(as_str(&row[0]).unwrap_or_default()),
+            NodeId(as_str(&row[1]).unwrap_or_default()),
+        ),
+        target: (
+            DocumentId(as_str(&row[2]).unwrap_or_default()),
+            NodeId(as_str(&row[3]).unwrap_or_default()),
+        ),
+        kind: parse_edge_kind(&as_str(&row[4]).unwrap_or_default()),
+        state: parse_reference_state(&as_str(&row[5]).unwrap_or_default()),
+        cross_wiki: matches!(&row[6], Value::Bool(true)),
+        relation_type: as_str(&row[7]),
+    }
+}
+
+fn edge_id(edge: &Edge) -> String {
+    format!(
+        "{}/{}->{}/{}:{}",
+        edge.source.0 .0,
+        edge.source.1 .0,
+        edge.target.0 .0,
+        edge.target.1 .0,
+        edge_kind_str(edge.kind)
+    )
+}
+
+/// GRAPH-OWNS-RELATION-AND-MERGE (§4.2.7.5): a `Relation` edge whose subject or
+/// object node no longer exists in the (replaced) graph is pruned. A removed
+/// end-point removes the triple; an edge between two retained nodes survives.
+/// Only same-document endpoints are decided here — a cross-document endpoint is
+/// left to the owning document's own pruning pass (the landed rule).
+fn relation_edge_is_pruned(edge: &Edge, document_id: &DocumentId, nodes: &[Node]) -> bool {
+    if edge.kind != EdgeKind::Relation {
+        return false;
+    }
+    let source_vanished =
+        edge.source.0 == *document_id && !nodes.iter().any(|n| n.node_id == edge.source.1);
+    if source_vanished {
+        return true;
+    }
+    edge.target.0 == *document_id && !nodes.iter().any(|n| n.node_id == edge.target.1)
+}
+
+/// Decode one JSON-encoded id array written by `record_change`.
+fn parse_id_array(raw: Option<&str>) -> Vec<String> {
+    raw.and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+        .unwrap_or_default()
+}
+
+/// The landed `iso_now()` shape: exactly 30 chars, 9 fractional digits, `Z`.
+fn now() -> String {
+    let dt = OffsetDateTime::now_utc();
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:09}Z",
+        dt.year(),
+        u8::from(dt.month()),
+        dt.day(),
+        dt.hour(),
+        dt.minute(),
+        dt.second(),
+        dt.nanosecond()
+    )
+}
+
+fn node_kind_str(k: NodeKind) -> &'static str {
+    match k {
+        NodeKind::Content => "Content",
+        NodeKind::Fact => "Fact",
+        NodeKind::Reference => "Reference",
+        NodeKind::Community => "Community",
+    }
+}
+
+fn parse_node_kind(s: &str) -> NodeKind {
+    match s {
+        "Fact" => NodeKind::Fact,
+        "Reference" => NodeKind::Reference,
+        "Community" => NodeKind::Community,
+        _ => NodeKind::Content,
+    }
+}
+
+fn edge_kind_str(k: EdgeKind) -> &'static str {
+    match k {
+        EdgeKind::Link => "Link",
+        EdgeKind::Embed => "Embed",
+        EdgeKind::Crosslink => "Crosslink",
+        EdgeKind::DocHead => "DocHead",
+        EdgeKind::NextSection => "NextSection",
+        EdgeKind::DocEnd => "DocEnd",
+        EdgeKind::DocChild => "DocChild",
+        EdgeKind::Relation => "Relation",
+        EdgeKind::Member => "Member",
+    }
+}
+
+fn parse_edge_kind(s: &str) -> EdgeKind {
+    match s {
+        "Embed" => EdgeKind::Embed,
+        "Crosslink" => EdgeKind::Crosslink,
+        "DocHead" => EdgeKind::DocHead,
+        "NextSection" => EdgeKind::NextSection,
+        "DocEnd" => EdgeKind::DocEnd,
+        "DocChild" => EdgeKind::DocChild,
+        "Relation" => EdgeKind::Relation,
+        "Member" => EdgeKind::Member,
+        _ => EdgeKind::Link,
+    }
+}
+
+fn state_str(s: ReferenceState) -> &'static str {
+    match s {
+        ReferenceState::Fresh => "Fresh",
+        ReferenceState::Stale => "Stale",
+        ReferenceState::Resolved => "Resolved",
+        ReferenceState::Broken => "Broken",
+    }
+}
+
+fn parse_reference_state(s: &str) -> Option<ReferenceState> {
+    match s.to_ascii_uppercase().as_str() {
+        "FRESH" => Some(ReferenceState::Fresh),
+        "STALE" => Some(ReferenceState::Stale),
+        "RESOLVED" => Some(ReferenceState::Resolved),
+        "BROKEN" => Some(ReferenceState::Broken),
+        _ => None,
+    }
+}
+
+fn doc_state_str(s: DocState) -> &'static str {
+    match s {
+        DocState::Draft => "Draft",
+        DocState::Published => "Published",
+        DocState::Archived => "Archived",
+    }
+}
+
+fn parse_doc_state(s: &str) -> DocState {
+    match s {
+        "Published" => DocState::Published,
+        "Archived" => DocState::Archived,
+        _ => DocState::Draft,
+    }
+}
+
+fn as_str(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.to_string()),
+        _ => None,
+    }
+}
+
+fn as_i64(v: &Value) -> Option<i64> {
+    match v {
+        Value::Int(i) => Some(*i),
+        _ => None,
+    }
+}
+
+fn as_str_list(v: &Value) -> Vec<String> {
+    match v {
+        Value::List(items) => items.iter().filter_map(as_str).collect(),
+        _ => Vec::new(),
+    }
+}
