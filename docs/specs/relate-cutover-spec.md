@@ -1077,8 +1077,9 @@ enabled and green, with no assertion weakened:
 `…::rag_stream_multi_query_empty_wiki_emits_error_chunk`, and
 `tests/relate_port_retrieval_stack_integration.rs::multi_query_fan_out_is_not_ignored`
 (the last proves the enabled distinct-identity set is a **strict superset** of the
-single-shot set). The binary-vector-field ignore stays (relate has no binary
-field, so `binaryFirstPass` legitimately degrades to the full search), and the
+single-shot set). The binary-vector-field ignore stayed `#[ignore]`d at U9 for
+the (then-true) "relate has no binary field" reason — **since retired by U12
+(§24), which implements the binary field and un-ignores the case** — and the
 ported determinism twin stays `#[ignore]`d as an exact duplicate of the non-port
 target (its reason is now the 40×48 fixture's ~4-minute cost, dominated by
 seeding, not a query-path failure).
@@ -1133,8 +1134,8 @@ updated to the measured fixture cost rather than a query-path failure.
 **Measured.** Full suite **829 / 0 / 2** on 55 targets; moved targets
 **289 / 0 / 2**. Delta arithmetic: full `824 + 3 (the un-ignored multiQuery
 rows) + 2 (new hybrid-citations and atomicity tests) = 829` passed, `5 − 3 = 2`
-ignored (the binary-field case and the duplicate determinism twin); moved
-`284 + 3 + 2 = 289` passed, same 2 ignored. `cargo build`,
+ignored (the binary-field case — **since un-ignored by U12, §24** — and the
+duplicate determinism twin); moved `284 + 3 + 2 = 289` passed, same 2 ignored. `cargo build`,
 `cargo clippy --all-targets` and `cargo fmt --check` clean; no leftover
 processes.
 
@@ -1203,7 +1204,8 @@ calls removed, all five guard tests fail (the query returns `Ok` with an
 
 **Measured totals.** Full suite **829 → 837 / 0 / 2** on **56** targets
 (55 + the new target); delta **+8** passed, failed unchanged, ignored unchanged
-(the binary-field case and the duplicate determinism twin). Moved targets
+at the time (the binary-field case — **since un-ignored by U12, §24** — and the
+duplicate determinism twin). Moved targets
 **289 → 297 / 0 / 2**; `scripts/test-relate.sh` gained `u10_finite_scores` as its
 16th target. `cargo build`, `cargo clippy --all-targets` and `cargo fmt --check`
 are clean; no leftover processes. Tracker close-out: `docs/defects.md`'s two
@@ -1280,5 +1282,178 @@ branch still wires no provider (so its V-8.2 mask reads `embedding:false`); the
 `embedding:true` instance is the adapter's provider-wired read /
 `gnosis_relate_server`. U11 deliberately did not change that wiring. (2) The named
 U2 remainder — change rows for plain fact/triple/reference/embed/community
-mutations — is untouched. (3) The binary-field work and the provider-quality
-contract are untouched.
+mutations — is untouched. (3) The binary-field work (since landed by U12, §24)
+and the provider-quality contract were untouched by U11.
+
+## 24. U12 landed (2026-12-09) — the real binary vector field and the coarse-to-fine first pass
+
+**The `binary` field exists now.** U9–U11 held the `binaryFirstPass` row
+`#[ignore]`d because the adapter had only a `full` vector; §4.5.3a's coarse-to-fine
+path therefore degraded to the full search. U12 removes that residual: every
+embedded node carries a sign-quantized `binary` field, and `binaryFirstPass`
+selects its candidate pool **by that field** and re-ranks only the pool with the
+full cosine. There is no degradation fallback left on the on-path.
+
+### 24.1 The encoding (one derived string property)
+
+A node's binary field is the property **`n.binary_sig`**, encoded explicitly as
+
+```
+"<dim>:<hex>"
+```
+
+- **`dim`** — the full vector's component count (`usize`), e.g. `768`.
+- **`hex`** — lowercase hex of `ceil(dim / 8)` bytes. Bit *i* (0-based, LSB-first
+  inside byte `i / 8`, mask `1 << (i % 8)`) is **1 iff `full[i] >= 0.0`**, i.e.
+  the sign quantization the contract names (`bit = component >= 0`; `0.0` is
+  non-negative and maps to 1).
+- The `dim:` prefix makes a wrong-width signature detectable; a malformed field
+  (missing/invalid dimension, non-hex payload, wrong payload length) is
+  **skipped** at read time, never a failure (§4.5.3a.4's boot-skip discipline).
+
+The field is a **pure function of the full vector** — a derived, rebuildable
+index, never a second source of truth (§4.5.3a.2). `RelateStore` exposes the
+projection and its maintenance seam:
+
+- `binary_signature(&[f32]) -> String` / `parse_binary_signature(&str) -> Option<(usize, Vec<u8>)>`
+  (`src/relate/mod.rs`), the encoder/decoder;
+- `RelateStore::binary_signature_of(doc, node)`, `clear_binary_signature(doc, node)`
+  and `rebuild_binary_signatures()` (recomputes the property for every node that
+  has a full embedding, returns the count written) — a corrupt or legacy row is
+  restored from the full vector alone.
+
+### 24.2 The write paths
+
+The property is written **at the same commit** as the embedding, on every write
+path that embeds:
+
+| Write path | Where |
+| --- | --- |
+| `set_node_embedding` (`SET n.embedding = vector($vec, …), n.binary_sig = $sig`) | `src/relate/store.rs` |
+| `updateDocument`'s vector rows (`CREATE (n:N {…, embedding: vector(r.vec, …), binary_sig: r.sig})`) | `src/relate/store.rs` (`try_update_document_meta`) |
+| engine ingestion `add_node` / `add_nodes_batch` | `src/relate/mod.rs` |
+
+`create_document` carries no vectors today (the port's document write passes an
+empty vector slice), so it has no signature to write; a later embedded update
+adds one. Nodes without an embedding have no signature, exactly as before.
+
+### 24.3 The coarse/full split
+
+`RelateEngine::vector_binary_first_pass(wiki, qvec, top_k, pool)`
+(`src/relate/mod.rs`) is **two explicit passes**:
+
+1. **Coarse.** Compute the query signature; scan the scoped nodes
+   (`MATCH (n:N {wiki_id: $wiki})` — or all nodes when the query has no `wikiId`)
+   returning only `(doc_id, node_id, binary_sig)`. Skip a node whose signature is
+   absent or malformed. Rank by Hamming distance = popcount of the XOR of the
+   packed bytes; **ties are broken by `(documentId, nodeId)` ascending**, so the
+   order is deterministic. Truncate to `pool`.
+2. **Fine.** Fetch the full vectors **of the pool only**, by unique node key
+   (`UNWIND $keys AS k MATCH (n:N {key: k}) … RETURN n.embedding`), compute the
+   full-precision cosine (f64 accumulation over the FLOAT32 coordinates), sort by
+   score descending with `(documentId, nodeId)` ascending on exact ties, and
+   truncate to `top_k`.
+
+The returned set is therefore **the full-cosine top-k restricted to the
+candidate pool** — the pin. A node excluded by the coarse pass cannot appear,
+even if its full cosine is higher than a pooled node; within the pool the order
+is the full cosine, never a Hamming proxy.
+
+### 24.4 Pool semantics
+
+- `ragQuery`'s `binaryCandidatePool` absent (`None`) ⇒ the spec default
+  **10 × topK** (`binary_candidate_pool` in `src/relate/store.rs`); `Some(n)` is
+  honored; `Some(0)` with `binaryFirstPass: true` stays the FS-3
+  `ValidationError` (validation runs before the leg). `Some(u64::MAX)` means
+  "all candidates".
+- `vector_search`'s `FirstPassOptions.binary_candidate_pool` is a `u64` with the
+  same rule: `0` with `binary_first_pass: true` is `ValidationError`.
+- The pool is a **hard cap**: if `pool < top_k` the result has at most `pool`
+  items (the full-cosine top-k restricted to the pool). It is clamped only by the
+  candidate count.
+- **Off path unchanged.** `binaryFirstPass` off (or absent) still calls the
+  relate ANN exactly as before; no signature is read. When a store has no
+  signatures at all (a legacy store), the coarse pass returns an empty `Ok` —
+  the on-path is opt-in and never a panic.
+
+### 24.5 Wiring
+
+- `PortStore::vector_search` — binary path when `first_pass.binary_first_pass`,
+  otherwise the previous full ANN call, byte-for-byte.
+- `RelateStore::run_query_variant` — the `Vector` leg and the **hybrid** dense
+  leg both use the coarse-to-fine pass when `options.binary_first_pass == Some(true)`;
+  `Hybrid`'s lexical/graph legs are unchanged (RRF still merges the three legs).
+
+### 24.6 Tests (all in `tests/relate_port_retrieval_stack_integration.rs`)
+
+- `vector_search_binary_first_pass_narrows_pool_then_full_cosine` — **restored to
+  the real semantics**: a 2-wide pool takes the two hamming-0 nodes and excludes
+  the full-cosine runner-up (one bit away); within the pool the full cosine
+  orders a1 before c1 (same sign code, far worse cosine); a 1-wide pool returns
+  exactly one hit. Fails if the coarse pass is bypassed.
+- `binary_candidate_pool_none_default_caps_pool_at_tenx_topk` — **un-ignored**
+  (was the labelled degradation pin). With topK = 2 and the default pool of 20,
+  the 20 hamming-0 fillers fill the pool and the true full-cosine best (hamming
+  1) is excluded; the off path and an explicitly uncapped pool both keep it.
+- `rag_query_binary_first_pass_is_used_by_the_vector_and_hybrid_legs` — both
+  modes exclude the beyond-pool node and return the pool re-rank.
+- `embedded_writes_store_a_rebuildable_binary_signature` — the write-time
+  property equals the derived code on the `updateDocument` path and
+  `set_node_embedding`; `clear` + `rebuild_binary_signatures` restores it from
+  the current full vector.
+- `binary_first_pass_excludes_a_node_without_a_signature` — a signatureless node
+  is excluded from the coarse pass (no panic) while the off path still ranks it.
+- `binary_first_pass_off_path_is_byte_identical_without_signatures` — the control:
+  stripping every signature changes no bit (identity, order, `score.to_bits()`)
+  of the full-ANN off path.
+
+The old `vector_search_binary_first_pass_degrades_to_full_when_binary_unbuilt`
+test is **retired** (there is no degradation on the on-path now); the
+`binary`-candidate-pool-zero FS-3 test is unchanged and still green.
+
+### 24.7 Measured cost (scan vs ANN) — the honest trade-off
+
+The coarse pass is a **signature scan**, not a signature ANN: relate's vector
+index covers `n.embedding` only, so pass 1 is O(N) over compact strings per
+query (plus one unique-key fetch per pooled candidate). Measured on an in-memory
+adapter, `dim = 8`, one embedded node per document, debug profile,
+`--test-threads=1`, means of 30/20/10 reps:
+
+| N nodes | relate ANN (off, top-k 10) | coarse, pool 100 | coarse, all candidates |
+| --- | --- | --- | --- |
+| 100 | 10.3 ms | 26.0 ms | 25.4 ms |
+| 400 | 10.6 ms | 35.9 ms | 71.0 ms |
+| 800 | 11.3 ms | 50.6 ms | 130.8 ms |
+
+The coarse path's cost is linear in the corpus (popcount over every signature +
+the pool fetch and its full cosines), while the off path's relate ANN stays
+roughly flat at these sizes in this (debug) profile. So on this small test
+corpus the binary first pass is **slower** than the ANN — it implements the
+contract's semantics and the pool/exactness pins, not yet a large-store speedup.
+A signature ANN (or an index over `binary_sig`) is the residual needed for the
+performance half of §4.5.3a.3; it is deliberately out of U12's scope and is
+recorded as such rather than claimed. (Full-pool numbers show the second-pass
+cost that the pool cap removes: ~131 ms → ~51 ms at N = 800.)
+
+### 24.8 Measured totals
+
+Full suite **837 / 0 / 2 → 841 / 0 / 1** on **56** targets; delta **+4 passed, 0
+failed, −1 ignored**: `+1` from the un-ignored default-pool test, `+4` new tests,
+`−1` the retired degradation test (the net `+4` passed). Moved targets
+**297 / 0 / 2 → 301 / 0 / 1** (`scripts/test-relate.sh`, the same 16 targets —
+the new tests live in the existing `relate_port_retrieval_stack_integration`
+target). `cargo build`, `cargo clippy --all-targets` and `cargo fmt --check` are
+clean; no leftover processes.
+
+### 24.9 Residuals
+
+1. **U13 (provider-capability contract)** is untouched: no provider-capability
+   change, no new fail-state, no `engine-wire-contract`/status-projection edit.
+2. The plain-mutation rows (U2 remainder), the wire bytes and the 297 moved
+   targets' other claims are untouched; only the binary-field cases above were
+   un-ignored/added.
+3. No signature ANN/index (see §24.7) — the scan is the measured trade-off.
+4. A legacy store keeps working: the coarse pass returns an empty `Ok` until
+   `rebuild_binary_signatures()` (or a re-embedding write) backfills the derived
+   field.
+

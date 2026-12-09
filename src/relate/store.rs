@@ -909,6 +909,13 @@ impl RelateStore {
                                 .into(),
                         ),
                     );
+                    // §4.5.3a.2: the binary field is derived at write time, so
+                    // every embedded write path carries it (the same rule as
+                    // `set_node_embedding`).
+                    m.insert(
+                        "sig".to_string(),
+                        Value::String(crate::relate::binary_signature(vec).as_str().into()),
+                    );
                     with_vec.push(Value::Map(m.into()));
                 }
                 None => without_vec.push(Value::Map(m.into())),
@@ -936,7 +943,8 @@ impl RelateStore {
                          CREATE (n:N {{key: r.key, wiki_id: $wiki, doc_id: $doc, node_id: r.nid, \
                                       kind: r.kind, value: r.value, fact_key: r.fk, \
                                       target_doc: r.td, target_node: r.tn, ord: r.ord, \
-                                      embedding: vector(r.vec, {}, FLOAT32)}})",
+                                      embedding: vector(r.vec, {}, FLOAT32), \
+                                      binary_sig: r.sig}})",
                         self.engine.dim()
                     ),
                     pw,
@@ -2172,16 +2180,111 @@ impl RelateStore {
                     .into(),
             ),
         );
+        // §4.5.3a.2/U12: the `binary` field is derived from the full vector at
+        // write time and stored beside it (one string property, `dim:hex`), so
+        // the coarse pass never has to rebuild it from the vector at query time.
+        p.insert(
+            "sig".to_string(),
+            Value::String(crate::relate::binary_signature(vector).as_str().into()),
+        );
         self.engine.write(
             &mut c,
             &format!(
                 "MATCH (n:N {{doc_id: $doc, node_id: $node}}) \
-                 SET n.embedding = vector($vec, {}, FLOAT32)",
+                 SET n.embedding = vector($vec, {}, FLOAT32), n.binary_sig = $sig",
                 self.engine.dim()
             ),
             p,
         )?;
         Ok(())
+    }
+
+    /// §4.5.3a.2 — read one node's derived `binary` field (the `dim:hex` sign
+    /// code). `None` when the node carries no signature (a legacy row or a node
+    /// without an embedding).
+    pub fn binary_signature_of(
+        &self,
+        document_id: &DocumentId,
+        node_id: &NodeId,
+    ) -> SpikeResult<Option<String>> {
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert(
+            "doc".to_string(),
+            Value::String(document_id.0.as_str().into()),
+        );
+        p.insert("node".to_string(), Value::String(node_id.0.as_str().into()));
+        let r = self.engine.write(
+            &mut c,
+            "MATCH (n:N {doc_id: $doc, node_id: $node}) RETURN n.binary_sig AS sig",
+            p,
+        )?;
+        Ok(r.rows.first().and_then(|row| as_str(&row[0])))
+    }
+
+    /// §4.5.3a.2 — drop one node's derived `binary` field. The field is a
+    /// rebuildable index, so this is the maintenance seam for a stale/legacy
+    /// row; [`Self::rebuild_binary_signatures`] restores it from the full vector.
+    pub fn clear_binary_signature(
+        &self,
+        document_id: &DocumentId,
+        node_id: &NodeId,
+    ) -> SpikeResult<()> {
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert(
+            "doc".to_string(),
+            Value::String(document_id.0.as_str().into()),
+        );
+        p.insert("node".to_string(), Value::String(node_id.0.as_str().into()));
+        self.engine.write(
+            &mut c,
+            "MATCH (n:N {doc_id: $doc, node_id: $node}) SET n.binary_sig = null",
+            p,
+        )?;
+        Ok(())
+    }
+
+    /// §4.5.3a.2 — rebuild the derived `binary` field for every node that has a
+    /// full embedding, from that embedding. Returns the number of signatures
+    /// written. The binary field is never a second source of truth: this pure
+    /// projection is always sufficient to restore it.
+    pub fn rebuild_binary_signatures(&self) -> SpikeResult<u64> {
+        let mut c = self.engine.connection()?;
+        let r = self.engine.write(
+            &mut c,
+            "MATCH (n:N) RETURN n.doc_id AS doc, n.node_id AS node, n.embedding AS vec",
+            BTreeMap::new(),
+        )?;
+        let mut rows: Vec<Value> = Vec::new();
+        for row in &r.rows {
+            let (Some(doc), Some(node)) = (as_str(&row[0]), as_str(&row[1])) else {
+                continue;
+            };
+            let Some(vector) = crate::relate::vector_coords(&row[2]) else {
+                continue;
+            };
+            let mut m = BTreeMap::new();
+            m.insert("doc".to_string(), Value::String(doc.as_str().into()));
+            m.insert("node".to_string(), Value::String(node.as_str().into()));
+            m.insert(
+                "sig".to_string(),
+                Value::String(crate::relate::binary_signature(&vector).as_str().into()),
+            );
+            rows.push(Value::Map(m.into()));
+        }
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let mut p = BTreeMap::new();
+        p.insert("rows".to_string(), Value::List(rows.clone().into()));
+        self.engine.write(
+            &mut c,
+            "UNWIND $rows AS r MATCH (n:N {doc_id: r.doc, node_id: r.node}) \
+             SET n.binary_sig = r.sig",
+            p,
+        )?;
+        Ok(rows.len() as u64)
     }
 
     /// §4.4.3 re-sync: point the reference node's snapshot at its target's
@@ -4404,7 +4507,19 @@ impl RelateStore {
                 let provider =
                     provider.ok_or(SpikeError::Store(StoreError::EmbeddingUnavailable))?;
                 let qvec = embed_query(query, options, provider).await?;
-                let hits = self.engine.vector_opt(wiki_str, &qvec, top_k)?;
+                // §4.5.3a.3: `binaryFirstPass` takes the coarse-to-fine path —
+                // Hamming over the `binary` field narrows the pool, then the full
+                // cosine re-ranks it. The default path is unchanged.
+                let hits = if options.binary_first_pass == Some(true) {
+                    self.engine.vector_binary_first_pass(
+                        wiki_str,
+                        &qvec,
+                        top_k,
+                        binary_candidate_pool(options, top_k),
+                    )?
+                } else {
+                    self.engine.vector_opt(wiki_str, &qvec, top_k)?
+                };
                 let results = hits
                     .into_iter()
                     .map(|h| self.item_with_snippet(h))
@@ -4442,7 +4557,16 @@ impl RelateStore {
                 // provider is absent; it is not a query failure.
                 if let Some(p) = provider {
                     let qvec = embed_query(query, options, p).await?;
-                    let dense = self.engine.vector_opt(wiki_str, &qvec, top_k)?;
+                    let dense = if options.binary_first_pass == Some(true) {
+                        self.engine.vector_binary_first_pass(
+                            wiki_str,
+                            &qvec,
+                            top_k,
+                            binary_candidate_pool(options, top_k),
+                        )?
+                    } else {
+                        self.engine.vector_opt(wiki_str, &qvec, top_k)?
+                    };
                     lists.push(
                         dense
                             .iter()
@@ -4855,6 +4979,29 @@ impl RelateStore {
             .collect())
     }
 
+    /// §4.5.3a.3 — the coarse-to-fine binary first pass (U12): Hamming over the
+    /// `binary` field narrows the pool, then the full cosine re-ranks it. The
+    /// returned set is the full-cosine top-`top_k` **restricted to the pool**;
+    /// nodes without a signature are excluded, never a panic.
+    pub fn vector_binary_first_pass(
+        &self,
+        wiki_id: Option<&WikiId>,
+        query_vector: &[f32],
+        top_k: usize,
+        candidate_pool: usize,
+    ) -> SpikeResult<Vec<RagResultItem>> {
+        let hits = self.engine.vector_binary_first_pass(
+            wiki_id.map(|w| w.0.as_str()),
+            query_vector,
+            top_k,
+            candidate_pool,
+        )?;
+        Ok(hits
+            .into_iter()
+            .map(|h| self.item_with_snippet(h))
+            .collect())
+    }
+
     pub fn hybrid(
         &self,
         wiki_id: &WikiId,
@@ -5174,6 +5321,18 @@ impl RelateStore {
             ReferenceState::Broken
         };
         Ok(Some(state))
+    }
+}
+
+/// §4.5.3a.3 — the resolved coarse-pass candidate-pool cap. `binaryCandidatePool`
+/// absent ⇒ the spec default 10×`top_k`; a present positive value is honored
+/// (clamped only by the candidate count at the call site). `Some(0)` is already
+/// an FS-3 `ValidationError` when `binaryFirstPass` is on, so the fallback here
+/// is defensive.
+fn binary_candidate_pool(options: &RagQueryOptions, top_k: usize) -> usize {
+    match options.binary_candidate_pool {
+        Some(n) if n > 0 => usize::try_from(n).unwrap_or(usize::MAX),
+        _ => top_k.saturating_mul(10).max(top_k),
     }
 }
 

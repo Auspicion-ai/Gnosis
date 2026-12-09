@@ -532,11 +532,12 @@ impl PortStore {
 
     /// The **real** dense leg: validate the coarse-to-fine options, embed the
     /// query through the provider seam, and delegate to relate's transactional ANN
-    /// (cosine, wiki-prefiltered). `binaryFirstPass` has no binary field in the
-    /// adapter's substrate, so it degrades to the full-field search (the contract's
-    /// documented degradation, `relate-cutover-spec.md` §7 R-9/§4.2) — never an
-    /// error and never a `VectorIndexUnavailable`: the ANN always exists (C-6/FS-14
-    /// reserved), so an empty corpus is an empty `Ok`.
+    /// (cosine, wiki-prefiltered). With `binaryFirstPass` the leg takes the
+    /// §4.5.3a.3 coarse-to-fine path (U12): Hamming over the node's packed
+    /// `binary_sig` narrows the candidate pool, then the full cosine re-ranks it.
+    /// Without it the full-field ANN is unchanged. An empty corpus is an empty
+    /// `Ok` (C-6/FS-14 reserved); a node without a signature is excluded from the
+    /// coarse pass, never a panic.
     pub async fn vector_search(
         &self,
         wiki_id: &WikiId,
@@ -551,9 +552,20 @@ impl PortStore {
             ));
         }
         let q = provider.embed(query).await?;
-        self.inner
-            .vector(wiki_id, &q, top_k as usize)
-            .map_err(store_error)
+        if first_pass.binary_first_pass {
+            let pool = if first_pass.binary_candidate_pool == 0 {
+                (top_k as usize).saturating_mul(10)
+            } else {
+                usize::try_from(first_pass.binary_candidate_pool).unwrap_or(usize::MAX)
+            };
+            self.inner
+                .vector_binary_first_pass(Some(wiki_id), &q, top_k as usize, pool)
+                .map_err(store_error)
+        } else {
+            self.inner
+                .vector(wiki_id, &q, top_k as usize)
+                .map_err(store_error)
+        }
     }
 
     pub async fn rag_query(

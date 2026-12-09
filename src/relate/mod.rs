@@ -338,12 +338,19 @@ impl RelateEngine {
                         .into(),
                 ),
             );
+            // §4.5.3a.2: the binary field is derived from the full vector at
+            // write time on every embedding path.
+            p.insert(
+                "sig".to_string(),
+                Value::String(binary_signature(vec).as_str().into()),
+            );
         }
         let cypher = if with_embedding {
             format!(
                 "MATCH (d:Doc {{doc_id: $doc}}) \
                  CREATE (n:N {{key: $key, wiki_id: $wiki, doc_id: $doc, node_id: $nid, \
-                              text: $text, embedding: vector($vec, {}, FLOAT32)}}) \
+                              text: $text, embedding: vector($vec, {}, FLOAT32), \
+                              binary_sig: $sig}}) \
                  RETURN n.node_id AS id",
                 self.dim
             )
@@ -389,6 +396,10 @@ impl RelateEngine {
                             .into(),
                     ),
                 );
+                m.insert(
+                    "sig".to_string(),
+                    Value::String(binary_signature(vec).as_str().into()),
+                );
                 with_vec.push(Value::Map(m.into()));
             } else {
                 without_vec.push(Value::Map(m.into()));
@@ -407,7 +418,8 @@ impl RelateEngine {
                 &format!(
                     "UNWIND $rows AS r \
                      CREATE (n:N {{key: r.key, wiki_id: $wiki, doc_id: $doc, node_id: r.nid, \
-                                  text: r.text, embedding: vector(r.vec, {}, FLOAT32)}})",
+                                  text: r.text, embedding: vector(r.vec, {}, FLOAT32), \
+                                  binary_sig: r.sig}})",
                     self.dim
                 ),
                 p,
@@ -521,6 +533,138 @@ impl RelateEngine {
         };
         let r = self.write(&mut c, cypher, p)?;
         Ok(r.rows.iter().map(|row| hit_from_row(row)).collect())
+    }
+
+    /// §4.5.3a.3 — the **coarse-to-fine binary first pass** (U12).
+    ///
+    /// Pass 1 is a cheap sign-code scan: every node in the scope that carries a
+    /// `binary_sig` is ranked by Hamming distance between its packed signature
+    /// and the query signature, ties broken by `(documentId, nodeId)` ascending,
+    /// and the first `pool` candidates survive. Pass 2 re-ranks **only those
+    /// candidates** with the full-precision cosine over their `full` vectors and
+    /// returns the top `k`. A node without a signature (never written, or a
+    /// legacy row) is excluded from pass 1 — never a panic — per §4.5.3a.4's
+    /// boot-skip discipline. `pool` is the caller's `binaryCandidatePool`
+    /// (already defaulted to 10×`top_k` when absent); it is clamped to the
+    /// candidate count, so the result set is exactly the full-cosine top-k
+    /// restricted to that pool.
+    pub fn vector_binary_first_pass(
+        &self,
+        wiki_id: Option<&str>,
+        qvec: &[f32],
+        k: usize,
+        pool: usize,
+    ) -> SpikeResult<Vec<Hit>> {
+        let (qdim, qsig) = binary_signature_parts(qvec);
+        if qdim != self.dim {
+            return Ok(Vec::new());
+        }
+
+        // Pass 1 — the coarse scan, scoped to the wiki, over the compact code
+        // only (the full vectors are not loaded for non-candidates).
+        let mut c = self.db.connect()?;
+        let mut p = BTreeMap::new();
+        let cypher = match wiki_id {
+            Some(_) => {
+                p.insert(
+                    "wiki".to_string(),
+                    Value::String(wiki_id.unwrap_or_default().into()),
+                );
+                "MATCH (n:N {wiki_id: $wiki}) \
+                 RETURN n.doc_id AS doc, n.node_id AS node, n.binary_sig AS sig"
+            }
+            None => {
+                "MATCH (n:N) \
+                 RETURN n.doc_id AS doc, n.node_id AS node, n.binary_sig AS sig"
+            }
+        };
+        let r = self.write(&mut c, cypher, p)?;
+        let mut coarse: Vec<(u32, String, String)> = Vec::new();
+        for row in &r.rows {
+            let (Some(doc), Some(node)) = (as_str(&row[0]), as_str(&row[1])) else {
+                continue;
+            };
+            let Some(sig) = as_str(&row[2]) else {
+                // No binary field ⇒ excluded from the coarse pass (§4.5.3a.4).
+                continue;
+            };
+            let Some((dim, packed)) = parse_binary_signature(&sig) else {
+                // Malformed (wrong bit length / non-binary) ⇒ skipped, never a
+                // failure (§4.5.3a.4).
+                continue;
+            };
+            if dim != qdim || packed.len() != qsig.len() {
+                continue;
+            }
+            let distance: u32 = packed
+                .iter()
+                .zip(qsig.iter())
+                .map(|(a, b)| (a ^ b).count_ones())
+                .sum();
+            coarse.push((distance, doc, node));
+        }
+        coarse.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        // The pool is a hard cap: `top_k` can only be filled from ≤ `pool`
+        // candidates, so a pool smaller than `top_k` returns fewer items (the
+        // full-cosine top-k *restricted to the pool*, §4.5.3a.3).
+        let limit = pool.min(coarse.len());
+        coarse.truncate(limit);
+        if coarse.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Pass 2 — full-precision cosine over the candidate pool only, fetched
+        // by the unique node key (never a full-vector scan of the wiki).
+        let keys: Vec<Value> = coarse
+            .iter()
+            // The `N.key` unique property is `"<doc>/<node>"` (the CREATE in the
+            // document write path), not the community `\u{1f}` loc key.
+            .map(|(_, doc, node)| Value::String(format!("{}/{}", doc, node).as_str().into()))
+            .collect();
+        let mut p = BTreeMap::new();
+        p.insert("keys".to_string(), Value::List(keys.into()));
+        let r = self.write(
+            &mut c,
+            "UNWIND $keys AS k MATCH (n:N {key: k}) \
+             RETURN n.doc_id AS doc, n.node_id AS node, n.embedding AS vec",
+            p,
+        )?;
+        let mut full: Vec<(f64, String, String)> = Vec::new();
+        for row in &r.rows {
+            let (Some(doc), Some(node)) = (as_str(&row[0]), as_str(&row[1])) else {
+                continue;
+            };
+            let Some(vector) = vector_coords(&row[2]) else {
+                continue;
+            };
+            if vector.len() != qdim {
+                continue;
+            }
+            let score = cosine(&vector, qvec);
+            if !score.is_finite() {
+                continue;
+            }
+            full.push((score, doc, node));
+        }
+        full.sort_by(|a, b| {
+            b.0.partial_cmp(&a.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        full.truncate(k);
+        Ok(full
+            .into_iter()
+            .map(|(score, document_id, node_id)| Hit {
+                document_id,
+                node_id,
+                score,
+            })
+            .collect())
     }
 
     /// Hybrid: tantivy BM25 + relate ANN, fused by the **Gnosis RRF rule** —
@@ -721,6 +865,84 @@ pub fn rrf(lists: &[Vec<(String, String)>], top_k: usize) -> Vec<(String, String
             .then_with(|| a.0.cmp(&b.0))
     });
     fused.into_iter().take(top_k).map(|(key, _)| key).collect()
+}
+
+/// §4.5.3a — a node's **binary vector field**, rebuilt from its full vector.
+///
+/// Encoding (one string property, `n.binary_sig`): `"<dim>:<hex>"`, where `hex`
+/// is the sign bitmask packed LSB-first (`bit i = 1` iff `full[i] >= 0.0`; `0.0`
+/// is non-negative, so it maps to `1`) and `dim` is the component count, so the
+/// payload is exactly `ceil(dim / 8)` bytes / twice that in hex characters. The
+/// `dim:` prefix makes a wrong-width signature detectable (and skippable) rather
+/// than silently mis-packed, and the whole field is a pure function of the full
+/// vector — a derived, rebuildable index, never a second source of truth.
+pub fn binary_signature(vector: &[f32]) -> String {
+    let (dim, packed) = binary_signature_parts(vector);
+    let mut hex = String::with_capacity(packed.len() * 2);
+    for byte in packed {
+        hex.push(char::from_digit((byte >> 4) as u32, 16).unwrap_or('0'));
+        hex.push(char::from_digit((byte & 0xf) as u32, 16).unwrap_or('0'));
+    }
+    format!("{dim}:{hex}")
+}
+
+/// The `(dimension, packed bytes)` pair behind [`binary_signature`].
+fn binary_signature_parts(vector: &[f32]) -> (usize, Vec<u8>) {
+    let mut packed = vec![0u8; vector.len().div_ceil(8)];
+    for (i, component) in vector.iter().enumerate() {
+        if *component >= 0.0 {
+            packed[i / 8] |= 1 << (i % 8);
+        }
+    }
+    (vector.len(), packed)
+}
+
+/// Decode a `binary_sig` property. `None` for anything malformed: a missing
+/// `dim:` prefix, a non-numeric dimension, non-hex digits, or a hex payload
+/// whose length disagrees with the encoded dimension (§4.5.3a.4's boot-skip
+/// discipline — a malformed field is skipped, never loaded, never a failure).
+pub fn parse_binary_signature(signature: &str) -> Option<(usize, Vec<u8>)> {
+    let (dim, hex) = signature.split_once(':')?;
+    let dim: usize = dim.parse().ok()?;
+    if hex.len() != dim.div_ceil(8) * 2 {
+        return None;
+    }
+    let digits = hex.as_bytes();
+    let mut packed = Vec::with_capacity(digits.len() / 2);
+    for pair in digits.as_chunks::<2>().0 {
+        let hi = (pair[0] as char).to_digit(16)?;
+        let lo = (pair[1] as char).to_digit(16)?;
+        packed.push(((hi << 4) | lo) as u8);
+    }
+    Some((dim, packed))
+}
+
+/// Read a stored `embedding` result value as `f32` coordinates. relate returns
+/// a FLOAT32 vector as `Value::Vector`; a plain numeric list is accepted too.
+pub(crate) fn vector_coords(v: &Value) -> Option<Vec<f32>> {
+    match v {
+        Value::Vector { coords, .. } => {
+            Some(coords.to_f64_vec().iter().map(|f| *f as f32).collect())
+        }
+        Value::List(items) => items.iter().map(|i| as_f64(i).map(|f| f as f32)).collect(),
+        _ => None,
+    }
+}
+
+/// Full-precision cosine similarity, f64 accumulation over f32 coordinates.
+fn cosine(a: &[f32], b: &[f32]) -> f64 {
+    let mut dot = 0.0f64;
+    let mut na = 0.0f64;
+    let mut nb = 0.0f64;
+    for (x, y) in a.iter().zip(b.iter()) {
+        dot += f64::from(*x) * f64::from(*y);
+        na += f64::from(*x) * f64::from(*x);
+        nb += f64::from(*y) * f64::from(*y);
+    }
+    if na == 0.0 || nb == 0.0 {
+        return 0.0;
+    }
+    dot / (na.sqrt() * nb.sqrt())
 }
 
 fn as_str(v: &Value) -> Option<String> {

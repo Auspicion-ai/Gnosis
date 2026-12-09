@@ -26,10 +26,15 @@
 //!   exact/cosine assertions) and a **wiremock-mocked HTTP provider** (no live
 //!   Ollama call — `MockServer` answers `POST /embed`). The `EmbeddingProvider`
 //!   trait methods return boxed futures for dyn-compatibility.
-//! - **Coarse-to-fine (§4.5.3a.3)** — binary-first-pass (Hamming on the
-//!   `binary` field → candidate pool) then full cosine on `full`, `binaryFirstPass`
-//!   opt-in; the `binary` index not built **degrades to the `full`-field search`
-//!   (not an error)**; an invalid (`0`) `binaryCandidatePool` → `ValidationError`.
+//! - **Coarse-to-fine (§4.5.3a.3)** — U12: the `binary` field is **real**. Every
+//!   embedding write (`set_node_embedding`, the update path's vector rows) also
+//!   stores a sign-quantized `dim:hex` signature (`n.binary_sig`). With
+//!   `binaryFirstPass` on, Hamming over that signature narrows the candidate
+//!   pool (default 10× topK), then the full cosine re-ranks **only** the pool;
+//!   the result is the full-cosine top-k restricted to the pool. A node without
+//!   a signature is excluded from the coarse pass (never an error, never a
+//!   panic), and the off path is byte-identical to the full ANN search. An
+//!   invalid (`0`) `binaryCandidatePool` → `ValidationError`.
 //! - **Compression on failure degrades gracefully to uncompressed** — the
 //!   compressor's own failure is NOT a query failure (only a total failure that
 //!   cannot degrade → `CompressionFailed`). The suite asserts the graceful
@@ -401,85 +406,295 @@ async fn fs14_is_unreachable_on_a_ready_store() {
     );
 }
 
-/// State (§4.5.3a.3): coarse-to-fine — `binaryFirstPass` uses the `binary` field
-/// to select a candidate pool then full cosine on `full`. The candidate pool is
-/// `binaryCandidatePool` (default 10× topK).
+/// State (§4.5.3a.3): coarse-to-fine — `binaryFirstPass` selects the candidate
+/// pool **by the binary field** (Hamming over the sign-quantized signature)
+/// then re-ranks only that pool with the full cosine. The candidate pool is
+/// `binaryCandidatePool` (default 10× topK). `b1` is the full-cosine runner-up
+/// but one bit away by sign code, so a 2-wide pool must exclude it; `c1` is
+/// binary-identical to `a1` but far worse on the full cosine, so the re-rank
+/// must order `a1` before it.
 #[tokio::test]
 async fn vector_search_binary_first_pass_narrows_pool_then_full_cosine() {
     let store = Arc::new(Store::new());
     let w = new_wiki(&store, "w").await;
-    // Seed the two real docs' full-field embeddings. The adapter's substrate has
-    // no `binary` field, so `binaryFirstPass` degrades to the full search (the
-    // contract's documented degradation) — the ranking below is the full cosine.
+    // MockProvider embeds "q" as [1.0, 0.0], so a1's sign code is 11 and b1's
+    // (one negative component) is 10; c1 is also 11.
     let (d1, n1) = new_content_doc(&store, &w, "d1", "a1", "alpha").await;
     let (d2, n2) = new_content_doc(&store, &w, "d2", "b1", "beta").await;
+    let (d3, n3) = new_content_doc(&store, &w, "d3", "c1", "gamma").await;
     seed_vectors(
         &store,
         vec![
-            ((d1.clone(), n1.clone()), vec![1.0, 0.0]),
-            ((d2, n2), vec![0.0, 1.0]),
+            ((d1.clone(), n1.clone()), vec![1.0, 0.1]),
+            ((d2.clone(), n2.clone()), vec![1.0, -0.2]),
+            ((d3, n3.clone()), vec![0.2, 1.0]),
         ],
     );
 
+    // The off path (unchanged full ANN) ranks b1 second on the full cosine.
+    let off = FirstPassOptions {
+        binary_first_pass: false,
+        binary_candidate_pool: 0,
+    };
+    let full = store
+        .vector_search(&w, "q", 3, &MockProvider::ok(), &off)
+        .await
+        .unwrap();
+    assert_eq!(
+        full.iter().map(|h| h.node_id.clone()).collect::<Vec<_>>(),
+        vec![n1.clone(), n2.clone(), n3.clone()],
+        "sanity: the full-cosine order reaches b1"
+    );
+
+    // The coarse pass: only the 2 hamming-0 nodes (a1, c1) fit the pool, and the
+    // full cosine re-ranks them (a1 ≫ c1). b1 is excluded despite being the
+    // full-cosine runner-up — proof the pool is selected by the binary field.
     let fp = FirstPassOptions {
         binary_first_pass: true,
-        binary_candidate_pool: 10,
+        binary_candidate_pool: 2,
     };
     let hits = store
         .vector_search(&w, "q", 2, &MockProvider::ok(), &fp)
         .await
         .unwrap();
-    assert_eq!(hits.len(), 2);
-    // The full-field cosine orders d1 (most similar to [1,0,0]) first.
+    assert_eq!(
+        hits.len(),
+        2,
+        "the pool bound is honored (≤ pool re-ranked)"
+    );
     assert_eq!(hits[0].document_id, d1);
-}
+    assert_eq!(hits[0].node_id, n1);
+    assert_eq!(hits[1].node_id, n3, "pool re-rank: a1 before c1");
+    assert!(
+        hits.iter().all(|h| h.node_id != n2),
+        "b1 is beyond the binary pool, so the coarse pass never re-ranks it"
+    );
+    // The re-ranked score is the full cosine over the pool, not a Hamming proxy.
+    assert!(
+        hits[0].score > hits[1].score,
+        "full-cosine re-rank is ordered"
+    );
 
-/// State (§4.5.3a.4): a `binaryFirstPass` when the `binary` field/index is not
-/// built **degrades to the `full`-field search** (not an error).
-#[tokio::test]
-async fn vector_search_binary_first_pass_degrades_to_full_when_binary_unbuilt() {
-    let store = Arc::new(Store::new());
-    let w = new_wiki(&store, "w").await;
-    // Only `full` fields are built (binary is optional/additive) — seeded under
-    // a real doc in `w`.
-    let (d1, n1) = new_content_doc(&store, &w, "d1", "a1", "alpha").await;
-    seed_vectors(&store, vec![((d1, n1), vec![1.0, 0.0])]);
-    let fp = FirstPassOptions {
+    // A pool narrower than `topK` is a hard cap: one candidate ⇒ at most one hit.
+    let tiny = FirstPassOptions {
         binary_first_pass: true,
-        binary_candidate_pool: 10,
+        binary_candidate_pool: 1,
     };
-    let hits = store
-        .vector_search(&w, "q", 5, &MockProvider::ok(), &fp)
+    let one = store
+        .vector_search(&w, "q", 2, &MockProvider::ok(), &tiny)
         .await
         .unwrap();
-    assert!(
-        !hits.is_empty(),
-        "degraded to the full-field search, not an error"
+    assert_eq!(one.len(), 1, "the pool bound caps the returned set");
+    assert_eq!(one[0].node_id, n1);
+}
+
+/// State (§4.5.3a.3): `rag_query` in both `vector` and `hybrid` mode consumes
+/// the same coarse-to-fine vector leg. The hybrid RRF keeps only the dense leg's
+/// coarse keys when the graph/lexical legs are empty, so the binary-excluded
+/// node stays out.
+#[tokio::test]
+async fn rag_query_binary_first_pass_is_used_by_the_vector_and_hybrid_legs() {
+    let store = Arc::new(Store::new());
+    let w = new_wiki(&store, "w").await;
+    let (d1, n1) = new_content_doc(&store, &w, "d1", "a1", "alpha").await;
+    let (d2, n2) = new_content_doc(&store, &w, "d2", "b1", "beta").await;
+    let (d3, n3) = new_content_doc(&store, &w, "d3", "c1", "gamma").await;
+    seed_vectors(
+        &store,
+        vec![
+            ((d1, n1.clone()), vec![1.0, 0.1]),
+            ((d2, n2.clone()), vec![1.0, -0.2]),
+            ((d3, n3.clone()), vec![0.2, 1.0]),
+        ],
+    );
+    store.set_embedding_provider(Arc::new(MockProvider::ok()));
+    store.set_engine_state(gnosis::EngineState::Ready);
+
+    let opts = |mode: QueryMode, binary: bool, pool: Option<u64>| RagQueryOptions {
+        wiki_id: Some(w.clone()),
+        top_k: Some(2),
+        mode: Some(mode),
+        binary_first_pass: Some(binary),
+        binary_candidate_pool: pool,
+        ..Default::default()
+    };
+    for mode in [QueryMode::Vector, QueryMode::Hybrid] {
+        let off = store
+            .rag_query("q", &opts(mode, false, None))
+            .await
+            .unwrap();
+        assert!(
+            off.results.iter().any(|r| r.node_id == n2),
+            "{mode:?}: sanity — the off path reaches b1"
+        );
+        let on = store
+            .rag_query("q", &opts(mode, true, Some(2)))
+            .await
+            .unwrap();
+        let keys = on
+            .results
+            .iter()
+            .map(|r| r.node_id.clone())
+            .collect::<Vec<_>>();
+        assert!(
+            keys.iter().all(|k| k == &n1 || k == &n3),
+            "{mode:?}: the binary pool excludes b1 (got {keys:?})"
+        );
+        assert_eq!(keys, vec![n1.clone(), n3.clone()], "{mode:?}: pool re-rank");
+    }
+}
+
+/// State (§4.5.3a.2 / §4.5.3a.3): the `binary` field is derived at write time on
+/// **every** embedding path (`updateDocument`'s vector rows and
+/// `set_node_embedding`), encoded `dim:hex`, and is rebuildable from the full
+/// vector (a pure projection, never a second source of truth).
+#[tokio::test]
+async fn embedded_writes_store_a_rebuildable_binary_signature() {
+    use gnosis::relate::binary_signature;
+
+    let (raw, _w, seeded) = raw_embedding_fixture();
+    for (doc, node, vector) in &seeded {
+        let sig = raw.binary_signature_of(doc, node).unwrap().unwrap();
+        assert_eq!(
+            sig,
+            binary_signature(vector),
+            "the stored property is the derived sign code"
+        );
+        // Explicit, rebuildable encoding: `<dim>:<ceil(dim/8)*2 hex chars>`.
+        let (dim, hex) = sig.split_once(':').unwrap();
+        assert_eq!(dim, "2");
+        assert_eq!(hex.len(), 2);
+    }
+
+    // `set_node_embedding` is the served write path; it re-derives the field.
+    let (doc, node, _) = &seeded[0];
+    let new_vector = vec![-1.0, 0.5];
+    raw.set_node_embedding(doc, node, &new_vector).unwrap();
+    assert_eq!(
+        raw.binary_signature_of(doc, node).unwrap().unwrap(),
+        binary_signature(&new_vector)
+    );
+
+    // The field is a derived index: clear + rebuild restores it exactly.
+    let (doc, node, _) = &seeded[0];
+    raw.clear_binary_signature(doc, node).unwrap();
+    assert_eq!(raw.binary_signature_of(doc, node).unwrap(), None);
+    assert_eq!(raw.rebuild_binary_signatures().unwrap(), 2);
+    assert_eq!(
+        raw.binary_signature_of(doc, node).unwrap().unwrap(),
+        binary_signature(&new_vector),
+        "rebuild projects the node's *current* full vector"
     );
 }
 
-/// State (§4.5.3a.3 / LOW-G): `binaryFirstPass: true` with
-/// `binaryCandidatePool: None` must apply the spec's default **10× topK** as the
-/// coarse first-pass candidate-pool cap. Seed more than 10×topK candidates whose
-/// binary ranking places the true full-cosine best hit BEYOND the 10×topK
-/// boundary; the default cap must bound the pool to 10×topK, narrowing that best
-/// hit OUT before the second-pass full cosine.
-/// RED today: `rag_query` maps `binaryCandidatePool: None` to `0`, and a `0`
-/// candidate pool is treated as UNCAPPED (all candidates pass to the full
-/// cosine), so the best full hit flows through — the spec default is not applied.
+/// State (§4.5.3a.4 / §4.5.3a.3): a node without a `binary` signature (a
+/// legacy row) is **excluded from the coarse pass** — never a panic — while the
+/// full-vector off path still ranks it.
 #[tokio::test]
-#[ignore = "adapter substrate: relate's ANN has no binary field, so ragQuery's binaryFirstPass degrades to the full search (contract behaviour); this case pins the landed in-memory 10x-topK default pool"]
+async fn binary_first_pass_excludes_a_node_without_a_signature() {
+    let (raw, w, seeded) = raw_embedding_fixture();
+    let (signed_doc, signed_node, _) = &seeded[0];
+    let (unsigned_doc, unsigned_node, _) = &seeded[1];
+    raw.clear_binary_signature(unsigned_doc, unsigned_node)
+        .unwrap();
+
+    let hits = raw
+        .vector_binary_first_pass(Some(&w), &[1.0, 0.0], 5, 10)
+        .unwrap();
+    assert_eq!(
+        hits.iter().map(|h| h.node_id.clone()).collect::<Vec<_>>(),
+        vec![signed_node.clone()],
+        "only signed nodes enter the coarse pass (doc {signed_doc})"
+    );
+    assert!(
+        hits.iter().all(|h| h.node_id != *unsigned_node),
+        "the signatureless node is excluded, not ranked"
+    );
+    // And the off path is untouched: it still returns both nodes.
+    let full = raw.vector(&w, &[1.0, 0.0], 5).unwrap();
+    assert_eq!(full.len(), 2);
+    assert!(full.iter().any(|h| h.node_id == *unsigned_node));
+}
+
+/// Control (§4.5.3a.3): the off path is **byte-identical to the pre-U12
+/// (signatureless) baseline**. Stripping every `binary_sig` must not change one
+/// bit of the full-ANN result — order, identity or `score` bits.
+#[tokio::test]
+async fn binary_first_pass_off_path_is_byte_identical_without_signatures() {
+    let (raw, w, seeded) = raw_embedding_fixture();
+    let with_sigs = raw.vector(&w, &[1.0, 0.0], 5).unwrap();
+    for (doc, node, _) in &seeded {
+        raw.clear_binary_signature(doc, node).unwrap();
+    }
+    let without_sigs = raw.vector(&w, &[1.0, 0.0], 5).unwrap();
+    let bits = |hits: &[gnosis::RagResultItem]| {
+        hits.iter()
+            .map(|h| (h.document_id.clone(), h.node_id.clone(), h.score.to_bits()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        bits(&with_sigs),
+        bits(&without_sigs),
+        "the full ANN off path is byte-identical with or without the binary field"
+    );
+}
+
+/// A raw adapter with two embedded nodes, one document each. Both are written
+/// through `updateDocument`'s vector rows, so both carry a signature; a caller
+/// clears one to model a legacy row.
+fn raw_embedding_fixture() -> (
+    gnosis::relate::RelateStore,
+    WikiId,
+    Vec<(DocumentId, NodeId, Vec<f32>)>,
+) {
+    use gnosis::relate::RelateStore;
+
+    let raw = RelateStore::open_memory(2).unwrap();
+    let w = raw.create_wiki("w").unwrap().wiki_id;
+    let mut seeded = Vec::new();
+    for (title, node, vector) in [("d1", "a1", vec![1.0, 0.1]), ("d2", "b1", vec![1.0, -0.2])] {
+        let doc = raw.create_document(&w, title, &[], None).unwrap();
+        let d = doc.document_id.clone();
+        let graph = Graph {
+            nodes: vec![content_node(&d, node, title)],
+            edges: vec![
+                edge(
+                    EdgeKind::DocHead,
+                    (d.clone(), nid("ROOT")),
+                    (d.clone(), nid(node)),
+                ),
+                edge(
+                    EdgeKind::DocEnd,
+                    (d.clone(), nid(node)),
+                    (d.clone(), nid("END")),
+                ),
+            ],
+        };
+        raw.update_document(&d, &graph, &[(nid(node), vector.clone())], doc.revision)
+            .unwrap();
+        seeded.push((d, nid(node), vector));
+    }
+    (raw, w, seeded)
+}
+
+/// State (§4.5.3a.3): `binaryFirstPass: true` with `binaryCandidatePool: None`
+/// applies the spec's default **10× topK** as the coarse-pass pool cap. With
+/// topK = 2 the cap is 20. The 20 fillers are sign-identical to the query
+/// (`[1,1]` vs the query `[1,0]`: hamming 0) but only ~0.707 cosine; the true
+/// full-cosine best is one bit away (hamming 1) so it ranks **beyond** the
+/// 20-wide pool and the default cap excludes it before the full re-rank.
+#[tokio::test]
 async fn binary_candidate_pool_none_default_caps_pool_at_tenx_topk() {
     use gnosis::RagResult;
 
     let store = Arc::new(Store::new());
     let w = new_wiki(&store, "w").await;
     let top_k = 2u64;
-    // DEFAULT_CAP (20) = 10× topK (topK = 2). Seed DEFAULT_CAP candidates ranked
-    // best-by-binary (Hamming 0) — they exactly fill the 10×topK = 20 pool and
-    // exhaust its budget. WORSE (2) further Hamming-1 candidates bring the total
-    // to 22 (> 10×topK) and rank the true best at binary position 21 — BEYOND the
-    // 20-wide pool boundary.
+    // DEFAULT_CAP (20) = 10× topK (topK = 2). Seed DEFAULT_CAP candidates whose
+    // sign code matches the query's (`MockProvider` embeds as [1, 0] ⇒ 11) — they
+    // exactly fill the 10×topK = 20 pool. The WORSE entries add a 21st
+    // hamming-0 candidate (total 21 > 10×topK) and place the true best at
+    // hamming 1 — BEYOND the 20-wide pool boundary.
     const DEFAULT_CAP: usize = 20;
     const WORSE: usize = 2;
 
@@ -493,9 +708,10 @@ async fn binary_candidate_pool_none_default_caps_pool_at_tenx_topk() {
             "unrelated",
         )
         .await;
-        entries.push(((d, n), vec![0.0, 1.0]));
+        entries.push(((d, n), vec![1.0, 1.0]));
     }
-    // The TRUE full-cosine best hit (its `full` vector IS the query vector).
+    // The TRUE full-cosine best hit (its `full` vector is the query vector with
+    // one negative-but-negligible component, so its sign code is one bit off).
     let mut best_hit: Option<(DocumentId, NodeId)> = None;
     for i in 0..WORSE {
         let (d, n) = new_content_doc(
@@ -507,10 +723,10 @@ async fn binary_candidate_pool_none_default_caps_pool_at_tenx_topk() {
         )
         .await;
         if i == 0 {
-            entries.push(((d.clone(), n.clone()), vec![1.0, 0.0]));
+            entries.push(((d.clone(), n.clone()), vec![1.0, -0.01]));
             best_hit = Some((d, n));
         } else {
-            entries.push(((d, n), vec![0.0, 1.0]));
+            entries.push(((d, n), vec![1.0, 1.0]));
         }
     }
     seed_vectors(&store, entries);
@@ -559,10 +775,13 @@ async fn binary_candidate_pool_none_default_caps_pool_at_tenx_topk() {
         .await
         .unwrap();
     assert!(
+        capped.results.len() <= top_k as usize,
+        "the re-ranked set is still bounded by topK"
+    );
+    assert!(
         !contains_best(&capped),
         "binaryCandidatePool: None must apply the spec default 10×topK cap and bound the \
-         candidate pool — the best full hit lies beyond the cap and must be excluded \
-         (it is currently treated as an uncapped pool)"
+         candidate pool — the best full hit lies beyond the cap and must be excluded"
     );
 }
 
