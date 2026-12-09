@@ -2925,7 +2925,7 @@ async fn auth_exempt_status_has_no_content() {
     assert!(
         obj["lastError"].is_null()
             || obj["lastError"].as_str()
-                == Some("a non-core subsystem (embedding/reranker) is unavailable"),
+                == Some("the configured embedding provider is unreachable"),
         "§4.5: `lastError` is `null` or the ONE fixed diagnostic literal"
     );
     cases += 1;

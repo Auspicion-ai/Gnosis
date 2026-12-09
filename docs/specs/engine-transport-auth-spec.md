@@ -368,8 +368,11 @@ top-level wire keys are `schemaVersion`, `idFormat`, `state`, `version`, `subsys
 `schema_version` is `current_schema_version()` (a compile-time constant), `id_format` is the frozen
 `ID_FORMAT_OPAQUE_STRING_V1` literal, `state` is one of the four `EngineState` variants (`src/store/mod.rs:647-652`),
 `version` is `env!("CARGO_PKG_VERSION")` (`:6102`), `subsystems` is the six-`bool` `EngineSubsystems` (`:658-665`),
-`last_error` is `None` or the **one fixed literal** `"a non-core subsystem (embedding/reranker) is unavailable"`
-(`:6104-6108`), and `durability` is one of the three literals `"durable"`/`"in-memory"`/`"disabled"`
+`last_error` is `None` or the **one fixed literal** `"the configured embedding provider is unreachable"`
+(`:6104-6108`) ***(U11, 2026-12-09 — the literal moved from the old generic sentence
+`"a non-core subsystem (embedding/reranker) is unavailable"`, which blamed a subsystem the
+status can report as wired; the rest of §2.6 is unmoved. See `engine-wire-contract.md`
+§12 V-8.2's dated amendment and `docs/defects.md` `U5-ADV-3`.)***, and `durability` is one of the three literals `"durable"`/`"in-memory"`/`"disabled"`
 (`src/wire/status.rs:21-28`). **No field carries corpus, document, node, edge, fact, community, journal or
 path content** — that is the predicate §4.5 pins.
 

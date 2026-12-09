@@ -620,8 +620,12 @@ impl PortStore {
                 embedding,
                 reranker: false,
             },
+            // U11 (2026-12-09): the same truthful cause as the adapter's read.
+            // The boot is the only producer of `Degraded` (a configured but
+            // unreachable provider), so there is no non-provider branch that
+            // needs a generic fallback.
             last_error: if state == EngineState::Degraded {
-                Some("a non-core subsystem (embedding/reranker) is unavailable".into())
+                Some("the configured embedding provider is unreachable".into())
             } else {
                 None
             },

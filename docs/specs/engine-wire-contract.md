@@ -1635,6 +1635,11 @@ rules are unchanged: camelCase
 top-level (`schemaVersion`/`idFormat`/`lastError`), PascalCase `state`, single-word `subsystems` flags,
 and the DEGRADED `lastError` string **unchanged** (it is the store's fixed message,
 `src/store/mod.rs:4226-4230`; the pre-U3 citation was `:4189-4193`; rewording it is not authorized).
+***(U11 AMENDMENT, 2026-12-09 — this clause is superseded in fact: the DEGRADED
+`lastError` sentence **moved** to `"the configured embedding provider is unreachable"`
+(exactly as the V-8.2 amendment below records), because the old sentence blamed a
+subsystem the same status projection reports as wired. The rest of this paragraph
+and every other clause above stand as the record.)***
 
 **V-8.1 — the amended READY literal** (mask: core all true, `lexical` true, `embedding` true,
 `reranker` **false**, `vector` **true** once the index is built):
@@ -1660,8 +1665,27 @@ and the DEGRADED `lastError` string **unchanged** (it is the store's fixed messa
 `vector` **false** — the index is not built —, `reranker` **false**):
 
 ```
-{"schemaVersion":1,"idFormat":"opaque-string-v1","state":"Degraded","version":"…","subsystems":{"store":true,"graph":true,"lexical":true,"vector":false,"embedding":false,"reranker":false},"lastError":"a non-core subsystem (embedding/reranker) is unavailable"}
+{"schemaVersion":1,"idFormat":"opaque-string-v1","state":"Degraded","version":"…","subsystems":{"store":true,"graph":true,"lexical":true,"vector":false,"embedding":false,"reranker":false},"lastError":"the configured embedding provider is unreachable"}
 ```
+
+> **U11 AMENDMENT (2026-12-09) — THE DEGRADED `lastError` LITERAL MOVED.** The
+> sentence in the V-8.2 literal is now
+> `"the configured embedding provider is unreachable"`; the old sentence
+> `"a non-core subsystem (embedding/reranker) is unavailable"` is a **dated
+> record** (it remains in the pre-U1 block above and in the historical unit
+> reports). **Reason:** the only `Degraded` producer on the served path is the
+> provider probe (the boot calls `set_status_degraded(true)` when a configured
+> provider is unreachable), and the adapter's provider-wired read reports
+> `embedding:true` in that same state, so the old sentence blamed a subsystem it
+> simultaneously reported as wired (`docs/defects.md` `U5-ADV-3`, now closed).
+> **What did not move:** the `Degraded` state, the capability axis
+> (`embedding:true` on the provider-wired read; `false` on the
+> `Absent`/`Unreachable` boot mask this literal projects), and the
+> `vector:false` projection. There is **no non-provider `Degraded` branch** on
+> the served path, so no generic fallback sentence was retained. The golden
+> edits are `tests/wire_conformance.rs`'s V-8.2 literal and its faithful
+> projection assertions; the positive `embedding:true`/`vector:false` instance is
+> pinned by `tests/relate_wire.rs::status_projection_distinguishes_degraded_from_unavailable`.
 
 - **Reachability (pinned, no invention).** V-8 is a **codec** vector: it is the exact projection of the
   **fixture's** `EngineStatus` mask; before U3 the fixture's mask was producible only by construction/
@@ -1672,7 +1696,11 @@ and the DEGRADED `lastError` string **unchanged** (it is the store's fixed messa
   so a provider-reachable boot derives the **V-8.1 U3-stage** mask (`vector:false` until U5), a
   configured-but-unreachable boot derives **V-8.2** exactly (live-verified: `state:"Degraded"`,
   `embedding:false`, `vector:false`, `reranker:false`, core `true`, with the pinned `lastError`), and the
-  provider-absent boot derives the same vector with `state:"Unavailable"` and `lastError:null`. The
+  provider-absent boot derives the same vector with `state:"Unavailable"` and `lastError:null`.
+  ***(U11, 2026-12-09 — the pinned `lastError` this sentence names is now the distinct
+  provider-unreachable sentence; the adapter's provider-wired read is the `embedding:true`
+  instance of the same `Degraded` state and carries the same sentence. No mask, state or flag
+  value moves.)*** The
   pre-U3 statement — "the live boot path does **not** produce this mask yet; it hard-codes all six flags `true`
   (`:1718-1725`, the literal; the pre-U3 citation `:1710-1717`, and the `:1714-1725` spelling this sentence
   carried, are stale — the preceding lines `:1714-1717` are U3's own comment block) and never updates them, so a DEGRADED live engine reports

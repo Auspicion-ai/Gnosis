@@ -3003,8 +3003,7 @@ async fn p_sm_12_auth_exempt_status_has_no_content() {
     cases += 1;
     let durability = obj["durability"].as_str().unwrap_or_default();
     let last_err_ok = obj["lastError"].is_null()
-        || obj["lastError"].as_str()
-            == Some("a non-core subsystem (embedding/reranker) is unavailable");
+        || obj["lastError"].as_str() == Some("the configured embedding provider is unreachable");
     if !["durable", "in-memory", "disabled"].contains(&durability) || !last_err_ok {
         push_cex!(
             cexes,

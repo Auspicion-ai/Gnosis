@@ -4812,8 +4812,15 @@ impl RelateStore {
                 embedding,
                 reranker: false,
             },
+            // U11 (2026-12-09): the truthful cause. `Degraded` has exactly one
+            // producer on the served path — the provider probe (the boot calls
+            // `set_status_degraded(true)` when a configured provider is
+            // unreachable) — so there is no non-provider branch that needs a
+            // generic fallback. The old generic sentence blamed a subsystem this
+            // projection can report as wired (`embedding:true` in the
+            // provider-wired read below).
             last_error: degraded
-                .then(|| "a non-core subsystem (embedding/reranker) is unavailable".to_string()),
+                .then(|| "the configured embedding provider is unreachable".to_string()),
             durability: self.durability_axis().to_string(),
         }
     }

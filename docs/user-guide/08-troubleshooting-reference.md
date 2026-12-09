@@ -140,14 +140,15 @@ substitutes at render time.
   that depends on the degraded capability will not work until it is restored; core operations may
   still work. The exact capability is named by the engine's own sentence, not by the app.
 
-**9.** `lastError: ` + `<text>` (the `lastError:` line; the engine's non-core wording is
-`lastError: a non-core subsystem (embedding/reranker) is unavailable`)
-- **Cause:** the engine's own wording for the `Degraded` case above: a capability that is not one of
-  the engine's core three is unavailable, and the engine reports the same sentence whether the
-  cause is embedding or the reranker. `[live-unverified]`
-- **Remedy:** the sentence deliberately does not say which one. Compare it with the subsystem rows
-  on the same pane: an `embedding: down` row points at the embedding provider, while
-  `reranker: down` is expected in every state of this build and is not the cause of a new problem.
+**9.** `lastError: ` + `<text>` (the `lastError:` line; the engine's `Degraded` wording is
+`lastError: the configured embedding provider is unreachable`)
+- **Cause:** the engine's own wording for the `Degraded` case above: a configured embedding
+  provider did not answer its boot-time reachability probe. The status still reports the
+  provider as wired (`embedding: true`, the capability) while reporting `vector: false` and
+  `state: Degraded`; the sentence names the actual cause. `[live-unverified]`
+- **Remedy:** bring the configured embedding provider (the local Ollama endpoint) back and
+  restart the engine. The sentence names only the provider — the reranker is not implemented
+  in this build (`reranker: false` in every state) and is never the cause of a new problem.
   The engine's own defect and status records carry the authoritative reading.
 
 **10.** `engine not ready: ` + `<state>` (shown where a query was refused)
@@ -485,7 +486,7 @@ above still holds, and `AC-48`'s rule that each key is a string the app renders 
 | C08-004 | `src/renderer/gnosis-crud-panes.ts` | `No edit access — the gnosis-edit group is not enabled`; and the same file's `noEditAccess` / `editClosed` arms returning before the bridge call | source-verified | n/a |
 | C08-005 | `src/renderer/pane-graph.ts` | `Engine unavailable — not connected or absent` (`gnosisStatusContent`, `report == null`) | source-verified | n/a |
 | C08-006 | `src/renderer/pane-graph.ts` | `` content: `State: ${report.state}` `` and the closed set of state values in `src/main/engine-rag-store.ts` (`'Ready' \| 'Starting' \| 'Degraded' \| 'Unavailable'`) | source-verified | n/a |
-| C08-007 | `docs/specs/engine-wire-contract.md` | §9 — `state` emits the PascalCase `EngineState`; §9.1 — `Degraded` carries the engine's `lastError`, and the non-core wording is `a non-core subsystem (embedding/reranker) is unavailable` | source-verified | n/a |
+| C08-007 | `docs/specs/engine-wire-contract.md` | §9 — `state` emits the PascalCase `EngineState`; §9.1 — `Degraded` carries the engine's `lastError`, and the provider-unreachable wording is `the configured embedding provider is unreachable` | source-verified | n/a |
 | C08-008 | `src/renderer/pane-graph.ts` | `` content: `lastError: ${report.lastError ?? 'null'}` `` — the pane prints the engine's own sentence beside the state | live-unverified | PASS (`C08-008`) |
 | C08-009 | `src/main/engine-rag-store.ts` | `ragQuery` — `` throw new EngineUnavailable(cause, `engine not ready: ${report.state}`) `` before any query is sent | source-verified | n/a |
 | C08-010 | `docs/defects.md` | `P-8` — the status surface is a boot-time snapshot; a post-boot capability loss still reads `state:"Ready"`, `embedding:true`, `lastError:null`, byte-identical to a healthy read; row **OPEN** | source-verified | n/a |

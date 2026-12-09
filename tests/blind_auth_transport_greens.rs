@@ -39,7 +39,7 @@ const FRAME_PREFIX: &str = "gnosis-server: transport token: ";
 /// §5.1/§5.3's `code`.
 const UNAUTH_CODE: &str = "unauthenticated";
 /// §2.6's one fixed `lastError` diagnostic literal.
-const LAST_ERROR_LITERAL: &str = "a non-core subsystem (embedding/reranker) is unavailable";
+const LAST_ERROR_LITERAL: &str = "the configured embedding provider is unreachable";
 /// The docs this set's doc probes read.
 const SPEC: &str = "docs/specs/engine-transport-auth-spec.md";
 const BATTERY: &str = "docs/specs/p2-gnosis-server-live-pending-battery.md";

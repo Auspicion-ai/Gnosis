@@ -1094,7 +1094,7 @@ token/embedding seams; the rest is phase 2–4.
 **Landed.** A configured provider now stays **wired** on an unreachable probe
 (the capability semantics: `subsystems.embedding` reports the wired capability,
 not live reachability), and the status reads `Degraded` with the landed
-`lastError` (`"a non-core subsystem (embedding/reranker) is unavailable"`) and
+`lastError` (`"a non-core subsystem (embedding/reranker) is unavailable"`) ***(U11, 2026-12-09 — the living literal moved to `"the configured embedding provider is unreachable"`; this review is the unit's dated record.)*** and
 `vector:false` (no usable vector leg). Nothing configured is still
 `Unavailable`; a reachable provider is `Ready`. The flag lives on the adapter
 (`set_status_degraded`) and is read by `get_engine_status_with`, so the wire

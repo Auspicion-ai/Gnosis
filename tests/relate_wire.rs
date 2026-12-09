@@ -335,9 +335,11 @@ fn status_projection_distinguishes_degraded_from_unavailable() {
     assert_eq!(degraded.state, gnosis::EngineState::Degraded);
     assert!(degraded.subsystems.embedding, "wired capability stays true");
     assert!(!degraded.subsystems.vector, "no usable vector leg");
-    assert!(
-        degraded.last_error.is_some(),
-        "the landed Degraded lastError"
+    assert_eq!(
+        degraded.last_error.as_deref(),
+        Some("the configured embedding provider is unreachable"),
+        "U11: the Degraded projection carries the distinct provider-unreachable \
+         sentence, not the generic sentence that names a wired subsystem"
     );
 
     let none = RelateStore::open_memory(4).expect("store");

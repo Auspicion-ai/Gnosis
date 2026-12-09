@@ -1785,9 +1785,10 @@ async fn get_engine_status_degraded_when_embedding_provider_down() {
         !status.subsystems.reranker,
         "no reranker exists ⇒ the derived reranker flag is false"
     );
-    assert!(
-        status.last_error.is_some(),
-        "the DEGRADED state must carry its reason in last_error"
+    assert_eq!(
+        status.last_error.as_deref(),
+        Some("the configured embedding provider is unreachable"),
+        "U11: the DEGRADED state carries the distinct provider-unreachable sentence"
     );
 }
 

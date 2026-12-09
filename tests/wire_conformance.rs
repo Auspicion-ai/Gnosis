@@ -769,9 +769,10 @@ fn honest_ready_subsystems() -> EngineSubsystems {
 /// move table / `docs/specs/engine-wire-contract.md` §12's V-8.2 clause):** this
 /// fixture is the `Absent`/`Unreachable` instance only. U5's failed-`Reachable`-
 /// build branch is ALSO `Degraded` while it **wires** the provider — its honest
-/// mask is `vector:false`, `embedding:true`, `reranker:false` with the same fixed
-/// `lastError` — and that mask has no golden of its own (it is asserted at lib
-/// level by U5's `P-IM-15`).
+/// mask is `vector:false`, `embedding:true`, `reranker:false` with the same
+/// `lastError` sentence (U11: now the distinct provider-unreachable sentence) — and
+/// that mask has no golden of its own (it is asserted at lib level by U5's
+/// `P-IM-15`, and positively by `tests/relate_wire.rs`).
 fn honest_degraded_subsystems() -> EngineSubsystems {
     EngineSubsystems {
         store: true,
@@ -825,7 +826,7 @@ fn health_degaded_last_error_present_and_mirrors_input() {
             embedding: false,
             reranker: true,
         },
-        last_error: Some("a non-core subsystem (embedding/reranker) is unavailable".to_string()),
+        last_error: Some("the configured embedding provider is unreachable".to_string()),
         durability: "in-memory".to_string(),
     };
     let h = status::health(&s);
@@ -840,7 +841,7 @@ fn health_degaded_last_error_present_and_mirrors_input() {
     );
     assert_eq!(
         h.last_error,
-        Some("a non-core subsystem (embedding/reranker) is unavailable".to_string())
+        Some("the configured embedding provider is unreachable".to_string())
     );
     // Faithful projection: `Some` iff input `Some`.
     assert_eq!(h.last_error.is_some(), s.last_error.is_some());
@@ -1125,8 +1126,9 @@ fn v7_wire_code_samples_exact() {
 ///   unconditionally `false` and `vector` `false` (the U3-stage variant — the
 ///   boot index build that flips that one value is U5's, §9.5.2's `vector` note);
 /// * **V-8.2 (DEGRADED)** — `{…vector:false, embedding:false, reranker:false}`
-///   with the store's fixed `lastError` string unchanged (rewording it is not
-///   authorized).
+///   with the distinct provider-unreachable `lastError` sentence (U11 moved the
+///   literal from the old generic sentence; the reason and the dated amendment
+///   are `docs/specs/engine-wire-contract.md` §12 V-8.2).
 ///
 /// V-8.1 is a **codec** vector: `health` is a faithful projection of whatever mask
 /// the fixture supplies — so the literals are exact projections of the fixtures
@@ -1160,14 +1162,14 @@ fn v8_health_reports_exact() {
         state: EngineState::Degraded,
         version: "…".to_string(),
         subsystems: honest_degraded_subsystems(),
-        last_error: Some("a non-core subsystem (embedding/reranker) is unavailable".to_string()),
+        last_error: Some("the configured embedding provider is unreachable".to_string()),
         durability: "in-memory".to_string(),
     };
     let degraded_json =
         serde_json::to_string(&status::health(&degraded)).expect("HealthReport is Serialize");
     assert_eq!(
         degraded_json,
-        r#"{"schemaVersion":1,"idFormat":"opaque-string-v1","state":"Degraded","version":"…","subsystems":{"store":true,"graph":true,"lexical":true,"vector":false,"embedding":false,"reranker":false},"lastError":"a non-core subsystem (embedding/reranker) is unavailable","durability":"in-memory"}"#,
+        r#"{"schemaVersion":1,"idFormat":"opaque-string-v1","state":"Degraded","version":"…","subsystems":{"store":true,"graph":true,"lexical":true,"vector":false,"embedding":false,"reranker":false},"lastError":"the configured embedding provider is unreachable","durability":"in-memory"}"#,
         "V-8.2 degraded report (amended U3 mask: no embedding claim, no index, no reranker; \
          D-D1 §2.11: the same one key, its value moved)"
     );

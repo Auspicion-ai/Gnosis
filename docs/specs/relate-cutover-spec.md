@@ -1218,3 +1218,67 @@ typed/provider seams cannot produce a non-finite score on the current relate rev
 so the guard protects a future producer (a new leg, a relaxed coercion, or a
 direct engine seed) and keeps the codec's `score: number` invariant true by
 construction.
+
+## 23. U11 landed (2026-12-09) — the `Degraded` `lastError` moves; `U5-ADV-3` closed
+
+**The sentence moved.** The adapter's `Degraded` projection no longer emits the
+generic `"a non-core subsystem (embedding/reranker) is unavailable"`. Both
+status emitters now carry the distinct, truthful sentence
+**`"the configured embedding provider is unreachable"`**:
+
+- `RelateStore::get_engine_status_with` (`src/relate/store.rs`), the adapter's
+  read used by `wire_handle_async` and the relate live transport host; and
+- `PortStore::get_engine_status` (`src/relate/port.rs`), the façade's read used by
+  the production `gnosis-server`.
+
+**Why the old sentence was wrong.** `Degraded` has exactly one producer on the
+served path — the provider probe (the boot calls `set_status_degraded(true)` when
+a configured provider is unreachable; `gnosis_relate_server` does the same). The
+adapter's provider-wired read reports `embedding:true` in that same state, so the
+old generic sentence blamed a subsystem the surface simultaneously reported as
+wired. Because no non-provider `Degraded` branch exists, **no generic fallback
+sentence was retained**.
+
+**What did not move.** The `Degraded` state, the `embedding:true` capability on
+the provider-wired read, and the `vector:false` projection are unchanged. (The
+production `gnosis-server` boot's `Unreachable` branch still wires no provider and
+therefore still projects `embedding:false`; that pre-existing boot wiring is
+outside this literal-move unit and is recorded as a residual below.)
+
+**Goldens and tests moved (literal-only; every claim preserved).**
+
+- `tests/wire_conformance.rs` — V-8.2's byte-exact literal and the faithful
+  projection case, plus the V-8.2 doc comments.
+- `tests/props_wire.rs` — the health-projection generator's literal.
+- `tests/props_auth.rs` and `tests/auth_transport_conformance.rs` — the
+  `GET /engine/status` exempt-body property's `null`-or-one-literal set.
+- `tests/blind_auth_transport_greens.rs` — `LAST_ERROR_LITERAL`.
+- `tests/relate_wire.rs::status_projection_distinguishes_degraded_from_unavailable`
+  — the positive `embedding:true`/`vector:false` instance now asserts the exact
+  sentence.
+- `tests/relate_port_rag_query_integration.rs` and
+  `tests/rag_query_integration.rs` — the façade's `Degraded` status tests now
+  assert the exact sentence.
+
+**Spec/tracker close-out.** `docs/defects.md` `U5-ADV-3` is **CLOSED / FIXED**
+(dated disposition); `docs/pending.md`'s `CUTOVER-EVIDENCE-RE-DERIVATION` item 2 is
+closed (the row is now fully closed) and the `U5-ADV-3` golden-moving row is
+marked landed; `engine-wire-contract.md` §12 V-8.2 carries the dated amendment;
+`engine-transport-auth-spec.md` §2.6 and the `p2` `P-IM-15`/residual-(v) cells carry
+dated markers; the user-guide references (`C07-021`, `C08-007`, the engine pane
+and troubleshooting entry) now print the new sentence. Historical unit reports
+and greens keep the old sentence as their dated record.
+
+**Measured totals.** Full suite **837 → 837 / 0 / 2** on **56** targets; moved
+targets **297 → 297 / 0 / 2** (`scripts/test-relate.sh`, 16 targets). Delta is
+**0 passed / 0 failed / 0 ignored** — this is an assertion-only literal move with
+no new test target. `cargo build`, `cargo clippy --all-targets` and
+`cargo fmt --check` are clean; no leftover processes.
+
+**Residuals.** (1) The production `gnosis-server` boot's configured-unreachable
+branch still wires no provider (so its V-8.2 mask reads `embedding:false`); the
+`embedding:true` instance is the adapter's provider-wired read /
+`gnosis_relate_server`. U11 deliberately did not change that wiring. (2) The named
+U2 remainder — change rows for plain fact/triple/reference/embed/community
+mutations — is untouched. (3) The binary-field work and the provider-quality
+contract are untouched.
