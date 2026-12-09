@@ -259,8 +259,12 @@ async fn wire_rag_query_returns_mapped_status_for_non_finite_score() {
 }
 
 /// A provider that hands the vector leg a `NaN`/`±inf` query vector is rejected
-/// by relate's query-operand check and still surfaces through the §11 mapping
-/// (502 / `engine_error`) — never a panic and never a 500.
+/// — never a panic and never a 500. **U13b / R-2 (2026-12-09):** the rejection
+/// now happens at the provider→ANN boundary, so the named outcome is
+/// `EmbeddingUnavailable` (FS-13, **503** / `embedding_unavailable`), not the
+/// `EngineError` 502 relate's query-operand check used to produce. The retained
+/// claim is the one this test always made: a non-finite provider vector is
+/// refused loudly, never silently and never as a 500.
 #[tokio::test]
 async fn wire_rag_query_maps_non_finite_provider_vector() {
     for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
@@ -279,9 +283,13 @@ async fn wire_rag_query_maps_non_finite_provider_vector() {
             Some(&FixedProvider(vec![bad, 0.0])),
         )
         .await;
-        assert_eq!(resp.status, 502, "provider vector {bad}: {}", resp.body);
+        assert_eq!(
+            resp.status, 503,
+            "provider vector {bad} is the named FS-13 outcome: {}",
+            resp.body
+        );
         let env = Envelope::from_json(&resp.body).expect("error envelope");
-        assert_eq!(env.payload["code"], "engine_error");
+        assert_eq!(env.payload["code"], "embedding_unavailable");
     }
 }
 

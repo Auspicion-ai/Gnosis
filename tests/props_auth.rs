@@ -3002,13 +3002,19 @@ async fn p_sm_12_auth_exempt_status_has_no_content() {
     }
     cases += 1;
     let durability = obj["durability"].as_str().unwrap_or_default();
+    // U13b / C-3: the status surface admits **two** fixed diagnostic literals —
+    // the `Unreachable` cause (U11, byte-unchanged) and the `Unusable` cause
+    // (V-8.3). No other value is admitted; a third literal is a move, not a
+    // widening.
     let last_err_ok = obj["lastError"].is_null()
-        || obj["lastError"].as_str() == Some("the configured embedding provider is unreachable");
+        || obj["lastError"].as_str() == Some("the configured embedding provider is unreachable")
+        || obj["lastError"].as_str()
+            == Some("the configured embedding provider cannot produce usable embeddings");
     if !["durable", "in-memory", "disabled"].contains(&durability) || !last_err_ok {
         push_cex!(
             cexes,
-            "§4.5: `durability` is one of the three literals and `lastError` is `null` or the ONE \
-             fixed diagnostic literal; measured {durability:?} / {:?}",
+            "§4.5: `durability` is one of the three literals and `lastError` is `null` or one of \
+             the two fixed diagnostic literals; measured {durability:?} / {:?}",
             obj["lastError"]
         );
     }

@@ -87,6 +87,12 @@ pub struct RelateStore {
     /// provider) is configured but unreachable: the landed `Degraded` state,
     /// distinct from `Unavailable` (nothing configured).
     status_degraded: std::sync::atomic::AtomicBool,
+    /// U13b / R-3 — the **additive** `Degraded` cause: the provider answered
+    /// the wiring probe but cannot produce usable embeddings (the boot's
+    /// capability probe failed). Kept distinct from `status_degraded` so the
+    /// two causes carry their own fixed `lastError` literal; a derived flag,
+    /// never data (the `durability` shape, `P-SM-16`).
+    status_unusable: std::sync::atomic::AtomicBool,
 }
 
 /// The metadata a `:Change` row carries (the landed frame's fields).
@@ -134,6 +140,7 @@ impl RelateStore {
             change_uid: std::sync::atomic::AtomicU64::new(1),
             fail_next_commit: std::sync::atomic::AtomicBool::new(false),
             status_degraded: std::sync::atomic::AtomicBool::new(false),
+            status_unusable: std::sync::atomic::AtomicBool::new(false),
         };
         // Learn the live write epoch (schema-init commits have already consumed
         // relate sequences) before any change-aware mutation predicts one.
@@ -153,6 +160,7 @@ impl RelateStore {
             change_uid: std::sync::atomic::AtomicU64::new(1),
             fail_next_commit: std::sync::atomic::AtomicBool::new(false),
             status_degraded: std::sync::atomic::AtomicBool::new(false),
+            status_unusable: std::sync::atomic::AtomicBool::new(false),
         };
         // Learn the live write epoch before predicting the first change seq.
         store.engine.probe_sequence()?;
@@ -2156,6 +2164,18 @@ impl RelateStore {
         Ok(())
     }
 
+    /// U13b / R-1 + R-2 — **the usability law** at this store's configured
+    /// width (`RelateEngine::dim`). A provider-produced vector enters the graph
+    /// or the ANN only if its length equals the width and every coordinate is
+    /// finite with a non-zero norm; anything else is the named
+    /// `StoreError::EmbeddingUnavailable` (FS-13, 503) — never a silent empty
+    /// `Ok`, never a panic. This is the one predicate every boundary calls
+    /// (`set_node_embedding`, the served CRUD embed loop, `embed_query`, and
+    /// the façade's `vector_search`), so the rule cannot drift per site.
+    pub fn ensure_usable_embedding(&self, vector: &[f32]) -> SpikeResult<()> {
+        check_provider_vector(vector, self.engine.dim()).map_err(SpikeError::Store)
+    }
+
     /// Set one node's embedding (the phase-4 facade's `swap_snapshot` path).
     pub fn set_node_embedding(
         &self,
@@ -2163,6 +2183,11 @@ impl RelateStore {
         node_id: &NodeId,
         vector: &[f32],
     ) -> SpikeResult<()> {
+        // U13b / R-1 + R-2: the width/finite/non-zero law runs **before** any
+        // write, so a provider-produced vector that fails it names the outcome
+        // (`EmbeddingUnavailable`) instead of being stored verbatim or reaching
+        // relate's coercion as an anonymous 502.
+        self.ensure_usable_embedding(vector)?;
         let mut c = self.engine.connection()?;
         let mut p = BTreeMap::new();
         p.insert(
@@ -4506,7 +4531,7 @@ impl RelateStore {
             QueryMode::Vector => {
                 let provider =
                     provider.ok_or(SpikeError::Store(StoreError::EmbeddingUnavailable))?;
-                let qvec = embed_query(query, options, provider).await?;
+                let qvec = embed_query(query, options, provider, self.engine.dim()).await?;
                 // §4.5.3a.3: `binaryFirstPass` takes the coarse-to-fine path —
                 // Hamming over the `binary` field narrows the pool, then the full
                 // cosine re-ranks it. The default path is unchanged.
@@ -4556,7 +4581,7 @@ impl RelateStore {
                 // The landed hybrid degrades the vector leg to empty when the
                 // provider is absent; it is not a query failure.
                 if let Some(p) = provider {
-                    let qvec = embed_query(query, options, p).await?;
+                    let qvec = embed_query(query, options, p, self.engine.dim()).await?;
                     let dense = if options.binary_first_pass == Some(true) {
                         self.engine.vector_binary_first_pass(
                             wiki_str,
@@ -4907,18 +4932,53 @@ impl RelateStore {
     }
 
     /// The transport marks a configured-but-unreachable non-core subsystem
-    /// (the embedding provider): the landed `Degraded` state.
+    /// (the embedding provider): the landed `Degraded` state, cause
+    /// `Unreachable`.
     pub fn set_status_degraded(&self, degraded: bool) {
         self.status_degraded
             .store(degraded, std::sync::atomic::Ordering::Release);
+    }
+
+    /// U13b / R-3 — the **additive** `Degraded` cause: the wired provider
+    /// answered but failed the boot's capability probe. Kept as its own latch
+    /// (rather than folded into `set_status_degraded`) so the two causes carry
+    /// distinct, byte-stable `lastError` sentences and no existing call site or
+    /// assertion moves. Both latches are derived flags, never data.
+    pub fn set_status_unusable(&self, unusable: bool) {
+        self.status_unusable
+            .store(unusable, std::sync::atomic::Ordering::Release);
+    }
+
+    /// The one authority for the `Degraded` sentence. Cause precedence:
+    /// `Unusable` (a wired provider that cannot embed) over `Unreachable` (a
+    /// configured provider that does not answer); `None` on a non-degraded
+    /// store. The two literals are fixed and byte-stable (`V-8.2`/`V-8.3`).
+    pub fn status_last_error(&self) -> Option<String> {
+        let unusable = self
+            .status_unusable
+            .load(std::sync::atomic::Ordering::Acquire);
+        let degraded = self
+            .status_degraded
+            .load(std::sync::atomic::Ordering::Acquire);
+        if unusable {
+            Some("the configured embedding provider cannot produce usable embeddings".to_string())
+        } else if degraded {
+            Some("the configured embedding provider is unreachable".to_string())
+        } else {
+            None
+        }
     }
 
     pub fn get_engine_status_with(&self, embedding: bool) -> EngineStatus {
         let degraded = self
             .status_degraded
             .load(std::sync::atomic::Ordering::Acquire);
+        let unusable = self
+            .status_unusable
+            .load(std::sync::atomic::Ordering::Acquire);
+        let not_usable = degraded || unusable;
         EngineStatus {
-            state: if degraded {
+            state: if not_usable {
                 EngineState::Degraded
             } else if embedding {
                 EngineState::Ready
@@ -4930,21 +4990,21 @@ impl RelateStore {
                 store: true,
                 graph: true,
                 lexical: true,
-                // A Degraded boot has no usable vector leg: the provider is
-                // wired (capability) but unreachable (no index/embedding).
-                vector: embedding && !degraded,
+                // A Degraded boot has no usable vector leg: the provider may be
+                // wired (capability) but is unreachable or cannot produce
+                // usable embeddings (no index/embedding).
+                vector: embedding && !not_usable,
                 embedding,
                 reranker: false,
             },
-            // U11 (2026-12-09): the truthful cause. `Degraded` has exactly one
-            // producer on the served path — the provider probe (the boot calls
-            // `set_status_degraded(true)` when a configured provider is
-            // unreachable) — so there is no non-provider branch that needs a
-            // generic fallback. The old generic sentence blamed a subsystem this
+            // U11 (2026-12-09) + U13b (R-3): the truthful cause, one authority.
+            // `Degraded` has two producers on the served path — the provider
+            // probe (`Unreachable`) and the boot's capability probe
+            // (`Unusable`) — and `status_last_error` picks the fixed literal by
+            // cause precedence. The old generic sentence blamed a subsystem this
             // projection can report as wired (`embedding:true` in the
             // provider-wired read below).
-            last_error: degraded
-                .then(|| "the configured embedding provider is unreachable".to_string()),
+            last_error: self.status_last_error(),
             durability: self.durability_axis().to_string(),
         }
     }
@@ -5388,17 +5448,38 @@ fn validate_rag_options(query: &str, options: &RagQueryOptions) -> SpikeResult<(
     Ok(())
 }
 
+/// R-1 + R-2 (U13b) — the one width/usability predicate. `width == 0` with an
+/// empty vector is rejected by the norm term, so the zero-length provider is R-1
+/// with `len == 0` on every non-zero store and R-2 on a (never-configured) zero
+/// store. Non-finite and all-zero are the same named outcome as a width
+/// mismatch: the provider produced something the vector leg cannot use.
+pub(crate) fn check_provider_vector(vector: &[f32], width: usize) -> Result<(), StoreError> {
+    if vector.len() != width || vector.iter().any(|v| !v.is_finite()) {
+        return Err(StoreError::EmbeddingUnavailable);
+    }
+    let norm2: f64 = vector.iter().map(|v| (*v as f64) * (*v as f64)).sum();
+    if norm2 == 0.0 || !norm2.is_finite() {
+        return Err(StoreError::EmbeddingUnavailable);
+    }
+    Ok(())
+}
+
 async fn embed_query(
     query: &str,
     options: &RagQueryOptions,
     provider: &dyn EmbeddingProvider,
+    width: usize,
 ) -> SpikeResult<Vec<f32>> {
     let text = if options.hyde == Some(true) {
         format!("{query} relevant passage")
     } else {
         query.to_string()
     };
-    Ok(provider.embed(&text).await?)
+    let vector = provider.embed(&text).await?;
+    // R-1/R-2 at the query planner's one ingest point (vector mode, the hybrid
+    // dense leg, and `hyde` alike): a bad provider vector never reaches the ANN.
+    check_provider_vector(&vector, width)?;
+    Ok(vector)
 }
 
 fn store_error_of(e: SpikeError) -> StoreError {

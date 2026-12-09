@@ -1752,8 +1752,9 @@ async fn get_engine_status_ready_when_all_subsystems_up() {
 /// DEGRADED/`embedding` derivation. This test now wires a genuinely-unavailable
 /// provider (a local test provider whose `is_available()` is `false`) and
 /// asserts the full honest vector for the adapter: `store/graph/lexical ==
-/// true`, **`vector == true`** (a wired provider can serve the always-present
-/// ANN), `reranker == false`, **`embedding == true`**
+/// true`, **`vector == false`** (U13b / C-2: a `Degraded` engine never reports
+/// the vector leg usable, even with the provider wired), `reranker == false`,
+/// **`embedding == true`**
 /// (the flag is the WIRED capability, §5.8 / §9.5.2 `P-IM-8` — a wired-then-
 /// unreachable provider keeps the claim), plus `last_error.is_some()` as the
 /// unreachability signal. The `set_subsystems` write is dropped.
@@ -1764,7 +1765,10 @@ async fn get_engine_status_degraded_when_embedding_provider_down() {
     // engine state is `Degraded`: the flag reports the wired capability, while
     // `state`/`last_error` carry the unreachability.
     store.set_embedding_provider(Arc::new(StubProvider::unreachable()));
-    store.set_engine_state(EngineState::Degraded);
+    // U13b / C-2: use the boot's real `Degraded` seam (the adapter's latch), so
+    // the cause-bearing status read has the latch to project. A directly-set
+    // `set_engine_state(Degraded)` is a test-only construction with no cause.
+    store.set_status_degraded(true);
     let status = store.get_engine_status().await;
     assert_eq!(status.state, EngineState::Degraded);
     assert!(
@@ -1772,9 +1776,9 @@ async fn get_engine_status_degraded_when_embedding_provider_down() {
         "core store/graph/lexical still work while a non-core subsystem is down"
     );
     assert!(
-        status.subsystems.vector,
-        "the relate capability: the transactional ANN always exists, so a wired provider \
-         can serve the vector leg even with no node embedded (FS-14 is reserved)"
+        !status.subsystems.vector,
+        "U13b / C-2: Degraded never reports vector:true — the provider is wired \
+         (embedding:true) but unreachable, so the vector leg cannot serve"
     );
     assert!(
         status.subsystems.embedding,

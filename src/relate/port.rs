@@ -490,6 +490,18 @@ impl PortStore {
         }
     }
 
+    /// U13b / R-3 — the additive `Degraded` cause (`Unusable`): the wired
+    /// provider answered but cannot produce usable embeddings. It sets the same
+    /// `EngineState::Degraded` the `Unreachable` cause does; the adapter's own
+    /// latch carries the cause, which the status read projects into the fixed
+    /// sentence (`V-8.3`).
+    pub fn set_status_unusable(&self, unusable: bool) {
+        self.inner.set_status_unusable(unusable);
+        if unusable {
+            *self.state.lock().unwrap() = EngineState::Degraded;
+        }
+    }
+
     /// The adapter's **real** embedding write (§4.5.3a): set one node's full-field
     /// embedding on the graph. The relate ANN index is transactional, so the
     /// vector leg sees the write immediately — there is no derived snapshot to
@@ -552,6 +564,14 @@ impl PortStore {
             ));
         }
         let q = provider.embed(query).await?;
+        // U13b / R-1 + R-2: the façade's own embed site (it does not route
+        // through `embed_query`) is a provider→ANN crossing too, so the same
+        // width/usability law runs here before either pass. The binary first
+        // pass therefore never sees a provider width mismatch and cannot answer
+        // the silent empty `Ok`; the corrupt-signature skip inside it stays.
+        self.inner
+            .ensure_usable_embedding(&q)
+            .map_err(store_error)?;
         if first_pass.binary_first_pass {
             let pool = if first_pass.binary_candidate_pool == 0 {
                 (top_k as usize).saturating_mul(10)
@@ -625,19 +645,25 @@ impl PortStore {
                 graph: true,
                 lexical: true,
                 // The relate capability: the transactional ANN always exists, so
-                // the vector leg can serve **iff** a provider is wired to embed the
-                // query. FS-14 (`VectorIndexUnavailable`) is reserved/unreachable
-                // on a ready store (C-6); no derived index is required.
-                vector: embedding,
+                // the vector leg can serve **iff** a provider is wired to embed
+                // the query **and** the engine is not `Degraded`. U13b / C-2:
+                // the `Degraded` latch is subtracted here so the `Unusable`
+                // cause (the one `Degraded` + `embedding:true` instance) never
+                // reports `vector:true` — the two emitters agree with the
+                // adapter's own read (`RelateStore::get_engine_status_with`).
+                // FS-14 (`VectorIndexUnavailable`) is reserved/unreachable on a
+                // ready store (C-6); no derived index is required.
+                vector: embedding && state != EngineState::Degraded,
                 embedding,
                 reranker: false,
             },
-            // U11 (2026-12-09): the same truthful cause as the adapter's read.
-            // The boot is the only producer of `Degraded` (a configured but
-            // unreachable provider), so there is no non-provider branch that
-            // needs a generic fallback.
+            // U11 (2026-12-09) + U13b (R-3): the same truthful cause as the
+            // adapter's read. The adapter's latch is the one authority for the
+            // fixed sentence (`Unreachable` vs `Unusable`); a `Degraded` state
+            // set directly through `set_engine_state` carries no latch and
+            // therefore no sentence.
             last_error: if state == EngineState::Degraded {
-                Some("the configured embedding provider is unreachable".into())
+                self.inner.status_last_error()
             } else {
                 None
             },

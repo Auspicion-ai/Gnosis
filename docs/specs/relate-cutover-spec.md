@@ -1457,3 +1457,83 @@ clean; no leftover processes.
    `rebuild_binary_signatures()` (or a re-embedding write) backfills the derived
    field.
 
+
+## 25. U13b landed (2026-12-09) — the provider-capability contract; `U5-ADV-6` closed
+
+**The class is named and guarded.** `U5-ADV-6`'s WIRED-BUT-UNUSABLE PROVIDER —
+a provider that answers `/api/tags` and `/api/embed` but returns degenerate
+vectors — no longer reaches a green status or a meaningless ranking silently.
+The contract is `docs/specs/provider-capability-spec.md` (gate 1:
+`APPROVE-WITH-CONDITIONS` C-1…C-7; landing record §9).
+
+### 25.1 The three rules
+
+| Rule | Boundary | Outcome |
+| --- | --- | --- |
+| **R-1 width law** | `set_node_embedding`; the served CRUD update's embed loop (`src/relate/wire.rs`); `embed_query` (vector/hybrid/hyde); `PortStore::vector_search` | `StoreError::EmbeddingUnavailable` (FS-13, 503) — no write, no ANN scan, no silent empty `Ok` |
+| **R-2 finite/non-zero** | the same four sites | the same named outcome; U10's non-finite **score** guard (`ensure_finite_scores`) is untouched (FS-9, 502) |
+| **R-3 capability** | the **durable** boot's `provider_capability` (lib seam beside `boot_wiring`) | `Degraded`, `vector:false`, `embedding:true`, the fixed unusable sentence — the **additive** `set_status_unusable` latch |
+
+One predicate (`check_provider_vector`) backs R-1/R-2 at every site; the probe
+is `provider_capability(provider, width)` over two fixed, semantically distant
+texts, costing **exactly two embeds** (the durable boot's provider-call budget
+1 → 3). The in-memory boot keeps its zero-embed pin and does not probe (C-4).
+
+### 25.2 The outcome (option A — no new §11 row)
+
+`EmbeddingUnavailable` extends to the unusable class. `docs/specs/gnosis.md`
+§4.6.1's `ragQuery` throw column and §6's FS-13 cell are amended;
+`docs/specs/engine-wire-contract.md` §16 gains the dated sub-ruling (16.1);
+`docs/HANDOFF.md` carries the upstream ask. §11's map (22) and `code_table()`
+(22) are unmoved.
+
+### 25.3 Status projection (C-2) and the goldens (C-3)
+
+- `RelateStore::status_last_error` is the one authority for the `Degraded`
+  sentence (`Unusable` over `Unreachable`); `get_engine_status_with` uses it and
+  subtracts **both** latches from `vector`.
+- `PortStore::get_engine_status` subtracts the `Degraded` state from `vector`
+  (the façade's latent `vector: embedding` divergence is closed), and projects
+  the adapter's sentence.
+- **V-8.1 / V-8.2 are byte-identical; V-8.3** is the capability-degraded
+  literal (`vector:false`, `embedding:true`, durability `durable`).
+- `tests/props_auth.rs` and `engine-transport-auth-spec.md` §2.6 admit **two**
+  fixed literals.
+
+### 25.4 C-5 and C-6
+
+- The binary first pass no longer sees a provider/query width mismatch (the R-1
+  guard precedes it); the corrupt-signature skip is unchanged.
+- The SSE battery's three constant-vector stubs are now **text-derived
+  4-coordinate** providers. Measured: greens **2/2**, doc twin **18/18**, props
+  **4/4** — unchanged pass counts.
+
+### 25.5 Register and the tests
+
+`P-IM-53` (40/24), `P-IM-54` (40/16), `P-SM-16` (36/12), `P-TP-14` (30/5) —
+**Σ caps 146 ≤ 400**, **Σ executed 57**; the fourth budget witness is
+`tests/props_provider_capability.rs::provider_capability_layer_budget_discipline`.
+Witnesses: `tests/provider_capability.rs`, `tests/relate_wire.rs` (the CRUD
+boundary), `tests/blind_provider_capability_greens.rs` (the live boot),
+`tests/wire_conformance.rs` (V-8.3).
+
+**Delta arithmetic (measured at close-out, `--test-threads=1`).**
+
+- **Full suite: 841 / 0 / 1 → 867 / 0 / 1** — **+26 passed**, 0 failed, 1
+  ignored unchanged. The `+26` = `provider_capability` **17** +
+  `props_provider_capability` **5** + `blind_provider_capability_greens` **3** +
+  `relate_wire`'s CRUD-boundary witness **1**. No test was deleted; four
+  existing claims moved in place (the two façade `Degraded` status assertions
+  now assert `vector:false` per C-2, and `u10`'s non-finite provider-vector
+  wire test now asserts the named 503 instead of the anonymous 502).
+- **Moved targets: 301 / 0 / 1 → 302 / 0 / 1** — **+1 passed**, 0 failed, 1
+  ignored unchanged (`scripts/test-relate.sh`; the one addition is
+  `relate_wire`'s CRUD-boundary witness).
+
+### 25.6 Residuals
+
+1. The in-memory boot's status can still read green over a degenerate provider
+   (C-4's stated scope); its writes/uses still refuse through R-1/R-2.
+2. R-3's three stated false negatives (§2) stand.
+3. A mid-session failure does not flip the status latch (`U6-RESID-1`
+   inherited, not claimed closed).

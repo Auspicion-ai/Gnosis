@@ -1121,6 +1121,7 @@ async fn main() {
     let store_path = store_path_from_env();
     let mut wired: Option<Arc<dyn EmbeddingProvider>> = None;
     let mut unreachable = false;
+    let mut unusable = false;
     let mut dim = BOOT_FALLBACK_DIM;
     if let Some(probe) = OllamaProvider::from_env() {
         if probe.is_available().await {
@@ -1135,6 +1136,19 @@ async fn main() {
                 dim = provider_dimension(provider.as_ref())
                     .await
                     .unwrap_or(BOOT_FALLBACK_DIM);
+                // U13b / R-3 + C-4: the usability probe runs **only** where the
+                // width was provider-measured (the durable boot) and costs
+                // **exactly two** embeds (the boot's provider-call budget goes
+                // 1 → 3). A wired provider that cannot produce usable
+                // embeddings makes the boot `Degraded` with the distinct
+                // `Unusable` cause; the in-memory boot keeps its zero-embed pin
+                // and its `Ready` premise.
+                if !matches!(
+                    gnosis::provider_capability(provider.as_ref(), dim).await,
+                    gnosis::ProviderCapability::Usable
+                ) {
+                    unusable = true;
+                }
             }
             wired = Some(provider);
         } else {
@@ -1186,7 +1200,11 @@ async fn main() {
         None if unreachable => boot_wiring(BootProvider::Unreachable),
         None => boot_wiring(BootProvider::Absent),
     };
-    if state == EngineState::Degraded {
+    if unusable {
+        // R-3's cause: the provider IS wired (so `embedding:true`) but its
+        // vectors are unusable (so `vector:false` and the distinct sentence).
+        store.set_status_unusable(true);
+    } else if state == EngineState::Degraded {
         store.set_status_degraded(true);
     } else {
         store.set_engine_state(state);

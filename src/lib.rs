@@ -123,6 +123,82 @@ pub fn boot_wiring(provider: BootProvider) -> (EngineState, EngineSubsystems) {
     )
 }
 
+// ---------------------------------------------------------------------------
+// U13b / R-3, `P-SM-16` — the provider-capability probe (`P-TP-14`'s positive
+// control), the same lib-visible-seam precedent as `boot_wiring`.
+// ---------------------------------------------------------------------------
+//
+// **The contract** (`docs/specs/provider-capability-spec.md` §2 R-3): a boot may
+// not claim a usable vector leg until the wired provider has demonstrated that
+// it **discriminates**. The demonstration is one pure function over **exactly
+// two** provider calls on the fixed pair below — no store, no state, no I/O
+// beyond the provider, and the two vectors are transient (computed, compared,
+// dropped; no second store, no persisted capability artifact).
+//
+// It runs **only** on a durable boot, where the width was measured from the
+// provider (the in-memory boot's zero-embed budget is untouched, C-4).
+
+/// U13b / R-3 — the fixed probe pair: semantically maximally distant, so a real
+/// model's cosine margin is large and a constant provider collapses to `1.0`.
+pub const CAPABILITY_PROBE_A: &str = "a cat sat on a warm windowsill";
+/// U13b / R-3 — the second probe (see [`CAPABILITY_PROBE_A`]).
+pub const CAPABILITY_PROBE_B: &str = "quantum chromodynamics lattice gauge theory";
+
+/// U13b / R-3 — the capability-failure classes. Exactly the predicate's
+/// disjuncts: a width mismatch, an empty answer, a zero norm, or two distinct
+/// inputs collapsing to one direction. An embed failure (the provider stops
+/// answering mid-probe) is `Empty`: the provider produced no usable vector, the
+/// same capability failure as a zero-length answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderCapability {
+    Usable,
+    WrongWidth { expected: usize, got: usize },
+    Empty,
+    ZeroNorm,
+    NonDiscriminating,
+}
+
+/// U13b / R-3 — `discriminates(provider, width)`: **exactly two** embeds of
+/// [`CAPABILITY_PROBE_A`]/[`CAPABILITY_PROBE_B`], then the predicate
+/// `len == width ∧ finite ∧ ‖v‖ > 0 ∧ cos(vA, vB) < 1 − 1e-6`.
+pub async fn provider_capability(
+    provider: &dyn EmbeddingProvider,
+    width: usize,
+) -> ProviderCapability {
+    let va = match provider.embed(CAPABILITY_PROBE_A).await {
+        Ok(v) => v,
+        Err(_) => return ProviderCapability::Empty,
+    };
+    let vb = match provider.embed(CAPABILITY_PROBE_B).await {
+        Ok(v) => v,
+        Err(_) => return ProviderCapability::Empty,
+    };
+    for (expected, got) in [(width, va.len()), (width, vb.len())] {
+        if got != expected {
+            return ProviderCapability::WrongWidth { expected, got };
+        }
+    }
+    // Any non-finite coordinate is a capability failure (R-2's finite arm).
+    if va.iter().chain(vb.iter()).any(|v| !v.is_finite()) {
+        return ProviderCapability::Empty;
+    }
+    let norm2 = |v: &[f32]| -> f64 { v.iter().map(|x| (*x as f64) * (*x as f64)).sum() };
+    let (na, nb) = (norm2(&va), norm2(&vb));
+    if na == 0.0 || nb == 0.0 || !na.is_finite() || !nb.is_finite() {
+        return ProviderCapability::ZeroNorm;
+    }
+    let dot: f64 = va
+        .iter()
+        .zip(vb.iter())
+        .map(|(a, b)| (*a as f64) * (*b as f64))
+        .sum();
+    let cos = dot / (na.sqrt() * nb.sqrt());
+    if cos >= 1.0 - 1e-6 {
+        return ProviderCapability::NonDiscriminating;
+    }
+    ProviderCapability::Usable
+}
+
 // §4.5.3 retrieval-stack pure helpers (RRF fusion, §4.5.3 — k=60, EXACT rule).
 pub use self::retrieval::{rrf_fuse, RRF_K};
 

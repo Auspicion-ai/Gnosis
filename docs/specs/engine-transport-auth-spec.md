@@ -368,7 +368,7 @@ top-level wire keys are `schemaVersion`, `idFormat`, `state`, `version`, `subsys
 `schema_version` is `current_schema_version()` (a compile-time constant), `id_format` is the frozen
 `ID_FORMAT_OPAQUE_STRING_V1` literal, `state` is one of the four `EngineState` variants (`src/store/mod.rs:647-652`),
 `version` is `env!("CARGO_PKG_VERSION")` (`:6102`), `subsystems` is the six-`bool` `EngineSubsystems` (`:658-665`),
-`last_error` is `None` or the **one fixed literal** `"the configured embedding provider is unreachable"`
+`last_error` is `None` or **one of the two fixed literals** — `"the configured embedding provider is unreachable"` (`Unreachable`) or `"the configured embedding provider cannot produce usable embeddings"` (`Unusable`, U13b's V-8.3)
 (`:6104-6108`) ***(U11, 2026-12-09 — the literal moved from the old generic sentence
 `"a non-core subsystem (embedding/reranker) is unavailable"`, which blamed a subsystem the
 status can report as wired; the rest of §2.6 is unmoved. See `engine-wire-contract.md`

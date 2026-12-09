@@ -332,8 +332,14 @@ async fn crud_write_async(
         if let Some(p) = provider {
             for node in &body.graph.nodes {
                 if let Some(text) = &node.value {
+                    // U13b / R-1 + R-2: the served CRUD write's embed loop is a
+                    // provider→graph crossing; a width/finite/non-zero failure
+                    // is named before the vector enters the transaction.
                     match p.embed(text).await {
-                        Ok(v) => vectors.push((node.node_id.clone(), v)),
+                        Ok(v) => match store.ensure_usable_embedding(&v) {
+                            Ok(()) => vectors.push((node.node_id.clone(), v)),
+                            Err(e) => return store_error_response(&spike_store_error(e)),
+                        },
                         Err(e) => return store_error_response(&e),
                     }
                 }

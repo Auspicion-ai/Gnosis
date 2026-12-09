@@ -170,8 +170,17 @@ just as the closing paragraph records.
    the canonical statement too. Any additive capability-vs-index signal lands on **`HealthReport`**, and
    `EngineSubsystems` (frozen, §4.6.1) **MUST NOT** change shape.
 
-**Please state all six in the canonical contract** so the consumer docs, the engine specs and the shell
-agree. **Landing note (2026-09-16): U1 has LANDED** (its spec-gate reviewer loop returned **EMPTY**), so the
+7. **FS-13's UNUSABLE-PROVIDER clause (U13b, 2026-12-09)** — a provider-produced vector that fails the
+   width/non-zero/finite/discrimination test is **`EmbeddingUnavailable` (FS-13, 503)**, never
+   `EngineError` (502); the durable boot's capability probe makes a wired-but-non-discriminating
+   provider `Degraded` with `vector:false`/`embedding:true` and the fixed sentence
+   `"the configured embedding provider cannot produce usable embeddings"`. The engine-side amendment
+   is landed here (`docs/specs/gnosis.md` §4.6.1/§6 FS-13, `docs/specs/engine-wire-contract.md` §16.1,
+   V-8.3); the canonical file is copied from the architecture repo, so **that repo still owes the same
+   FS-13 wording** (`docs/specs/provider-capability-spec.md` §3).
+
+**Please state all seven in the canonical contract** (U13b adds item 7; items 1–6 are unmoved) so the
+consumer docs, the engine specs and the shell agree. **Landing note (2026-09-16): U1 has LANDED** (its spec-gate reviewer loop returned **EMPTY**), so the
 engine-side pins the ask below refers to are landed in the engine specs it names — `docs/specs/engine-wire-contract.md`
 §16 / §4.6–§4.7 / §9.1 and `docs/specs/p2-gnosis-server.md` §5.3–§5.9 — the six items remain the
 **upstream** ask (the canonical `docs/specs/gnosis.md` is untouched, as required) and the code-bearing

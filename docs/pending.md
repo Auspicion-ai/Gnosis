@@ -216,13 +216,24 @@ obsolete in this pass; items 1–3 and 5–6 remain owned by the evidence pass:
    the leg's own error body through `transport_error_response`
    (`src/bin/gnosis_server.rs:77-92`). The row's operator-invisible premise no
    longer holds on the adapter; its DISCHARGED status stands with no residual.
-4. `docs/defects.md` **`U5-ADV-6`** — **CLOSED (U8, 2026-12-08) as obsolete.**
-   Its cited evidence (`vector_index_is_fresh`, `build_boot_vector_index`) was
-   deleted at U3/U4; U8 deletes the remaining legacy engine, so the
-   derived-index freshness class has no second implementation left to inhabit.
-   The residue it named — a wired-but-degenerate provider — is the adapter's
-   `Degraded` question already tracked by item 2 (`U5-ADV-3`), not a separate
-   freshness defect. No claim of the row's DISCHARGED record is re-opened.
+4. `docs/defects.md` **`U5-ADV-6`** — **~~CLOSED (U8, 2026-12-08) as obsolete.~~
+   **SUPERSEDED (U13b, 2026-12-09): the closure was wrong in substance.** Only
+   the row's *citations* (`vector_index_is_fresh`, `build_boot_vector_index`)
+   were deleted by U3/U4/U8; the class itself **survives on the relate adapter**
+   — a wired, answering provider with degenerate vectors stored verbatim still
+   yields a green status over an index that cannot discriminate
+   (`docs/specs/provider-capability-spec.md` §1.2 F1/F4). **The row is CLOSED by
+   U13b's implementation, not by U8's deletion:** the width/finite/non-zero law
+   (R-1/R-2) runs at every provider→graph/ANN boundary with the named
+   `EmbeddingUnavailable` outcome, and the durable boot's capability probe
+   (R-3) makes a non-discriminating provider `Degraded` (`vector:false`,
+   `embedding:true`, V-8.3). Evidence: `tests/provider_capability.rs`,
+   `tests/props_provider_capability.rs` (`P-IM-53`/`P-IM-54`/`P-SM-16`/
+   `P-TP-14`), the SSE battery's discriminating stub, `tests/relate_wire.rs`'s
+   CRUD boundary witness, and the live target
+   `tests/blind_provider_capability_greens.rs`. Cutover record:
+   `docs/specs/relate-cutover-spec.md` §25.** `U5-ADV-3` (item 2) stays the
+   separate `Degraded`-sentence row, untouched by this closure.
 5. `docs/decisions.md` — the 2026-12-08 `RELATE-CUTOVER-*` section supersedes the
    D-2/D-3-era rows **by name**; per-cell forward markers were deliberately not
    added in U5a (line-number discipline). A later pass may add them.

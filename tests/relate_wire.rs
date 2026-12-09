@@ -354,3 +354,149 @@ fn status_projection_distinguishes_degraded_from_unavailable() {
         gnosis::EngineState::Ready
     );
 }
+
+// ---------------------------------------------------------------------------
+// U13b / R-1 + R-2 — the served CRUD update's embed loop is a provider→graph
+// boundary. A width/finite/non-zero failure is the named FS-13 outcome (503)
+// and no vector is written.
+// ---------------------------------------------------------------------------
+
+struct WireFixedProvider(Vec<f32>);
+
+impl gnosis::EmbeddingProvider for WireFixedProvider {
+    fn embed(
+        &self,
+        _text: &str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Vec<f32>, gnosis::StoreError>> + Send + '_>,
+    > {
+        let v = self.0.clone();
+        Box::pin(async move { Ok(v) })
+    }
+    fn is_available(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
+        Box::pin(async { true })
+    }
+}
+
+#[tokio::test]
+async fn crud_update_with_an_unusable_provider_vector_is_embedding_unavailable() {
+    use gnosis::relate::wire_handle_async;
+
+    let r = RelateStore::open_memory(4).expect("adapter");
+    let resp = wire_handle_async(
+        &r,
+        "POST",
+        "/wikis",
+        &req(
+            gnosis::CrudMethod::CreateWiki,
+            CrudRequestArgs::CreateWiki {
+                caller: "u".into(),
+                name: "w".into(),
+            },
+        ),
+        None,
+    )
+    .await;
+    let wiki = match decoded(&resp) {
+        CrudResult::Wiki(w) => w.wiki_id,
+        other => panic!("expected wiki, got {other:?}"),
+    };
+    let resp = wire_handle_async(
+        &r,
+        "POST",
+        "/documents",
+        &req(
+            gnosis::CrudMethod::CreateDocument,
+            CrudRequestArgs::CreateDocument {
+                caller: "u".into(),
+                wiki_id: wiki,
+                body: CreateDocumentRequest {
+                    title: "Doc".into(),
+                    tags: None,
+                    author: None,
+                },
+            },
+        ),
+        None,
+    )
+    .await;
+    let doc = match decoded(&resp) {
+        CrudResult::Document(d) => d.document_id,
+        other => panic!("expected document, got {other:?}"),
+    };
+    // Land the graph first (no provider), so the nodes exist and the retried
+    // update's base revision is known.
+    let resp = wire_handle_async(
+        &r,
+        "POST",
+        "/documents/:id/update",
+        &req(
+            gnosis::CrudMethod::UpdateDocument,
+            CrudRequestArgs::UpdateDocument {
+                caller: "u".into(),
+                document_id: doc.clone(),
+                body: UpdateDocumentRequest {
+                    base_revision: 0,
+                    graph: graph(&doc),
+                    title: None,
+                    tags: None,
+                },
+            },
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(resp.status, 200, "the graph write lands");
+
+    let body = req(
+        gnosis::CrudMethod::UpdateDocument,
+        CrudRequestArgs::UpdateDocument {
+            caller: "u".into(),
+            document_id: doc.clone(),
+            body: UpdateDocumentRequest {
+                base_revision: 1,
+                graph: graph(&doc),
+                title: None,
+                tags: None,
+            },
+        },
+    );
+
+    // Seed one usable embedding so "unchanged" is observable.
+    let n1 = NodeId("a1".into());
+    r.set_node_embedding(&doc, &n1, &[1.0, 0.0, 0.0, 0.0])
+        .expect("seed");
+    let sig_before = r
+        .binary_signature_of(&doc, &n1)
+        .expect("sig read")
+        .expect("sig present");
+
+    for bad in [
+        vec![1.0, 0.0, 0.0],           // W − 1
+        vec![0.0, 0.0, 0.0, 0.0],      // all-zero (R-2)
+        vec![f32::NAN, 1.0, 0.0, 0.0], // non-finite (R-2)
+    ] {
+        let resp = wire_handle_async(
+            &r,
+            "POST",
+            "/documents/:id/update",
+            &body,
+            Some(&WireFixedProvider(bad.clone())),
+        )
+        .await;
+        assert_eq!(
+            resp.status, 503,
+            "the served CRUD embed loop names FS-13 for {bad:?}: {}",
+            resp.body
+        );
+        let env = Envelope::from_json(&resp.body).expect("error envelope");
+        assert_eq!(env.payload["code"], "embedding_unavailable");
+        assert_eq!(
+            r.binary_signature_of(&doc, &n1).expect("sig").as_deref(),
+            Some(sig_before.as_str()),
+            "a rejected provider vector writes nothing"
+        );
+    }
+}

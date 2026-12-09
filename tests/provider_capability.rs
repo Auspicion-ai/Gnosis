@@ -1,0 +1,574 @@
+//! U13b — the provider-capability contract (`docs/specs/provider-capability-spec.md`).
+//!
+//! Three rules at named boundaries, one named outcome:
+//!
+//! * **R-1 (width law)** — every provider-produced vector that enters the store or
+//!   the query planner has `len == W`; a mismatch is `StoreError::EmbeddingUnavailable`
+//!   (FS-13, 503) and no vector is written and no ANN scan runs.
+//! * **R-2 (usability law)** — every accepted provider vector is finite with a
+//!   non-zero norm; `NaN`/`±inf`/all-zero is the same named outcome.
+//! * **R-3 (capability law)** — a durable boot may not claim a usable vector leg
+//!   until the wired provider discriminates on one fixed pair of probe texts.
+//!
+//! The witnesses below are the register's (`P-IM-53`, `P-IM-54`, `P-SM-16`,
+//! `P-TP-14`) at the lib/façade layer; the wire boundary and the live boot have
+//! their own targets.
+
+#![allow(clippy::all)]
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use gnosis::relate::{binary_signature, RelateStore, SpikeError};
+use gnosis::{
+    provider_capability, CreateDocumentRequest, DocumentId, Edge, EdgeKind, EmbeddingProvider,
+    EngineState, FirstPassOptions, Graph, Node, NodeId, NodeKind, ProviderCapability, QueryMode,
+    RagQueryOptions, Store, StoreError, UpdateDocumentRequest, WikiId,
+};
+
+// ---------------------------------------------------------------------------
+// Stubs
+// ---------------------------------------------------------------------------
+
+/// A provider that always returns the same vector.
+struct FixedProvider(Vec<f32>);
+
+impl EmbeddingProvider for FixedProvider {
+    fn embed(
+        &self,
+        _text: &str,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<f32>, StoreError>> + Send + '_>> {
+        let v = self.0.clone();
+        Box::pin(async move { Ok(v) })
+    }
+    fn is_available(&self) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        Box::pin(async { true })
+    }
+}
+
+/// A provider whose vector depends on the text (the P-TP-14 positive control):
+/// `alpha` points at axis 0, `beta` at axis 1, anything else at axis 2.
+struct TextProvider;
+
+impl EmbeddingProvider for TextProvider {
+    fn embed(
+        &self,
+        text: &str,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<f32>, StoreError>> + Send + '_>> {
+        let v = if text.contains("beta") || text.contains("quantum") {
+            vec![0.0, 1.0, 0.0, 0.0]
+        } else {
+            vec![1.0, 0.0, 0.0, 0.0]
+        };
+        Box::pin(async move { Ok(v) })
+    }
+    fn is_available(&self) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        Box::pin(async { true })
+    }
+}
+
+/// Counts the provider calls the capability probe makes (C-4: exactly two).
+struct CountingProvider {
+    calls: Arc<AtomicUsize>,
+    vector: Vec<f32>,
+}
+
+impl EmbeddingProvider for CountingProvider {
+    fn embed(
+        &self,
+        _text: &str,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<f32>, StoreError>> + Send + '_>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let v = self.vector.clone();
+        Box::pin(async move { Ok(v) })
+    }
+    fn is_available(&self) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        Box::pin(async { true })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fixtures
+// ---------------------------------------------------------------------------
+
+fn nid(s: &str) -> NodeId {
+    NodeId(s.to_string())
+}
+
+fn content_node(doc: &DocumentId, node: &str, value: &str) -> Node {
+    Node {
+        document_id: doc.clone(),
+        node_id: nid(node),
+        kind: NodeKind::Content,
+        value: Some(value.to_string()),
+        fact_key: None,
+        target: None,
+    }
+}
+
+fn edge(kind: EdgeKind, from: (DocumentId, NodeId), to: (DocumentId, NodeId)) -> Edge {
+    Edge {
+        source: from,
+        target: to,
+        kind,
+        state: None,
+        cross_wiki: false,
+        relation_type: None,
+    }
+}
+
+async fn seed_doc(store: &Store, wiki: &WikiId, title: &str, nodes: &[(&str, &str)]) -> DocumentId {
+    let doc = store
+        .create_document(
+            wiki,
+            CreateDocumentRequest {
+                title: title.to_string(),
+                tags: None,
+                author: None,
+            },
+        )
+        .await
+        .expect("create document");
+    let id = doc.document_id.clone();
+    let graph_nodes: Vec<Node> = nodes
+        .iter()
+        .map(|(n, text)| content_node(&id, n, text))
+        .collect();
+    let first = graph_nodes[0].node_id.clone();
+    let edges = vec![
+        edge(
+            EdgeKind::DocHead,
+            (id.clone(), nid("ROOT")),
+            (id.clone(), first.clone()),
+        ),
+        edge(
+            EdgeKind::DocEnd,
+            (id.clone(), first),
+            (id.clone(), nid("END")),
+        ),
+    ];
+    let current = store.get_document(&id).await.expect("document");
+    store
+        .update_document(
+            &id,
+            UpdateDocumentRequest {
+                base_revision: current.revision,
+                graph: Graph {
+                    nodes: graph_nodes,
+                    edges,
+                },
+                title: None,
+                tags: None,
+            },
+        )
+        .await
+        .expect("update document");
+    id
+}
+
+fn vector_options(wiki: &WikiId) -> RagQueryOptions {
+    RagQueryOptions {
+        wiki_id: Some(wiki.clone()),
+        mode: Some(QueryMode::Vector),
+        top_k: Some(5),
+        ..Default::default()
+    }
+}
+
+fn binary_options(wiki: &WikiId) -> RagQueryOptions {
+    RagQueryOptions {
+        binary_first_pass: Some(true),
+        binary_candidate_pool: Some(10),
+        ..vector_options(wiki)
+    }
+}
+
+fn hybrid_options(wiki: &WikiId) -> RagQueryOptions {
+    RagQueryOptions {
+        mode: Some(QueryMode::Hybrid),
+        ..vector_options(wiki)
+    }
+}
+
+fn is_unavailable<T: std::fmt::Debug>(r: Result<T, StoreError>) -> bool {
+    matches!(r, Err(StoreError::EmbeddingUnavailable))
+}
+
+fn spike_unavailable<T: std::fmt::Debug>(r: Result<T, SpikeError>) -> bool {
+    matches!(r, Err(SpikeError::Store(StoreError::EmbeddingUnavailable)))
+}
+
+// ---------------------------------------------------------------------------
+// R-3 — the capability predicate (P-SM-16's positive control, P-TP-14)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn capability_probe_accepts_a_discriminating_provider() {
+    assert_eq!(
+        provider_capability(&TextProvider, 4).await,
+        ProviderCapability::Usable,
+        "a text-derived provider that separates the two fixed probes is usable"
+    );
+}
+
+#[tokio::test]
+async fn capability_probe_rejects_a_constant_provider() {
+    assert_eq!(
+        provider_capability(&FixedProvider(vec![1.0, 0.0, 0.0, 0.0]), 4).await,
+        ProviderCapability::NonDiscriminating,
+        "the WIRED-BUT-UNUSABLE provider: distinct texts collapse to one direction"
+    );
+}
+
+#[tokio::test]
+async fn capability_probe_rejects_a_zero_norm_provider() {
+    assert_eq!(
+        provider_capability(&FixedProvider(vec![0.0, 0.0, 0.0, 0.0]), 4).await,
+        ProviderCapability::ZeroNorm
+    );
+}
+
+#[tokio::test]
+async fn capability_probe_rejects_a_truncated_provider() {
+    assert_eq!(
+        provider_capability(&FixedProvider(vec![1.0, 0.0, 0.0]), 4).await,
+        ProviderCapability::WrongWidth {
+            expected: 4,
+            got: 3
+        }
+    );
+}
+
+#[tokio::test]
+async fn capability_probe_rejects_an_empty_provider() {
+    assert_eq!(
+        provider_capability(&FixedProvider(Vec::new()), 4).await,
+        ProviderCapability::WrongWidth {
+            expected: 4,
+            got: 0
+        }
+    );
+}
+
+/// C-4: the probe costs **exactly two** embeds (the durable boot's provider-call
+/// budget goes 1 → 3), and it writes nothing — it is a pure function of the two
+/// provider answers.
+#[tokio::test]
+async fn capability_probe_costs_exactly_two_embeds() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let provider = CountingProvider {
+        calls: calls.clone(),
+        vector: vec![1.0, 0.0, 0.0, 0.0],
+    };
+    let _ = provider_capability(&provider, 4).await;
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "R-3/C-4: one fixed pair of probe texts, two embeds, no more"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// R-1 / R-2 — the write boundary (`set_node_embedding`)
+// ---------------------------------------------------------------------------
+
+fn raw_store() -> (RelateStore, DocumentId) {
+    let store = RelateStore::open_memory(4).expect("store");
+    let wiki = store.create_wiki("w").expect("wiki").wiki_id;
+    let doc = store
+        .create_document(&wiki, "t", &[], None)
+        .expect("doc")
+        .document_id;
+    // One content node to carry the embedding.
+    let graph = Graph {
+        nodes: vec![content_node(&doc, "n1", "quartz")],
+        edges: vec![
+            edge(
+                EdgeKind::DocHead,
+                (doc.clone(), nid("ROOT")),
+                (doc.clone(), nid("n1")),
+            ),
+            edge(
+                EdgeKind::DocEnd,
+                (doc.clone(), nid("n1")),
+                (doc.clone(), nid("END")),
+            ),
+        ],
+    };
+    let current = store.get_document(&doc).expect("get").expect("present");
+    store
+        .update_document_meta(&doc, &graph, &[], current.revision, None, None)
+        .expect("graph");
+    (store, doc)
+}
+
+#[test]
+fn r1_write_with_wrong_width_is_embedding_unavailable() {
+    let (store, doc) = raw_store();
+    let good = [1.0, 0.0, 0.0, 0.0];
+    store
+        .set_node_embedding(&doc, &nid("n1"), &good)
+        .expect("the width-correct seed lands");
+    let sig_before = store
+        .binary_signature_of(&doc, &nid("n1"))
+        .expect("sig read")
+        .expect("sig present");
+
+    for bad in [
+        vec![1.0, 0.0, 0.0],           // W − 1
+        vec![1.0, 0.0, 0.0, 0.0, 0.0], // W + 1
+        Vec::new(),                    // zero-length (R-1 with len == 0)
+    ] {
+        assert!(
+            spike_unavailable(store.set_node_embedding(&doc, &nid("n1"), &bad)),
+            "width mismatch {bad:?} must be EmbeddingUnavailable, not an anonymous 502"
+        );
+        assert_eq!(
+            store.binary_signature_of(&doc, &nid("n1")).expect("sig"),
+            Some(sig_before.clone()),
+            "a rejected write must not move the stored embedding"
+        );
+    }
+}
+
+#[test]
+fn r2_all_zero_vector_is_embedding_unavailable() {
+    let (store, doc) = raw_store();
+    assert!(
+        spike_unavailable(store.set_node_embedding(&doc, &nid("n1"), &[0.0, 0.0, 0.0, 0.0])),
+        "an all-zero vector is the named outcome, not a silently skipped candidate"
+    );
+}
+
+#[test]
+fn r2_non_finite_vector_is_embedding_unavailable() {
+    let (store, doc) = raw_store();
+    for bad in [
+        vec![f32::NAN, 0.0, 0.0, 0.0],
+        vec![f32::INFINITY, 0.0, 0.0, 0.0],
+        vec![f32::NEG_INFINITY, 0.0, 0.0, 0.0],
+    ] {
+        assert!(
+            spike_unavailable(store.set_node_embedding(&doc, &nid("n1"), &bad)),
+            "non-finite {bad:?} is the named outcome (R-2), not relate's anonymous 502"
+        );
+    }
+}
+
+#[test]
+fn r2_a_finite_non_zero_width_correct_vector_is_stored_verbatim() {
+    let (store, doc) = raw_store();
+    let vector = [0.25, -0.5, 0.75, 0.125];
+    store
+        .set_node_embedding(&doc, &nid("n1"), &vector)
+        .expect("a usable vector is accepted");
+    assert_eq!(
+        store.binary_signature_of(&doc, &nid("n1")).expect("sig"),
+        Some(binary_signature(&vector)),
+        "P-IM-54: the stored coordinates are the provider's (the signature is a \
+         pure function of the full vector)"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// R-1 — the query planner's boundary
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn r1_query_with_wrong_width_is_embedding_unavailable() {
+    let store = Store::open_memory(4).expect("store");
+    let wiki = store.create_wiki("w").await.expect("wiki").wiki_id;
+    let doc = seed_doc(&store, &wiki, "q", &[("n1", "quartz")]).await;
+    store
+        .set_node_embedding(&doc, &nid("n1"), &[1.0, 0.0, 0.0, 0.0])
+        .expect("seed");
+    store.set_engine_state(EngineState::Ready);
+    store.set_embedding_provider(Arc::new(FixedProvider(vec![1.0, 0.0, 0.0])));
+
+    assert!(
+        is_unavailable(store.rag_query("quartz", &vector_options(&wiki)).await),
+        "mode=vector: the width law precedes the ANN scan"
+    );
+    assert!(
+        is_unavailable(store.rag_query("quartz", &hybrid_options(&wiki)).await),
+        "mode=hybrid: the dense leg's ingest is the same boundary"
+    );
+    let binary = store.rag_query("quartz", &binary_options(&wiki)).await;
+    assert!(
+        is_unavailable(binary),
+        "binaryFirstPass: the R-1 guard precedes the coarse pass, so the silent \
+         empty Ok is unreachable for a provider mismatch"
+    );
+}
+
+#[tokio::test]
+async fn r1_vector_search_binary_first_pass_width_mismatch_is_named() {
+    let store = Store::open_memory(4).expect("store");
+    let wiki = store.create_wiki("w").await.expect("wiki").wiki_id;
+    let bad = FixedProvider(vec![1.0, 0.0, 0.0]);
+    let err = store
+        .vector_search(
+            &wiki,
+            "q",
+            5,
+            &bad,
+            &FirstPassOptions {
+                binary_first_pass: true,
+                binary_candidate_pool: 10,
+            },
+        )
+        .await
+        .expect_err("a wrong-width provider vector is an error");
+    assert!(
+        matches!(err, StoreError::EmbeddingUnavailable),
+        "the façade's own embed site names the outcome: {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// R-3 outcome — the status shape (P-SM-16) and the served refusal
+// ---------------------------------------------------------------------------
+
+/// The eight-field status shape of §2's table, on the `PortStore` façade. This
+/// is the `Degraded` + `embedding:true` instance C-2 exists for: without the
+/// façade's `vector` subtraction it would report `vector:true`.
+#[tokio::test]
+async fn capability_degraded_status_is_degraded_with_the_unusable_sentence() {
+    let store = Store::open_memory(4).expect("store");
+    store.set_embedding_provider(Arc::new(TextProvider));
+    store.set_status_unusable(true);
+    let status = store.get_engine_status().await;
+    assert_eq!(status.state, EngineState::Degraded);
+    assert!(status.subsystems.store);
+    assert!(status.subsystems.graph);
+    assert!(status.subsystems.lexical);
+    assert!(
+        !status.subsystems.vector,
+        "C-2: Degraded never reports vector:true"
+    );
+    assert!(
+        status.subsystems.embedding,
+        "the provider IS wired — U11's capability reading is unchanged"
+    );
+    assert!(!status.subsystems.reranker);
+    assert_eq!(
+        status.last_error.as_deref(),
+        Some("the configured embedding provider cannot produce usable embeddings"),
+        "V-8.3's fixed literal"
+    );
+    assert_eq!(status.durability, "in-memory");
+}
+
+/// The `Unreachable` cause keeps its byte-identical sentence beside the new one.
+#[test]
+fn the_two_degraded_causes_keep_distinct_sentences() {
+    let store = RelateStore::open_memory(4).expect("store");
+    store.set_status_degraded(true);
+    assert_eq!(
+        store.get_engine_status_with(true).last_error.as_deref(),
+        Some("the configured embedding provider is unreachable")
+    );
+    let store = RelateStore::open_memory(4).expect("store");
+    store.set_status_unusable(true);
+    assert_eq!(
+        store.get_engine_status_with(true).last_error.as_deref(),
+        Some("the configured embedding provider cannot produce usable embeddings")
+    );
+}
+
+#[tokio::test]
+async fn capability_degraded_refuses_the_vector_and_hybrid_legs_only() {
+    let store = Store::open_memory(4).expect("store");
+    let wiki = store.create_wiki("w").await.expect("wiki").wiki_id;
+    store.set_embedding_provider(Arc::new(TextProvider));
+    store.set_status_unusable(true);
+
+    for mode in [QueryMode::Vector, QueryMode::Hybrid, QueryMode::Flat] {
+        let opts = RagQueryOptions {
+            wiki_id: Some(wiki.clone()),
+            mode: Some(mode),
+            ..Default::default()
+        };
+        let err = store
+            .rag_query("q", &opts)
+            .await
+            .expect_err("a Degraded engine refuses every non-graph mode");
+        assert!(
+            matches!(err, StoreError::EngineUnavailable),
+            "{mode:?}: FS-8 (readiness precedes the leg): {err:?}"
+        );
+    }
+    let graph = store
+        .rag_query(
+            "q",
+            &RagQueryOptions {
+                wiki_id: Some(wiki),
+                mode: Some(QueryMode::Graph),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(graph.is_ok(), "graph stays available on a Degraded engine");
+}
+
+// ---------------------------------------------------------------------------
+// P-TP-14 — the positive controls (no false rejection)
+// ---------------------------------------------------------------------------
+
+/// Two identically-valued nodes are a **legitimate tie**, never a capability
+/// failure: both rows come back.
+#[tokio::test]
+async fn p_tp14_legitimate_ties_still_return_results() {
+    let store = Store::open_memory(4).expect("store");
+    let wiki = store.create_wiki("w").await.expect("wiki").wiki_id;
+    let doc = seed_doc(&store, &wiki, "ties", &[("a", "quartz"), ("b", "granite")]).await;
+    for n in ["a", "b"] {
+        store
+            .set_node_embedding(&doc, &nid(n), &[1.0, 0.0, 0.0, 0.0])
+            .expect("identical embeddings are legitimate");
+    }
+    store.set_engine_state(EngineState::Ready);
+    store.set_embedding_provider(Arc::new(FixedProvider(vec![1.0, 0.0, 0.0, 0.0])));
+    let result = store
+        .rag_query("quartz", &vector_options(&wiki))
+        .await
+        .expect("a tied corpus is not an error");
+    let ids: Vec<String> = result.results.iter().map(|r| r.node_id.0.clone()).collect();
+    assert_eq!(ids, vec!["a".to_string(), "b".to_string()]);
+    assert!(result.results.iter().all(|r| r.score == 1.0));
+}
+
+/// A discriminating provider: two query texts produce two embeddings and two
+/// different hit memberships.
+#[tokio::test]
+async fn p_tp14_query_text_changes_the_hit_set() {
+    let store = Store::open_memory(4).expect("store");
+    let wiki = store.create_wiki("w").await.expect("wiki").wiki_id;
+    let doc = seed_doc(&store, &wiki, "queries", &[("a", "alpha"), ("b", "beta")]).await;
+    store
+        .set_node_embedding(&doc, &nid("a"), &[1.0, 0.0, 0.0, 0.0])
+        .expect("a");
+    store
+        .set_node_embedding(&doc, &nid("b"), &[0.0, 1.0, 0.0, 0.0])
+        .expect("b");
+
+    store.set_engine_state(EngineState::Ready);
+    store.set_embedding_provider(Arc::new(TextProvider));
+    let alpha = store
+        .rag_query("alpha", &vector_options(&wiki))
+        .await
+        .expect("alpha query");
+    let beta = store
+        .rag_query("beta", &vector_options(&wiki))
+        .await
+        .expect("beta query");
+    let first = |r: &gnosis::RagResult| r.results.first().map(|x| x.node_id.0.clone());
+    assert_eq!(first(&alpha).as_deref(), Some("a"));
+    assert_eq!(first(&beta).as_deref(), Some("b"));
+    assert_ne!(
+        alpha.results, beta.results,
+        "the hit set follows the query text when the provider discriminates"
+    );
+}

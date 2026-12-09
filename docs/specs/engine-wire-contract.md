@@ -2326,3 +2326,33 @@ request for an unbuilt leg errors with the pinned code; a fusion request never f
 absent; adding a leg never shrinks the result set; `mode=flat` never fails for want of an index.
 **Interlock with U5:** once the boot index build lands, the explicit-leg error becomes
 reachable-but-rare — the honest end state.
+
+### 16.1 Sub-ruling (U13b, 2026-12-09) — the unusable provider is FS-13, never FS-9
+
+**Authority.** `docs/specs/provider-capability-spec.md` (the gate-1 record,
+`APPROVE-WITH-CONDITIONS` C-1…C-7) and the user's decision **option A** (extend
+FS-13; no new §11 row, no new variant). This subsection is **documentation only**
+— the engine already lands the rule.
+
+**The ruling.** The variant that fires on a **provider-produced vector** that
+fails the width/norm/discrimination test is **`EmbeddingUnavailable` (FS-13,
+503 / `embedding_unavailable`)** — never `EngineError` (FS-9, 502). The three
+rules and their named boundaries (`RelateStore::set_node_embedding`, the served
+CRUD update's embed loop, `embed_query`, and the façade's `vector_search`) are
+`provider-capability-spec.md` §2 R-1/R-2; the durable-boot capability probe is
+R-3. A provider that answered `/api/tags` but cannot embed is a **wired,
+answering, wrong** provider — the body is well-formed, so calling it "the engine
+returns a malformed result" is the false-cause class U11 closed. The
+mid-session case is FS-13 at the use boundary; the boot case is `Degraded` with
+`vector:false`, `embedding:true` and the fixed sentence
+`"the configured embedding provider cannot produce usable embeddings"`
+(**V-8.3**), while the `Unreachable` cause keeps its own byte-identical sentence
+(**V-8.2**).
+
+**What does NOT move.** §11's map stays **22** rows and `code_table()` stays
+**22** (`"embedding_unavailable"`/503 is unchanged, §11's row is unmoved in
+count and code); `EngineState`'s four values and `EngineSubsystems`' six frozen
+bools are unchanged; and rule 6 (readiness precedes leg availability) still
+puts FS-8 first on a non-`Ready` engine — the served `Degraded` refusal for
+`flat`/`vector`/`hybrid` is `EngineUnavailable`, and the FS-13 arm is the
+mid-session (post-`Ready`) and lib-level outcome.
