@@ -35,7 +35,7 @@ use std::sync::Arc;
 
 use gnosis::{
     CommunityContext, CommunityId, CreateDocumentRequest, DeclareCommunityOptions, DocumentId,
-    Edge, EdgeKind, Graph, LegacyStore, Node, NodeId, NodeKind, RagStore, ReferenceState,
+    Edge, EdgeKind, Graph, Node, NodeId, NodeKind, RagStore, ReferenceState, Store,
     UpdateDocumentRequest, UpdateFactRequest, WikiId,
 };
 
@@ -130,11 +130,11 @@ fn edge(
     }
 }
 
-async fn new_wiki(store: &LegacyStore, name: &str) -> WikiId {
+async fn new_wiki(store: &Store, name: &str) -> WikiId {
     store.create_wiki(name).await.unwrap().wiki_id
 }
 
-async fn new_doc(store: &LegacyStore, w: &WikiId, title: &str) -> gnosis::Document {
+async fn new_doc(store: &Store, w: &WikiId, title: &str) -> gnosis::Document {
     store
         .create_document(
             w,
@@ -148,7 +148,7 @@ async fn new_doc(store: &LegacyStore, w: &WikiId, title: &str) -> gnosis::Docume
         .unwrap()
 }
 
-async fn apply_graph(store: &LegacyStore, doc: &gnosis::Document, graph: Graph) {
+async fn apply_graph(store: &Store, doc: &gnosis::Document, graph: Graph) {
     let cur = store.get_document(&doc.document_id).await.unwrap();
     store
         .update_document(
@@ -185,8 +185,8 @@ fn content_only_graph(doc: &DocumentId, names: &[&str]) -> Graph {
     }
 }
 
-async fn fresh_doc(names: &[&str]) -> (Arc<LegacyStore>, WikiId, gnosis::Document) {
-    let store = Arc::new(LegacyStore::new());
+async fn fresh_doc(names: &[&str]) -> (Arc<Store>, WikiId, gnosis::Document) {
+    let store = Arc::new(Store::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "doc").await;
     apply_graph(&store, &doc, content_only_graph(&doc.document_id, names)).await;
@@ -198,7 +198,7 @@ async fn fresh_doc(names: &[&str]) -> (Arc<LegacyStore>, WikiId, gnosis::Documen
 async fn fresh_two_docs(
     names: &[&str],
     names2: &[&str],
-) -> (Arc<LegacyStore>, WikiId, gnosis::Document, gnosis::Document) {
+) -> (Arc<Store>, WikiId, gnosis::Document, gnosis::Document) {
     let (store, w, doc_a) = fresh_doc(names).await;
     let doc_b = new_doc(&store, &w, "doc-b").await;
     apply_graph(
@@ -242,7 +242,7 @@ fn gen_members(
 /// The crate-faithful member-touching staleness trigger: `update_document`
 /// rewriting a member node (marks the community `Stale`).
 async fn touch_member_via_update_document(
-    store: &LegacyStore,
+    store: &Store,
     doc: &gnosis::Document,
     member: &(DocumentId, NodeId),
 ) {
@@ -260,7 +260,7 @@ async fn touch_member_via_update_document(
 /// The crate-faithful incorporated-fact staleness trigger: `update_fact` on a
 /// fact the community incorporates (marks the community `Stale`).
 async fn touch_member_via_update_fact(
-    store: &LegacyStore,
+    store: &Store,
     w: &WikiId,
     doc: &gnosis::Document,
     fact_key: &str,
@@ -281,7 +281,7 @@ async fn touch_member_via_update_fact(
 
 /// Read a community context, returning `None` on a `StoreError` (the caller
 /// records the error as a counterexample).
-async fn read_ctx(store: &LegacyStore, cid: &CommunityId) -> Option<CommunityContext> {
+async fn read_ctx(store: &Store, cid: &CommunityId) -> Option<CommunityContext> {
     store.get_community_context(cid).await.ok()
 }
 
@@ -452,10 +452,10 @@ async fn p_im2_membership_completeness() {
 // ---------------------------------------------------------------------------
 //
 // `get_community_context` performs no mutation: consecutive reads with no
-// mutation are equal, and the read appends no journal entry and changes no store
+// mutation are equal, and the read moves no commit head and changes no store
 // state (communities, community_states, revisions). Boundaries: `Stale` state
 // (the read must not clear it), two-doc members; adversarial: a read on a
-// community that was just `re_derive_community`-ed (no re-append, state stays
+// community that was just `re_derive_community`-ed (no re-commit, state stays
 // `Fresh`).
 const ROW_SM1_TAG: u64 = 0x00_00_00_00_00_00_00_03;
 const ROW_SM1_BUDGET: u64 = 60;
@@ -491,12 +491,15 @@ async fn p_sm1_read_side_effect_free() {
             touch_member_via_update_document(&store, &doc_a, &members[0]).await;
         }
         // Adversarial: a community that was just re-derived (read must not
-        // re-append a journal entry or change the now-`Fresh` state).
+        // commit anything or change the now-`Fresh` state).
         if budget % 7 == 0 {
             store.re_derive_community(&cid).await.unwrap();
         }
 
-        let journal_before = store.journal_len();
+        // U7: the adapter exposes no journal length; `epoch()` is its commit
+        // head (the last committed sequence), so the register's "a read appends
+        // nothing" observable reads as "a read moves no commit".
+        let head_before = store.epoch();
         let state_before = store.community_state(&cid).await.unwrap();
         // LOW-1: the register's side-effect-free observable also covers
         // "revisions" — the read must not bump any document revision.
@@ -512,13 +515,13 @@ async fn p_sm1_read_side_effect_free() {
                 continue;
             }
         };
-        let journal_after = store.journal_len();
+        let head_after = store.epoch();
         let state_after = store.community_state(&cid).await.unwrap();
         let rev_after = store.get_document(&did_a).await.unwrap().revision;
 
-        if journal_after != journal_before && cex.len() < 5 {
+        if head_after != head_before && cex.len() < 5 {
             cex.push(format!(
-                "case {budget}: read appended a journal entry ({journal_before} -> {journal_after})"
+                "case {budget}: read moved the commit head ({head_before} -> {head_after})"
             ));
         }
         if state_after != state_before && cex.len() < 5 {
@@ -986,7 +989,7 @@ async fn p_tp2_faithful_projection() {
 // `update_fact` branch to the two-community isolation shape).
 #[tokio::test]
 async fn neg1_fact_incorporation_isolation() {
-    let store = Arc::new(LegacyStore::new());
+    let store = Arc::new(Store::new());
     let w = new_wiki(&store, "w").await;
     let doc = new_doc(&store, &w, "facts").await;
     apply_graph(&store, &doc, content_only_graph(&doc.document_id, &["n1"])).await;

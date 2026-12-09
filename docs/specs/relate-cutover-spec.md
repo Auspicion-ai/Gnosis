@@ -833,3 +833,122 @@ clippy/fmt green.
 **Remaining:** the legacy-store removal (43 oracle consumers) and the
 `CUTOVER-EVIDENCE-RE-DERIVATION` pending row (docs). The named U2 remainder is now
 only the non-wire-reachable plain mutation change rows.
+
+## 19. U7 landed (2026-12-08) — the legacy-consumer ledger, and the first fixture migration
+
+**Census.** At the U6 head (`2e05a43`) the legacy engine is named by **44
+`tests/*.rs`** targets in **725** occurrences, across **483** constructor sites.
+Every one is classified below **from its code**, not its name, into four classes:
+**ORACLE** (a genuine differential/parity comparison against the adapter),
+**FIXTURE** (the legacy store only seeds/drives a wire, handler or graph and no
+assertion is legacy-specific), **LEGACY-ENGINE** (the target asserts the legacy
+engine's own contract and retires with it), **MIXED** (fixture and legacy-specific
+rows in one target).
+
+**Class counts: ORACLE 11 · FIXTURE 4 · LEGACY-ENGINE 13 · MIXED 16** (44 files).
+
+| file | class | evidence | action |
+| --- | --- | --- | --- |
+| `a1_authorship_provenance_conformance.rs` | MIXED | `:350` `LegacyStore::new()` fixture; `:996`/`:1177` `store.commit_seam(Some(hook))`, `:839`/`:885` `epoch()`/`journal_len()` | keep the oracle. The authorship-carrier and R-C-reduce claims are `RagStore` claims (re-proven on the adapter by `tests/relate_ragstore.rs`); the seam rows read `commit_seam` and the legacy journal axes. |
+| `a2_override_routes_conformance.rs` | MIXED | `:464` `store_state = (epoch(), journal_len(), committed_seq())`; `:2084` `commit_seam`; the route goldens are wire claims | keep. The 14 route goldens are fixture/wire; the token-vs-seam rows read legacy `epoch`/`journal_len`/`commit_seam`. |
+| `agent_memory_integration.rs` | ORACLE | `:171` `LegacyStore::new()`; twin `tests/relate_port_agent_memory_integration.rs` diffs by header + import only | keep — the D-5 landed-suite parity pair (6 claims on both stores). |
+| `auth_transport_conformance.rs` | MIXED | `:488` `Router<Arc<LegacyStore>>` router-state fixture; `:1514-1515`, `:2401`, `:2949-2955` build frames from `epoch()`/`journal_len()`/`journal_entries_after(0)`/`change_cursor()` | keep. Auth/transport rows are fixture; the seq/cursor frame rows are legacy journal internals. |
+| `blind_a1_authorship_provenance_greens.rs` | MIXED | `:330` `store.durability()`; `:1162-1164` `durability()`+`epoch()`+`journal_len()`; `:1890` `retention_floor()` | keep. Authorship greens are fixture; the no-move probes read the legacy durability/journal axes. |
+| `blind_a2_override_routes_greens.rs` | MIXED | `:398` fixture constructor; `:580-581`, `:707`, `:789`, `:988` assert `epoch()`/`journal_len()` unmoved; `:417`+ `committed_seq()` | keep. Route greens are fixture; the "nothing landed" probes are legacy journal internals. |
+| `blind_auth_transport_greens.rs` | FIXTURE | `:2292` is a **prose-only** mention (the readiness-gate rationale); the target spawns the production bin and constructs no store | no code change; U8 rewords the comment. |
+| `blind_dd1_durable_store_greens.rs` | LEGACY-ENGINE | `:289` `vector_index()`, `:291-296` `epoch()`/`journal_len()`/`retention_floor()`/`durability()`/`durable_write_path()` | retire with the engine: the D-D1 durable-artifact contract D-2 replaced. |
+| `blind_dd2_retention_trim_greens.rs` | LEGACY-ENGINE | `:107` `with_bound`, `:116` `arm_trim_write_failure`, `:138-152` `retention_floor()`/`epoch()`/`journal_len()`, `:200` `durability()` | retire with the engine: the trim/floor/write-failure seam is the legacy journal's. |
+| `blind_u3_status_honesty_greens.rs` | LEGACY-ENGINE | `:564`/`:571` `install_vector_index`, `:199` `expected_from_store(&LegacyStore)`, `:953-955` `vector_index()`/`epoch()`/`journal_len()` | retire with the engine; the adapter's status projection is `tests/u1c_served_adapter.rs` + `tests/relate_wire.rs`. |
+| `blind_u4_cursor_paged_reads_greens.rs` | LEGACY-ENGINE | `:413-463` `change_cursor()`/`epoch()`/`journal_len()`, `:484` `journal_entries_after(0)` | retire with the engine; the adapter cursor is `tests/u2b_durability.rs` + `tests/relate_wire_paged.rs`. |
+| `community_context_integration.rs` | MIXED | `:211` `Arc::new(LegacyStore::new())`; the H/F rows are `get_community_context` reads over a graph; `:620`/`:686` ghost-wiki rows | **split in this unit**: 13 of 15 rows migrated to `gnosis::Store`; `f2_wiki_not_found_cannot_fire` and `neg5_ghost_wiki_never_wiki_not_found` stay on `LegacyStore` (ghost-wiki tolerance is legacy-only) with the reason at the call site. |
+| `consistency_integration.rs` | ORACLE | `:272` `LegacyStore::new()`; twin `tests/relate_port_consistency_integration.rs` diffs by header + import only | keep — D-5 parity pair (19 claims on both stores). |
+| `dd1_durable_store_conformance.rs` | LEGACY-ENGINE | `:294-295` `durability()`/`durable_write_path()`, `:330-333` `epoch()`/`journal_len()`/`retention_floor()`, `:403` reopen restoration | retire with the engine (`gnosis-store.json`'s writer); the refusal/restore behaviour is on the adapter in `tests/u2b_durability.rs`. |
+| `dd1_gate4_host_findings.rs` | LEGACY-ENGINE | `:590` `store.install_vector_index(`, `:648-695` `epoch()` + index install/read, `:510-531` restart head | retire with the engine: the gate-4 findings target the D-3-retired boot build. |
+| `dd2_gate4_host_findings.rs` | LEGACY-ENGINE | `:180` `store.epoch()`, `:197-202` `arm_bound`/`arm_trim_write_failure`, `:311` `retention_floor_advance` | retire with the engine: trim seam + floor are legacy-journal APIs. |
+| `dd2_retention_trim_conformance.rs` | LEGACY-ENGINE | `:244` `open_and_seed`, `:295` `store.epoch()`, `:351-360` `committed_seq()`/`epoch()`/`retention_floor()`, `:429` `cursor_retention` | retire with the engine: the legacy retention contract. |
+| `facts_integration.rs` | ORACLE | `:247` `LegacyStore::new()`; twin `tests/relate_port_facts.rs` diffs by header + import only | keep — D-5 parity pair (34 claims on both stores). |
+| `gnosis_server_e2e.rs` | FIXTURE | `:391` is a **prose-only** mention (graph-shape rationale); the target drives the spawned bin over HTTP | no code change; U8 rewords the comment. |
+| `graph_integration.rs` | ORACLE | `:398` `LegacyStore::new()`; twin `tests/relate_port_graph_integration.rs` diffs by header + import only | keep — D-5 parity pair (64 claims on both stores). |
+| `props_a1.rs` | MIXED | `:1279` fixture; `:1564-1578` `epoch()`/`journal_len()`; `:2570` the P-TP-8 sweep anchors on the literal `impl RagStore for LegacyStore {` | keep. Property rows are fixture; the source sweep is anchored on the oracle's impl block and must be re-pointed at U8. |
+| `props_a2.rs` | MIXED | `:500` `store_state = (epoch, journal_len, committed_seq)`; `:1793`/`:1864` `committed_seq()` head checks; `:2630-2659` `epoch()`/`journal_len()` | keep. Route/property rows are fixture; the head/no-move rows read the legacy journal. |
+| `props_auth.rs` | MIXED | `:769` `Router<Arc<LegacyStore>>`; `:1573-1574` `epoch()`/`journal_len()`; `:3040-3046` `journal_len()`/`change_cursor()` into frames | keep. Same split as `auth_transport_conformance`. |
+| `props_community_context.rs` | FIXTURE | `:189` `LegacyStore::new()`; the one legacy observable was `:499`/`:515` `journal_len()` ("a read appends nothing") | **migrated in this unit** (9 rows). The probe now reads `epoch()` — the adapter's commit head — so the claim (a read commits nothing) is preserved. |
+| `props_consistency.rs` | MIXED | `:1336` `store.epoch() == store.journal_len() as u64` (repeated `:1383`/`:1418`/`:1440`/`:2671`/`:2760`); `:1261` fixture | keep. Consistency rows are fixture; the `epoch == journal_len` identity has no adapter referent. |
+| `props_dd1.rs` | LEGACY-ENGINE | `:699` `epoch() == 0 && journal_len() == 0`, `:3286` `journal_len() != epoch() - retention_floor()`, `:3597` `gnosis-derived.json` probe | retire with the engine: the D-D1 register is the legacy durable/derived contract. |
+| `props_facts.rs` | FIXTURE | `:1436` `LegacyStore::new()`; every row drives fact CRUD/merge over a graph; no legacy accessor | **migrated in this unit** (14 rows, assertions byte-for-byte). |
+| `props_gnosis_server.rs` | MIXED | `:9050-9082` `LegacyStore::new()` status rows; `:10108`/`:10166-10193` `epoch()` + `install_vector_index`/`vector_index()`; the wire rows construct no store | keep. Wire/status-literal rows are fixture; the U5/U6 boot/index rows read the retired derived index. |
+| `props_graph.rs` | FIXTURE | `:288` `LegacyStore::new()`; every row drives triples/merge/community/alias over a graph; no legacy accessor | **split in this unit**: 20 of 21 rows migrated to `gnosis::Store`; `p_sm1_cascade_survivor_over_prune_detector` stays on `LegacyStore` (dangling-relation pruning is legacy-only) with the reason at the call site. |
+| `props_retrieval.rs` | MIXED | `:254` `store.install_vector_index(vi)`, `:296` `set_engine_state`, `:696-698` epoch-stamped `seed_vectors` | keep. RRF/rank rows are fixture; the vector fixtures are the D-3-retired legacy snapshot (the adapter seeds with `set_node_embedding`, already ported in `tests/relate_port_retrieval_stack_integration.rs`). |
+| `props_store.rs` | LEGACY-ENGINE | `:1029`/`:1163` the §4.1 **store property register** over `Arc<LegacyStore>`; `:1569` the annotation-reconcile revision jump | retire with the engine: the register's revision steady-state rows pin the legacy per-document revision machine. |
+| `props_u4.rs` | LEGACY-ENGINE | `:2043` `cursor_retention("0")`, `:2150-2151` `retention_floor_advance`, `:2363-2389` `epoch()`/`journal_entries_after` | retire with the engine; the adapter's cursor is `tests/u2b_durability.rs` + `tests/relate_wire_paged.rs`. |
+| `rag_query_integration.rs` | MIXED | `:1802`/`:1846`/`:1872` `store.install_vector_index(v0)`, `:1885` `vector_index()`, `:1674` `set_engine_state` | keep. Text/RRF rows are fixture (ported by `tests/relate_port_rag_query_integration.rs`); the vector-mode rows seed the legacy snapshot index. |
+| `relate_parity.rs` | ORACLE | `:91-92` `seed_gnosis` over `LegacyStore`, `:803`/`:1175` legacy-vs-`RelateStore` pairs | keep — the differential harness (D-4/D-5). |
+| `relate_spine.rs` | ORACLE | `:216` `lexical_top_hit_agrees_with_the_landed_engine` seeds `LegacyStore` and compares the top hit | keep — differential. |
+| `relate_wire_rag.rs` | ORACLE | `:242-243` keeps the landed-store import as a dead-code type check; the assertions are wire-vs-ANN-leg | keep — the wire oracle; U8 removes the dead import only. |
+| `relate_wire.rs` | ORACLE | `:94` `crud_routes_match_the_landed_store` compares each CRUD wire response to the legacy store's direct result | keep — the wire-bytes-vs-legacy oracle. |
+| `retrieval_stack_integration.rs` | MIXED | `:140`/`:416`/`:892` `store.install_vector_index(vi)`, `:527-971` `set_engine_state` | keep. Rank/RRF rows are fixture (ported with `set_node_embedding`); the snapshot-index fixtures are legacy-specific. |
+| `store_integration.rs` | ORACLE | `:1330` `LegacyStore::new()`; twin `tests/relate_port_store.rs` diffs by header + import only | keep — D-5 parity pair (48 claims on both stores). |
+| `u1c_served_adapter.rs` | ORACLE | `:6` is a prose contrast; the target proves the **served** path is the adapter | keep — the served-adapter witness; U8 rewords the contrast. |
+| `u2a_derived_seam_retirement.rs` | LEGACY-ENGINE | `:242-247` `install_vector_index`/`vector_index()`, `:253-263` `rebuild_lexical_index()` + `epoch()`/`journal_len()` | retire with the engine: the witnesses (`no_derived_artifact_is_written`, the maintenance no-move) are legacy-store claims. |
+| `u4_crate_root_witness.rs` | ORACLE | `:5` is prose; the target pins `gnosis::Store == PortStore` | keep — the C-1 flip witness. |
+| `u4_cursor_paged_reads_conformance.rs` | LEGACY-ENGINE | `:1633`/`:1649` `cursor_retention(token)`, `:1681` `retention_floor_advance`, `:1729` `epoch()` | retire with the engine: the U4 cursor/floor register is the legacy journal's. |
+| `wire_conformance.rs` | MIXED | `:1251` `LegacyStore::new()` in `boot_wiring_couples_to_the_derived_read` (`:1191-1260`), which installs a `VectorIndex` and reads the derived subsystems; the 59 other rows are codec/projection goldens with no store | keep. No store fixture exists to migrate; the one store-coupled row pins the retired derived read and retires with it. |
+
+**Why the five ported pairs are ORACLE, not FIXTURE.**
+`store_integration`, `facts_integration`, `consistency_integration`,
+`agent_memory_integration` and `graph_integration` each have an adapter twin
+under `tests/relate_port_*.rs` whose diff against the legacy file is **the port
+header plus the import swap** (the twins drop the now-unused `RagStore` import
+and add `#![allow(...)]`; no test body differs). The legacy copy is therefore the
+D-5 "landed suite as the oracle" half of a live two-store parity run: migrating
+it would make the pair byte-identical, run the same claims twice, and destroy the
+comparison U8 needs. `rag_query_integration` and `retrieval_stack_integration`
+are **not** ORACLE because their twins were re-derived onto `set_node_embedding`
+(their vector fixtures are the legacy snapshot index), so those two are MIXED.
+
+**The migrated batch (56 rows on the adapter; 3 rows kept on the oracle).**
+`props_facts.rs` (14) and `props_community_context.rs` (9) moved whole;
+`community_context_integration.rs` moved 13 of 15 and `props_graph.rs` moved 20
+of 21. The only non-mechanical changes are: (i) `props_community_context`'s
+"a read appends nothing" probe reads `epoch()` instead of the adapter-absent
+`journal_len()` (same claim: a read commits nothing), and (ii) the two
+LEGACY-ENGINE rows keep `LegacyStore` behind an in-file marker. Every other
+assertion, message and count is the file's own. `blind_auth_transport_greens.rs`
+and `gnosis_server_e2e.rs` are FIXTURE by prose only (no store is constructed).
+
+**Two parity divergences the swap found (recorded, not patched — the adapter is
+out of this unit's scope).**
+1. **Ghost-wiki community declaration.** The legacy engine's `declare_community`
+   accepts a `wiki_id` that was never created, so `get_community_context` answers
+   `Ok` and `WikiNotFound` cannot fire (F-2). The relate adapter answers
+   `WikiNotFound` from `declare_community` — so F-2/NEG-5 stay on the oracle.
+2. **Dangling-relation pruning.** The legacy update cascade prunes a relation
+   edge whose endpoint vanished (`c→b` after removing `c`). The adapter keeps the
+   edge, so `props_graph`'s over-prune detector stays on the oracle.
+Both are candidates for a later adapter-parity unit; neither is a U7 obligation
+and neither test was weakened.
+
+**Reclassified mid-migration.** `community_context_integration` and `props_graph`
+were drafted FIXTURE and are recorded MIXED after the swap surfaced the two
+legacy-only rows above; `props_community_context` was drafted MIXED (its one
+`journal_len` probe) and is recorded FIXTURE because the probe is the
+commit-head no-move claim the adapter exposes as `epoch()`.
+
+**Post-migration census.** **42** files still name `LegacyStore` (**680**
+occurrences): 11 ORACLE · 2 FIXTURE (both prose-only) · 13 LEGACY-ENGINE · 16
+MIXED — the two other MIXED entries are the in-file splits above, which keep
+their oracle rows. `props_facts` and `props_community_context` left the set
+entirely. No test was added, removed or skipped.
+
+**Measured.** Full suite **1,345 / 0 / 5** (identical to U6: 0 delta);
+`scripts/test-relate.sh` **284 / 0 / 5**; `cargo build`,
+`cargo clippy --all-targets` and `cargo fmt --check` clean; no leftover
+processes.
+
+**Remaining for U8 (oracle retirement).** 42 files still name `LegacyStore`:
+the 11 ORACLE targets retire or re-point once the comparison partner is gone
+(the five ported pairs leave their adapter twins); the 13 LEGACY-ENGINE targets
+are deleted with `LegacyStore`/`src/store/durable.rs`; the 16 MIXED targets drop
+their legacy-internal rows (and the two split files drop their 3 oracle rows);
+the 2 prose-only comments are reworded. `LegacyStore`, `src/store/durable.rs` and
+the legacy `VectorIndex` export stay in place for U8.

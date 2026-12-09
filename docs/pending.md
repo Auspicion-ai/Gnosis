@@ -164,3 +164,9 @@ row's **status is unchanged** until a unit re-derives its claim on the adapter:
 **Owner:** the next documentation/evidence pass, after the legacy-store removal
 re-homes the oracle's 43 consumers. **Trigger:** that unit, or any consumer report
 that depends on one of these claims.
+
+***(U7, 2026-12-08 — the ledger is `docs/specs/relate-cutover-spec.md` §19. After
+the first fixture migration the remaining legacy-store consumers are **42 files /
+680 occurrences** (44 files / 725 at the U6 head); the six rows' statuses above
+are unchanged. Two adapter-vs-legacy divergences found by that migration are
+recorded in §19, not filed here.**)*
