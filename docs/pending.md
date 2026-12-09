@@ -148,13 +148,42 @@ obsolete in this pass; items 1–3 and 5–6 remain owned by the evidence pass:
    `gnosis_eval` is adapter-based (`open_memory(dim)` + `set_node_embedding`), and
    after U8 the `VectorIndex` type itself is deleted. The row stays OPEN
    (F2-owned); its reachability must be re-derived on `set_node_embedding`.
+   **U9 (2026-12-09) — RE-DERIVED, STILL OPEN.** The reachability argument holds
+   on the adapter: `RelateStore::set_node_embedding` (`src/relate/store.rs:2152-2185`)
+   writes each component as `Value::Float(*f as f64)` with no finiteness guard,
+   and relate accepts non-finite floats (its own `tests/queries.rs:647-648`
+   exercises `NaN`/`Inf`), so `gnosis_eval`'s seeding
+   (`src/bin/gnosis_eval.rs:277-285`) can still inject a non-finite component
+   in-repo; a vector leg's cosine then carries it into
+   `RagResultItem.score`, which `encode_result`'s
+   `expect("RagResult is Serialize")` (`src/wire/codecs.rs:98`) rejects.
+   Owner/trigger unchanged (F2 wire foundation / the next codec unit). No test
+   is added here; this pass only re-derives the premise the old `VectorIndex`
+   spelling carried.
 2. `docs/defects.md` **`U5-ADV-3`** — cites the deleted failed-build branch
    (`src/bin/gnosis_server.rs:425-432`). Whether the `Degraded` +
    `embedding:true` + generic `lastError` contradiction survives on the adapter
    (`src/relate/store.rs`'s `Degraded` literal) is **UNVERIFIED**.
+   **U9 (2026-12-09) — RE-DERIVED, STILL OPEN.** It survives, at the adapter's
+   own status site: `PortStore::get_engine_status` returns the façade's
+   `EngineState` (set `Degraded` by the boot, `src/bin/gnosis_server.rs:1189-1193`)
+   with `subsystems.embedding == true` (`src/relate/port.rs:620`) and the generic
+   `last_error` sentence (`:623-624`), so the surface still blames a subsystem it
+   simultaneously reports as wired. Status stays **OPEN** because the fix is the
+   user-deferred §11/V-8.2 golden move, not an adapter change; the adapter-side
+   coordinates replace the deleted build branch as the row's evidence.
 3. `docs/defects.md` **`U5-ADV-4`** — the build's `Err` discard is gone with the
    build; whether the adapter surfaces relate-open/lexical-rebuild failures is
    **UNVERIFIED** (the row's DISCHARGED status stands as a dated record).
+   **U9 (2026-12-09) — RE-DERIVED AND CLOSED.** The adapter surfaces both classes:
+   a relate-open failure propagates out of `Store::open_path` and the boot prints
+   `gnosis-server: the durable store could not be opened: {e}` and `exit(1)`
+   **before the bind** (`src/bin/gnosis_server.rs:1159-1165`); a lexical-rebuild
+   failure is not discarded either — `RelateEngine::open_path` propagates
+   `rebuild_lexical()?` (`src/relate/mod.rs:141`), and the operator route returns
+   the leg's own error body through `transport_error_response`
+   (`src/bin/gnosis_server.rs:77-92`). The row's operator-invisible premise no
+   longer holds on the adapter; its DISCHARGED status stands with no residual.
 4. `docs/defects.md` **`U5-ADV-6`** — **CLOSED (U8, 2026-12-08) as obsolete.**
    Its cited evidence (`vector_index_is_fresh`, `build_boot_vector_index`) was
    deleted at U3/U4; U8 deletes the remaining legacy engine, so the
@@ -165,9 +194,23 @@ obsolete in this pass; items 1–3 and 5–6 remain owned by the evidence pass:
 5. `docs/decisions.md` — the 2026-12-08 `RELATE-CUTOVER-*` section supersedes the
    D-2/D-3-era rows **by name**; per-cell forward markers were deliberately not
    added in U5a (line-number discipline). A later pass may add them.
+   **U9 (2026-12-09) — CLOSED with evidence.** The forward-pointer block appended
+   under the `RELATE-CUTOVER-*` table names all six superseded rows
+   (`DURABLE-STORE-LANDED`, `ENGINE-COMMIT-TOKEN`, `ENGINE-CURSOR-RESTART-STABLE`,
+   `OPERATOR-TRIGGERED-DERIVED-RE-DERIVATION`, `U6-VECTOR-FRESHNESS-LANDED`,
+   `ENGINE-DURABLE-INDEX-PERSISTENCE`) and points at the in-force rows. Per-cell
+   edits of the six oversized rows would restate the same names and risk the
+   line-number citations the row itself protects; the section-level marker is the
+   forward pointer, and the dated texts stay verbatim.
 6. `docs/HANDOFF.md` — the "durable store and its format are the ENGINE's" row
    has no in-cell pointer to the new store-format block (the block points at it).
    Cosmetic; no claim is stale.
+   **U9 (2026-12-09) — CLOSED with evidence.** The row now carries an in-cell
+   pointer to the end-of-file `## Store-format / durability asks — the IN-FORCE
+   state after the relate cutover` block, and that block's own two stale U5a
+   sentences (the `gnosis::LegacyStore` survival clause and the "legacy removal
+   remains open" clause) are corrected in place with dated U8/U9 markers. No line
+   above moved and no claim was silently dropped.
 
 **Owner:** the next documentation/evidence pass. **Trigger:** that pass, or any
 consumer report that depends on one of these claims.
@@ -184,3 +227,11 @@ retirement and the three divergence dispositions (both U7 divergences fixed on t
 adapter, plus `merge_facts`' unknown-wiki 400 found here). Item 4 is closed above;
 items 1–3 and 5–6 remain the evidence pass's, now with a single store to
 re-derive them on.**)*
+
+***(U9, 2026-12-09 — the evidence pass RAN; the row is CLOSED except `P-9`'s
+F2-owned status. Items 1–3 are re-derived on the adapter (item 1 stays OPEN as
+the P-9 row requires; item 2 stays OPEN as the user-deferred golden; item 3 is
+CLOSED because the adapter surfaces both open and rebuild failures), and items
+5–6 are CLOSED with the forward-pointer block in `docs/decisions.md` and the
+in-cell pointer + stale-sentence corrections in `docs/HANDOFF.md`. The cutover
+record is `docs/specs/relate-cutover-spec.md` §21.**)*

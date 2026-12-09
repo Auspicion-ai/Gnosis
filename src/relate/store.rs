@@ -34,6 +34,28 @@ type GraphQueryOutcome = (
     Option<Vec<BlockedBy>>,
 );
 
+/// A per-query read snapshot of the graph leg's inputs, loaded once (two scans)
+/// instead of re-querying each reference node on every hop. The graph walk is a
+/// pure function of this view, so building it once per `ragQuery` (and reusing it
+/// across every multi-query variant / hybrid leg) removes the per-leg-per-variant
+/// O(roots × hops) scan the determinism fixture exposed.
+struct GraphSnapshot {
+    nodes: HashMap<(String, String), SnapshotNode>,
+    edges: HashMap<(String, String), Vec<SnapshotEdge>>,
+}
+
+struct SnapshotNode {
+    kind: NodeKind,
+    value: Option<String>,
+    target: Option<(DocumentId, NodeId)>,
+}
+
+struct SnapshotEdge {
+    target: (DocumentId, NodeId),
+    kind: EdgeKind,
+    state: Option<ReferenceState>,
+}
+
 /// A `RagStore`-shaped facade over [`RelateEngine`].
 pub struct RelateStore {
     engine: RelateEngine,
@@ -3760,8 +3782,74 @@ impl RelateStore {
             .collect())
     }
 
+    /// Load the graph leg's inputs once per query: every node (kind/value/embedded
+    /// target) and every reference edge (in `ord` order, so the first edge for a
+    /// reference node is the landed `ORDER BY e.ord LIMIT 1` choice). Two scans
+    /// replace the per-root/per-hop re-queries in `graph_walk`.
+    fn load_graph_snapshot(&self) -> SpikeResult<GraphSnapshot> {
+        let mut c = self.engine.connection()?;
+        let nodes_r = self.engine.write(
+            &mut c,
+            "MATCH (n:N) RETURN n.doc_id AS doc, n.node_id AS id, n.kind AS kind, \
+             n.value AS value, n.target_doc AS td, n.target_node AS tn",
+            BTreeMap::new(),
+        )?;
+        let mut nodes: HashMap<(String, String), SnapshotNode> = HashMap::new();
+        for row in &nodes_r.rows {
+            let doc = as_str(&row[0]).unwrap_or_default();
+            let id = as_str(&row[1]).unwrap_or_default();
+            let target = match (as_str(&row[4]), as_str(&row[5])) {
+                (Some(td), Some(tn)) if !td.is_empty() && !tn.is_empty() => {
+                    Some((DocumentId(td), NodeId(tn)))
+                }
+                _ => None,
+            };
+            nodes.insert(
+                (doc, id),
+                SnapshotNode {
+                    kind: parse_node_kind(&as_str(&row[2]).unwrap_or_default()),
+                    value: as_str(&row[3]),
+                    target,
+                },
+            );
+        }
+
+        let edges_r = self.engine.write(
+            &mut c,
+            "MATCH (e:Edge) WHERE e.kind IN ['Link', 'Embed', 'Crosslink'] \
+             RETURN e.doc_id AS doc, e.src_node AS sn, e.tgt_doc AS td, e.tgt_node AS tn, \
+             e.kind AS kind, e.state AS state ORDER BY e.ord",
+            BTreeMap::new(),
+        )?;
+        let mut edges: HashMap<(String, String), Vec<SnapshotEdge>> = HashMap::new();
+        for row in &edges_r.rows {
+            let doc = as_str(&row[0]).unwrap_or_default();
+            let src = as_str(&row[1]).unwrap_or_default();
+            edges.entry((doc, src)).or_default().push(SnapshotEdge {
+                target: (
+                    DocumentId(as_str(&row[2]).unwrap_or_default()),
+                    NodeId(as_str(&row[3]).unwrap_or_default()),
+                ),
+                kind: parse_edge_kind(&as_str(&row[4]).unwrap_or_default()),
+                state: parse_reference_state(&as_str(&row[5]).unwrap_or_default()),
+            });
+        }
+        Ok(GraphSnapshot { nodes, edges })
+    }
+
     pub fn graph_query(
         &self,
+        wiki: Option<&WikiId>,
+        max_hops: u64,
+        top_k: usize,
+    ) -> SpikeResult<GraphQueryOutcome> {
+        let snapshot = self.load_graph_snapshot()?;
+        self.graph_query_from_snapshot(&snapshot, wiki, max_hops, top_k)
+    }
+
+    fn graph_query_from_snapshot(
+        &self,
+        snapshot: &GraphSnapshot,
         wiki: Option<&WikiId>,
         max_hops: u64,
         top_k: usize,
@@ -3799,6 +3887,7 @@ impl RelateStore {
             let mut path = Vec::new();
             if self
                 .graph_walk(
+                    snapshot,
                     root,
                     max_hops,
                     0,
@@ -3822,9 +3911,10 @@ impl RelateStore {
         let results = resolved
             .into_iter()
             .map(|(d, n)| RagResultItem {
-                snippet: self
-                    .node_value_opt(&d.0, &n.0)
-                    .unwrap_or_default()
+                snippet: snapshot
+                    .nodes
+                    .get(&(d.0.clone(), n.0.clone()))
+                    .and_then(|node| node.value.clone())
                     .unwrap_or_default(),
                 document_id: d,
                 node_id: n,
@@ -3845,6 +3935,7 @@ impl RelateStore {
     #[allow(clippy::too_many_arguments)]
     fn graph_walk(
         &self,
+        snapshot: &GraphSnapshot,
         node: &(DocumentId, NodeId),
         max_hops: u64,
         hops: u64,
@@ -3859,48 +3950,25 @@ impl RelateStore {
         if path.contains(node) {
             return Err(SpikeError::Store(StoreError::CycleDetected));
         }
-        let mut c = self.engine.connection()?;
-        let mut p = BTreeMap::new();
-        p.insert("doc".to_string(), Value::String(node.0 .0.as_str().into()));
-        p.insert("node".to_string(), Value::String(node.1 .0.as_str().into()));
-        let r = self.engine.write(
-            &mut c,
-            "MATCH (n:N {doc_id: $doc, node_id: $node}) \
-             RETURN n.kind AS kind, n.value AS value, n.target_doc AS td, n.target_node AS tn",
-            p.clone(),
-        )?;
-        let row = r
-            .rows
-            .first()
+        let row = snapshot
+            .nodes
+            .get(&(node.0 .0.clone(), node.1 .0.clone()))
             .ok_or(SpikeError::Store(StoreError::DocumentNotFound))?;
-        let kind = parse_node_kind(&as_str(&row[0]).unwrap_or_default());
-        match kind {
+        match row.kind {
             NodeKind::Reference => {
-                let er = self.engine.write(
-                    &mut c,
-                    "MATCH (e:Edge {doc_id: $doc, src_node: $node}) \
-                     WHERE e.kind IN ['Link', 'Embed', 'Crosslink'] \
-                     RETURN e.tgt_doc AS td, e.tgt_node AS tn, e.kind AS kind, e.state AS state \
-                     ORDER BY e.ord LIMIT 1",
-                    p,
-                )?;
-                let (target, edge_kind, state) = match er.rows.first() {
-                    Some(erow) => (
-                        (
-                            DocumentId(as_str(&erow[0]).unwrap_or_default()),
-                            NodeId(as_str(&erow[1]).unwrap_or_default()),
-                        ),
-                        parse_edge_kind(&as_str(&erow[2]).unwrap_or_default()),
-                        parse_reference_state(&as_str(&erow[3]).unwrap_or_default())
-                            .unwrap_or(ReferenceState::Resolved),
+                let edge = snapshot
+                    .edges
+                    .get(&(node.0 .0.clone(), node.1 .0.clone()))
+                    .and_then(|edges| edges.first());
+                let (target, edge_kind, state) = match edge {
+                    Some(edge) => (
+                        edge.target.clone(),
+                        edge.kind,
+                        edge.state.unwrap_or(ReferenceState::Resolved),
                     ),
-                    None => match (as_str(&row[2]), as_str(&row[3])) {
-                        (Some(td), Some(tn)) if !td.is_empty() && !tn.is_empty() => (
-                            (DocumentId(td), NodeId(tn)),
-                            EdgeKind::Link,
-                            ReferenceState::Resolved,
-                        ),
-                        _ => {
+                    None => match row.target.clone() {
+                        Some(target) => (target, EdgeKind::Link, ReferenceState::Resolved),
+                        None => {
                             blocked.push(BlockedBy {
                                 document_id: node.0.clone(),
                                 node_id: node.1.clone(),
@@ -3925,16 +3993,24 @@ impl RelateStore {
                     edge: edge_kind,
                     state,
                 });
-                let value =
-                    self.graph_walk(&target, max_hops, hops + 1, path, steps, citations, blocked)?;
+                let value = self.graph_walk(
+                    snapshot,
+                    &target,
+                    max_hops,
+                    hops + 1,
+                    path,
+                    steps,
+                    citations,
+                    blocked,
+                )?;
                 path.pop();
                 Ok(value)
             }
             NodeKind::Fact | NodeKind::Content => {
-                if kind == NodeKind::Fact && !citations.contains(node) {
+                if row.kind == NodeKind::Fact && !citations.contains(node) {
                     citations.push(node.clone());
                 }
-                Ok(as_str(&row[1]))
+                Ok(row.value.clone())
             }
             NodeKind::Community => Ok(None),
         }
@@ -4166,47 +4242,173 @@ impl RelateStore {
         provider: Option<&dyn EmbeddingProvider>,
     ) -> SpikeResult<RagResult> {
         validate_rag_options(query, options)?;
-        let wiki = options.wiki_id.clone();
-        let wiki_str = wiki.as_ref().map(|w| w.0.as_str());
         let mode = options.mode.unwrap_or(QueryMode::Flat);
         let top_k = options.top_k.unwrap_or(10) as usize;
 
-        if mode == QueryMode::Graph {
-            let (results, steps, citations, blocked_by) =
-                self.graph_query(wiki.as_ref(), options.max_hops.unwrap_or(3), top_k)?;
-            let result = RagResult {
-                query: query.to_string(),
-                results,
-                engine: "gnosis".into(),
-                citations,
-                trace: RagTrace::Graph(steps),
-                blocked_by,
-            };
-            self.append_audit(query, options, mode, result.results.len() as u64)?;
-            return Ok(result);
-        }
+        // §4.5.3 multi-query fan-out (HIGH-4): when `multiQuery: {enabled, n}` is
+        // on, deterministically expand the query into `n` variants and run the
+        // chosen mode for each. The merge is by stable `(documentId, nodeId)`
+        // identity in first-seen order; citations are merged and deduped by the
+        // same rule; the trace is the first variant's. This is the landed legacy
+        // algorithm (git 7cd23b8^:src/store/mod.rs, `expand_query_variants` /
+        // `term_popularity` and `rag_query`'s fan-out/merge) ported to the
+        // adapter's graph/vector/lexical legs.
+        let variants: Vec<String> = match options.multi_query {
+            Some(mq) if mq.enabled => self.expand_query_variants(query, mq.n, options)?,
+            _ => vec![query.to_string()],
+        };
 
-        let results = match mode {
+        // The graph leg's inputs do not depend on the query text, so build the
+        // read snapshot once per `ragQuery` and reuse it across every variant and
+        // across the hybrid leg — never once per leg-per-variant.
+        let graph_snapshot = if matches!(mode, QueryMode::Graph | QueryMode::Hybrid) {
+            Some(self.load_graph_snapshot()?)
+        } else {
+            None
+        };
+
+        let mut merged_results: Vec<RagResultItem> = Vec::new();
+        let mut merged_citations: Vec<(DocumentId, NodeId)> = Vec::new();
+        let mut seen: HashSet<(DocumentId, NodeId)> = HashSet::new();
+        let mut seen_citations: HashSet<(DocumentId, NodeId)> = HashSet::new();
+        let mut blocked_any: Vec<BlockedBy> = Vec::new();
+        let mut trace: Option<RagTrace> = None;
+
+        for variant in &variants {
+            let (results, variant_trace, citations, blocked) = self
+                .run_query_variant(
+                    variant,
+                    mode,
+                    top_k,
+                    options,
+                    provider,
+                    graph_snapshot.as_ref(),
+                )
+                .await?;
+            if trace.is_none() {
+                trace = Some(variant_trace);
+            }
+            for item in results {
+                if seen.insert((item.document_id.clone(), item.node_id.clone())) {
+                    merged_results.push(item);
+                }
+            }
+            for citation in citations {
+                if seen_citations.insert(citation.clone()) {
+                    merged_citations.push(citation);
+                }
+            }
+            blocked_any.extend(blocked);
+        }
+        let trace = trace.expect("every mode produces a trace");
+
+        // §4.5.3 compression is applied **once**, after the merge, against the
+        // caller's query (never per variant), exactly as the legacy pipeline.
+        let results = self.apply_compression(
+            merged_results,
+            query,
+            options.compression.unwrap_or(crate::CompressionMode::None),
+        );
+        // `blocked_by` only surfaces when the merged (compressed) result set is
+        // empty and at least one variant was blocked (§4.5.2).
+        let blocked_by = if results.is_empty() && !blocked_any.is_empty() {
+            Some(blocked_any)
+        } else {
+            None
+        };
+        let results = self.apply_expand(results, options);
+        let result = RagResult {
+            query: query.to_string(),
+            results,
+            engine: "gnosis".into(),
+            citations: merged_citations,
+            trace,
+            blocked_by,
+        };
+        self.append_audit(query, options, mode, result.results.len() as u64)?;
+        Ok(result)
+    }
+
+    /// Run exactly one query variant for the chosen mode, returning its results,
+    /// trace, citations and blocked set. `mode: Hybrid` populates `citations`
+    /// from its graph leg (the union of the legs' cited `(documentId, nodeId)`;
+    /// the lexical/vector legs cite nothing), matching Graph mode's dedup rule.
+    #[allow(clippy::type_complexity)]
+    async fn run_query_variant(
+        &self,
+        query: &str,
+        mode: QueryMode,
+        top_k: usize,
+        options: &RagQueryOptions,
+        provider: Option<&dyn EmbeddingProvider>,
+        graph_snapshot: Option<&GraphSnapshot>,
+    ) -> SpikeResult<(
+        Vec<RagResultItem>,
+        RagTrace,
+        Vec<(DocumentId, NodeId)>,
+        Vec<BlockedBy>,
+    )> {
+        let wiki = options.wiki_id.as_ref();
+        let wiki_str = wiki.map(|w| w.0.as_str());
+        match mode {
+            QueryMode::Graph => {
+                let snapshot = graph_snapshot.expect("graph mode builds its snapshot");
+                let (results, steps, citations, blocked_by) = self.graph_query_from_snapshot(
+                    snapshot,
+                    wiki,
+                    options.max_hops.unwrap_or(3),
+                    top_k,
+                )?;
+                Ok((
+                    results,
+                    RagTrace::Graph(steps),
+                    citations,
+                    blocked_by.unwrap_or_default(),
+                ))
+            }
             QueryMode::Flat => {
                 let hits = self.engine.bm25_opt(wiki_str, query, top_k)?;
-                hits.into_iter()
+                let results = hits
+                    .into_iter()
                     .map(|h| self.item_with_snippet(h))
-                    .collect()
+                    .collect();
+                let trace = RagTrace::Flat(TraceDescriptor {
+                    mode,
+                    engine: "gnosis".into(),
+                    top_k: top_k as u64,
+                    source: Source::Local,
+                });
+                Ok((results, trace, Vec::new(), Vec::new()))
             }
             QueryMode::Vector => {
                 let provider =
                     provider.ok_or(SpikeError::Store(StoreError::EmbeddingUnavailable))?;
                 let qvec = embed_query(query, options, provider).await?;
                 let hits = self.engine.vector_opt(wiki_str, &qvec, top_k)?;
-                hits.into_iter()
+                let results = hits
+                    .into_iter()
                     .map(|h| self.item_with_snippet(h))
-                    .collect()
+                    .collect();
+                let trace = RagTrace::Vector(TraceDescriptor {
+                    mode,
+                    engine: "gnosis".into(),
+                    top_k: top_k as u64,
+                    source: Source::Local,
+                });
+                Ok((results, trace, Vec::new(), Vec::new()))
             }
             QueryMode::Hybrid => {
-                let graph: Vec<(String, String)> = self
-                    .graph_leg(wiki.as_ref(), options.max_hops.unwrap_or(3), top_k)?
-                    .into_iter()
-                    .map(|(d, n)| (d.0, n.0))
+                let snapshot = graph_snapshot.expect("hybrid mode builds its snapshot");
+                let (graph_results, _steps, graph_citations, graph_blocked) = self
+                    .graph_query_from_snapshot(
+                        snapshot,
+                        wiki,
+                        options.max_hops.unwrap_or(3),
+                        top_k,
+                    )?;
+                let graph: Vec<(String, String)> = graph_results
+                    .iter()
+                    .map(|r| (r.document_id.0.clone(), r.node_id.0.clone()))
                     .collect();
                 let lexical = self.engine.bm25_opt(wiki_str, query, top_k)?;
                 let mut lists = vec![
@@ -4230,7 +4432,7 @@ impl RelateStore {
                 }
                 let fused = rrf(&lists, top_k);
                 let score = 1.0 / 61.0;
-                fused
+                let results = fused
                     .into_iter()
                     .map(|(d, n)| RagResultItem {
                         snippet: self
@@ -4244,49 +4446,208 @@ impl RelateStore {
                         parent: None,
                         stale: None,
                     })
-                    .collect()
+                    .collect();
+                let trace = RagTrace::Hybrid(HybridTrace {
+                    mode,
+                    engine: "gnosis".into(),
+                    legs: vec!["graph".into(), "vector".into(), "lexical".into()],
+                    top_k: top_k as u64,
+                    source: Source::Local,
+                });
+                Ok((
+                    results,
+                    trace,
+                    graph_citations,
+                    graph_blocked.unwrap_or_default(),
+                ))
             }
-            QueryMode::Graph => unreachable!("graph returns early"),
-        };
+        }
+    }
 
-        let trace = match mode {
-            QueryMode::Flat => RagTrace::Flat(TraceDescriptor {
-                mode,
-                engine: "gnosis".into(),
-                top_k: top_k as u64,
-                source: Source::Local,
-            }),
-            QueryMode::Vector => RagTrace::Vector(TraceDescriptor {
-                mode,
-                engine: "gnosis".into(),
-                top_k: top_k as u64,
-                source: Source::Local,
-            }),
-            QueryMode::Hybrid => RagTrace::Hybrid(HybridTrace {
-                mode,
-                engine: "gnosis".into(),
-                legs: vec!["graph".into(), "vector".into(), "lexical".into()],
-                top_k: top_k as u64,
-                source: Source::Local,
-            }),
-            QueryMode::Graph => unreachable!("graph returns early"),
+    /// §4.5.3 multi-query expansion (HIGH-4) — the landed legacy algorithm
+    /// (`git 7cd23b8^:src/store/mod.rs`, `expand_query_variants`): fan the query
+    /// out into `n` variants (the query + successive document-popularity
+    /// expansion terms), excluding terms already present. An expansion with
+    /// nothing distinct to add (`n > 1`) → `MultiQueryExpansionFailed` (FS-19);
+    /// otherwise the last variant pads to `n`.
+    fn expand_query_variants(
+        &self,
+        query: &str,
+        n: u64,
+        options: &RagQueryOptions,
+    ) -> SpikeResult<Vec<String>> {
+        let n = n.max(1) as usize;
+        let mut variants = vec![query.to_string()];
+        if n <= 1 {
+            return Ok(variants);
+        }
+        let mut used: HashSet<String> = tokenize(query).into_iter().collect();
+        let ranked =
+            self.term_popularity(options.wiki_id.as_ref(), options.filters.as_ref(), &used)?;
+        let mut current = query.to_string();
+        let mut added = false;
+        for (term, _) in ranked {
+            if variants.len() >= n {
+                break;
+            }
+            current = format!("{} {}", current, term);
+            used.insert(term);
+            variants.push(current.clone());
+            added = true;
+        }
+        // Real multi-query failure path: with n > 1 and no distinct term to fan
+        // out to, the expansion cannot run → `MultiQueryExpansionFailed` (FS-19).
+        if !added {
+            return Err(SpikeError::Store(StoreError::MultiQueryExpansionFailed));
+        }
+        while variants.len() < n {
+            variants.push(current.clone());
+        }
+        Ok(variants)
+    }
+
+    /// §4.5.3 — the deterministically-ranked indexable terms of the (optional)
+    /// wiki's candidate docs (title/tags/node value/factKey), descending by
+    /// frequency (ties alphabetical), excluding `exclude`. The port of the
+    /// legacy `term_popularity`; the wiki predicate keeps the expansion honest
+    /// (only terms held by documents in the scoped wiki). `filters` is applied
+    /// as `node_matches_filters` did: a node participates when its kind matches
+    /// and (for edge filters) it owns at least one matching reference edge.
+    fn term_popularity(
+        &self,
+        wiki: Option<&WikiId>,
+        filters: Option<&QueryAuditFilters>,
+        exclude: &HashSet<String>,
+    ) -> SpikeResult<Vec<(String, usize)>> {
+        let mut c = self.engine.connection()?;
+
+        // Documents (title + tags), wiki-scoped.
+        let mut dp = BTreeMap::new();
+        let docs_q = match wiki {
+            Some(_) => {
+                dp.insert(
+                    "wiki".to_string(),
+                    Value::String(wiki.map(|w| w.0.clone()).unwrap_or_default().into()),
+                );
+                "MATCH (d:Doc {wiki_id: $wiki}) RETURN d.doc_id AS id, d.title AS title, d.tags AS tags"
+            }
+            None => "MATCH (d:Doc) RETURN d.doc_id AS id, d.title AS title, d.tags AS tags",
         };
-        let results = self.apply_compression(
-            results,
-            query,
-            options.compression.unwrap_or(crate::CompressionMode::None),
-        );
-        let results = self.apply_expand(results, options);
-        let result = RagResult {
-            query: query.to_string(),
-            results,
-            engine: "gnosis".into(),
-            citations: Vec::new(),
-            trace,
-            blocked_by: None,
+        let docs = self.engine.write(&mut c, docs_q, dp)?;
+        let mut by_doc: HashMap<String, String> = HashMap::new();
+        for row in &docs.rows {
+            let id = as_str(&row[0]).unwrap_or_default();
+            let title = as_str(&row[1]).unwrap_or_default();
+            let tags = as_str_list(&row[2]).join(" ");
+            by_doc.insert(id, format!("{title} {tags}"));
+        }
+
+        // Nodes (kind/value/factKey), wiki-scoped.
+        let mut np = BTreeMap::new();
+        let nodes_q = match wiki {
+            Some(_) => {
+                np.insert(
+                    "wiki".to_string(),
+                    Value::String(wiki.map(|w| w.0.clone()).unwrap_or_default().into()),
+                );
+                "MATCH (n:N {wiki_id: $wiki}) RETURN n.doc_id AS doc, n.node_id AS id, \
+                 n.kind AS kind, n.value AS value, n.fact_key AS fk"
+            }
+            None => {
+                "MATCH (n:N) RETURN n.doc_id AS doc, n.node_id AS id, \
+                 n.kind AS kind, n.value AS value, n.fact_key AS fk"
+            }
         };
-        self.append_audit(query, options, mode, result.results.len() as u64)?;
-        Ok(result)
+        let nodes = self.engine.write(&mut c, nodes_q, np)?;
+
+        // Edges, wiki-scoped: only needed when an edge filter is set.
+        let needs_edges = filters
+            .map(|f| f.edge_type.is_some() || f.state.is_some() || f.target.is_some())
+            .unwrap_or(false);
+        let mut matching_edge_sources: HashSet<(String, String)> = HashSet::new();
+        if needs_edges {
+            let mut ep = BTreeMap::new();
+            let edges_q = match wiki {
+                Some(_) => {
+                    ep.insert(
+                        "wiki".to_string(),
+                        Value::String(wiki.map(|w| w.0.clone()).unwrap_or_default().into()),
+                    );
+                    "MATCH (e:Edge {wiki_id: $wiki}) RETURN e.src_doc AS sd, e.src_node AS sn, \
+                     e.tgt_doc AS td, e.tgt_node AS tn, e.kind AS kind, e.state AS state"
+                }
+                None => {
+                    "MATCH (e:Edge) RETURN e.src_doc AS sd, e.src_node AS sn, \
+                     e.tgt_doc AS td, e.tgt_node AS tn, e.kind AS kind, e.state AS state"
+                }
+            };
+            let edges = self.engine.write(&mut c, edges_q, ep)?;
+            for row in &edges.rows {
+                let kind = parse_edge_kind(&as_str(&row[4]).unwrap_or_default());
+                if !matches!(kind, EdgeKind::Link | EdgeKind::Embed | EdgeKind::Crosslink) {
+                    continue;
+                }
+                let state = parse_reference_state(&as_str(&row[5]).unwrap_or_default());
+                let ok = filters
+                    .map(|f| {
+                        f.edge_type.map(|et| et == kind).unwrap_or(true)
+                            && f.state.map(|st| Some(st) == state).unwrap_or(true)
+                            && f.target
+                                .as_ref()
+                                .map(|(td, tn)| {
+                                    as_str(&row[2]).as_deref() == Some(td.0.as_str())
+                                        && as_str(&row[3]).as_deref() == Some(tn.0.as_str())
+                                })
+                                .unwrap_or(true)
+                    })
+                    .unwrap_or(true);
+                if ok {
+                    matching_edge_sources.insert((
+                        as_str(&row[0]).unwrap_or_default(),
+                        as_str(&row[1]).unwrap_or_default(),
+                    ));
+                }
+            }
+        }
+
+        let node_kind_filter = filters.and_then(|f| f.node_kind);
+        let mut freq: HashMap<String, usize> = HashMap::new();
+        for row in &nodes.rows {
+            let doc = as_str(&row[0]).unwrap_or_default();
+            let id = as_str(&row[1]).unwrap_or_default();
+            let Some(text) = by_doc.get_mut(&doc) else {
+                continue;
+            };
+            let kind = parse_node_kind(&as_str(&row[2]).unwrap_or_default());
+            if let Some(wanted) = node_kind_filter {
+                if kind != wanted {
+                    continue;
+                }
+            }
+            if needs_edges && !matching_edge_sources.contains(&(doc.clone(), id)) {
+                continue;
+            }
+            if let Some(v) = as_str(&row[3]) {
+                text.push(' ');
+                text.push_str(&v);
+            }
+            if let Some(f) = as_str(&row[4]) {
+                text.push(' ');
+                text.push_str(&f);
+            }
+        }
+
+        for text in by_doc.values() {
+            for token in tokenize(text) {
+                if exclude.contains(&token) {
+                    continue;
+                }
+                *freq.entry(token).or_insert(0) += 1;
+            }
+        }
+        let mut ranked: Vec<(String, usize)> = freq.into_iter().collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        Ok(ranked)
     }
 
     pub async fn rag_stream(
@@ -4819,13 +5180,9 @@ fn validate_rag_options(query: &str, options: &RagQueryOptions) -> SpikeResult<(
                 "multiQuery.n must be a positive integer".into(),
             )));
         }
-        if mq.enabled {
-            // Explicit refusal (the close-out's "implement or refuse"): the
-            // adapter has no deterministic expansion yet.
-            return Err(SpikeError::Store(StoreError::ValidationError(
-                "multiQuery is not supported by the adapter yet".into(),
-            )));
-        }
+        // `n == 1` is a legal no-op fan-out (one variant); expansion itself
+        // reports `MultiQueryExpansionFailed` when `n > 1` and there is no
+        // distinct term to append (§4.5.3 / FS-19).
     }
     if let Some(true) = options.binary_first_pass {
         if options.binary_candidate_pool == Some(0) {

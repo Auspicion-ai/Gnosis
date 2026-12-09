@@ -687,8 +687,9 @@ async fn vector_search_does_not_leak_vectors_across_wikis() {
 /// RED today: `rag_query` parses `multi_query` only for validation and never
 /// fans out, so the enabled and disabled results are identical (not a strict
 /// superset).
+/// **U9 (2026-12-09): GREEN** — the adapter now expands and merges; the "RED
+/// today" sentence is kept as the authoring record.
 #[tokio::test]
-#[ignore = "multiQuery is explicitly refused by the adapter (documented gap)"]
 async fn multi_query_fan_out_is_not_ignored() {
     let store = Arc::new(Store::new());
     let w = new_wiki(&store, "w").await;

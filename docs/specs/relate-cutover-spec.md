@@ -1043,3 +1043,107 @@ rows), populate hybrid-mode `citations`, add an adapter-side source probe for
 which the retired legacy probe cannot measure), and re-derive the tracker evidence rows
 that `docs/pending.md`'s `CUTOVER-EVIDENCE-RE-DERIVATION` still owns
 (items 1–3 and 5–6; item 4 is closed as obsolete in this pass).
+
+## 21. U9 landed (2026-12-09) — `multiQuery`, hybrid citations, the atomicity probe, and the graph-leg performance fix
+
+**`multiQuery` is implemented.** The adapter ports the landed legacy algorithm
+(git `7cd23b8^:src/store/mod.rs`: `expand_query_variants`, `term_popularity`, and
+`rag_query`'s fan-out/merge), with the same semantics:
+
+1. **Validate first.** `multiQuery.n == 0` stays the FS-3
+   `ValidationError`; the old blanket "not supported" refusal is gone, and
+   `n == 1` is a legal no-op (one variant).
+2. **Expand deterministically.** Build `term_popularity` over the **scoped
+   wiki's** documents and nodes — title/tags/node value/`factKey`, tokenized,
+   frequency-descending with alphabetical ties, excluding tokens already in the
+   query (the `options.filters` node-kind/edge predicates are applied as the
+   legacy `node_matches_filters` did). Append successive terms to the running
+   variant, so variant *i* is the original query plus the first *i* terms.
+3. **Fail honestly.** With `n > 1` and no distinct term to add, return
+   `MultiQueryExpansionFailed` (FS-19); otherwise pad the last variant to `n`.
+4. **Run the chosen mode per variant.** All four modes are fanned out (Graph's
+   own leg ignores the query text, exactly as the legacy fan-out did).
+5. **Merge.** Results merge by stable `(documentId, nodeId)` identity in
+   **first-seen** variant order; citations merge by the same rule (deduped).
+   The trace is the **first** variant's; compression is applied **once** after
+   the merge against the caller's query; `blocked_by` appears only when the
+   merged (compressed) result set is empty and at least one variant was blocked.
+   The count bound (`P-TP-1`) is deliberately not applied to the multi-query
+   path, since fan-out may exceed `top_k` (the register's `P-TP-1` excludes it).
+
+**Un-ignored rows.** The three pinned rows whose only reason was the refusal are
+enabled and green, with no assertion weakened:
+`tests/relate_port_rag_query_integration.rs::rag_query_multi_query_empty_wiki_is_expansion_failed`,
+`…::rag_stream_multi_query_empty_wiki_emits_error_chunk`, and
+`tests/relate_port_retrieval_stack_integration.rs::multi_query_fan_out_is_not_ignored`
+(the last proves the enabled distinct-identity set is a **strict superset** of the
+single-shot set). The binary-vector-field ignore stays (relate has no binary
+field, so `binaryFirstPass` legitimately degrades to the full search), and the
+ported determinism twin stays `#[ignore]`d as an exact duplicate of the non-port
+target (its reason is now the 40×48 fixture's ~4-minute cost, dominated by
+seeding, not a query-path failure).
+
+**Hybrid citations.** `mode: Hybrid` now populates `citations` from its graph
+leg — the union of the legs' cited `(documentId, nodeId)` keys with the same
+first-seen dedup rule Graph mode uses (the lexical and vector legs cite nothing).
+The hybrid branch reads the graph query (through the per-query snapshot, not the
+key-only `graph_leg`), so the fact nodes the `reference`→`fact` walk resolves are
+reported exactly once. The positive witness
+`tests/relate_port_rag_query_integration.rs::rag_query_hybrid_mode_populates_and_dedups_citations`
+runs `multiQuery: n = 3` so the same citation arrives from every variant and pins
+the merge-level dedup as well. The §20 residual "hybrid citations are empty" is
+closed.
+
+**The adapter-side atomicity probe.** The U8 note owed a replacement for the
+retired legacy shard-lock source probes (`checked_operation_bodies_are_atomic_over_one_write_guard`,
+`atomicity_probe_instruments_…`), which measured a surface the adapter does not
+have. `tests/relate_port_store.rs::adapter_begin_commit_and_change_lock_are_atomic_under_contention`
+now exercises the adapter's actual critical section — `RelateStore`'s
+`change_lock` plus a relate explicit transaction (`begin()` … `commit()`) with
+the `:Change` row written inside it (`update_document_meta_changed`, C-3) —
+under real multi-thread contention. Its claim, in three parts: (i) **no lost
+update** — `N` mutations to distinct documents all commit and every payload
+lands; (ii) **no duplicate or missing journal token** — the returned tokens are
+exactly the rows of `changes_since(prior)`, contiguous `prior+1 …= prior+N`, and
+the change head advances by exactly `N`; (iii) **one winner per stale base** —
+two contenders from the same stale revision yield exactly one success and one
+`ConflictError`, the refused call writes no `:Change` row, and the revision moves
+once. (The durable instance costs the same three properties; the durable half
+stays the live battery's, as `A2_SKIPPED_DURABLE_MERGE` states.)
+
+**Performance.** `tests/rag_query_integration.rs::graph_hybrid_ordering_is_deterministic`
+(40 stores × 48 chains × 31 queries per mode) took **769.47 s (12 m 49 s)** before
+this unit and **260.12 s (4 m 20 s)** after. The cost was in the graph leg:
+`graph_walk` opened a **fresh relate connection per node** and re-queried that
+node plus its first reference edge on every hop, so a 48-root graph/hybrid query
+issued ~145 queries and ~145 connections — multiplied by 2,480 queries. The fix
+is a per-`ragQuery` `GraphSnapshot` (two scans: every `N` node's
+kind/value/target and every reference `Edge` in `ord` order), built **once** and
+reused across every multi-query variant and the hybrid leg; the walk is then pure
+in-memory work. The measured per-store breakdown after the fix is ~5.0–5.3 s of
+fixture seeding (48 chains through `create_document`/`update_document`) plus
+~1.08 s for the 62 queries, so the adapter's query path itself fell from roughly
+**~560 s to ~43 s** across the 40 stores. The remaining 260 s is the test's own
+seeding count — unchanged, as required (48 chains, 40 stores, 30 identical
+reruns, both modes; no assertion or iteration removed). The ported twin
+`tests/relate_port_rag_query_integration.rs::graph_hybrid_ordering_is_deterministic`
+stays `#[ignore]`d as an exact duplicate of the non-port target; its reason is
+updated to the measured fixture cost rather than a query-path failure.
+
+**Measured.** Full suite **829 / 0 / 2** on 55 targets; moved targets
+**289 / 0 / 2**. Delta arithmetic: full `824 + 3 (the un-ignored multiQuery
+rows) + 2 (new hybrid-citations and atomicity tests) = 829` passed, `5 − 3 = 2`
+ignored (the binary-field case and the duplicate determinism twin); moved
+`284 + 3 + 2 = 289` passed, same 2 ignored. `cargo build`,
+`cargo clippy --all-targets` and `cargo fmt --check` clean; no leftover
+processes.
+
+**Residuals.** (1) `docs/pending.md`'s `P-9` re-derives on the adapter and stays
+**OPEN** (F2-owned): `set_node_embedding` accepts non-finite components. (2)
+`U5-ADV-3`'s `Degraded` + `embedding:true` + generic `lastError` sentence survives
+on the adapter (`src/relate/port.rs:605-633`) and stays **OPEN** as the
+user-deferred golden move. (3) `U5-ADV-4` is re-derived **CLOSED**: the adapter
+surfaces relate-open and lexical-rebuild failures (boot stderr + `exit(1)`
+before the bind; the maintenance route's own error body). (4) The named U2
+remainder — change rows for plain fact/triple/reference/embed/community
+mutations — is untouched by this unit.

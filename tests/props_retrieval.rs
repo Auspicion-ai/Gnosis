@@ -733,11 +733,9 @@ async fn p_sm_1_no_cross_wiki_leak_across_all_modes() {
                 }
             }
         }
-        // Multi-query is not implemented by the relate adapter yet (it answers
-        // `ValidationError("multiQuery is not supported by the adapter yet")`);
-        // U8 §20 records it as a residual, and `p_sm_4` pins the current
-        // behaviour explicitly rather than asserting a claim the adapter cannot
-        // honour.
+        // U9 (2026-12-09): multi-query is implemented; the dedup-across-variants
+        // claim lives in `p_sm_4` (this row stays scoped to the scoped-wiki
+        // purity of the four modes).
         if !failures.is_empty() {
             break;
         }
@@ -1042,9 +1040,18 @@ async fn p_sm_3_repeat_query_and_stream_are_element_wise_stable() {
         };
         assert_stable(&store, &w, opts, &mut failures).await;
     }
-    // Multi-query is not implemented by the adapter yet (U8 §20 residual; the
-    // explicit pin lives in `p_sm_4`), so this row's stability claim covers the
-    // four landed modes and the parent-expansion shape.
+    // U9 (2026-12-09): multi-query with a succeeding expansion is stable too
+    // (the U8 note's "multi-query excluded" clause is retired).
+    let opts = RagQueryOptions {
+        top_k: Some(7),
+        mode: Some(QueryMode::Flat),
+        multi_query: Some(MultiQueryOptions {
+            enabled: true,
+            n: 2,
+        }),
+        ..Default::default()
+    };
+    assert_stable(&store, &w, opts, &mut failures).await;
     // expand: Parent — parent payload must be stable too.
     let opts = RagQueryOptions {
         top_k: Some(7),
@@ -1097,12 +1104,12 @@ async fn p_sm_4_dedup_across_fused_legs_and_variants() {
     );
     let (_fdoc, _fnid, rdoc, rnid) = seed_ref_to_fact(&store, &w).await;
 
-    // Multi-query is NOT implemented by the relate adapter yet (U8 §20): the
-    // adapter answers a `ValidationError` naming the gap. This is an explicit
-    // pin, never a silent skip — when U9 implements expansion this assertion
-    // reddens, and the dedup-across-variants claim must be re-enabled here.
+    // U9 (2026-12-09): multi-query is implemented. The register's P-SM-4
+    // generator only runs it where a distinct expansion term exists; this
+    // corpus has "shared"/"term" beyond the query "alpha", so n ∈ {1,2,3}
+    // must expand, merge each key once across variants, and dedup citations.
     for n in [1u64, 2u64, 3u64] {
-        let err = store
+        let res = store
             .rag_query(
                 "alpha",
                 &RagQueryOptions {
@@ -1114,11 +1121,25 @@ async fn p_sm_4_dedup_across_fused_legs_and_variants() {
                 },
             )
             .await
-            .expect_err("multiQuery is a known adapter gap (U8 §20)");
-        if !matches!(&err, StoreError::ValidationError(m) if m.contains("multiQuery")) {
+            .unwrap_or_else(|e| panic!("multi-query n={n} must expand on this corpus, got {e:?}"));
+        let keys = result_keys(&res);
+        if !all_distinct(&keys) {
             failures.push(format!(
-                "multi-query n={n}: expected the named unimplemented-gap ValidationError, got {err:?}"
+                "multi-query n={n}: results not a set across variants: {keys:?}"
             ));
+        }
+        if !all_distinct(&res.citations) {
+            failures.push(format!(
+                "multi-query n={n}: citations not deduped across variants: {:?}",
+                res.citations
+            ));
+        }
+        for (cd, _cn) in &res.citations {
+            if owning_wiki(&store, cd).await != w {
+                failures.push(format!(
+                    "multi-query n={n}: citation {cd:?} leaked outside the scoped wiki"
+                ));
+            }
         }
     }
     // Disabled multi-query hybrid — every merged key distinct.

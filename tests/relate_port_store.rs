@@ -21,7 +21,7 @@
 
 use std::sync::Arc;
 
-use gnosis::relate::PortStore as Store;
+use gnosis::relate::{PortStore as Store, RelateStore, SpikeError};
 use gnosis::{
     CreateDocumentRequest, DocState, DocumentId, Edge, EdgeKind, Graph, ListDocumentsFilter, Node,
     NodeId, NodeKind, ReferenceState, StoreError, UpdateDocumentRequest, WikiId,
@@ -1508,5 +1508,204 @@ async fn concurrent_update_same_base_exactly_one_succeeds() {
     assert_eq!(
         conflicted, 1,
         "the loser must be rejected with ConflictError (HTTP 409)"
+    );
+}
+
+/// U9 / §5.2 note 2 — the **adapter-side atomicity probe** the U8 close-out owed.
+///
+/// The retired legacy probes (`checked_operation_bodies_are_atomic_over_one_
+/// write_guard`, `atomicity_probe_instruments_…`) measured the in-memory shard
+/// write guard / `commit_locked` / `gather_snapshot` shape, which the adapter does
+/// not have. The adapter's mutation critical section is instead
+/// `RelateStore`'s `change_lock` plus a relate explicit transaction
+/// (`connection().begin()` … `commit()`) with the `:Change` row written **inside**
+/// that same transaction (`update_document_meta_changed`, C-3). This probe
+/// exercises that shape behaviourally under real multi-thread contention:
+///
+/// 1. `N` mutations to **distinct** documents all commit (no lost update: every
+///    revision moves and every payload lands), and the tokens they get back are
+///    the journal rows' own `seq`s — **distinct, contiguous, none duplicated or
+///    missing** (`changes_since(prior)` is exactly `prior+1 ..= prior+N`).
+/// 2. Two mutations racing from the **same stale base** produce exactly **one**
+///    winner and one `ConflictError`; the refused call appends no journal row and
+///    moves no revision, so the change feed advances by exactly one.
+///
+/// This is the in-memory instance; a durable instance costs the same three
+/// properties (the row's `seq` is its commit's own bookmark), and the durable
+/// half stays the live battery's, exactly as `A2_SKIPPED_DURABLE_MERGE` states.
+#[test]
+fn adapter_begin_commit_and_change_lock_are_atomic_under_contention() {
+    /// A valid Provident graph (one content node, one doc-head, one doc-end) whose
+    /// ids belong to the document being mutated.
+    fn graph_for(doc: &DocumentId, value: &str) -> Graph {
+        let n1 = Node {
+            document_id: doc.clone(),
+            node_id: NodeId("n1".into()),
+            kind: NodeKind::Content,
+            value: Some(value.into()),
+            fact_key: None,
+            target: None,
+        };
+        Graph {
+            nodes: vec![n1.clone()],
+            edges: vec![
+                Edge {
+                    source: (doc.clone(), NodeId("ROOT".into())),
+                    target: (doc.clone(), n1.node_id.clone()),
+                    kind: EdgeKind::DocHead,
+                    state: None,
+                    cross_wiki: false,
+                    relation_type: None,
+                },
+                Edge {
+                    source: (doc.clone(), n1.node_id.clone()),
+                    target: (doc.clone(), NodeId("END".into())),
+                    kind: EdgeKind::DocEnd,
+                    state: None,
+                    cross_wiki: false,
+                    relation_type: None,
+                },
+            ],
+        }
+    }
+
+    let store = Arc::new(RelateStore::open_memory(2).expect("adapter open"));
+    let w = store.create_wiki("w").expect("wiki").wiki_id;
+
+    const N: usize = 8;
+    let mut docs = Vec::new();
+    for i in 0..N {
+        docs.push(
+            store
+                .create_document(&w, &format!("doc-{i}"), &[], None)
+                .expect("create"),
+        );
+    }
+    // The setup's own writes (schema/create) are not change rows; the mutation
+    // journal starts from this head.
+    let prior = store.change_epoch();
+
+    // (1) N distinct-document mutations, all released together.
+    let barrier = Arc::new(std::sync::Barrier::new(N));
+    let handles: Vec<_> = docs
+        .iter()
+        .map(|created| {
+            let s = Arc::clone(&store);
+            let b = Arc::clone(&barrier);
+            let id = created.document_id.clone();
+            let base = created.revision;
+            let title = format!("updated-{}", id.0);
+            std::thread::spawn(move || {
+                b.wait();
+                s.update_document_meta_changed(
+                    &id,
+                    &graph_for(&id, &title),
+                    &[],
+                    base,
+                    Some(&title),
+                    None,
+                )
+            })
+        })
+        .collect();
+
+    let mut tokens = Vec::new();
+    for h in handles {
+        let (doc, seq) = h
+            .join()
+            .expect("mutation thread did not panic")
+            .expect("each distinct-document mutation commits");
+        assert_eq!(
+            doc.revision, 1,
+            "no lost update: every distinct document's revision moved"
+        );
+        assert_eq!(
+            doc.title,
+            format!("updated-{}", doc.document_id.0),
+            "no lost update: every mutation's payload landed"
+        );
+        tokens.push(seq);
+    }
+    tokens.sort_unstable();
+    let expected: Vec<u64> = (prior + 1..=prior + N as u64).collect();
+    assert_eq!(
+        tokens, expected,
+        "no duplicate/missing token: each mutation returns its own commit's seq"
+    );
+    let rows = store.changes_since(prior).expect("change feed");
+    let row_seqs: Vec<u64> = rows.iter().map(|r| r.seq).collect();
+    assert_eq!(
+        row_seqs, expected,
+        "the journal holds exactly one row per mutation, contiguous and unique"
+    );
+    assert_eq!(
+        store.change_epoch(),
+        prior + N as u64,
+        "the change head advanced by exactly N"
+    );
+
+    // (2) Two contenders from one stale base: one winner, one conflict.
+    let target = docs[0].document_id.clone();
+    let base = store
+        .get_document(&target)
+        .expect("read")
+        .expect("exists")
+        .revision;
+    let before = store.change_epoch();
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let handles: Vec<_> = ["winner-a", "winner-b"]
+        .into_iter()
+        .map(|title| {
+            let s = Arc::clone(&store);
+            let b = Arc::clone(&barrier);
+            let id = target.clone();
+            std::thread::spawn(move || {
+                b.wait();
+                s.update_document_meta_changed(
+                    &id,
+                    &graph_for(&id, title),
+                    &[],
+                    base,
+                    Some(title),
+                    None,
+                )
+            })
+        })
+        .collect();
+
+    let mut wins = 0usize;
+    let mut conflicts = 0usize;
+    for h in handles {
+        match h.join().expect("contender thread did not panic") {
+            Ok((doc, seq)) => {
+                wins += 1;
+                assert_eq!(
+                    seq,
+                    before + 1,
+                    "the winner's token is its own commit's seq"
+                );
+                assert_eq!(doc.revision, base + 1, "the winner moved the revision once");
+            }
+            Err(SpikeError::Store(StoreError::ConflictError)) => conflicts += 1,
+            Err(other) => panic!("unexpected contention outcome: {other:?}"),
+        }
+    }
+    assert_eq!(
+        (wins, conflicts),
+        (1, 1),
+        "exactly one winner per stale base (§4.1.4); the loser is ConflictError"
+    );
+    let rows = store.changes_since(before).expect("change feed");
+    assert_eq!(
+        rows.len(),
+        1,
+        "a refused stale-base mutation writes no :Change row"
+    );
+    assert_eq!(rows[0].seq, before + 1, "the feed advances by exactly one");
+    let final_doc = store.get_document(&target).expect("read").expect("exists");
+    assert_eq!(
+        final_doc.revision,
+        base + 1,
+        "the losing mutation cannot have applied a second revision bump"
     );
 }

@@ -47,6 +47,10 @@
 //!   injection seam on `RagStore`). They are asserted as *boundary* fail-states
 //!   here (RED via the stub) and flagged in the report for the Implementer to
 //!   wire deterministically (and for the §5.1 transport seam to surface).
+//!   **U9 (2026-12-09): `MultiQueryExpansionFailed` is now driven from the typed
+//!   surface** — the adapter implements the expansion, and the two
+//!   `multi_query_empty_wiki` cells run (no longer ignored); the rest of this
+//!   bullet stays the RED-stage record for the still-reserved variants.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -417,7 +421,6 @@ async fn rag_query_multi_query_n_zero_is_validation_error() {
 /// (§4.5.3/§4.6.1). This is the one engine-internal fail-state that a typed
 /// test can drive with no seam.
 #[tokio::test]
-#[ignore = "multiQuery is explicitly refused by the adapter (documented gap)"]
 async fn rag_query_multi_query_empty_wiki_is_expansion_failed() {
     let store = Arc::new(Store::new());
     // An empty wiki: created but carrying no documents, so `term_popularity`
@@ -450,7 +453,6 @@ async fn rag_query_multi_query_empty_wiki_is_expansion_failed() {
 /// the same `MultiQueryExpansionFailed` fail-state to an `Error` chunk. `rag_stream`
 /// calls `rag_query` and maps its `Err` to `RagChunk::Error`, then `Done`.
 #[tokio::test]
-#[ignore = "multiQuery is explicitly refused by the adapter (documented gap)"]
 async fn rag_stream_multi_query_empty_wiki_emits_error_chunk() {
     let store = Arc::new(Store::new());
     let w = new_wiki(&store, "empty").await;
@@ -817,6 +819,50 @@ async fn rag_query_hybrid_mode_merges_three_distinct_legs() {
             .iter()
             .any(|r| r.document_id == rdoc && r.node_id == rnid),
         "graph leg must contribute"
+    );
+}
+
+/// U9 — `mode: Hybrid` must populate `citations` with the same rule Graph mode
+/// uses: the union of the legs' cited `(documentId, nodeId)` keys, deduped in
+/// first-seen order. Only the graph leg cites (the lexical/vector legs cite
+/// nothing), so the citation is the fact node the `reference`→`fact` walk
+/// reaches. The fan-out below (`multiQuery: n = 3`) makes each variant report the
+/// same citation, so this also pins the merge-level dedup: a key appears once.
+#[tokio::test]
+async fn rag_query_hybrid_mode_populates_and_dedups_citations() {
+    let store = Arc::new(Store::new());
+    let w = new_wiki(&store, "w").await;
+    let (fdoc, fnid, _rdoc, _rnid) = seed_ref_to_fact(&store, &w).await;
+    ready(&store);
+
+    let res = store
+        .rag_query(
+            "canonical-value",
+            &RagQueryOptions {
+                wiki_id: Some(w),
+                top_k: Some(10),
+                mode: Some(QueryMode::Hybrid),
+                multi_query: Some(MultiQueryOptions {
+                    enabled: true,
+                    n: 3,
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    assert!(
+        res.citations.contains(&(fdoc, fnid)),
+        "hybrid mode must surface the graph leg's cited fact node (§4.3.2)"
+    );
+    let mut deduped = res.citations.clone();
+    deduped.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    deduped.dedup();
+    assert_eq!(
+        deduped.len(),
+        res.citations.len(),
+        "hybrid citations are deduped across legs and multi-query variants"
     );
 }
 
@@ -1192,7 +1238,7 @@ async fn rag_query_graph_mode_blocked_by_only_on_empty_results() {
 /// query term matches nothing), so the returned hits are precisely the graph-leg
 /// roots and the tie-break rule is what a deterministic merge must enforce.
 #[tokio::test]
-#[ignore = "adapter Cypher path: the 40x48-chain fixture exceeds the harness time budget; determinism is covered by graph_query's sort + RRF parity"]
+#[ignore = "duplicate of tests/rag_query_integration.rs::graph_hybrid_ordering_is_deterministic; the 40x48 fixture is ~4 min (dominated by seeding, not the query path) — the non-port target runs it in the full suite"]
 async fn graph_hybrid_ordering_is_deterministic() {
     const CHAINS: usize = 48; // many roots → several reference-root docs share a shard (the unordered-HashMap hazard)
     const TOP_K: usize = 4; // few relative to CHAINS → the top_k boundary cuts the tie deep inside a shared shard

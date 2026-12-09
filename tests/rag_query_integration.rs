@@ -42,6 +42,10 @@
 //!   injection seam on `RagStore`). They are asserted as *boundary* fail-states
 //!   here (RED via the stub) and flagged in the report for the Implementer to
 //!   wire deterministically (and for the §5.1 transport seam to surface).
+//!   **U9 (2026-12-09): `MultiQueryExpansionFailed` is now driven from the typed
+//!   surface** — the adapter implements expansion, so the two
+//!   `multi_query_empty_wiki` cells assert the FS-19 contract again; the rest of
+//!   this bullet stays the RED-stage record for the still-reserved variants.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -410,11 +414,9 @@ async fn rag_query_multi_query_n_zero_is_validation_error() {
 /// (§4.5.3/§4.6.1). This is the one engine-internal fail-state that a typed
 /// test can drive with no seam.
 ///
-/// **U8 §20 residual:** the relate adapter does not implement query expansion
-/// yet — it answers `ValidationError("multiQuery is not supported by the
-/// adapter yet")`. The pin below names that current behaviour explicitly; when
-/// the adapter implements expansion this test reddens and the FS-19 assertion
-/// must be restored.
+/// **U9 (2026-12-09):** the adapter now implements expansion, so the FS-19
+/// assertion below is the restored contract; the U8 refusal pin is the dated
+/// record.
 #[tokio::test]
 async fn rag_query_multi_query_empty_wiki_is_expansion_failed() {
     let store = Arc::new(Store::new());
@@ -437,9 +439,10 @@ async fn rag_query_multi_query_empty_wiki_is_expansion_failed() {
         )
         .await
         .unwrap_err();
-    assert!(
-        matches!(&err, StoreError::ValidationError(m) if m.contains("multiQuery")),
-        "the adapter's current multi-query gap is named explicitly (U8 §20), got {err:?}"
+    assert_eq!(
+        err,
+        StoreError::MultiQueryExpansionFailed,
+        "multi-query fan-out with no distinct term to add must fail (FS-19)"
     );
 }
 
@@ -464,18 +467,19 @@ async fn rag_stream_multi_query_empty_wiki_emits_error_chunk() {
                 ..Default::default()
             },
         )
-        .await;
-    // U8 §20 residual: the adapter does not implement query expansion yet, so
-    // the stream surface answers the same named `ValidationError` the query
-    // surface does (it does not open a stream). When expansion lands this
-    // reddens and the FS-19 `Error`-chunk assertion must be restored.
-    let err = match stream {
-        Ok(_) => panic!("the adapter's multi-query gap is surfaced up front"),
-        Err(e) => e,
-    };
+        .await
+        .expect("the stream opens; the expansion failure arrives as an Error chunk");
+    let chunks: Vec<RagChunk> = stream.collect().await;
     assert!(
-        matches!(&err, StoreError::ValidationError(m) if m.contains("multiQuery")),
-        "the adapter's current multi-query gap is named explicitly, got {err:?}"
+        chunks
+            .iter()
+            .any(|c| matches!(c, RagChunk::Error(StoreError::MultiQueryExpansionFailed))),
+        "stream must emit the MultiQueryExpansionFailed Error chunk (§4.6.1)"
+    );
+    assert_eq!(
+        chunks.last(),
+        Some(&RagChunk::Done),
+        "stream closes after the error chunk"
     );
 }
 
