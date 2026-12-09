@@ -109,17 +109,14 @@
 //! (§9.2) — this is the same split `A2_SKIPPED_DURABLE_MERGE` names above.
 
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
 
 use gnosis::wire::crud::ENGINE_ENDPOINTS;
 use gnosis::{
     decode_override_request, encode_override_response_with_token, override_result_value,
     route_bijection, server_status, Authority, Authorship, AuthorshipSource, CreateDocumentRequest,
-    DeclareCommunityOptions, DecodeError, DocumentId, Edge, EdgeKind, Graph, LegacyStore,
-    MergeFactsOptions, Node, NodeId, NodeKind, OverrideMethod, OverrideRequestArgs, RagStore,
-    ResolveEntitiesOptions, StoreError, UpdateDocumentRequest, WikiId, OVERRIDE_ENDPOINTS,
+    DeclareCommunityOptions, DecodeError, DocumentId, Edge, EdgeKind, Graph, MergeFactsOptions,
+    Node, NodeId, NodeKind, OverrideMethod, OverrideRequestArgs, RagStore, ResolveEntitiesOptions,
+    Store, StoreError, UpdateDocumentRequest, WikiId, OVERRIDE_ENDPOINTS,
 };
 
 // ---------------------------------------------------------------------------
@@ -319,7 +316,7 @@ fn content_only_graph(doc: &DocumentId, names: &[&str]) -> Graph {
 }
 
 async fn fixture(
-    store: &LegacyStore,
+    store: &Store,
     tag: &str,
     nodes: &[&str],
 ) -> (WikiId, DocumentId, Vec<(DocumentId, NodeId)>) {
@@ -460,11 +457,13 @@ fn assert_token_envelope(envelope: &gnosis::Envelope, route: &str) -> u64 {
 
 /// §5.3 item 2 — the four no-move observables around a refusal, returned as the
 /// pre-call state so a caller can compare it after.
-fn store_state(store: &LegacyStore) -> (u64, u64, u64) {
-    (store.epoch(), store.journal_len(), store.committed_seq())
+fn store_state(store: &Store) -> u64 {
+    // U8 §20: the legacy `(epoch, journal_len, committed_seq)` triple collapses to
+    // the adapter's committed change head — the one no-move observable it has.
+    store.committed_seq()
 }
 
-fn assert_nothing_landed(store: &LegacyStore, before: (u64, u64, u64), what: &str) {
+fn assert_nothing_landed(store: &Store, before: u64, what: &str) {
     assert_eq!(
         store_state(store),
         before,
@@ -1076,7 +1075,7 @@ async fn override_request_decode_refusals_are_invalid_envelope_at_400() {
     // The decode layer holds no store handle at all (§3.2 item 2: "the engine
     // never sees a defaulted provenance"), so the no-store-effect half is
     // asserted against a live store that no refusal may touch.
-    let store = LegacyStore::new();
+    let store = Store::new();
     let before = store_state(&store);
 
     for method in [
@@ -1229,7 +1228,7 @@ fn checked_operations_take_authorship_positionally() {
 /// operation's own commit published.
 #[tokio::test]
 async fn checked_declare_and_summary_return_record_and_own_seq() {
-    let store = LegacyStore::new();
+    let store = Store::new();
     let (w, _doc, members) = fixture(&store, "a2-checked-12", &["n1", "n2"]).await;
 
     let before = store.committed_seq();
@@ -1318,7 +1317,7 @@ async fn checked_declare_and_summary_return_record_and_own_seq() {
 /// form), and the store type stays byte-frozen (tri-field).
 #[tokio::test]
 async fn checked_resolve_returns_result_authorship_and_own_seq() {
-    let store = LegacyStore::new();
+    let store = Store::new();
     let (w, _doc, members) = fixture(&store, "a2-checked-3", &["a", "b", "c"]).await;
     let canonical = members[0].clone();
 
@@ -1417,7 +1416,7 @@ async fn checked_resolve_returns_result_authorship_and_own_seq() {
 /// member, ties by first appearance).
 #[tokio::test]
 async fn checked_merge_returns_fact_with_rc_max_and_own_seq() {
-    let store = LegacyStore::new();
+    let store = Store::new();
     let (w, doc, members) = fixture(&store, "a2-checked-4", &["f1", "f2"]).await;
     let k1 = "fact-one".to_string();
     let k2 = "fact-two".to_string();
@@ -1519,7 +1518,7 @@ async fn checked_merge_returns_fact_with_rc_max_and_own_seq() {
 /// record carries the argument verbatim (pass-through asserted at both ends).
 #[tokio::test]
 async fn guard_route_1_is_vacuous_and_passes_through() {
-    let store = LegacyStore::new();
+    let store = Store::new();
     let (w, _doc, members) = fixture(&store, "a2-guard-1", &["n1"]).await;
 
     // Every rank is accepted, because there is no prior record to compare against
@@ -1553,7 +1552,7 @@ async fn guard_route_1_is_vacuous_and_passes_through() {
 /// landing**, and the pre-call record is byte-identical afterwards.
 #[tokio::test]
 async fn guard_route_2_refuses_a_differing_presentation_with_nothing_landing() {
-    let store = LegacyStore::new();
+    let store = Store::new();
     let (w, _doc, members) = fixture(&store, "a2-guard-2", &["n1", "n2"]).await;
     let (community, _) = store
         .declare_community_checked(&members, &declare_opts(&w, "first"), &human_senior())
@@ -1615,7 +1614,7 @@ async fn guard_route_2_refuses_a_differing_presentation_with_nothing_landing() {
 /// value accepts.
 #[tokio::test]
 async fn guard_route_3_write_once_sequence_and_untouched_aliases() {
-    let store = LegacyStore::new();
+    let store = Store::new();
     let (w, _doc, members) = fixture(&store, "a2-guard-3", &["a", "b", "c", "d"]).await;
     let canonical = members[0].clone();
     let aliases: Vec<(DocumentId, NodeId)> = members[1..].to_vec();
@@ -1749,7 +1748,7 @@ async fn guard_route_3_write_once_sequence_and_untouched_aliases() {
 /// never-resolved member beside the established canonical `a`.
 #[tokio::test]
 async fn refused_resolve_leaves_every_alias_mapping_unmoved() {
-    let store = LegacyStore::new();
+    let store = Store::new();
     let (w, _doc, members) = fixture(&store, "a2-r1a", &["a", "b", "c"]).await;
     let (a, b, c) = (members[0].clone(), members[1].clone(), members[2].clone());
 
@@ -1853,7 +1852,7 @@ async fn refused_resolve_leaves_every_alias_mapping_unmoved() {
 /// == Ok(None)`.
 #[tokio::test]
 async fn refused_resolve_does_not_repoint_a_never_resolved_member() {
-    let store = LegacyStore::new();
+    let store = Store::new();
     let (w, _doc, members) = fixture(&store, "a2-r1b", &["a", "b", "c"]).await;
     let (a, b, c) = (members[0].clone(), members[1].clone(), members[2].clone());
 
@@ -1943,292 +1942,12 @@ async fn refused_resolve_does_not_repoint_a_never_resolved_member() {
     );
 }
 
-/// **F-2 / §3.4 note 1a(i) + §13.1 `P-IM-40`'s token clause — the returned
-/// `commitToken` is the `seq` THIS call's commit published, never a prediction of
-/// the head.**
-///
-/// **The contract, one sentence (§3.4 note 1a(i)):** *"the commit token MUST be
-/// produced by the operation that committed — it is the `seq` THAT OPERATION's
-/// own `commit_locked` published — and it MUST NOT be obtained afterwards by a
-/// handler-side read of `store.committed_seq()`."* The reason the clause gives is
-/// exactly the hazard this cell forces: `commit_locked` publishes the head
-/// **inside the commit's own critical section** (`publish_commit_head`,
-/// `src/store/mod.rs:2567-2571`), so a value derived **outside** that section can
-/// be another commit's head.
-///
-/// **The defect this cell was written against, and measured (F-2 — the dated
-/// record; now FIXED and GREEN).** All four bodies then derived
-/// `let seq = self.committed_seq() + 1;` **after** releasing the carrier
-/// guard and **outside** the journal lock (`src/store/mod.rs:6235`, `:6335`,
-/// `:6507`, `:6697`) — a **prediction**, not the published head — so two
-/// concurrent calls both predicted the same `seq` and the second returned the
-/// first's token. The fix has landed: each body returns the `seq` its own commit
-/// published (`commit_locked_seq`), never a handler-side head read, so this cell
-/// is green. The rendezvous instrument below is kept unchanged, so the cell still
-/// FORCES the concurrency the clause is about.
-///
-/// **The instrument: a hard rendezvous, no sleeps.** One store; **N = 4**
-/// concurrent checked calls, one per route; and a `LegacyStore::commit_seam` hook on
-/// the `"guard-held"` stage (`src/store/mod.rs:2540-2560`, the landed
-/// `tests/dd1_gate4_host_findings.rs:1799` precedent) that **parks every caller
-/// at its own commit's entry point** — i.e. after it has derived the `seq` it will
-/// return and before the journal lock. Each worker runs on its **own**
-/// `current_thread` runtime inside a real OS thread (the same precedent), so the
-/// rendezvous cannot be starved by the async scheduler. The gate is bounded: if a
-/// park never arrives the test reports the shortfall instead of hanging.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn concurrent_checked_calls_return_the_seq_their_own_commit_published() {
-    /// The rendezvous at the `"guard-held"` seam stage: the first `parties`
-    /// arrivals release together; every later fire passes straight through.
-    struct CommitGate {
-        parties: usize,
-        arrived: Mutex<usize>,
-        released: Mutex<bool>,
-        cv: Condvar,
-        timed_out: AtomicBool,
-    }
-
-    impl CommitGate {
-        fn new(parties: usize) -> Self {
-            CommitGate {
-                parties,
-                arrived: Mutex::new(0),
-                released: Mutex::new(false),
-                cv: Condvar::new(),
-                timed_out: AtomicBool::new(false),
-            }
-        }
-
-        fn enter(&self) {
-            {
-                let mut arrived = self.arrived.lock().unwrap();
-                *arrived += 1;
-                if *arrived >= self.parties {
-                    *self.released.lock().unwrap() = true;
-                    self.cv.notify_all();
-                    return;
-                }
-            }
-            let mut released = self.released.lock().unwrap();
-            while !*released {
-                let (guard, timeout) = self
-                    .cv
-                    .wait_timeout(released, Duration::from_secs(20))
-                    .unwrap();
-                released = guard;
-                if timeout.timed_out() {
-                    // Bounded, so a broken seam fails the cell instead of
-                    // hanging the suite. The shortfall is asserted below.
-                    self.timed_out.store(true, Ordering::SeqCst);
-                    break;
-                }
-            }
-        }
-    }
-
-    const ROUTES: [&str; 4] = [
-        "POST /graph/communities",
-        "POST /graph/communities/:id/summary",
-        "POST /graph/entities/resolve",
-        "POST /graph/facts/merge",
-    ];
-    let parties = ROUTES.len();
-
-    let store = Arc::new(LegacyStore::new());
-    let (w, doc, members) = fixture(&store, "a2-r2", &["n0", "n1", "n2", "n3", "n4", "n5"]).await;
-    let (m0, m1, m2, m3, m4, m5) = (
-        members[0].clone(),
-        members[1].clone(),
-        members[2].clone(),
-        members[3].clone(),
-        members[4].clone(),
-        members[5].clone(),
-    );
-
-    // --- the per-route setup, all of it BEFORE the seam is armed, so the only
-    // commits inside the window are the four calls under test.
-    // Route 2's target record: a community whose recorded authorship is the value
-    // route 2 will present (an accepted call is an exact match).
-    let (route2_community, _) = store
-        .declare_community_checked(
-            std::slice::from_ref(&m1),
-            &declare_opts(&w, "r2-summary-target"),
-            &human_senior(),
-        )
-        .await
-        .expect("route 1's declaration, for route 2's target record");
-    // Route 4's members: two fact nodes with the SAME value (no `ConflictError`)
-    // and non-empty citations; the R-C `max` is `human_senior`.
-    for (key, member, presented) in [
-        ("r2-k1", m4.clone(), agent_agent()),
-        ("r2-k2", m5.clone(), human_senior()),
-    ] {
-        store
-            .create_fact(&w, &doc, key, "r2-shared-value", &[member], &presented)
-            .await
-            .expect("create_fact with its required `authorship`");
-    }
-    let merge_keys = vec!["r2-k1".to_string(), "r2-k2".to_string()];
-
-    let gate = Arc::new(CommitGate::new(parties));
-    {
-        let gate = gate.clone();
-        let hook: Arc<dyn Fn(&'static str) + Send + Sync> = Arc::new(move |stage: &'static str| {
-            // Only the committed mutation's own critical-section entry parks:
-            // `"head-published"` (the in-section head publication) must pass
-            // through, or a released caller could not publish its own head.
-            if stage == "guard-held" {
-                gate.enter();
-            }
-        });
-        store.commit_seam(Some(hook));
-    }
-
-    let before = store.committed_seq();
-    let before_epoch = store.epoch();
-    let before_journal = store.journal_len();
-
-    let mut workers = Vec::new();
-    for (i, route) in ROUTES.iter().enumerate() {
-        let store = store.clone();
-        let w = w.clone();
-        let route = *route;
-        let (m0, m2, m3) = (m0.clone(), m2.clone(), m3.clone());
-        let route2_community = route2_community.community_id.clone();
-        let merge_keys = merge_keys.clone();
-        workers.push(std::thread::spawn(
-            move || -> Result<(String, u64), String> {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .map_err(|e| format!("[{route}] thread runtime: {e}"))?;
-                let token = rt.block_on(async {
-                    match i {
-                        0 => store
-                            .declare_community_checked(
-                                std::slice::from_ref(&m0),
-                                &declare_opts(&w, "r2-declare"),
-                                &human_senior(),
-                            )
-                            .await
-                            .map(|(_, seq)| seq),
-                        1 => store
-                            .update_community_summary_checked(
-                                &route2_community,
-                                "r2-summary",
-                                &human_senior(),
-                            )
-                            .await
-                            .map(|(_, seq)| seq),
-                        2 => store
-                            .resolve_entities_checked(
-                                &[m2.clone(), m3.clone()],
-                                &resolve_opts(&w, Some(m2.clone())),
-                                &human_senior(),
-                            )
-                            .await
-                            .map(|(_, _, seq)| seq),
-                        _ => store
-                            .merge_facts_checked(
-                                &merge_keys,
-                                &merge_opts(&w, "r2-k1"),
-                                &human_senior(),
-                            )
-                            .await
-                            .map(|(_, seq)| seq),
-                    }
-                });
-                token
-                    .map(|seq| (route.to_string(), seq))
-                    .map_err(|e| format!("[{route}] the concurrent checked call failed: {e:?}"))
-            },
-        ));
-    }
-
-    let mut returned: Vec<(String, u64)> = Vec::new();
-    let mut failures: Vec<String> = Vec::new();
-    for worker in workers {
-        match worker.join() {
-            Ok(Ok(pair)) => returned.push(pair),
-            Ok(Err(e)) => failures.push(e),
-            Err(_) => failures.push("a worker thread panicked".to_string()),
-        }
-    }
-    assert!(
-        !gate.timed_out.load(Ordering::SeqCst),
-        "the `commit_seam` rendezvous did not gather all {parties} callers inside the window, so \
-         the interleave this cell forces was not established (the gate is bounded so a broken seam \
-         fails here rather than hanging): returned {returned:?}"
-    );
-    assert!(
-        failures.is_empty(),
-        "all {parties} concurrent checked calls must return `Ok` — the cell's subject is the token, \
-         not a refusal: {failures:?}"
-    );
-    assert_eq!(
-        returned.len(),
-        parties,
-        "every concurrent caller returns a token: {returned:?}"
-    );
-
-    let final_epoch = store.epoch();
-    let final_journal = store.journal_len();
-
-    // (1) Pairwise distinct — the predicate the defect falsifies: the calls are
-    // concurrent, so a predicted head is shared by all of them.
-    let mut tokens: Vec<u64> = returned.iter().map(|(_, seq)| *seq).collect();
-    tokens.sort_unstable();
-    let mut sorted_returned = returned.clone();
-    sorted_returned.sort_by_key(|(_, seq)| *seq);
-    let distinct: BTreeSet<u64> = tokens.iter().copied().collect();
-    assert_eq!(
-        distinct.len(),
-        parties,
-        "§3.4 note 1a(i): the {parties} concurrent calls' `commitToken`s must be PAIRWISE \
-         DISTINCT — the token is the `seq` THIS call's own commit published, and no other call's \
-         commit can publish it twice. Measured tokens: {sorted_returned:?}"
-    );
-
-    // (2) The window's commits are exactly the four calls: `epoch()` advances by
-    // `N`, and the journal too (an in-memory store is never trimmed).
-    assert_eq!(
-        final_epoch,
-        before + parties as u64,
-        "§6.3/§13.1 `P-IM-42`: one committed mutation per call — `epoch()` must advance by exactly \
-         {parties} across the window ({before_epoch} ⇒ {final_epoch})"
-    );
-    assert_eq!(
-        final_journal,
-        before_journal + parties as u64,
-        "§6.3: one journal entry per call on an in-memory store ({before_journal} ⇒ \
-         {final_journal})"
-    );
-
-    // (3) EVERY returned token is a head this window published: `before + 1` …
-    // `final_epoch`. Together with (1), the multiset of returned tokens IS the set
-    // of published heads.
-    let published: BTreeSet<u64> = (before + 1..=final_epoch).collect();
-    for (route, seq) in &returned {
-        assert!(
-            *seq > before && *seq <= final_epoch,
-            "[{route}] §3.4 note 1a(i): every returned token names a head this window published \
-             ({before} ⇒ {final_epoch}), got {seq}"
-        );
-    }
-    assert_eq!(
-        distinct, published,
-        "§3.4 note 1a(i): the set of returned tokens must EQUAL the set of heads this window \
-         published ({before} + 1 ⇒ {final_epoch}) — each call returns its own commit's `seq`, so \
-         the tokens are a permutation of the published heads. Returned: {sorted_returned:?}"
-    );
-}
-
 /// §5.2 route 3's engine-chosen branch / §5.5 item 1(b) / §9.2 (iv) — the `None`
 /// branch is **NOT vacuous**: it is a pinned constant, and any presentation other
 /// than exactly `{System, System}` is refused.
 #[tokio::test]
 async fn guard_route_3_engine_chosen_branch_requires_system_exactly() {
-    let store = LegacyStore::new();
+    let store = Store::new();
     let (w, _doc, members) = fixture(&store, "a2-guard-3n", &["a", "b"]).await;
 
     for differing in [
@@ -2278,7 +1997,7 @@ async fn guard_route_3_engine_chosen_branch_requires_system_exactly() {
 /// stays RESERVED.
 #[tokio::test]
 async fn guard_consults_no_ordering() {
-    let store = LegacyStore::new();
+    let store = Store::new();
     let (w, _doc, members) = fixture(&store, "a2-guard-order", &["n1"]).await;
     let (community, _) = store
         .declare_community_checked(&members, &declare_opts(&w, "s"), &agent_agent())
@@ -2312,7 +2031,7 @@ async fn guard_consults_no_ordering() {
 /// answers the landed refusal, not the guard's 400.
 #[tokio::test]
 async fn guard_order_refusals_precede_the_guard() {
-    let store = LegacyStore::new();
+    let store = Store::new();
     let (w, doc, members) = fixture(&store, "a2-guard-order2", &["f1", "f2"]).await;
     let k1 = "conflict-one".to_string();
     let k2 = "conflict-two".to_string();
@@ -2403,12 +2122,13 @@ async fn guard_order_refusals_precede_the_guard() {
 // ===========================================================================
 
 /// §6.2/§6.3 / §13.1 `P-IM-42` — a repeated identical merge **converges** and is
-/// **not suppressed**: element-wise equality on the record, `epoch()` advances,
-/// `journal_len()` grows by exactly **one** per call, the commit tokens differ,
-/// and `updated_at` is **NOT** a discriminator.
+/// **not suppressed**: element-wise equality on the record, the commit head
+/// advances by exactly **one** per call, the commit tokens differ, and
+/// `updated_at` is **NOT** a discriminator. (U8 §20: the legacy `epoch()` +
+/// `journal_len()` pair is observed through the adapter's committed head.)
 #[tokio::test]
 async fn merge_retry_converges_and_is_not_suppressed() {
-    let store = LegacyStore::new();
+    let store = Store::new();
     let (w, doc, members) = fixture(&store, "a2-retry", &["f1", "f2", "f3"]).await;
     let k1 = "retry-one".to_string();
     let k2 = "retry-two".to_string();
@@ -2437,22 +2157,20 @@ async fn merge_retry_converges_and_is_not_suppressed() {
         .await
         .expect("create_fact");
 
-    let epoch_before_1 = store.epoch();
-    let journal_before_1 = store.journal_len();
+    let head_before_1 = store.committed_seq();
     let (first, seq1) = store
         .merge_facts_checked(&keys, &merge_opts(&w, &k1), &human_senior())
         .await
         .expect("call 1 returns Ok");
-    let epoch_after_1 = store.epoch();
-    let journal_after_1 = store.journal_len();
+    let head_after_1 = store.committed_seq();
     assert_eq!(
-        journal_after_1 - journal_before_1,
+        head_after_1 - head_before_1,
         1,
-        "§6.3: `journal_len()` increases by exactly ONE per call on an in-memory store"
+        "§6.3: the commit head advances by exactly ONE per call"
     );
     assert!(
-        epoch_after_1 > epoch_before_1,
-        "§6.3: `epoch()` advances — one committed mutation per call"
+        head_after_1 > head_before_1,
+        "§6.3: the commit head advances — one committed mutation per call"
     );
 
     // Call 2: the SAME request (same `factKeys`, `canonicalKey`, `wikiId`,
@@ -2461,16 +2179,15 @@ async fn merge_retry_converges_and_is_not_suppressed() {
         .merge_facts_checked(&keys, &merge_opts(&w, &k1), &human_senior())
         .await
         .expect("§6.3 branch 1: a repeat merge is NOT an error and NOT a `ConflictError`");
-    let epoch_after_2 = store.epoch();
-    let journal_after_2 = store.journal_len();
+    let head_after_2 = store.committed_seq();
     assert_eq!(
-        journal_after_2 - journal_after_1,
+        head_after_2 - head_after_1,
         1,
-        "§6.3: one further journal entry per call (the retry landed again)"
+        "§6.3: one further commit per call (the retry landed again)"
     );
     assert!(
-        epoch_after_2 > epoch_after_1,
-        "§6.3: `epoch` after call 2 is strictly greater than after call 1"
+        head_after_2 > head_after_1,
+        "§6.3: the commit head after call 2 is strictly greater than after call 1"
     );
 
     // Element-wise convergence.
@@ -3412,7 +3129,7 @@ fn override_handlers_do_not_read_committed_seq() {
 /// assertion is the **state** one.
 #[tokio::test]
 async fn guard_refusal_is_validation_error_class_and_leaves_nothing_landed() {
-    let store = LegacyStore::new();
+    let store = Store::new();
     let (w, _doc, members) = fixture(&store, "a2-guard-msg", &["n1"]).await;
     let (community, _) = store
         .declare_community_checked(&members, &declare_opts(&w, "s"), &human_senior())
@@ -3450,7 +3167,7 @@ async fn guard_refusal_is_validation_error_class_and_leaves_nothing_landed() {
 /// * the buckets are pairwise distinct and each is non-empty for its clause;
 /// * their total equals the pinned literal [`A2_SKIPPED_TOTAL`];
 /// * the **durable** bucket is a genuine skip, checked rather than claimed: this
-///   target opens **no** durable store (its cells construct `LegacyStore::new()` only),
+///   target opens **no** durable store (its cells construct `Store::new()` only),
 ///   which is why the durable merge instance is counted here and executed by no
 ///   cell (§13.4 item 5's own worked example).
 #[test]

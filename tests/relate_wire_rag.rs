@@ -6,8 +6,8 @@ use std::pin::Pin;
 use gnosis::crud::{encode_crud_request, CrudRequestArgs};
 use gnosis::relate::{wire_handle, wire_handle_async, RelateStore};
 use gnosis::{
-    CrudMethod, Edge, EdgeKind, EmbeddingProvider, Graph, LegacyStore, Node, NodeId, NodeKind,
-    StoreError, UpdateDocumentRequest,
+    CrudMethod, Edge, EdgeKind, EmbeddingProvider, Graph, Node, NodeId, NodeKind, StoreError,
+    UpdateDocumentRequest,
 };
 
 struct FixedProvider(Vec<f32>);
@@ -235,10 +235,4 @@ async fn rag_query_sse_status_maintenance_and_override() {
         hits.iter().any(|h| h.node_id == "a3"),
         "the wire-written node is in the ANN leg"
     );
-}
-
-// Keep the landed store import used so the file also type-checks the trait path.
-#[allow(dead_code)]
-fn _landed() -> LegacyStore {
-    LegacyStore::new()
 }

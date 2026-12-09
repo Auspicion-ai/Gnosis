@@ -154,7 +154,7 @@ use gnosis::wire::status::health;
 use gnosis::{
     generate_declared_secret, request_decode_code, request_decode_status, route_bijection,
     server_status, try_from_declared_bytes, wrap_with_transport_auth, write_secret_line, AuthToken,
-    CreateDocumentRequest, LegacyStore, RagStore, TransportAuthError,
+    CreateDocumentRequest, Store, TransportAuthError,
 };
 
 /// §5.2 — the code is the **pinned discriminable token**, and §5.3 pins its
@@ -485,7 +485,7 @@ async fn stub() -> Response {
 /// §4.4's steps 1–2: register every `route_bijection()` row on one `axum::Router`,
 /// dispatching on the row's verb. The paths are already in axum's `:param`
 /// syntax, so they register verbatim.
-fn register_rows(mut router: Router<Arc<LegacyStore>>, store: Arc<LegacyStore>) -> Router {
+fn register_rows(mut router: Router<Arc<Store>>, store: Arc<Store>) -> Router {
     for (verb_path, _handler) in route_bijection() {
         let path = path_of(verb_path);
         if path == EXEMPT_PATH {
@@ -508,14 +508,14 @@ fn register_rows(mut router: Router<Arc<LegacyStore>>, store: Arc<LegacyStore>) 
 /// The lib-visible half of the bin's own `engine_status_handler`
 /// (`(StatusCode::OK, Json(health(&status)))`): the **real** `HealthReport`
 /// render, so the exempt route's shape is the landed shape (§2.6/§4.5).
-async fn engine_status_handler(State(store): State<Arc<LegacyStore>>) -> Response {
+async fn engine_status_handler(State(store): State<Arc<Store>>) -> Response {
     let status = store.get_engine_status().await;
     let report = health(&status);
     (StatusCode::OK, Json(report)).into_response()
 }
 
 fn test_router() -> Router {
-    register_rows(Router::new(), Arc::new(LegacyStore::new()))
+    register_rows(Router::new(), Arc::new(Store::new()))
 }
 
 /// Serve a router on an ephemeral loopback port and return its address. The bind
@@ -1403,7 +1403,7 @@ async fn layer_covers_every_non_exempt_row_and_the_boot_order_is_five_moves() {
 async fn auth_failure_is_byte_identical_across_the_eleven_presentation_forms() {
     let token = usable_token();
     let token_hex = token_hex(&token);
-    let store = Arc::new(LegacyStore::new());
+    let store = Arc::new(Store::new());
     let wrapped = must_ok(
         wrap_with_transport_auth(register_rows(Router::new(), store.clone()), token),
         "§4.4 item (6): Ok on a usable token",
@@ -1511,8 +1511,7 @@ async fn auth_failure_is_byte_identical_across_the_eleven_presentation_forms() {
          ten forms plus the repeated-header form; the pair family is therefore C(11,2) = 55"
     );
 
-    let epoch_before = store.epoch();
-    let journal_before = store.journal_len();
+    let head_before = store.committed_seq();
 
     let mut probed: Vec<(String, Resp)> = Vec::new();
     for (name, headers) in &forms {
@@ -1737,13 +1736,12 @@ async fn auth_failure_is_byte_identical_across_the_eleven_presentation_forms() {
     }
     cases += 2;
 
-    // §5.1's side-effect clause: the store is never touched, no journal entry is
-    // written, `epoch()` is unmoved.
-    assert_eq!(store.epoch(), epoch_before, "§5.1: `epoch()` is unmoved");
+    // §5.1's side-effect clause: the store is never touched and no commit lands
+    // (U8 §20: the adapter's committed head is the one no-move observable).
     assert_eq!(
-        store.journal_len(),
-        journal_before,
-        "§5.1: no journal entry is written"
+        store.committed_seq(),
+        head_before,
+        "§5.1: the commit head is unmoved"
     );
 
     println!("[P-IM-45][strat:auth-no-oracle] HELD");
@@ -2168,7 +2166,7 @@ async fn auth_secret_lifecycle_frame_encoding_and_triggers() {
     cases += 1;
 
     // ---- the 3 residence sweeps (§7.4; §9.2 (vi)'s LIB-LEVEL half) --------
-    let store = Arc::new(LegacyStore::new());
+    let store = Arc::new(Store::new());
     let wrapped = must_ok(
         wrap_with_transport_auth(register_rows(Router::new(), store.clone()), token_a),
         "§4.4 item (6): Ok on a usable token",
@@ -2398,9 +2396,9 @@ async fn auth_secret_lifecycle_frame_encoding_and_triggers() {
         );
     }
     assert_eq!(
-        store.journal_entries_after(0).len(),
+        store.changes_since(0).expect("change rows").len(),
         0,
-        "§7.4: no token-derived value is written into the journal"
+        "§7.4: no token-derived value is written into the change log"
     );
     assert!(
         !std::fs::read_dir(repo_root().join("src"))
@@ -2772,7 +2770,7 @@ async fn auth_exempt_status_has_no_content() {
     let mut cases: u32 = 0;
 
     // ---- seed the corpus through the LIB API -----------------------------
-    let store = Arc::new(LegacyStore::new());
+    let store = Arc::new(Store::new());
     let wiki = store
         .create_wiki("auth-exempt-probe-wiki")
         .await
@@ -2793,8 +2791,15 @@ async fn auth_exempt_status_has_no_content() {
     assert_ne!(wiki_id, "", "the seeded wiki carries an id");
     assert_ne!(doc_id, "", "the seeded document carries an id");
     // the store is NON-EMPTY by construction — the predicate's own requirement
-    assert!(
-        store.epoch() > 0 || !store.journal_entries_after(0).is_empty(),
+    // (U8 §20: the adapter's non-emptiness witness is the seeded record itself,
+    // not the legacy journal length).
+    assert_eq!(
+        store
+            .get_document(&doc.document_id)
+            .await
+            .expect("read back")
+            .document_id,
+        doc.document_id,
         "§13.1 P-SM-12: the corpus must make the store non-empty before the predicate runs"
     );
 
@@ -2946,13 +2951,13 @@ async fn auth_exempt_status_has_no_content() {
         ("the seeded document id", &doc_id),
         (
             "a journal/`seq` value",
-            &format!("\"seq\":{}", store.journal_len()),
+            &format!("\"seq\":{}", store.committed_seq()),
         ),
         ("the seeded title", "auth-exempt-probe"),
         ("a file path", "src/"),
         (
             "a cursor value",
-            &format!("cursor:{}", store.change_cursor()),
+            &format!("cursor:{}", store.change_cursor().expect("cursor")),
         ),
         // The reach is a length-8 prefix — 32 bits of the secret — for the same
         // reason the other sweeps in this target use it: a one- or two-character
@@ -2979,7 +2984,7 @@ async fn auth_exempt_status_has_no_content() {
     // seeded through the lib API and asserted ABSENT from the exempt body. It is a
     // `∀`-over-the-corpus on ONE subject (the status body), so §13.1 note 2 prices
     // it as ONE case with its per-needle comparisons as sub-checks.
-    let corpus_store = LegacyStore::new();
+    let corpus_store = Store::new();
     let mut corpus_wiki = corpus_store
         .create_wiki("auth-exempt-generated")
         .await
@@ -3019,10 +3024,6 @@ async fn auth_exempt_status_has_no_content() {
             corpus_wiki.wiki_id.to_string(),
         ));
     }
-    generated_needles.push((
-        "the generated corpus's journal length".to_string(),
-        format!("{}", corpus_store.journal_len()),
-    ));
     let exempt_body = probe(addr, "GET", EXEMPT_PATH, &[], "").await.body_str();
     for (what, needle) in &generated_needles {
         assert!(
@@ -3032,7 +3033,7 @@ async fn auth_exempt_status_has_no_content() {
         );
     }
     assert!(
-        corpus_store.journal_len() > 0 || corpus_store.epoch() > 0,
+        corpus_store.get_wiki(&corpus_wiki.wiki_id).await.is_ok(),
         "§13.1 P-SM-12: the generated corpus must leave the store NON-EMPTY, or the absence is a \
          tautology"
     );

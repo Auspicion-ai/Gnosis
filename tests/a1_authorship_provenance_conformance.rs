@@ -1,6 +1,13 @@
 //! **`A1` — the authorship-provenance unit — lib-level conformance layer**
 //! (`tests/a1_authorship_provenance_conformance.rs`).
 //!
+//! **U8 (`relate-cutover-spec.md` §20).** The legacy oracle is gone. The eleven
+//! retained rows run on the relate adapter (`gnosis::Store`). The ten rows that
+//! asserted the retired D-D1 durable artifact and its `commit_seam`/journal
+//! internals (F-3, F-3b, F-3 CAS, F-4b, F-5, S-16, F-1, F-2, F-2b, S-17) retired
+//! with the engine; the authorship-carrier claims they shared are re-proven on
+//! the adapter by `tests/relate_ragstore.rs`.
+//!
 //! TestWriter-derived **from the contract alone**:
 //! `docs/specs/authorship-provenance-spec.md` (§2 the shapes + the order rule +
 //! the reservation, §3 the seven surfaces, §4 the three automatic-path rules,
@@ -160,20 +167,12 @@
 //!   artifact's JSON, so its instance **is** executable and nothing is skipped.
 
 use gnosis::{
-    open_store, Authority, Authorship, AuthorshipSource, CandidateFact, CreateDocumentRequest,
-    DeclareCommunityOptions, DocumentId, Edge, EdgeKind, Graph, LegacyStore, ListFactsFilter,
-    MergeFactsOptions, Node, NodeId, NodeKind, OpenError, RagStore, ResolveEntitiesOptions,
-    StoreConfig, StoreError, UpdateFactRequest, WikiId,
+    Authority, Authorship, AuthorshipSource, CandidateFact, CreateDocumentRequest,
+    DeclareCommunityOptions, DocumentId, Edge, EdgeKind, Graph, ListFactsFilter, MergeFactsOptions,
+    Node, NodeId, NodeKind, RagStore, ResolveEntitiesOptions, Store, StoreError, UpdateFactRequest,
+    WikiId,
 };
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-// The T-2 rendezvous instruments (§4.1 item 4's compare-and-set, driven with the
-// landed `commit_seam` + park pattern — no sleeps, no wall-clock dependence).
-#[cfg(unix)]
-use std::sync::atomic::AtomicBool;
-#[cfg(unix)]
-use std::sync::{Condvar, Mutex};
 
 // ===========================================================================
 // The `Authorship` constructors (the §2.2 shapes, spelled once).
@@ -262,7 +261,7 @@ fn content_only_graph(doc: &DocumentId, names: &[&str]) -> Graph {
     }
 }
 
-async fn apply_graph(store: &LegacyStore, doc: &DocumentId, graph: Graph) {
+async fn apply_graph(store: &Store, doc: &DocumentId, graph: Graph) {
     let cur = store.get_document(doc).await.unwrap();
     store
         .update_document(
@@ -280,7 +279,7 @@ async fn apply_graph(store: &LegacyStore, doc: &DocumentId, graph: Graph) {
 
 /// A wiki + a document + `nodes` content nodes; returns `(wiki, doc, members)`.
 async fn fixture(
-    store: &LegacyStore,
+    store: &Store,
     tag: &str,
     nodes: &[&str],
 ) -> (WikiId, DocumentId, Vec<(DocumentId, NodeId)>) {
@@ -334,11 +333,6 @@ fn list_facts_opts() -> ListFactsFilter {
     }
 }
 
-/// A durable config on `path` (the landed D-D1 seam; the §5 rows' own fixture).
-fn cfg_durable(path: &Path) -> StoreConfig {
-    StoreConfig::durable(path)
-}
-
 // ===========================================================================
 // §2 / §3 — the shapes and the seven-surface parameter set.
 // ===========================================================================
@@ -347,7 +341,7 @@ fn cfg_durable(path: &Path) -> StoreConfig {
 /// and are read back through the surfaces §2.1's table names.
 #[tokio::test]
 async fn a1_s1_carrier_shapes_round_trip_in_process() {
-    let store = Arc::new(LegacyStore::new());
+    let store = Arc::new(Store::new());
     let (w, _doc, members) = fixture(&store, "shape", &["n1", "n2"]).await;
 
     // S-1 — `Community.authorship`.
@@ -429,7 +423,7 @@ async fn a1_s1_carrier_shapes_round_trip_in_process() {
 /// (§3 note 4: no clamping, no upgrading, no engine-chosen rank).
 #[tokio::test]
 async fn a1_s4_all_seven_surfaces_record_verbatim() {
-    let store = Arc::new(LegacyStore::new());
+    let store = Arc::new(Store::new());
     let (w, doc, members) = fixture(&store, "seven", &["n1", "n2"]).await;
     let ranks = [
         system(),
@@ -556,7 +550,7 @@ async fn a1_s4_all_seven_surfaces_record_verbatim() {
 /// fact; the reject path's `Rejection` shape gains no `authorship` field.
 #[tokio::test]
 async fn a1_f6_rejected_candidate_records_nothing() {
-    let store = Arc::new(LegacyStore::new());
+    let store = Arc::new(Store::new());
     let (w, _doc, members) = fixture(&store, "reject", &["n1"]).await;
 
     let outcome = store
@@ -596,7 +590,7 @@ async fn a1_f6_rejected_candidate_records_nothing() {
 /// records nothing (so no provenance is minted by a failed write).
 #[tokio::test]
 async fn a1_f7_empty_citations_refuse_and_record_nothing() {
-    let store = Arc::new(LegacyStore::new());
+    let store = Arc::new(Store::new());
     let (w, doc, _members) = fixture(&store, "nocite", &["n1"]).await;
 
     let err = store
@@ -627,7 +621,7 @@ async fn a1_f7_empty_citations_refuse_and_record_nothing() {
 /// currently an alias (the REMOVE pin, §2.5 item 2, §12 item 12).
 #[tokio::test]
 async fn a1_s7_s8_accessor_canonical_key_and_alias_state() {
-    let store = Arc::new(LegacyStore::new());
+    let store = Arc::new(Store::new());
     let (w, _doc, members) = fixture(&store, "alias", &["e1", "e2"]).await;
     let e1 = members[0].clone();
     let e2 = members[1].clone();
@@ -705,7 +699,7 @@ async fn a1_s7_s8_accessor_canonical_key_and_alias_state() {
 /// entry is destroyed.
 #[tokio::test]
 async fn a1_s19_s20_remove_pin_is_per_key_and_spares_unrelated_canonicals() {
-    let store = Arc::new(LegacyStore::new());
+    let store = Arc::new(Store::new());
     let (w_a, _doc_a, members_a) = fixture(&store, "spare-a", &["e1", "e2"]).await;
     let (w_b, _doc_b, members_b) = fixture(&store, "spare-b", &["f1", "f2"]).await;
     let e1 = members_a[0].clone();
@@ -781,7 +775,7 @@ async fn a1_s19_s20_remove_pin_is_per_key_and_spares_unrelated_canonicals() {
 /// presented value verbatim.
 #[tokio::test]
 async fn a1_s9_s10_engine_chosen_canonical_records_system() {
-    let store = Arc::new(LegacyStore::new());
+    let store = Arc::new(Store::new());
     let (w, _doc, members) = fixture(&store, "sysrule", &["c1", "c2"]).await;
 
     // The caller presents the TOP rank; the engine chose the canonical, so the
@@ -822,443 +816,6 @@ async fn a1_s9_s10_engine_chosen_canonical_records_system() {
     );
 }
 
-/// **F-3** — §4.1 item 4 **(a) and (b)**: a failed commit leaves **no new**
-/// authorship entry on a **first-ever** resolution (`Ok(None)`), leaves the
-/// **prior** value untouched otherwise (`Ok(Some(A))`), and does **not** disturb
-/// the `entity_resolution` pre-image — the two record sets roll back
-/// independently and neither is a clone of the whole map.
-#[tokio::test]
-async fn a1_f3_failed_resolve_commit_leaves_no_new_entry() {
-    let tmp = TempRoot::new("a1-f3");
-    let path = tmp.store_path();
-    let store = open_store(&cfg_durable(&path)).expect("F-3: first boot");
-    let (w, _doc, members) = fixture(&store, "f3", &["e1", "e2"]).await;
-    let canonical = members[0].clone();
-    let alias = members[1].clone();
-
-    let epoch_before = store.epoch();
-    set_dir_writable(&path, false);
-    let failed = store
-        .resolve_entities(
-            &members,
-            &resolve_opts(&w, Some(canonical.clone())),
-            &human_senior(),
-        )
-        .await;
-    set_dir_writable(&path, true);
-    assert_eq!(
-        failed,
-        Err(StoreError::PersistenceUnavailable),
-        "F-3: the durable commit fails"
-    );
-    assert_eq!(store.epoch(), epoch_before, "F-3: no new journal entry");
-    assert_eq!(
-        store.entity_canonical_authorship(&canonical).await.unwrap(),
-        None,
-        "F-3(a) item 4: the failed commit restored the pre-image — NO new authorship entry \
-         survives on a FIRST-EVER resolution"
-    );
-
-    // V-7's shape: the same call succeeds once the path is writable again.
-    store
-        .resolve_entities(
-            &members,
-            &resolve_opts(&w, Some(canonical.clone())),
-            &human_senior(),
-        )
-        .await
-        .expect("F-3: safe to retry once writable");
-    assert_eq!(
-        store.entity_canonical_authorship(&canonical).await.unwrap(),
-        Some(human_senior()),
-        "F-3: the retry records the value"
-    );
-
-    // **F-3(a) — the PRIOR-value half of §4.1 item 4 (a)**, and (b): *"a failed
-    // commit leaves `entity_canonical_authorship(canonical)` exactly as it read
-    // before the call (`Ok(None)` on a first-ever resolution, **the prior value
-    // otherwise**)"*, and *"a failed commit does not disturb the
-    // `entity_resolution` pre-image"*. A durable store now holds a committed
-    // `Authorship` A for `canonical`, so the failing call's own pre-image is
-    // `Some(A)` — not `None`.
-    let alias_before = store.entity_alias_canonical(&alias).await.unwrap();
-    let epoch_before = store.epoch();
-    let journal_before = store.journal_len();
-    set_dir_writable(&path, false);
-    let failed_again = store
-        .resolve_entities(
-            &members,
-            &resolve_opts(&w, Some(canonical.clone())),
-            &agent_agent(),
-        )
-        .await;
-    set_dir_writable(&path, true);
-    assert_eq!(
-        failed_again,
-        Err(StoreError::PersistenceUnavailable),
-        "F-3(a): the durable commit fails again"
-    );
-    assert_eq!(
-        store.entity_canonical_authorship(&canonical).await.unwrap(),
-        Some(human_senior()),
-        "F-3(a) §4.1 item 4 (a): a failed commit leaves the PRIOR value — not Ok(None) and \
-         not the value the failed call installed"
-    );
-    assert_eq!(
-        store.entity_alias_canonical(&alias).await.unwrap(),
-        alias_before,
-        "F-3(b) §4.1 item 4 (b): the failed commit does not disturb the entity_resolution \
-         pre-image — the two record sets roll back independently"
-    );
-    assert_eq!(
-        (store.epoch(), store.journal_len()),
-        (epoch_before, journal_before),
-        "F-3(b): the failed commit moved no observable head"
-    );
-}
-
-/// **F-3b — §4.1 item 4's per-key REMOVE pin × rollback interplay — NOT a CAS
-/// witness.**
-///
-/// *State machine (enumerated before any assertion):* B-1 an unrelated canonical
-/// carries a lower-rank entry · B-2 a second, **disjoint** `resolve_entities`
-/// commits completely inside the failing committer's parked window and installs a
-/// different value on **its own** canonical · B-3 the parked committer's durable
-/// write fails and its rollback runs · B-4 the concurrently committed value
-/// survives, the failed call's own key is gone (its pre-image was `None`), and
-/// both alias mappings hold.
-///
-/// **THE HONEST SCOPE OF THIS CELL (a test-side remediation, dated 2026-09-22;
-/// the Implementer's probe measured it):** this cell's old name and doc comment
-/// claimed the §4.1 item 4 **compare-and-set** witness. **It is not one**, and the
-/// falsification proved it: with **only** the comparison disabled in
-/// `src/store/mod.rs`'s authorship rollback (`if false && authorship_map.get(&key)
-/// != installed.as_ref() { continue; }`), this cell still passes. The reason is
-/// structural: the second committer installs its value on a **disjoint**
-/// canonical, so between B-1's pre-image and the rollback the failing commit's
-/// **own** canonical stops being canonical for the second call's set — its entry
-/// is REMOVEd by the per-key REMOVE pin in force (`retired`, §2.5 item 2), so that
-/// key is no longer in `touched_authorship` at rollback time and **the CAS branch
-/// is never entered**. This cell's red was in fact driven by **FIX 1** (the
-/// whole-map → per-key REMOVE pin, the `retired` candidate set), which is a real
-/// regression of its own and is what this cell still witnesses.
-///
-/// **§4.1 item 4's clauses discharged here:** the per-key pre-image record
-/// (*"`(key, the entry's pre-image)`, `None` when the key held NO entry"*) and its
-/// independent rollback alongside the `entity_resolution` pre-image (item 4 (b)),
-/// under the per-key REMOVE pin of §2.5 item 2. **The compare-and-set clause is
-/// discharged by `a1_f3_cas_isolated_…` below** — the cell whose red requires the
-/// comparison's absence.
-///
-/// The window is **forced**, not raced: `commit_seam` parks the failing committer
-/// at `"guard-held"` (its own critical-section entry, with both sidecar write
-/// guards already released — §6.1 note 4), and the disjoint commit lands inside
-/// it. No sleeps, no wall-clock dependence.
-#[cfg(unix)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a1_f3b_per_key_remove_x_rollback_keeps_a_disjoint_concurrent_commit() {
-    let tmp = TempRoot::new("a1-f3-cas");
-    let path = tmp.store_path();
-    let store = open_store(&cfg_durable(&path)).expect("F-3 CAS: first boot");
-    let store = Arc::new(store);
-
-    let (w_a, _doc_a, members_a) = fixture(&store, "cas-a", &["e1", "e2"]).await;
-    let (w_b, _doc_b, members_b) = fixture(&store, "cas-b", &["f1", "f2"]).await;
-    let a_canonical = members_a[0].clone();
-    let a_alias = members_a[1].clone();
-    let b_canonical = members_b[0].clone();
-    let b_alias = members_b[1].clone();
-
-    // B-1 — the unrelated canonical carries a recorded entry BEFORE the failing
-    // committer takes its pre-image, so that pre-image is `Some(low)` (an entry
-    // that exists and differs from the concurrent value is the only shape in which
-    // an unconditional restore is observable as a clobber).
-    let low = au(AuthorshipSource::LlmHost, Authority::LlmHost);
-    let high = au(AuthorshipSource::Human, Authority::HumanSenior);
-    store
-        .resolve_entities(
-            &members_b,
-            &resolve_opts(&w_b, Some(b_canonical.clone())),
-            &low,
-        )
-        .await
-        .expect("B-1: the unrelated resolution commits");
-    assert_eq!(
-        store
-            .entity_canonical_authorship(&b_canonical)
-            .await
-            .unwrap(),
-        Some(low),
-        "B-1: the unrelated canonical records the low value"
-    );
-
-    let (park, hook, parked) = SeamPark::arm("guard-held");
-    store.commit_seam(Some(hook));
-
-    // The failing committer: parks at its own critical-section entry, holding no
-    // sidecar guard the unrelated committer needs.
-    let failing = {
-        let store = store.clone();
-        let park = park.clone();
-        let pair = members_a.clone();
-        let wiki = w_a.clone();
-        let canonical = a_canonical.clone();
-        std::thread::spawn(move || {
-            park.bind_to_current_thread();
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("thread runtime");
-            let outcome = rt.block_on(store.resolve_entities(
-                &pair,
-                &resolve_opts(&wiki, Some(canonical)),
-                &off_diagonal(),
-            ));
-            // The seam must not be left installed for any later call.
-            store.commit_seam(None);
-            outcome
-        })
-    };
-    park.wait_parked(&parked);
-
-    // B-2 — the unrelated commit lands INSIDE the parked window and overwrites the
-    // same key with a DIFFERENT value.
-    store
-        .resolve_entities(
-            &members_b,
-            &resolve_opts(&w_b, Some(b_canonical.clone())),
-            &high,
-        )
-        .await
-        .expect("B-2: the unrelated resolution commits while the first committer is parked");
-    assert_eq!(
-        store
-            .entity_canonical_authorship(&b_canonical)
-            .await
-            .unwrap(),
-        Some(high),
-        "B-2: the concurrently committed value is installed"
-    );
-
-    // B-3 — the parked commit's own durable write is made to fail.
-    set_dir_writable(&path, false);
-    park.release();
-    let outcome = failing.join().expect("thread");
-    set_dir_writable(&path, true);
-    assert!(
-        matches!(outcome, Err(StoreError::PersistenceUnavailable)),
-        "B-3: the parked commit fails its durable write, so its rollback runs: {outcome:?}"
-    );
-
-    // B-4 — the per-key discipline, stated without the CAS claim: the second
-    // committer's key was never touched by the failing commit's record set (a
-    // DISJOINT canonical), and the failing commit's own key was REMOVEd by that
-    // same second call's per-key REMOVE pin before the rollback ran — so this
-    // assertion holds whether or not the rollback's comparison exists. It is a
-    // real regression for the REMOVE pin × rollback interplay (its red was FIX 1);
-    // the compare-and-set is witnessed by the isolated cell below.
-    assert_eq!(
-        store
-            .entity_canonical_authorship(&b_canonical)
-            .await
-            .unwrap(),
-        Some(high),
-        "B-4 §4.1 item 4: the concurrently COMMITTED entity_authorship entry must survive the \
-         other commit's rollback — an unconditional restore clobbers it"
-    );
-    // ... and the failed commit's own key is restored (its pre-image was `None`).
-    assert_eq!(
-        store
-            .entity_canonical_authorship(&a_canonical)
-            .await
-            .unwrap(),
-        None,
-        "B-4: the failed commit's own key is back at its pre-image (None — a first-ever \
-         resolution for this canonical)"
-    );
-    assert_eq!(
-        store.entity_alias_canonical(&a_alias).await.unwrap(),
-        None,
-        "B-4: the failed commit's own alias moved nothing"
-    );
-    assert_eq!(
-        store.entity_alias_canonical(&b_alias).await.unwrap(),
-        Some(b_canonical.clone()),
-        "B-4: the unrelated commit's alias mapping likewise survives"
-    );
-}
-
-/// **F-3 CAS (THE ISOLATED WITNESS) — §4.1 item 4's compare-and-set on the
-/// `entity_authorship` sidecar, and nothing else.**
-///
-/// *State machine (enumerated before any assertion):* C-1 the canonical `K` of
-/// wiki A carries a committed `Authorship` **A** (so the failing committer's
-/// pre-image is `Some(A)` — a *non-`None`* pre-image is the only shape in which an
-/// unconditional restore is observable as a **wrong value**) · C-2 a second call
-/// on the **same** `K` resolves with a different `Authorship` **B**, parks at the
-/// seam `"guard-held"` **after** its `entity_authorship` write and **before** its
-/// commit, and holds nothing the next committer needs · C-3 inside that window a
-/// **third** resolution of the **same** `K` commits `Authorship` **C** on its own
-/// successful commit (so `K`'s current value becomes `C ≠ B`, the value the parked
-/// mutation installed) · C-4 the parked commit's durable write fails and its
-/// rollback runs · C-5 the concurrently committed `C` **survives**.
-///
-/// **§4.1 item 4, the clause this cell discharges, verbatim:** *"for each touched
-/// key whose current value **is the value this mutation installed**, restore the
-/// pre-image (`Some(prev) => insert`, `None => remove`)"*. The record shape here is
-/// exactly the pinned one: the parked mutation pushed `(K, Some(A))` into
-/// `touched_authorship` (its own per-key pre-image) and installed `B`
-/// (`Some(recorded_authorship)`) at `K`. At rollback `K`'s current value is `C`,
-/// which is **not** what the failed mutation installed, so the pinned clause
-/// **skips** `K` — the pre-image `A` must **not** be restored.
-///
-/// **Why this cell is RED with the comparison removed, and the previous cell was
-/// not (the honest claim, measured by the Implementer's probe):** the CAS branch is
-/// *entered* here because `K` is the failing mutation's **own canonical**, so it is
-/// in `touched_authorship` at rollback time **and** its current value differs from
-/// the installed one. Dropping the comparison makes the loop restore the pre-image
-/// `A` unconditionally, overwriting the concurrently committed `C` — the assertion
-/// in C-5 then fails on `Some(A) != Some(C)`. The disjoint-canonical cell above
-/// cannot do this: its second committer installs on **another** canonical, and the
-/// failing commit's own key is REMOVEd by that call's per-key REMOVE pin before the
-/// rollback runs — so the CAS branch is never entered and the comparison's absence
-/// is invisible there.
-///
-/// **The falsification instrument, named for the supervisor:** the authorship
-/// rollback's compare-and-set in `resolve_entities` (`impl RagStore for LegacyStore`;
-/// the comparison guard inside the
-/// `if let Err(failure) = self.commit_locked("resolve_entities", …)` block) —
-/// `if authorship_map.get(&key) != installed.as_ref() { continue; }`,
-/// `src/store/mod.rs:4922` at this writing. That numeric anchor is **pass-time**;
-/// the target is the construct, resolved by content never by position.
-/// Disabling **only** that comparison (e.g. `if false && …`) must turn **this**
-/// cell red and leave the disjoint-canonical cell green.
-///
-/// The window is **forced**, not raced: `commit_seam` parks the failing committer
-/// at `"guard-held"` (its own critical-section entry, with its
-/// `entity_authorship` and `entity_resolution` write guards already released —
-/// §6.1 note 4), and the third, same-key commit lands inside it. No sleeps, no
-/// wall-clock dependence; `#[cfg(unix)]` supplies the unwritable-directory commit
-/// instrument.
-#[cfg(unix)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a1_f3_cas_isolated_failed_rollback_skips_a_key_a_concurrent_commit_replaced() {
-    let tmp = TempRoot::new("a1-f3-cas-isolated");
-    let path = tmp.store_path();
-    let store = open_store(&cfg_durable(&path)).expect("F-3 CAS isolated: first boot");
-    let store = Arc::new(store);
-
-    let (w, _doc, members) = fixture(&store, "cas-iso", &["e1", "e2"]).await;
-    // `K` — the ONE canonical the whole cell is about; `e2` never becomes the
-    // canonical, so `K` is never in this mutation's `retired` candidate set.
-    let k = members[0].clone();
-    let e2 = members[1].clone();
-
-    // Three pairwise-DISTINCT values: the pre-image A, the value the parked
-    // mutation installs B, and the concurrently committed value C. Distinctness is
-    // load-bearing — if C == B the clause's comparison would hold and the pre-image
-    // would (correctly) be restored.
-    let a_val = human_senior();
-    let b_val = human_junior();
-    let c_val = agent_agent();
-
-    // C-1 — commit A on `K`, so the parked committer's pre-image is `Some(A)`.
-    store
-        .resolve_entities(&members, &resolve_opts(&w, Some(k.clone())), &a_val)
-        .await
-        .expect("C-1: the first resolution of K commits");
-    assert_eq!(
-        store.entity_canonical_authorship(&k).await.unwrap(),
-        Some(a_val),
-        "C-1: K carries the committed pre-image A"
-    );
-
-    let (park, hook, parked) = SeamPark::arm("guard-held");
-    store.commit_seam(Some(hook));
-
-    // C-2 — the failing committer: same K, value B, parks at its own
-    // critical-section entry (its `entity_authorship` write has already landed; its
-    // sidecar write guards are already released).
-    let failing = {
-        let store = store.clone();
-        let park = park.clone();
-        let members = members.clone();
-        let wiki = w.clone();
-        let canonical = k.clone();
-        std::thread::spawn(move || {
-            park.bind_to_current_thread();
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("thread runtime");
-            let outcome = rt.block_on(store.resolve_entities(
-                &members,
-                &resolve_opts(&wiki, Some(canonical)),
-                &b_val,
-            ));
-            // The seam must not be left installed for any later call.
-            store.commit_seam(None);
-            outcome
-        })
-    };
-    park.wait_parked(&parked);
-
-    // C-3 — the third resolution of the SAME canonical commits `C` inside the
-    // parked window; it holds nothing the parked committer holds and the parked
-    // committer holds nothing it needs.
-    store
-        .resolve_entities(&members, &resolve_opts(&w, Some(k.clone())), &c_val)
-        .await
-        .expect("C-3: the same-canonical resolution commits while the first committer is parked");
-    assert_eq!(
-        store.entity_canonical_authorship(&k).await.unwrap(),
-        Some(c_val),
-        "C-3: the concurrently committed value C replaced B at K"
-    );
-
-    // C-4 — the parked commit's own durable write is made to fail.
-    set_dir_writable(&path, false);
-    park.release();
-    let outcome = failing.join().expect("thread");
-    set_dir_writable(&path, true);
-    assert!(
-        matches!(outcome, Err(StoreError::PersistenceUnavailable)),
-        "C-4: the parked commit fails its durable write, so its rollback runs: {outcome:?}"
-    );
-
-    // C-5 — §4.1 item 4's compare-and-set, the whole point of this cell: `K`'s
-    // current value is NOT the value the failed mutation installed (`B`), so the
-    // pinned clause does not restore its pre-image (`A`). With the comparison
-    // disabled, the unconditional restore writes `A` here and this assertion is red.
-    assert_eq!(
-        store.entity_canonical_authorship(&k).await.unwrap(),
-        Some(c_val),
-        "C-5 §4.1 item 4: the rollback must SKIP a key whose current value is not the \
-         value the failed mutation installed — the concurrently committed C survives, and \
-         the pre-image A must not overwrite it"
-    );
-    assert_ne!(
-        store.entity_canonical_authorship(&k).await.unwrap(),
-        Some(a_val),
-        "C-5: the pre-image A specifically must NOT be restored (an unconditional restore \
-         would put A back and clobber C)"
-    );
-    // ... and the alias side is unmoved too: the committed mapping (the first
-    // resolution's own, re-installed identically by both later calls) still holds —
-    // the rollback's per-key restore put back the same value.
-    assert_eq!(
-        store.entity_alias_canonical(&e2).await.unwrap(),
-        Some(k.clone()),
-        "C-5: K's alias mapping holds — the failed commit's rollback restored the same \
-         pre-image the committed call installed"
-    );
-    assert_eq!(
-        store.entity_alias_canonical(&k).await.unwrap(),
-        None,
-        "C-5: K is still the canonical (it never became an alias)"
-    );
-}
-
 // ===========================================================================
 // §4.2 — the merge rule (R-C).
 // ===========================================================================
@@ -1269,7 +826,7 @@ async fn a1_f3_cas_isolated_failed_rollback_skips_a_key_a_concurrent_commit_repl
 /// lower-authority caller cannot downgrade.
 #[tokio::test]
 async fn a1_s11_merge_carries_whole_authorship_of_highest_authority_member() {
-    let store = Arc::new(LegacyStore::new());
+    let store = Arc::new(Store::new());
     let (w, doc, members) = fixture(&store, "merge", &["n1"]).await;
     let cite = vec![members[0].clone()];
 
@@ -1355,7 +912,7 @@ async fn a1_s11_merge_carries_whole_authorship_of_highest_authority_member() {
 /// their order (never of map iteration order).
 #[tokio::test]
 async fn a1_s12_tie_break_is_first_appearance_in_fact_keys() {
-    let store = Arc::new(LegacyStore::new());
+    let store = Arc::new(Store::new());
     let (w, doc, members) = fixture(&store, "tie", &["n1"]).await;
     let cite = vec![members[0].clone()];
 
@@ -1421,7 +978,7 @@ async fn a1_s12_tie_break_is_first_appearance_in_fact_keys() {
 /// §4.2 item 6's *"`authorship` joins the record"* clause.
 #[tokio::test]
 async fn a1_f4_conflicting_merge_refuses_before_any_write() {
-    let store = Arc::new(LegacyStore::new());
+    let store = Arc::new(Store::new());
     let (w, doc, members) = fixture(&store, "f4", &["n1"]).await;
     let cite = vec![members[0].clone()];
 
@@ -1455,157 +1012,12 @@ async fn a1_f4_conflicting_merge_refuses_before_any_write() {
     );
 }
 
-/// **F-4b (the REAL failed commit)** — §4.2 item 6 (*"`authorship` joins the
-/// record; it changes no other clause"*) + §4.1 item 4's all-or-nothing state
-/// rule: a **durable** merge whose commit fails leaves the canonical row's
-/// **`value` and `authorship`** both at their pre-image — the provenance half is
-/// the clause `F-4`'s `ConflictError` cell cannot witness, because that refusal
-/// happens before any write.
-///
-/// *State machine:* C-1 two members carry the SAME value (so the merge is not
-/// refused) and different authorships; the canonical's own row is the LOW rank ·
-/// C-2 the R-C `max` is the NON-canonical member's whole `Authorship` · C-3 the
-/// durable commit is forced to fail ⇒ `Err(PersistenceUnavailable)` · C-4 both
-/// components of the canonical row read their pre-image, and the non-canonical
-/// member is unmoved (§4.2 item 8).
-#[cfg(unix)]
-#[tokio::test]
-async fn a1_f4b_failed_merge_commit_restores_value_and_authorship_preimage() {
-    let tmp = TempRoot::new("a1-f4b");
-    let path = tmp.store_path();
-    let store = open_store(&cfg_durable(&path)).expect("F-4b: first boot");
-    let (w, doc, members) = fixture(&store, "f4b", &["n1"]).await;
-    let cite = vec![members[0].clone()];
-
-    store
-        .create_fact(&w, &doc, "canonical", "MIT", &cite, &system())
-        .await
-        .unwrap();
-    store
-        .create_fact(&w, &doc, "member", "MIT", &cite, &agent_agent())
-        .await
-        .unwrap();
-
-    // C-2 — the value the failed commit WOULD have written, so the assertion on
-    // the pre-image is a real contrast and not a tautology.
-    let would_be = store
-        .merge_facts(
-            &["canonical".to_string(), "member".to_string()],
-            &merge_opts(&w, "canonical"),
-            &human_senior(),
-        )
-        .await
-        .expect("C-1: the same-value merge is not refused");
-    assert_eq!(
-        would_be.authorship,
-        agent_agent(),
-        "C-2: the R-C max is the NON-canonical member's whole Authorship"
-    );
-    // Put the canonical row back at its pre-image for the failing attempt, so the
-    // failed commit's contrast is `{MIT, System}` vs `{MIT, Agent,Agent}`.
-    store
-        .update_fact(
-            &w,
-            "canonical",
-            &UpdateFactRequest {
-                value: "MIT".to_string(),
-                citations: cite.clone(),
-            },
-            &system(),
-        )
-        .await
-        .expect("C-1: the canonical row is returned to its low-rank pre-image");
-
-    let before = store.get_fact(&w, "canonical").await.unwrap();
-    let member_before = store.get_fact(&w, "member").await.unwrap().authorship;
-
-    set_dir_writable(&path, false);
-    let failed = store
-        .merge_facts(
-            &["canonical".to_string(), "member".to_string()],
-            &merge_opts(&w, "canonical"),
-            &human_senior(),
-        )
-        .await;
-    set_dir_writable(&path, true);
-    assert_eq!(
-        failed,
-        Err(StoreError::PersistenceUnavailable),
-        "C-3: the durable merge commit fails"
-    );
-
-    let after = store.get_fact(&w, "canonical").await.unwrap();
-    assert_eq!(
-        after.value, before.value,
-        "C-4: the failed commit restored the row's VALUE to the pre-image"
-    );
-    assert_eq!(
-        after.authorship, before.authorship,
-        "C-4 §4.2 item 6: the failed commit restored the row's AUTHORSHIP to the pre-image — \
-         the `authorship`-joins-the-record clause is only witnessed by an actual failed commit"
-    );
-    assert_eq!(
-        after.authorship,
-        system(),
-        "C-4: the pre-image is the canonical's own low-rank value, not the R-C max"
-    );
-    assert_eq!(
-        store.get_fact(&w, "member").await.unwrap().authorship,
-        member_before,
-        "C-4 §4.2 item 8: the non-canonical member is unmoved by the failed merge"
-    );
-}
-
-/// **F-5** — §6.1 note 3(b): a failed durable `update_fact` commit leaves the
-/// row's provenance unchanged (the pre-image clone covers the authored field).
-#[tokio::test]
-async fn a1_f5_failed_update_fact_keeps_pre_image_provenance() {
-    let tmp = TempRoot::new("a1-f5");
-    let path = tmp.store_path();
-    let store = open_store(&cfg_durable(&path)).expect("F-5: first boot");
-    let (w, doc, members) = fixture(&store, "f5", &["n1"]).await;
-    store
-        .create_fact(&w, &doc, "k", "v1", &[members[0].clone()], &agent_agent())
-        .await
-        .unwrap();
-
-    set_dir_writable(&path, false);
-    let failed = store
-        .update_fact(
-            &w,
-            "k",
-            &UpdateFactRequest {
-                value: "v2".to_string(),
-                citations: vec![members[0].clone()],
-            },
-            &human_senior(),
-        )
-        .await;
-    set_dir_writable(&path, true);
-    assert_eq!(
-        failed,
-        Err(StoreError::PersistenceUnavailable),
-        "F-5: the durable commit fails"
-    );
-    let after = store.get_fact(&w, "k").await.unwrap();
-    assert_eq!(after.value, "v1", "F-5: the value is the pre-image");
-    assert_eq!(
-        after.authorship,
-        agent_agent(),
-        "F-5: the provenance is the pre-image — the failed write minted nothing"
-    );
-}
-
-// ===========================================================================
-// §4.3 — `re_derive_community` authors nothing.
-// ===========================================================================
-
 /// **S-15** — §4.3 item 2: the surface takes **no** `authorship` parameter,
 /// writes **no** `Community.authorship`, and preserves the existing provenance
 /// verbatim across a `STALE → Fresh` flip.
 #[tokio::test]
 async fn a1_s15_re_derive_preserves_provenance_and_takes_no_parameter() {
-    let store = Arc::new(LegacyStore::new());
+    let store = Arc::new(Store::new());
     let (w, doc, members) = fixture(&store, "rederive", &["n1", "n2"]).await;
     let c = store
         .declare_community(&members, &declare_opts(&w, "manual"), &human_senior())
@@ -1652,525 +1064,3 @@ async fn a1_s15_re_derive_preserves_provenance_and_takes_no_parameter() {
 // ===========================================================================
 // §5 — the durability half: the round-trip, the corpus term and the refusal.
 // ===========================================================================
-
-/// **S-16/S-17** — §5.1: the three carriers round-trip through a durable
-/// **reopen**, the corpus carries the new `entity_authorship` term, and the
-/// persisted key spellings are exactly `authorship` / `source` / `authority`
-/// (§5.3 item 4: no serde rename).
-#[tokio::test]
-async fn a1_s16_carriers_round_trip_through_a_durable_reopen() {
-    let tmp = TempRoot::new("a1-s16");
-    let path = tmp.store_path();
-
-    let canonical;
-    {
-        let store = open_store(&cfg_durable(&path)).expect("S-16: first boot");
-        let (w, doc, members) = fixture(&store, "rt", &["e1", "e2"]).await;
-        canonical = members[0].clone();
-
-        store
-            .declare_community(&members, &declare_opts(&w, "rt"), &human_senior())
-            .await
-            .unwrap();
-        store
-            .create_fact(&w, &doc, "k", "v", &[members[0].clone()], &off_diagonal())
-            .await
-            .unwrap();
-        store
-            .resolve_entities(
-                &members,
-                &resolve_opts(&w, Some(canonical.clone())),
-                &llm_host(),
-            )
-            .await
-            .unwrap();
-        let community_id = store.list_communities(&w).await.unwrap()[0]
-            .community_id
-            .clone();
-        assert_eq!(
-            store.get_community(&community_id).await.unwrap().authorship,
-            human_senior(),
-            "S-16 pre-reopen: the values are live"
-        );
-    }
-
-    // The reopen: a NEW handle on the SAME path, in the same process (§7.1's
-    // `P-IM-34` lib-level observable).
-    let reopened = open_store(&cfg_durable(&path)).expect("S-16: reopen");
-    let wikis = reopened.list_wikis().await.unwrap();
-    let w = wikis[0].wiki_id.clone();
-
-    let community = reopened.list_communities(&w).await.unwrap()[0].clone();
-    assert_eq!(
-        community.authorship,
-        human_senior(),
-        "S-16: Community.authorship survives the reopen — both components"
-    );
-    assert_eq!(
-        reopened.get_fact(&w, "k").await.unwrap().authorship,
-        off_diagonal(),
-        "S-16: Fact.authorship survives the reopen (the off-diagonal pair included)"
-    );
-    assert_eq!(
-        reopened
-            .entity_canonical_authorship(&canonical)
-            .await
-            .unwrap(),
-        Some(llm_host()),
-        "S-16: entity_authorship[canonical] survives the reopen"
-    );
-
-    // S-17: the persisted spellings, read off the artifact's own bytes.
-    let (artifact_path, bytes) = read_artifact(&path);
-    let body = json_body(&bytes);
-    let corpus = body
-        .get("corpus")
-        .expect("S-17: the artifact carries the corpus");
-    assert!(
-        corpus.get("entity_authorship").is_some(),
-        "S-17: the corpus gains the entity_authorship term (§2.1 note 3's Vec form): {}",
-        artifact_path.display()
-    );
-    let fact = persisted_fact(corpus, "k").unwrap_or_else(|| {
-        panic!(
-            "S-17: the persisted corpus carries the fact row for `k` (§5.1 item 1: the \
-             carriers ride inside the already-persisted `Corpus.facts`)"
-        )
-    });
-    assert!(
-        fact.get("authorship").is_some(),
-        "S-17: the persisted key is exactly `authorship` (no serde rename)"
-    );
-    assert_eq!(
-        fact["authorship"]["source"], "Human",
-        "S-17: the inner key is `source`, the variant name as written"
-    );
-    assert_eq!(
-        fact["authorship"]["authority"], "System",
-        "S-17: the inner key is `authority`, the variant name as written"
-    );
-}
-
-/// **F-1** — §5.2: a v1 artifact is **REFUSED**, not migrated and not read; the
-/// refusal is `FormatMismatch { found, expected }` with `found != expected`.
-#[tokio::test]
-async fn a1_f1_v1_artifact_is_refused_by_the_version_check() {
-    let tmp = TempRoot::new("a1-f1");
-    let path = tmp.store_path();
-    {
-        let _ = open_store(&cfg_durable(&path)).expect("F-1: first boot writes a v2 artifact");
-    }
-
-    // The version cell of the artifact's own header (`<magic>\x00<version>\n`),
-    // rewritten to the PREVIOUS build's version. The `expected` half is this
-    // build's `FORMAT_VERSION`; the assertion is version-agnostic in the same
-    // way the landed F-2 row is (`found != expected`).
-    let (artifact_path, bytes) = read_artifact(&path);
-    let version_span = header_version_span(&bytes);
-    assert_eq!(
-        &bytes[version_span.clone()],
-        b"2",
-        "F-1: the artifact this build writes declares the BUMPED version (§5.2 item 1)"
-    );
-    let mut edited = bytes.clone();
-    edited[version_span.clone()].copy_from_slice(b"1");
-    std::fs::write(&artifact_path, &edited).expect("rewrite the version cell");
-
-    match open_store(&cfg_durable(&path)) {
-        Err(OpenError::FormatMismatch { found, expected }) => {
-            assert_eq!(found, 1, "F-1: found is the artifact's own version");
-            assert_ne!(found, expected, "F-1: found ≠ expected");
-        }
-        // The same fail-closed family: the distinction §5.2 pins is refusal vs Ok.
-        Err(OpenError::Corrupt(msg)) => panic!(
-            "F-1: a syntactically valid but wrong version must be FormatMismatch, not Corrupt: {msg}"
-        ),
-        // §5.2 item 2: the refusal is never softened into a degraded boot, a
-        // rebuild or a silent read — every other class is a refusal too.
-        Err(other) => panic!("F-1: the artifact must be refused as FormatMismatch, got {other:?}"),
-        Ok(_) => panic!("F-1: a v1 artifact must NEVER be silently read or migrated"),
-    }
-}
-
-/// **F-2** — §5.3 item 2: a hand-edited **v2** artifact that drops the
-/// `authorship` key is refused in the fail-closed `Corrupt` class — the
-/// provenance is **never minted** from a default.
-#[tokio::test]
-async fn a1_f2_dropped_authorship_key_fails_closed_and_mints_nothing() {
-    let tmp = TempRoot::new("a1-f2");
-    let path = tmp.store_path();
-    {
-        let store = open_store(&cfg_durable(&path)).expect("F-2: first boot");
-        let (w, doc, members) = fixture(&store, "mint", &["n1"]).await;
-        store
-            .create_fact(&w, &doc, "k", "v", &[members[0].clone()], &human_senior())
-            .await
-            .unwrap();
-        store
-            .declare_community(&members, &declare_opts(&w, "s"), &agent_agent())
-            .await
-            .unwrap();
-    }
-
-    let (artifact_path, bytes) = read_artifact(&path);
-    let mut body = json_body(&bytes);
-    let dropped = strip_authorship_keys(&mut body);
-    assert!(
-        dropped > 0,
-        "F-2: the artifact carried at least one `authorship` key to drop"
-    );
-    let mut edited = header_prefix(&bytes).to_vec();
-    edited.extend_from_slice(
-        serde_json::to_vec(&body)
-            .expect("re-encode the hand-edited artifact")
-            .as_slice(),
-    );
-    std::fs::write(&artifact_path, &edited).expect("rewrite the artifact");
-
-    match open_store(&cfg_durable(&path)) {
-        Err(OpenError::Corrupt(_)) => {}
-        other => panic!(
-            "F-2: a v2 artifact missing `authorship` must be Corrupt (no #[serde(default)]), \
-             never Ok and never a minted provenance: {other:?}"
-        ),
-    }
-}
-
-/// **F-2b — §5.3 item 2, the `null`-valued-key case** (the fail-closed family's
-/// second artifact generator): a **v2** artifact whose `authorship` key is
-/// **present but `null`** must be refused as `Corrupt` — **never** a minted
-/// value. The absence case (`F-2`) and the null case are different serde paths
-/// (`Option<T>` would accept `null` and mint `None`; a non-`Option` field cannot
-/// accept it at all), so §5.3's *"fail closed; never mint"* is asserted on both:
-/// (i) `Corpus.entity_authorship` set to `null` and (ii) a fact row's `authorship`
-/// set to `null`.
-#[tokio::test]
-async fn a1_f2b_null_valued_authorship_key_fails_closed_and_mints_nothing() {
-    // (i) the corpus's own sidecar term, set to `null`.
-    {
-        let tmp = TempRoot::new("a1-f2b-term");
-        let path = tmp.store_path();
-        {
-            let store = open_store(&cfg_durable(&path)).expect("F-2b: first boot");
-            let (w, _doc, members) = fixture(&store, "nullterm", &["n1", "n2"]).await;
-            store
-                .resolve_entities(
-                    &members,
-                    &resolve_opts(&w, Some(members[0].clone())),
-                    &human_senior(),
-                )
-                .await
-                .unwrap();
-        }
-        let (artifact_path, bytes) = read_artifact(&path);
-        let mut body = json_body(&bytes);
-        assert!(
-            body["corpus"].get("entity_authorship").is_some(),
-            "F-2b: the carrier term is present before the hand-edit"
-        );
-        body["corpus"]["entity_authorship"] = serde_json::Value::Null;
-        write_body(&artifact_path, &bytes, &body);
-        match open_store(&cfg_durable(&path)) {
-            Err(OpenError::Corrupt(_)) => {}
-            other => panic!(
-                "F-2b(i): a v2 artifact whose `entity_authorship` term is present but `null` \
-                 must be Corrupt — never Ok, never a minted empty map: {other:?}"
-            ),
-        }
-    }
-
-    // (ii) a persisted fact row's `authorship` key, set to `null`.
-    {
-        let tmp = TempRoot::new("a1-f2b-fact");
-        let path = tmp.store_path();
-        {
-            let store = open_store(&cfg_durable(&path)).expect("F-2b: first boot");
-            let (w, doc, members) = fixture(&store, "nullfact", &["n1"]).await;
-            store
-                .create_fact(&w, &doc, "k", "v", &[members[0].clone()], &human_senior())
-                .await
-                .unwrap();
-        }
-        let (artifact_path, bytes) = read_artifact(&path);
-        let mut body = json_body(&bytes);
-        let fact = body["corpus"]
-            .get_mut("facts")
-            .and_then(|v| v.as_array_mut())
-            .and_then(|groups| {
-                groups.iter_mut().find_map(|g| {
-                    g.as_array_mut()?
-                        .get_mut(1)?
-                        .as_array_mut()?
-                        .iter_mut()
-                        .find(|f| f.get("fact_key").and_then(|k| k.as_str()) == Some("k"))
-                })
-            })
-            .expect("F-2b: the persisted fact row is reachable through Corpus.facts");
-        assert!(
-            fact.get("authorship").is_some(),
-            "F-2b: the fact row carries `authorship` before the hand-edit"
-        );
-        fact["authorship"] = serde_json::Value::Null;
-        write_body(&artifact_path, &bytes, &body);
-        match open_store(&cfg_durable(&path)) {
-            Err(OpenError::Corrupt(_)) => {}
-            other => panic!(
-                "F-2b(ii): a v2 artifact whose fact row carries `authorship: null` must be \
-                 Corrupt — never a minted provenance: {other:?}"
-            ),
-        }
-    }
-}
-
-/// **S-17 (first boot)** — §5.1 item 4: the absent-path branch writes a fresh v2
-/// artifact whose `entity_authorship` term is the honest empty, and the values
-/// it will ever hold come from the parameter (§5.3 item 3).
-#[tokio::test]
-async fn a1_s17_first_boot_writes_an_empty_authorship_corpus_term() {
-    let tmp = TempRoot::new("a1-s17");
-    let path = tmp.store_path();
-    let _store = open_store(&cfg_durable(&path)).expect("S-17: first boot");
-    let (_p, bytes) = read_artifact(&path);
-    let body = json_body(&bytes);
-    let term = body["corpus"]
-        .get("entity_authorship")
-        .expect("S-17: a fresh v2 artifact carries the term");
-    assert_eq!(
-        term,
-        &serde_json::Value::Array(Vec::new()),
-        "S-17: the fresh term is the honest empty (§2.1 note 3's Vec form)"
-    );
-}
-
-// ===========================================================================
-// The durability helpers (artifact bytes).
-// ===========================================================================
-
-/// The persisted fact row for `key`, read through the corpus's own shape:
-/// `Corpus.facts` is a **`Vec<(WikiId, Vec<Fact>)>`** (§2.1's carrier table /
-/// `src/store/durable.rs`'s corpus struct — the list-of-records form the corpus
-/// uses for every keyed map), so each serialized element is the two-term record
-/// `[wiki_id, [fact, …]]` and a fact is reached at `facts[i][1][j]`, **never** at
-/// `facts[i]`.
-fn persisted_fact<'a>(corpus: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
-    corpus
-        .get("facts")?
-        .as_array()?
-        .iter()
-        .filter_map(|wiki_group| wiki_group.as_array()?.get(1)?.as_array())
-        .flatten()
-        .find(|fact| fact.get("fact_key").and_then(|k| k.as_str()) == Some(key))
-}
-
-/// The authoritative artifact of a durable store: the single file whose body
-/// parses as JSON and carries the `corpus` term. Returns `(path, bytes)`.
-fn read_artifact(path: &Path) -> (PathBuf, Vec<u8>) {
-    for entry in std::fs::read_dir(path).expect("read the store dir") {
-        let p = entry.expect("entry").path();
-        if !p.is_file() {
-            continue;
-        }
-        let bytes = std::fs::read(&p).expect("read the artifact");
-        if let Some(nl) = bytes.iter().position(|b| *b == b'\n') {
-            let body = &bytes[nl + 1..];
-            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) {
-                if v.get("corpus").is_some() {
-                    return (p, bytes);
-                }
-            }
-        }
-    }
-    panic!("no authoritative artifact (a JSON body carrying `corpus`) in {path:?}");
-}
-
-/// Re-write an artifact with a hand-edited body: the original **header prefix**
-/// (`<magic>\x00<version>\n`, so the format version is untouched) plus the
-/// re-encoded JSON body (§5.3 item 2's hand-edit).
-fn write_body(artifact_path: &Path, original: &[u8], body: &serde_json::Value) {
-    let mut edited = header_prefix(original).to_vec();
-    edited.extend_from_slice(
-        serde_json::to_vec(body)
-            .expect("re-encode the hand-edited artifact")
-            .as_slice(),
-    );
-    std::fs::write(artifact_path, &edited).expect("rewrite the artifact");
-}
-
-/// The header prefix of an artifact: everything up to and including the `\n`
-/// that terminates the version cell (`<magic>\x00<version>\n`).
-fn header_prefix(bytes: &[u8]) -> &[u8] {
-    let nl = bytes
-        .iter()
-        .position(|b| *b == b'\n')
-        .expect("the artifact header is newline-terminated");
-    &bytes[..=nl]
-}
-
-/// The byte span of the header's **version** cell — the decimal between the
-/// header terminator (`\x00`) and the newline.
-fn header_version_span(bytes: &[u8]) -> std::ops::Range<usize> {
-    let nl = bytes
-        .iter()
-        .position(|b| *b == b'\n')
-        .expect("the artifact header is newline-terminated");
-    let nul = bytes[..nl]
-        .iter()
-        .position(|b| *b == 0)
-        .expect("the artifact header carries its terminator");
-    (nul + 1)..nl
-}
-
-/// The artifact's JSON body (everything after the header's newline).
-fn json_body(bytes: &[u8]) -> serde_json::Value {
-    let nl = bytes
-        .iter()
-        .position(|b| *b == b'\n')
-        .expect("the artifact header is newline-terminated");
-    serde_json::from_slice(&bytes[nl + 1..]).expect("the artifact body parses as JSON")
-}
-
-/// Drop every `"authorship"` key from a parsed artifact body (the hand-edit of
-/// §5.3 item 2). Returns how many keys were dropped.
-fn strip_authorship_keys(value: &mut serde_json::Value) -> usize {
-    match value {
-        serde_json::Value::Object(map) => {
-            let mut n = map.remove("authorship").is_some() as usize;
-            for (_, v) in map.iter_mut() {
-                n += strip_authorship_keys(v);
-            }
-            n
-        }
-        serde_json::Value::Array(items) => items.iter_mut().map(strip_authorship_keys).sum(),
-        _ => 0,
-    }
-}
-
-// ===========================================================================
-// Temp-directory discipline (§6.5): a test-owned root, removed on drop.
-// ===========================================================================
-
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-struct TempRoot {
-    root: PathBuf,
-}
-
-impl TempRoot {
-    fn new(tag: &str) -> TempRoot {
-        let n = TEMP_SEQ.fetch_add(1, Ordering::SeqCst);
-        let root = std::env::temp_dir().join(format!("gnosis-a1-{tag}-{}-{n}", std::process::id()));
-        let _ = std::fs::create_dir_all(&root);
-        TempRoot { root }
-    }
-
-    /// The absent store path (first boot).
-    fn store_path(&self) -> PathBuf {
-        self.root.join("store")
-    }
-}
-
-impl Drop for TempRoot {
-    fn drop(&mut self) {
-        // Restore write permission first: F-3/F-5 chmod the store read-only.
-        let _ = std::fs::set_permissions(
-            self.root.join("store"),
-            std::fs::Permissions::from_mode(0o755),
-        );
-        let _ = std::fs::remove_dir_all(&self.root);
-    }
-}
-
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
-
-/// §6.2's commit-failure instrument, replicated from the landed F-6 row: an
-/// unwritable store directory is a **hostile config** case whose pinned outcome
-/// is the commit `Err(PersistenceUnavailable)` — never `OpenError`.
-#[cfg(unix)]
-fn set_dir_writable(path: &Path, writable: bool) {
-    let mode = if writable { 0o755 } else { 0o555 };
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
-        .expect("chmod the store directory");
-}
-
-// ===========================================================================
-// The commit-seam rendezvous (the landed `tests/dd1_gate4_host_findings.rs`
-// instrument, §4.1 item 4's concurrency window). A HARD rendezvous: the seam
-// fires inside `commit_locked`'s own critical-section entry, so the parked
-// thread provably holds exactly the guards that point holds — **no sleep, no
-// retry, no scheduling assumption, no wall-clock dependence**.
-// ===========================================================================
-
-/// `LegacyStore::commit_seam`'s parking hook (`src/store/mod.rs`'s `fire_commit_seam`
-/// at "guard-held", the committed mutation's own critical-section entry).
-#[cfg(unix)]
-struct SeamPark {
-    stage: &'static str,
-    who: Mutex<Option<std::thread::ThreadId>>,
-    fired: AtomicBool,
-    parked_tx: std::sync::mpsc::Sender<()>,
-    released: Mutex<bool>,
-    released_cv: Condvar,
-}
-
-#[cfg(unix)]
-impl SeamPark {
-    #[allow(clippy::type_complexity)]
-    fn arm(
-        stage: &'static str,
-    ) -> (
-        Arc<SeamPark>,
-        Arc<dyn Fn(&'static str) + Send + Sync>,
-        std::sync::mpsc::Receiver<()>,
-    ) {
-        let (parked_tx, parked_rx) = std::sync::mpsc::channel();
-        let park = Arc::new(SeamPark {
-            stage,
-            who: Mutex::new(None),
-            fired: AtomicBool::new(false),
-            parked_tx,
-            released: Mutex::new(false),
-            released_cv: Condvar::new(),
-        });
-        let hook: Arc<dyn Fn(&'static str) + Send + Sync> = {
-            let park = park.clone();
-            Arc::new(move |stage: &'static str| park.fire(stage))
-        };
-        (park, hook, parked_rx)
-    }
-
-    /// Bind the park to the calling thread — called FIRST by the committer that is
-    /// meant to park, so no other thread can consume the park.
-    fn bind_to_current_thread(&self) {
-        *self.who.lock().unwrap() = Some(std::thread::current().id());
-    }
-
-    fn fire(&self, stage: &'static str) {
-        if stage != self.stage {
-            return;
-        }
-        if *self.who.lock().unwrap() != Some(std::thread::current().id()) {
-            return;
-        }
-        if self.fired.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        let _ = self.parked_tx.send(());
-        let mut released = self.released.lock().unwrap();
-        while !*released {
-            released = self.released_cv.wait(released).unwrap();
-        }
-    }
-
-    /// Block until a commit is parked (a bounded wait only so a broken seam fails
-    /// the test instead of hanging the suite).
-    fn wait_parked(&self, rx: &std::sync::mpsc::Receiver<()>) {
-        rx.recv_timeout(std::time::Duration::from_secs(20))
-            .expect("a commit parks at the seam stage");
-    }
-
-    fn release(&self) {
-        *self.released.lock().unwrap() = true;
-        self.released_cv.notify_all();
-    }
-}

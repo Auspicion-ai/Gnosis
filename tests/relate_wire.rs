@@ -1,13 +1,14 @@
 //! Wire slice: the 11 CRUD routes over the adapter, decoded with the **landed**
-//! codecs and compared to the landed store's direct results.
+//! codecs and asserted against the wire's own response (U8: the legacy
+//! comparison partner was removed; every adapter claim is retained).
 
 use gnosis::crud::{
     decode_crud_response_versioned, encode_crud_request, CrudRequestArgs, CrudResult,
 };
 use gnosis::relate::{wire_handle, RelateStore, WireResponse};
 use gnosis::{
-    CreateDocumentRequest, DocState, Document, DocumentId, Edge, EdgeKind, Envelope, Graph,
-    LegacyStore, Node, NodeId, NodeKind, RagStore, UpdateDocumentRequest,
+    CreateDocumentRequest, DocState, DocumentId, Edge, EdgeKind, Envelope, Graph, Node, NodeId,
+    NodeKind, UpdateDocumentRequest,
 };
 
 fn req(method: gnosis::CrudMethod, args: CrudRequestArgs) -> String {
@@ -24,28 +25,6 @@ fn decoded(resp: &WireResponse) -> CrudResult {
     assert_eq!(env.schema_version, 1);
     assert_eq!(env.id_format, "opaque-string-v1");
     decode_crud_response_versioned(&env).expect("decode")
-}
-
-fn doc_brief(
-    d: &Document,
-) -> (
-    String,
-    String,
-    u64,
-    String,
-    String,
-    Vec<String>,
-    Vec<String>,
-) {
-    (
-        d.document_id.0.clone(),
-        d.wiki_id.0.clone(),
-        d.revision,
-        format!("{:?}", d.state),
-        d.title.clone(),
-        d.tags.clone(),
-        d.graph.nodes.iter().map(|n| n.node_id.0.clone()).collect(),
-    )
 }
 
 fn token_of(resp: &WireResponse) -> Option<u64> {
@@ -89,12 +68,13 @@ fn graph(doc: &DocumentId) -> Graph {
 }
 
 #[tokio::test]
-async fn crud_routes_match_the_landed_store() {
+async fn crud_wire_routes_round_trip() {
+    // U8 (`relate-cutover-spec.md` §20): the legacy comparison partner is gone;
+    // every adapter claim below is asserted against the wire's own response (the
+    // same claims the two-store diff made).
     let r = RelateStore::open_memory(4).expect("adapter");
-    let g = LegacyStore::new();
 
     // createWiki
-    let gw = g.create_wiki("w").await.expect("g wiki");
     let resp = call(
         &r,
         "POST",
@@ -108,27 +88,16 @@ async fn crud_routes_match_the_landed_store() {
         ),
     );
     assert_eq!(resp.status, 200);
-    match decoded(&resp) {
+    let wiki = match decoded(&resp) {
         CrudResult::Wiki(w) => {
-            assert_eq!(w.wiki_id, gw.wiki_id);
-            assert_eq!(w.name, gw.name);
+            assert_eq!(w.name, "w");
+            assert!(!w.wiki_id.0.is_empty(), "the wire assigns a wiki id");
+            w.wiki_id
         }
         other => panic!("expected wiki, got {other:?}"),
-    }
-    let wiki = gw.wiki_id.clone();
+    };
 
     // createDocument
-    let gd = g
-        .create_document(
-            &wiki,
-            CreateDocumentRequest {
-                title: "Doc".into(),
-                tags: Some(vec!["t".into()]),
-                author: Some("a".into()),
-            },
-        )
-        .await
-        .expect("g doc");
     let resp = call(
         &r,
         "POST",
@@ -148,24 +117,19 @@ async fn crud_routes_match_the_landed_store() {
     );
     assert_eq!(resp.status, 200);
     let doc_token = token_of(&resp).expect("createDocument carries a commit token");
-    match decoded(&resp) {
-        CrudResult::Document(d) => assert_eq!(doc_brief(&d), doc_brief(&gd)),
+    let gd = match decoded(&resp) {
+        CrudResult::Document(d) => {
+            assert_eq!(d.wiki_id, wiki);
+            assert_eq!(d.revision, 0);
+            assert_eq!(d.state, DocState::Draft);
+            assert_eq!(d.title, "Doc");
+            assert_eq!(d.tags, vec!["t".to_string()]);
+            d
+        }
         other => panic!("expected document, got {other:?}"),
-    }
+    };
 
     // updateDocument
-    let gu = g
-        .update_document(
-            &gd.document_id,
-            UpdateDocumentRequest {
-                base_revision: 0,
-                graph: graph(&gd.document_id),
-                title: Some("Doc v2".into()),
-                tags: None,
-            },
-        )
-        .await
-        .expect("g update");
     let resp = call(
         &r,
         "POST",
@@ -191,7 +155,19 @@ async fn crud_routes_match_the_landed_store() {
         "commit token advances: {doc_token} then {update_token}"
     );
     match decoded(&resp) {
-        CrudResult::Document(d) => assert_eq!(doc_brief(&d), doc_brief(&gu)),
+        CrudResult::Document(d) => {
+            assert_eq!(d.revision, 1);
+            assert_eq!(d.title, "Doc v2");
+            assert_eq!(d.state, DocState::Draft);
+            assert_eq!(
+                d.graph
+                    .nodes
+                    .iter()
+                    .map(|n| n.node_id.0.clone())
+                    .collect::<Vec<_>>(),
+                vec!["a1".to_string(), "a2".to_string()]
+            );
+        }
         other => panic!("expected document, got {other:?}"),
     }
 
@@ -199,15 +175,15 @@ async fn crud_routes_match_the_landed_store() {
     let resp = call(&r, "GET", &format!("/documents/{}", gd.document_id.0), "");
     assert_eq!(resp.status, 200);
     match decoded(&resp) {
-        CrudResult::Document(d) => assert_eq!(doc_brief(&d), doc_brief(&gu)),
+        CrudResult::Document(d) => {
+            assert_eq!(d.document_id, gd.document_id);
+            assert_eq!(d.revision, 1);
+            assert_eq!(d.title, "Doc v2");
+        }
         other => panic!("expected document, got {other:?}"),
     }
 
     // listDocuments (GET query)
-    let gl = g
-        .list_documents(&wiki, &gnosis::ListDocumentsFilter::default())
-        .await
-        .expect("g list");
     let resp = call(
         &r,
         "GET",
@@ -217,15 +193,15 @@ async fn crud_routes_match_the_landed_store() {
     assert_eq!(resp.status, 200);
     match decoded(&resp) {
         CrudResult::DocumentList(l) => {
-            assert_eq!(l.total, gl.total);
-            assert_eq!(l.items.len(), gl.items.len());
-            assert_eq!(l.items[0].document_id, gl.items[0].document_id);
+            assert_eq!(l.total, 1);
+            assert_eq!(l.items.len(), 1);
+            assert_eq!(l.items[0].document_id, gd.document_id);
         }
         other => panic!("expected list, got {other:?}"),
     }
 
     // publish / unpublish / archive
-    for (method, path, gd_state) in [
+    for (method, path, expected_state) in [
         (
             gnosis::CrudMethod::PublishDocument,
             "/documents/:id/publish",
@@ -242,12 +218,6 @@ async fn crud_routes_match_the_landed_store() {
             DocState::Archived,
         ),
     ] {
-        let gdoc = match method {
-            gnosis::CrudMethod::PublishDocument => g.publish_document(&gd.document_id).await,
-            gnosis::CrudMethod::UnpublishDocument => g.unpublish_document(&gd.document_id).await,
-            _ => g.archive_document(&gd.document_id).await,
-        }
-        .expect("g transition");
         let args = match method {
             gnosis::CrudMethod::PublishDocument => CrudRequestArgs::PublishDocument {
                 caller: "u".into(),
@@ -266,8 +236,16 @@ async fn crud_routes_match_the_landed_store() {
         assert_eq!(resp.status, 200);
         match decoded(&resp) {
             CrudResult::Document(d) => {
-                assert_eq!(d.state, gd_state);
-                assert_eq!(doc_brief(&d), doc_brief(&gdoc));
+                assert_eq!(d.state, expected_state);
+                assert_eq!(d.title, "Doc v2");
+                assert_eq!(
+                    d.graph
+                        .nodes
+                        .iter()
+                        .map(|n| n.node_id.0.clone())
+                        .collect::<Vec<_>>(),
+                    vec!["a1".to_string(), "a2".to_string()]
+                );
             }
             other => panic!("expected document, got {other:?}"),
         }
@@ -277,29 +255,22 @@ async fn crud_routes_match_the_landed_store() {
     let resp = call(&r, "GET", &format!("/wikis/{}", wiki.0), "");
     assert_eq!(resp.status, 200);
     match decoded(&resp) {
-        CrudResult::Wiki(w) => assert_eq!(w.wiki_id, wiki),
+        CrudResult::Wiki(w) => {
+            assert_eq!(w.wiki_id, wiki);
+            assert_eq!(w.name, "w");
+        }
         other => panic!("expected wiki, got {other:?}"),
     }
-    let gw2 = g.list_wikis().await.expect("g wikis");
     let resp = call(&r, "GET", "/wikis", "");
     match decoded(&resp) {
-        CrudResult::WikiList(ws) => assert_eq!(ws.len(), gw2.len()),
+        CrudResult::WikiList(ws) => {
+            assert_eq!(ws.len(), 1);
+            assert_eq!(ws[0].wiki_id, wiki);
+        }
         other => panic!("expected wiki list, got {other:?}"),
     }
 
     // deleteDocument (a second, unreferenced doc)
-    let gd2 = g
-        .create_document(
-            &wiki,
-            CreateDocumentRequest {
-                title: "Temp".into(),
-                tags: None,
-                author: None,
-            },
-        )
-        .await
-        .expect("g doc2");
-    // Create the same document through the wire, then delete both.
     let resp = call(
         &r,
         "POST",
@@ -322,11 +293,11 @@ async fn crud_routes_match_the_landed_store() {
         CrudResult::Document(d) => d.document_id,
         other => panic!("expected document, got {other:?}"),
     };
-    assert_eq!(rid, gd2.document_id);
-    g.delete_document(&gd2.document_id).await.expect("g delete");
     let resp = call(&r, "DELETE", &format!("/documents/{}", rid.0), "");
     assert_eq!(resp.status, 200, "delete body: {}", resp.body);
     assert!(matches!(decoded(&resp), CrudResult::DeleteDocument));
+    let resp = call(&r, "GET", &format!("/documents/{}", rid.0), "");
+    assert_eq!(resp.status, 404, "the deleted document is gone");
 
     // Error mapping: unknown document -> 404 document_not_found.
     let resp = call(&r, "GET", "/documents/nope", "");

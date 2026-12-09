@@ -2452,7 +2452,10 @@ impl RelateStore {
                 "canonicalKey must be among factKeys".into(),
             )));
         }
-        self.require_wiki(&options.wiki_id)?;
+        // §3.7 route 4 (A2): an unknown wiki is NOT `WikiNotFound` — the landed
+        // contract pins the `fact_store` map's missing-wiki arm, 400
+        // `validation_error` ("no facts exist in this wiki"), which the count
+        // check below answers. The legacy engine's measured behaviour.
         let mut c = self.engine.connection()?;
         let mut pw = BTreeMap::new();
         pw.insert(
@@ -3590,7 +3593,10 @@ impl RelateStore {
                 "canonicalKey must be among factKeys".into(),
             )));
         }
-        self.require_wiki(&options.wiki_id)?;
+        // §3.7 route 4 (A2): an unknown wiki is NOT `WikiNotFound` — the landed
+        // contract pins the `fact_store` map's missing-wiki arm, 400
+        // `validation_error` ("no facts exist in this wiki"), which the count
+        // check below answers. The legacy engine's measured behaviour.
         let mutated_at = now();
         let _guard = self.change_lock.lock().unwrap();
         let mut req = self.next_change_req(ChangeSpec {

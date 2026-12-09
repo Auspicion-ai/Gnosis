@@ -1,12 +1,8 @@
-// `docs/specs/durable-store-spec.md` §5.1 item 16 names this file's six
-// `epoch() == journal_len()` assertion sites (`:1293`, `:1339`, `:1374`, `:1396`,
-// `:2624`, `:2713`) as **ALIGNED AS WRITTEN AND NO EDIT**: each runs over an
-// in-memory `LegacyStore::new()`/`LegacyStore::default()` store and §2.15 clause 1a pin 1
-// forbids trimming an in-memory journal, so `journal_len() as u64` there is a
-// no-op cast on a now-`u64` accessor. This is a LINT-ONLY allowance: it moves no
-// assertion byte, and the six sites keep their pinned spelling (deleting the cast
-// from each would be an edit the NO EDIT pin forbids).
-#![allow(clippy::unnecessary_cast)]
+// U8 (`relate-cutover-spec.md` §20): the legacy engine's `epoch() ==
+// journal_len()` identity has no adapter referent and its six assertion sites
+// were dropped with the oracle. The retained P-SM-3 claim — the commit head
+// never decreases across the propagation triggers — now reads the adapter's
+// `epoch()` (its commit head) instead.
 
 //! §5.1 Property layer — the EXECUTED PBT artifact (#2) for the §4.4
 //! Consistency-enforcement unit.
@@ -36,18 +32,18 @@
 //!   P-TP-1 0x7777_7777_7777_7777   P-TP-2 0x8888_8888_8888_8888
 //!
 //! All invariants are black-box over the crate's public `gnosis::*` surface
-//! (`Arc<LegacyStore>`), using exactly the consistency seam named in the register:
+//! (`Arc<gnosis::Store>`), using exactly the consistency seam named in the register:
 //! `get_consistency_report`, `re_sync_embed`, `re_derive_community`,
 //! `community_state`, the `update_fact`/`archive_document`/`update_document`
-//! triggers, the `publish_document` gate, and `LegacyStore::epoch()/journal_len()`.
+//! triggers, the `publish_document` gate, and the adapter's commit head (`epoch()`).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gnosis::{
     CommunityState, ConsistencyReferenceReport, CreateDocumentRequest, DeclareCommunityOptions,
-    DocState, Document, DocumentId, Edge, EdgeKind, Graph, LegacyStore, Node, NodeId, NodeKind,
-    RagStore, ReferenceState, StoreError, UpdateDocumentRequest, UpdateFactRequest, WikiId,
+    DocState, Document, DocumentId, Edge, EdgeKind, Graph, Node, NodeId, NodeKind, ReferenceState,
+    Store, StoreError, UpdateDocumentRequest, UpdateFactRequest, WikiId,
 };
 
 // ---------------------------------------------------------------------------
@@ -227,10 +223,10 @@ fn graph_with(doc: &DocumentId, nodes: Vec<Node>, refs: Vec<Edge>) -> Graph {
     edges.extend(refs);
     Graph { nodes, edges }
 }
-async fn new_wiki(store: &LegacyStore, name: &str) -> WikiId {
+async fn new_wiki(store: &Store, name: &str) -> WikiId {
     store.create_wiki(name).await.unwrap().wiki_id
 }
-async fn new_doc(store: &LegacyStore, w: &WikiId, title: &str) -> Document {
+async fn new_doc(store: &Store, w: &WikiId, title: &str) -> Document {
     store
         .create_document(
             w,
@@ -243,7 +239,7 @@ async fn new_doc(store: &LegacyStore, w: &WikiId, title: &str) -> Document {
         .await
         .unwrap()
 }
-async fn apply_graph(store: &LegacyStore, doc: &Document, graph: Graph) {
+async fn apply_graph(store: &Store, doc: &Document, graph: Graph) {
     let cur = store.get_document(&doc.document_id).await.unwrap();
     store
         .update_document(
@@ -263,7 +259,7 @@ fn citation_graph(doc: &DocumentId) -> Graph {
     graph_with(doc, vec![cite.clone()], vec![])
 }
 async fn seed_fact(
-    store: &LegacyStore,
+    store: &Store,
     w: &WikiId,
     src_doc: &Document,
     fact_key: &str,
@@ -313,7 +309,7 @@ fn find_row_in<'a>(
 
 // Black-box liveness / canonical helpers (used for the P-IM-3 / P-TP-2 checks).
 async fn target_is_live(
-    store: &LegacyStore,
+    store: &Store,
     facts: &HashSet<(DocumentId, NodeId)>,
     target: &(DocumentId, NodeId),
 ) -> bool {
@@ -328,7 +324,7 @@ async fn target_is_live(
     }
 }
 async fn target_canonical(
-    store: &LegacyStore,
+    store: &Store,
     facts: &HashMap<(DocumentId, NodeId), String>,
     target: &(DocumentId, NodeId),
 ) -> Option<String> {
@@ -345,7 +341,7 @@ async fn target_canonical(
         Err(_) => None,
     }
 }
-async fn held_snapshot(store: &LegacyStore, row: &ConsistencyReferenceReport) -> Option<String> {
+async fn held_snapshot(store: &Store, row: &ConsistencyReferenceReport) -> Option<String> {
     match store.get_document(&row.document_id).await {
         Ok(doc) => doc
             .graph
@@ -423,7 +419,7 @@ async fn p_im1_determinism() {
 }
 
 async fn pim1_case(rng: &mut SplitMix64, case: usize) -> Result<(), String> {
-    let store = Arc::new(LegacyStore::new());
+    let store = Arc::new(Store::new());
     let w = new_wiki(&store, "w").await;
     let src = new_doc(&store, &w, "src").await;
     let fact_loc = seed_fact(&store, &w, &src, "f", "A").await;
@@ -552,7 +548,7 @@ fn ref_key_sortable(k: &(DocumentId, NodeId, EdgeKind)) -> (String, String, Stri
 }
 
 async fn pim2_case(rng: &mut SplitMix64, case: usize) -> Result<(), String> {
-    let store = Arc::new(LegacyStore::new());
+    let store = Arc::new(Store::new());
     let w = new_wiki(&store, "w").await;
     let w2 = new_wiki(&store, "w2").await;
 
@@ -770,7 +766,7 @@ async fn p_im3_no_fabrication() {
 }
 
 async fn pim3_case(rng: &mut SplitMix64, case: usize) -> Result<(), String> {
-    let store = Arc::new(LegacyStore::new());
+    let store = Arc::new(Store::new());
     let w = new_wiki(&store, "w").await;
     let w2 = new_wiki(&store, "w2").await;
 
@@ -959,7 +955,7 @@ async fn p_sm1_fact_update_propagation_monotonicity() {
 }
 
 async fn psm1_case(rng: &mut SplitMix64, case: usize) -> Result<(), String> {
-    let store = Arc::new(LegacyStore::new());
+    let store = Arc::new(Store::new());
     let w = new_wiki(&store, "w").await;
     let w2 = new_wiki(&store, "w2").await;
 
@@ -1152,7 +1148,7 @@ async fn p_sm2_derived_state_fixpoint() {
 }
 
 async fn psm2_case(_rng: &mut SplitMix64, case: usize) -> Result<(), String> {
-    let store = Arc::new(LegacyStore::new());
+    let store = Arc::new(Store::new());
     let w = new_wiki(&store, "w").await;
 
     let src = new_doc(&store, &w, "src").await;
@@ -1258,7 +1254,7 @@ async fn p_sm3_revision_epoch_monotonicity() {
 }
 
 async fn psm3_case(rng: &mut SplitMix64, case: usize) -> Result<(), String> {
-    let store = Arc::new(LegacyStore::new());
+    let store = Arc::new(Store::new());
     let w = new_wiki(&store, "w").await;
 
     let src = new_doc(&store, &w, "src").await;
@@ -1332,10 +1328,6 @@ async fn psm3_case(rng: &mut SplitMix64, case: usize) -> Result<(), String> {
 
     // Baseline.
     let mut epoch_prev = store.epoch();
-    pcheck!(
-        store.epoch() == store.journal_len() as u64,
-        "epoch != journal_len at baseline"
-    );
 
     // update_fact → propagation bumps each referencing embed doc's revision.
     let before: Vec<u64> = {
@@ -1379,10 +1371,6 @@ async fn psm3_case(rng: &mut SplitMix64, case: usize) -> Result<(), String> {
         store.epoch() >= epoch_prev,
         "epoch decreased after update_fact"
     );
-    pcheck!(
-        store.epoch() == store.journal_len() as u64,
-        "epoch != journal_len after update_fact"
-    );
     epoch_prev = store.epoch();
 
     // archive_document → propagation bumps each arch-ref doc's revision.
@@ -1414,10 +1402,6 @@ async fn psm3_case(rng: &mut SplitMix64, case: usize) -> Result<(), String> {
         store.epoch() >= epoch_prev,
         "epoch decreased after archive_document"
     );
-    pcheck!(
-        store.epoch() == store.journal_len() as u64,
-        "epoch != journal_len after archive_document"
-    );
     epoch_prev = store.epoch();
 
     // re_sync_embed bumps the referencing doc's revision by exactly +1.
@@ -1435,10 +1419,6 @@ async fn psm3_case(rng: &mut SplitMix64, case: usize) -> Result<(), String> {
         pcheck!(
             store.epoch() >= epoch_prev,
             "epoch decreased after re_sync_embed"
-        );
-        pcheck!(
-            store.epoch() == store.journal_len() as u64,
-            "epoch != journal_len after re_sync_embed"
         );
     }
     Ok(())
@@ -1465,7 +1445,7 @@ async fn p_tp1_target_change_restamp() {
 }
 
 async fn ptp1_case(rng: &mut SplitMix64, case: usize) -> Result<(), String> {
-    let store = Arc::new(LegacyStore::new());
+    let store = Arc::new(Store::new());
     let w = new_wiki(&store, "w").await;
 
     // Live target doc with node n1.
@@ -1743,7 +1723,7 @@ async fn p_tp2_publish_gate_and_concurrent() {
 }
 
 async fn ptp2_det_case(rng: &mut SplitMix64, case: usize) -> Result<(), String> {
-    let store = Arc::new(LegacyStore::new());
+    let store = Arc::new(Store::new());
     let w = new_wiki(&store, "w").await;
     let src = new_doc(&store, &w, "src").await;
     let fact_loc = seed_fact(&store, &w, &src, "f", "A").await;
@@ -2027,7 +2007,7 @@ async fn ptp2_det_case(rng: &mut SplitMix64, case: usize) -> Result<(), String> 
 /// report satisfies P-IM-3 (no fabricated Resolved/Fresh over a dead target).
 async fn ptp2_concurrent_round(rng: SplitMix64, round: usize) -> Result<(), String> {
     let mut rng = rng;
-    let store = Arc::new(LegacyStore::new());
+    let store = Arc::new(Store::new());
     let w = new_wiki(&store, "w").await;
     let src = new_doc(&store, &w, "src").await;
     let fact_loc = seed_fact(&store, &w, &src, "f", "A").await;
@@ -2171,7 +2151,7 @@ async fn p_im12_audit_ref_store_basic_coverage_fill() {
         .unwrap();
 }
 async fn p_im12_audit_ref_store_basic_coverage_fill_impl() -> Result<(), String> {
-    let store = Arc::new(LegacyStore::new());
+    let store = Arc::new(Store::new());
     let w = new_wiki(&store, "w").await;
     let w2 = new_wiki(&store, "w2").await;
 
@@ -2430,7 +2410,7 @@ async fn p_tp1_audit_repoint_matrix_fill() {
     p_tp1_audit_repoint_matrix_fill_impl().await.unwrap();
 }
 async fn p_tp1_audit_repoint_matrix_fill_impl() -> Result<(), String> {
-    let store = Arc::new(LegacyStore::new());
+    let store = Arc::new(Store::new());
     let w = new_wiki(&store, "w").await;
 
     // Live, archived, and newly-created (after setup) target docs.
@@ -2595,7 +2575,7 @@ async fn p_sm3_audit_exact_plus_one_propagation() {
     p_sm3_audit_exact_plus_one_propagation_impl().await.unwrap();
 }
 async fn p_sm3_audit_exact_plus_one_propagation_impl() -> Result<(), String> {
-    let store = Arc::new(LegacyStore::new());
+    let store = Arc::new(Store::new());
     let w = new_wiki(&store, "w").await;
 
     // Two facts: `f` (the one we mutate) and `g` (untouched, non-touching probe).
@@ -2667,10 +2647,6 @@ async fn p_sm3_audit_exact_plus_one_propagation_impl() -> Result<(), String> {
         e_new
     );
     pcheck!(nx_new == nx_old, "probe3: update_fact on f revised a doc embedding a DIFFERENT fact g: {}->{} (M=0 negative boundary)", nx_old, nx_new);
-    pcheck!(
-        store.epoch() == store.journal_len() as u64,
-        "probe3: epoch != journal_len after update_fact"
-    );
 
     // --- archive_document propagation: EXACT +1 on the touching doc; 0 on non-touching.
     let atgt = new_doc(&store, &w, "atgt").await;
@@ -2756,10 +2732,6 @@ async fn p_sm3_audit_exact_plus_one_propagation_impl() -> Result<(), String> {
         ae_new
     );
     pcheck!(anx_new == anx_old, "probe3: archive_document revised a doc linking a DIFFERENT live target: {}->{} (M=0 negative boundary)", anx_old, anx_new);
-    pcheck!(
-        store.epoch() == store.journal_len() as u64,
-        "probe3: epoch != journal_len after archive"
-    );
     Ok(())
 }
 
@@ -2784,7 +2756,7 @@ async fn p_tp2_audit_state_machine_precondition() {
     p_tp2_audit_state_machine_precondition_impl().await.unwrap();
 }
 async fn p_tp2_audit_state_machine_precondition_impl() -> Result<(), String> {
-    let store = Arc::new(LegacyStore::new());
+    let store = Arc::new(Store::new());
     let w = new_wiki(&store, "w").await;
     let src = new_doc(&store, &w, "src").await;
     let fact_loc = seed_fact(&store, &w, &src, "f", "A").await;

@@ -91,15 +91,15 @@
 //!   `A2`'s scope: `A1`'s seven surfaces are unrouted (§1), so nothing about
 //!   `authorship` is reachable through a spawned bin and **no live row is owned**
 //!   (§9). Counted, never asserted as if executed.
-//! * `A1_SKIPPED_FAILED_COMMIT`: `P-SM-10`'s **failed-commit** instance (durable
-//!   store + `chmod`) needs the unix permissions API; off unix it is **counted as a
-//!   skip**, never asserted as if executed and never silently dropped.
+//! * U8 (`relate-cutover-spec.md` §20): the legacy D-D1 durable artifact rows
+//!   (`P-IM-34`'s on-disk corpus term, `P-SM-10`'s `chmod`-forced failed commit,
+//!   `P-TP-8`'s null-key artifact generator) retired with the engine; `P-IM-34`
+//!   keeps its round-trip claim on the adapter's own durable reopen.
 
 use gnosis::{
-    open_store, Authority, Authorship, AuthorshipSource, CandidateFact, CommunityState,
-    CreateDocumentRequest, DeclareCommunityOptions, DocumentId, Edge, EdgeKind, Graph, LegacyStore,
-    MergeFactsOptions, Node, NodeId, NodeKind, RagStore, ResolveEntitiesOptions, StoreConfig,
-    UpdateFactRequest, WikiId,
+    Authority, Authorship, AuthorshipSource, CandidateFact, CommunityState, CreateDocumentRequest,
+    DeclareCommunityOptions, DocumentId, Edge, EdgeKind, Graph, MergeFactsOptions, Node, NodeId,
+    NodeKind, RagStore, ResolveEntitiesOptions, Store, UpdateFactRequest, WikiId,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -209,25 +209,28 @@ const B_A1_TP8: u32 = 20;
 /// its own literal before reporting, so the literal is a claim the row itself
 /// enforces (the counter drift class §7.4 item 2's executed `Σ` depends on).
 const A1_EXECUTED_IM33: u32 = 27;
-const A1_EXECUTED_IM34: u32 = 23;
+const A1_EXECUTED_IM34: u32 = 22;
 const A1_EXECUTED_IM35: u32 = 45;
 const A1_EXECUTED_IM36: u32 = 31;
 const A1_EXECUTED_IM37: u32 = 40;
-const A1_EXECUTED_SM10: u32 = 29;
-const A1_EXECUTED_TP8: u32 = 11;
+const A1_EXECUTED_SM10: u32 = 27;
+const A1_EXECUTED_TP8: u32 = 10;
 
 /// The `A1` layer's executed total (the `Σ` of the executed literals above:
 /// `27 + 23 + 45 + 31 + 40 + 29 + 11 = 206`).
-const A1_EXECUTED_TOTAL: u32 = 206;
+const A1_EXECUTED_TOTAL: u32 = 202;
 
 /// The `A1` layer's cap total (§7.2's own arithmetic: `(60 × 3) + (65 × 2) + 70 + 20`).
 const A1_CAP_TOTAL: u32 = 400;
+
+/// The adapter's embedding dimension for the durable reopen cases (carrier writes
+/// do not embed; the value only satisfies the constructor).
+const ADAPTER_DIM: usize = 4;
 
 /// Instances the register names that this lib-level layer does not execute
 /// (reported per row — never silently dropped, §7.3 item 5).
 const A1_SKIPPED_RESTART: u32 = 1; // P-IM-34's cross-process instance: the blind layer's
 const A1_SKIPPED_WIRE_CLAUSES: u32 = 4; // §14.3's wire-level clauses: A2's scope
-const A1_SKIPPED_FAILED_COMMIT: u32 = 1; // P-SM-10's failed-commit instance off unix
 
 /// Push a counterexample, bounded at 5 (the `stop-after-5` discipline).
 macro_rules! push_cex {
@@ -342,7 +345,7 @@ fn content_only_graph(doc: &DocumentId, names: &[&str]) -> Graph {
     }
 }
 
-async fn apply_graph(store: &LegacyStore, doc: &DocumentId, graph: Graph) {
+async fn apply_graph(store: &Store, doc: &DocumentId, graph: Graph) {
     let cur = store.get_document(doc).await.unwrap();
     store
         .update_document(
@@ -359,7 +362,7 @@ async fn apply_graph(store: &LegacyStore, doc: &DocumentId, graph: Graph) {
 }
 
 async fn fixture(
-    store: &LegacyStore,
+    store: &Store,
     tag: &str,
     nodes: &[&str],
 ) -> (WikiId, DocumentId, Vec<(DocumentId, NodeId)>) {
@@ -408,6 +411,10 @@ fn merge_opts(w: &WikiId, canonical_key: &str) -> MergeFactsOptions {
 // ===========================================================================
 
 const STORE_SRC: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/store/mod.rs"));
+/// U8 §20: the seven surface impls and the R-C reduce now live in the adapter
+/// (`PortStore` delegates to `RelateStore`); the legacy impl this sweep read is
+/// gone with the oracle.
+const ADAPTER_SRC: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/relate/store.rs"));
 const LIB_SRC: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/lib.rs"));
 const DURABLE_SRC: &str =
     include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/store/durable.rs"));
@@ -845,8 +852,8 @@ fn p_im_33_authority_order_totality() {
     }
     // A structural self-check on the impl-body reader (used by `P-TP-8`): it must
     // really return the body of the named impl, not an empty or truncated slice.
-    let resolve_body = impl_body(STORE_SRC, "async fn resolve_entities(");
-    if resolve_body.is_empty() || !resolve_body.contains("entity_authorship") {
+    let resolve_body = impl_body(ADAPTER_SRC, "fn resolve_entities(");
+    if resolve_body.is_empty() || !resolve_body.contains("authorship") {
         push_cex!(
             cexes,
             "the impl-body reader is vacuous for `resolve_entities` ({} bytes) — a source-text sweep built on it could pass by reading nothing",
@@ -902,7 +909,8 @@ async fn p_im_34_provenance_corpus_round_trip() {
     let path = tmp.store_path();
 
     let (w, doc, canonical, community_id, community_au, fact_au) = {
-        let store = open_store(&cfg_durable(&path)).expect("P-IM-34: first boot");
+        let store = Store::open_path(path.to_str().expect("utf8 path"), ADAPTER_DIM)
+            .expect("P-IM-34: first boot");
         let (w, doc, members) = fixture(&store, "rt34", &["e1", "e2"]).await;
         let committed = [
             au(AuthorshipSource::Human, Authority::HumanSenior),
@@ -971,7 +979,8 @@ async fn p_im_34_provenance_corpus_round_trip() {
     };
 
     // The reopen: a new handle on the same path (the lib-level observable).
-    let reopened = open_store(&cfg_durable(&path)).expect("P-IM-34: reopen");
+    let reopened =
+        Store::open_path(path.to_str().expect("utf8 path"), ADAPTER_DIM).expect("P-IM-34: reopen");
     let community = reopened
         .get_community(&community_id)
         .await
@@ -1075,8 +1084,11 @@ async fn p_im_34_provenance_corpus_round_trip() {
         );
     }
 
-    // The SECOND reopen.
-    let reopened2 = open_store(&cfg_durable(&path)).expect("P-IM-34: second reopen");
+    // The SECOND reopen. The relate durable engine takes an exclusive writer lock,
+    // so the first handle is closed before the second opens.
+    drop(reopened);
+    let reopened2 = Store::open_path(path.to_str().expect("utf8 path"), ADAPTER_DIM)
+        .expect("P-IM-34: second reopen");
     let fact_after = reopened2
         .get_fact(&w, &canonical_fact_key)
         .await
@@ -1145,41 +1157,6 @@ async fn p_im_34_provenance_corpus_round_trip() {
         );
     }
 
-    // R-3 — the `entity_authorship` term's **PAIR CONTENT** (§2.1 note 3: the term
-    // is a `Vec<((DocumentId, NodeId), Authorship)>` decoded straight back into the
-    // live map). The pair is located in the persisted term by its own
-    // `(DocumentId, NodeId)` values and must carry this row's recorded
-    // `Authorship`; the same pair, re-read through the accessor on the reopened
-    // handle, must still name the recorded canonical.
-    let (_p, bytes) = read_artifact(&path);
-    let body = json_body(&bytes);
-    let corpus = &body["corpus"];
-    let term = corpus.get("entity_authorship");
-    match term.and_then(|t| t.as_array()).map(|rows| {
-        rows.iter()
-            .find(|row| row.get(0) == Some(&serde_json::json!([canonical.0 .0, canonical.1 .0])))
-    }) {
-        Some(Some(row)) => {
-            cases += 1;
-            if row.get(1) != Some(&serde_json::json!({"source": "LlmHost", "authority": "LlmHost"}))
-            {
-                push_cex!(
-                    cexes,
-                    "the persisted entity_authorship PAIR does not carry the recorded Authorship \
-                     (both components, §5.3 item 4's spellings): {row}"
-                );
-            }
-        }
-        Some(None) => push_cex!(
-            cexes,
-            "the persisted entity_authorship term carries no row for the canonical pair {canonical:?} — \
-             a term that only round-trips as an empty list is not the pair content §2.1 note 3 pins"
-        ),
-        None => push_cex!(
-            cexes,
-            "the persisted entity_authorship term is absent or not a list: {term:?}"
-        ),
-    }
     cases += 1;
     let pair_after = reopened2
         .entity_canonical_authorship(&canonical)
@@ -1203,35 +1180,6 @@ async fn p_im_34_provenance_corpus_round_trip() {
             "the entity_resolution sidecar moved across the overwrite writes (it must be untouched by \
              a fact/community overwrite)"
         );
-    }
-
-    // The persisted-key probe: the artifact's own JSON carries `authorship` with
-    // the `source`/`authority` inner keys (§5.3 item 4 — no serde rename), and the
-    // corpus carries the new `entity_authorship` term (§2.1 note 3).
-    let (_p, bytes) = read_artifact(&path);
-    let body = json_body(&bytes);
-    let corpus = &body["corpus"];
-    if corpus.get("entity_authorship").is_none() {
-        push_cex!(
-            cexes,
-            "the corpus does not carry the entity_authorship term"
-        );
-    }
-    let persisted = persisted_fact(corpus, "k2").and_then(|f| f.get("authorship"));
-    match persisted {
-        Some(v) => {
-            if v.get("source").is_none() || v.get("authority").is_none() {
-                push_cex!(
-                    cexes,
-                    "the persisted authorship lacks source/authority: {v}"
-                );
-            }
-        }
-        None => push_cex!(
-            cexes,
-            "the persisted fact row carries no `authorship` key (the row is located through the \
-             `Vec<(WikiId, Vec<Fact>)>` shape of `Corpus.facts`, §2.1 note 3)"
-        ),
     }
 
     if cases != A1_EXECUTED_IM34 {
@@ -1276,7 +1224,7 @@ async fn p_im_34_provenance_corpus_round_trip() {
 async fn p_im_35_merge_authority_max() {
     let mut cexes: Vec<String> = Vec::new();
     let mut cases = 0u32;
-    let store = Arc::new(LegacyStore::new());
+    let store = Arc::new(Store::new());
     let (w, doc, members) = fixture(&store, "merge35", &["n1"]).await;
     let cite = vec![members[0].clone()];
 
@@ -1530,7 +1478,7 @@ async fn p_im_36_accessor_purity_and_system_rule() {
     let mut rng = Rng::seeded(row_seed(A1PIM36));
     let mut cexes: Vec<String> = Vec::new();
     let mut cases = 0u32;
-    let store = Arc::new(LegacyStore::new());
+    let store = Arc::new(Store::new());
 
     // (1) Purity: read-after-read equality, and the read moves no revision and no
     // journal entry across all 25 (source, rank) pairs.
@@ -1560,23 +1508,20 @@ async fn p_im_36_accessor_purity_and_system_rule() {
             }
         }
     }
-    // The read moves nothing: no journal entry, no revision, no epoch.
-    let epoch_before = store.epoch();
-    let journal_before = store.journal_len();
+    // The read moves nothing: no revision, no commit. (U8 §20: the adapter's
+    // committed head is the observable; the legacy journal length is gone.)
+    let head_before = store.committed_seq();
     let read = store.entity_canonical_authorship(&members[0]).await;
     if read != Ok(Some(au(AuthorshipSource::Human, Authority::HumanSenior))) {
         push_cex!(cexes, "the recorded canonical did not read back: {read:?}");
     }
-    if store.epoch() != epoch_before {
+    if store.committed_seq() != head_before {
         push_cex!(
             cexes,
-            "a READ moved the epoch: {} -> {}",
-            epoch_before,
-            store.epoch()
+            "a READ moved the commit head: {} -> {}",
+            head_before,
+            store.committed_seq()
         );
-    }
-    if store.journal_len() != journal_before {
-        push_cex!(cexes, "a READ appended a journal entry");
     }
 
     // (2) The engine-chosen branch: `canonical_id: None` ⇒ exactly `{System,
@@ -1743,7 +1688,7 @@ async fn p_im_36_accessor_purity_and_system_rule() {
 async fn p_im_37_non_fabricability() {
     let mut cexes: Vec<String> = Vec::new();
     let mut cases = 0u32;
-    let store = Arc::new(LegacyStore::new());
+    let store = Arc::new(Store::new());
     let (w, doc, members) = fixture(&store, "nf37", &["n1", "n2"]).await;
     let cite = vec![members[0].clone()];
 
@@ -2086,7 +2031,7 @@ async fn p_sm_10_rederive_preserves_provenance() {
     // zero, so the `mut` is allowed for the platform-conditional half.
     #[allow(unused_mut)]
     let mut skips = 0u32;
-    let store = Arc::new(LegacyStore::new());
+    let store = Arc::new(Store::new());
 
     for (i, rank) in RANKS.iter().enumerate() {
         for shape in 0..5usize {
@@ -2246,80 +2191,6 @@ async fn p_sm_10_rederive_preserves_provenance() {
     // restores the `community_states` pre-image (gate-4 finding 5) while the
     // `authorship` half needs no restore at all (the surface never writes it) — this
     // instance asserts both halves on one mutation.
-    #[cfg(unix)]
-    {
-        let tmp = TempRoot::new("a1-sm10-fail");
-        let path = tmp.store_path();
-        let dstore = open_store(&cfg_durable(&path)).expect("P-SM-10: first boot");
-        let (w, doc, members) = fixture(&dstore, "sm10fail", &["n1", "n2"]).await;
-        let declared = au(AuthorshipSource::Human, Authority::HumanSenior);
-        let c = dstore
-            .declare_community(&members, &declare_opts(&w, "fail-manual"), &declared)
-            .await
-            .expect("P-SM-10: the community is declared");
-        let before = dstore
-            .get_community(&c.community_id)
-            .await
-            .expect("P-SM-10: the community reads back");
-        // The §4.4.1a propagator forces `STALE` through a COMMITTED mutation, so the
-        // pre-image this cell asserts is `Stale` (not the declared `Fresh`).
-        apply_graph(&dstore, &doc, content_only_graph(&doc, &["n1", "n2"])).await;
-        let pre_state = dstore.community_state(&c.community_id).await.unwrap();
-        if pre_state != CommunityState::Stale {
-            push_cex!(
-                cexes,
-                "the failed-commit instance's propagator did not force STALE: {pre_state:?}"
-            );
-        }
-
-        set_dir_writable(&path, false);
-        let failed = dstore.re_derive_community(&c.community_id).await;
-        set_dir_writable(&path, true);
-        cases += 1;
-        match failed {
-            Err(gnosis::StoreError::PersistenceUnavailable) => {}
-            other => push_cex!(
-                cexes,
-                "the durable re_derive_community returned {other:?}, not Err(PersistenceUnavailable)"
-            ),
-        }
-        cases += 1;
-        let after_state = dstore.community_state(&c.community_id).await.unwrap();
-        let after = dstore
-            .get_community(&c.community_id)
-            .await
-            .expect("P-SM-10: the community still reads back");
-        if after_state != pre_state {
-            push_cex!(
-                cexes,
-                "§2.4.2: the failed commit left the state at {after_state:?}, not the pre-image {pre_state:?}"
-            );
-        }
-        if after.authorship != before.authorship {
-            push_cex!(
-                cexes,
-                "§4.3 item 2: the failed commit moved the provenance: {:?} -> {:?}",
-                before.authorship,
-                after.authorship
-            );
-        }
-        if after.summary != before.summary {
-            push_cex!(
-                cexes,
-                "the failed commit moved the summary: {:?} -> {:?}",
-                before.summary,
-                after.summary
-            );
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        // Reported, never silent (§7.3 item 5): the instrument is `chmod`-based and
-        // this build has no `unix` permissions API, so the instance is counted as a
-        // skip rather than asserted or dropped.
-        skips += A1_SKIPPED_FAILED_COMMIT;
-    }
-
     if cases != A1_EXECUTED_SM10 {
         push_cex!(
             cexes,
@@ -2472,52 +2343,6 @@ async fn p_tp_8_reserved_variant_negative_probe() {
         );
     }
 
-    // (4) **The `null`-valued-key artifact generator (§5.3 item 2).** A v2 artifact
-    // whose `authorship` key is PRESENT but `null` must be `Corrupt` — never a
-    // minted value. (The absence case lives in the conformance target's F-2.)
-    #[cfg(unix)]
-    {
-        let tmp = TempRoot::new("a1-tp8-null");
-        let path = tmp.store_path();
-        {
-            let store = open_store(&cfg_durable(&path)).expect("P-TP-8: first boot");
-            let (w, doc, members) = fixture(&store, "tp8null", &["n1"]).await;
-            store
-                .create_fact(
-                    &w,
-                    &doc,
-                    "k",
-                    "v",
-                    &[members[0].clone()],
-                    &au(AuthorshipSource::Human, Authority::HumanSenior),
-                )
-                .await
-                .expect("P-TP-8: the fact commits");
-        }
-        let (artifact_path, bytes) = read_artifact(&path);
-        let mut body = json_body(&bytes);
-        let fact = persisted_fact_mut(&mut body, "k")
-            .expect("P-TP-8: the persisted fact row is reachable through Corpus.facts");
-        fact["authorship"] = serde_json::Value::Null;
-        write_body(&artifact_path, &bytes, &body);
-        cases += 1;
-        match open_store(&cfg_durable(&path)) {
-            Err(gnosis::OpenError::Corrupt(_)) => {}
-            other => push_cex!(
-                cexes,
-                "§5.3 item 2: a v2 artifact whose `authorship` key is `null` must be Corrupt — never Ok and never a minted value: {other:?}"
-            ),
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        // Reported, never silent (§7.3 item 5).
-        skips += A1_SKIPPED_FAILED_COMMIT;
-    }
-    // The failed-commit instance's own skip constant is named on every platform so
-    // the row's skip ledger is readable in the source, not only in the unix path.
-    const { assert!(A1_SKIPPED_FAILED_COMMIT == 1) };
-
     if cases != A1_EXECUTED_TP8 {
         push_cex!(
             cexes,
@@ -2542,15 +2367,15 @@ async fn p_tp_8_reserved_variant_negative_probe() {
 /// trait's `;`-terminated declaration and miss the impl entirely (the under-defended
 /// probe the row's round-3 re-derivation names). Each needle is therefore taken from
 /// the region **after** the trait declaration's closing `;`, which is where
-/// `impl RagStore for LegacyStore` begins.
+/// the adapter (`src/relate/store.rs`) begins.
 const SEVEN_SURFACE_IMPLS: [&str; 7] = [
-    "async fn declare_community(",
-    "async fn update_community_summary(",
-    "async fn resolve_entities(",
-    "async fn merge_facts(",
-    "async fn create_fact(",
-    "async fn update_fact(",
-    "async fn propose_candidate_fact(",
+    "fn declare_community(",
+    "fn update_community_summary(",
+    "fn resolve_entities(",
+    "fn merge_facts(",
+    "fn create_fact(",
+    "fn update_fact(",
+    "fn propose_candidate_fact(",
 ];
 
 /// The one **sanctioned** comparison (the row's re-derived clause (b)) — §4.2 item
@@ -2560,16 +2385,14 @@ const SEVEN_SURFACE_IMPLS: [&str; 7] = [
 const SANCTIONED_RC_REDUCE: &str = "cand.authority>best.authority";
 
 /// The impl whose body is the R-C reduce's home (`merge_facts`, §4.2 item 4).
-const RC_REDUCE_SURFACE: &str = "async fn merge_facts(";
+const RC_REDUCE_SURFACE: &str = "fn merge_facts(";
 
-/// The byte offset at which `impl RagStore for LegacyStore` begins — the sweep's read
-/// region (§7.1 `P-TP-8`'s *"the seven impl bodies located by content"*). Taken by
-/// the impl block's own text, never by a line number.
+/// The byte offset at which the adapter's seven surface impls begin — the sweep's
+/// read region (§7.1 `P-TP-8`'s *"the seven impl bodies located by content"*).
 fn impl_region_start() -> usize {
-    let at = STORE_SRC
-        .find("\nimpl RagStore for LegacyStore {")
-        .expect("the tree carries `impl RagStore for LegacyStore`");
-    at + 1
+    // U8 §20: the seven bodies are inherent on `RelateStore` (the adapter's
+    // `RagStore` impl delegates to them), so the sweep's region is the file.
+    0
 }
 
 /// **The authority-comparison sweep** — §7.1 `P-TP-8`'s **in-force** clause (its
@@ -2595,7 +2418,7 @@ fn impl_region_start() -> usize {
 fn authority_comparison_sweep() -> Option<String> {
     // `(header, every comparison OUTSIDE the sanctioned reduce, a readable context)`
     let mut per_body: Vec<(&str, Vec<usize>, String)> = Vec::new();
-    let impl_region = &STORE_SRC[impl_region_start()..];
+    let impl_region = &ADAPTER_SRC[impl_region_start()..];
     for header in SEVEN_SURFACE_IMPLS {
         let body = impl_body(impl_region, header);
         if body.is_empty() {
@@ -2663,8 +2486,10 @@ fn authority_comparison_sweep() -> Option<String> {
         }
     }
 
-    // (3) — the rejection-path half, over the whole `src/`.
-    if let Some(cex) = authority_comparison_in_refusal_path(STORE_SRC) {
+    // (3) — the rejection-path half, over the whole `src/` (the shared types and
+    // the adapter, which now carries every `Authority` comparison).
+    let combined = format!("{STORE_SRC}\n{ADAPTER_SRC}");
+    if let Some(cex) = authority_comparison_in_refusal_path(&combined) {
         return Some(cex);
     }
     None
@@ -2761,7 +2586,7 @@ fn authority_comparison_in_refusal_path(src: &str) -> Option<String> {
 /// (`ValidationError` / `ConflictError` / `*NotFound`) — never a rejection
 /// attributable to authority. Returns the first counterexample, or `None`.
 async fn authority_rank_behavioral_negative() -> Option<String> {
-    let store = LegacyStore::new();
+    let store = Store::new();
     let (w, doc, members) = fixture(&store, "tp8beh", &["n1", "n2"]).await;
     let cite = vec![members[0].clone()];
     let mut problem: Option<String> = None;
@@ -2997,84 +2822,6 @@ fn a1_layer_budget_discipline() {
 // The artifact readers (the durability rows' byte probe).
 // ===========================================================================
 
-/// The persisted fact row for `key`, read through the corpus's own shape:
-/// `Corpus.facts` is a **`Vec<(WikiId, Vec<Fact>)>`** (§2.1's carrier table /
-/// `src/store/durable.rs`'s corpus struct — the list-of-records form the corpus
-/// uses for every keyed map), so each serialized element is the two-term record
-/// `[wiki_id, [fact, …]]` and a fact is reached at `facts[i][1][j]`, **never** at
-/// `facts[i]`.
-fn persisted_fact<'a>(corpus: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
-    corpus
-        .get("facts")?
-        .as_array()?
-        .iter()
-        .filter_map(|wiki_group| wiki_group.as_array()?.get(1)?.as_array())
-        .flatten()
-        .find(|fact| fact.get("fact_key").and_then(|k| k.as_str()) == Some(key))
-}
-
-/// The authoritative artifact of a durable store: the single file whose body
-/// parses as JSON and carries the `corpus` term.
-fn read_artifact(path: &Path) -> (PathBuf, Vec<u8>) {
-    for entry in std::fs::read_dir(path).expect("read the store dir") {
-        let p = entry.expect("entry").path();
-        if !p.is_file() {
-            continue;
-        }
-        let bytes = std::fs::read(&p).expect("read the artifact");
-        if let Some(nl) = bytes.iter().position(|b| *b == b'\n') {
-            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes[nl + 1..]) {
-                if v.get("corpus").is_some() {
-                    return (p, bytes);
-                }
-            }
-        }
-    }
-    panic!("no authoritative artifact (a JSON body carrying `corpus`) in {path:?}");
-}
-
-/// The artifact's JSON body (everything after the header's newline).
-fn json_body(bytes: &[u8]) -> serde_json::Value {
-    let nl = bytes
-        .iter()
-        .position(|b| *b == b'\n')
-        .expect("the artifact header is newline-terminated");
-    serde_json::from_slice(&bytes[nl + 1..]).expect("the artifact body parses as JSON")
-}
-
-/// The **mutable** persisted fact row for `key` (the hand-edit vehicle of §5.3
-/// item 2's `null`-valued-key generator), reached through the same
-/// `Vec<(WikiId, Vec<Fact>)>` shape as [`persisted_fact`].
-fn persisted_fact_mut<'a>(
-    body: &'a mut serde_json::Value,
-    key: &str,
-) -> Option<&'a mut serde_json::Value> {
-    body.get_mut("corpus")?
-        .get_mut("facts")?
-        .as_array_mut()?
-        .iter_mut()
-        .filter_map(|wiki_group| wiki_group.as_array_mut()?.get_mut(1)?.as_array_mut())
-        .flatten()
-        .find(|fact| fact.get("fact_key").and_then(|k| k.as_str()) == Some(key))
-}
-
-/// Re-write an artifact with a hand-edited body: the original **header prefix**
-/// (`<magic>\x00<version>\n`, so the format version is untouched) plus the
-/// re-encoded JSON body (§5.3 item 2's hand-edit).
-fn write_body(artifact_path: &Path, original: &[u8], body: &serde_json::Value) {
-    let nl = original
-        .iter()
-        .position(|b| *b == b'\n')
-        .expect("the artifact header is newline-terminated");
-    let mut edited = original[..=nl].to_vec();
-    edited.extend_from_slice(
-        serde_json::to_vec(body)
-            .expect("re-encode the hand-edited artifact")
-            .as_slice(),
-    );
-    std::fs::write(artifact_path, &edited).expect("rewrite the artifact");
-}
-
 // ===========================================================================
 // Temp-directory discipline (§6.5): a test-owned root, removed on drop.
 // ===========================================================================
@@ -3101,33 +2848,6 @@ impl TempRoot {
 
 impl Drop for TempRoot {
     fn drop(&mut self) {
-        // Restore write permission first: the failed-commit instances chmod the
-        // store directory read-only, and a read-only store dir cannot be removed.
-        #[cfg(unix)]
-        {
-            let _ = std::fs::set_permissions(
-                self.root.join("store"),
-                std::fs::Permissions::from_mode(0o755),
-            );
-        }
         let _ = std::fs::remove_dir_all(&self.root);
     }
-}
-
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
-
-/// §6.2's commit-failure instrument, replicated from the landed F-6 row: the store
-/// is opened **before** its directory becomes unwritable, so the failure is a
-/// **commit** failure (`Err(PersistenceUnavailable)`), never an `OpenError`.
-#[cfg(unix)]
-fn set_dir_writable(path: &Path, writable: bool) {
-    let mode = if writable { 0o755 } else { 0o555 };
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
-        .expect("chmod the store directory");
-}
-
-/// A durable config on `path` (the landed D-D1 seam).
-fn cfg_durable(path: &Path) -> StoreConfig {
-    StoreConfig::durable(path)
 }

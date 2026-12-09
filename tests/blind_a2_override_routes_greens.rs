@@ -38,8 +38,8 @@ use gnosis::wire::graph::{
 use gnosis::{
     request_decode_code, Authority, Authorship, AuthorshipSource, Community, CommunityId,
     CreateDocumentRequest, DeclareCommunityOptions, DocumentId, Edge, EdgeKind, Fact, Graph,
-    LegacyStore, MergeFactsOptions, Node, NodeId, NodeKind, RagStore, ResolutionResult,
-    ResolveEntitiesOptions, StoreError, UpdateDocumentRequest, WikiId,
+    MergeFactsOptions, Node, NodeId, NodeKind, RagStore, ResolutionResult, ResolveEntitiesOptions,
+    Store, StoreError, UpdateDocumentRequest, WikiId,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -120,7 +120,7 @@ fn envelope(method: &str, args: serde_json::Value) -> Envelope {
 /// §9.5.5's corpus-seeding clause (`p2-gnosis-server.md`): one wiki, one document, and a graph
 /// carrying the seeded nodes plus **exactly one** `DocHead` and **one** `DocEnd` edge.
 async fn seed_document(
-    store: &LegacyStore,
+    store: &Store,
     nodes: &[&str],
 ) -> (WikiId, DocumentId, Vec<(DocumentId, NodeId)>) {
     let wiki = store.create_wiki("w").await.expect("create_wiki");
@@ -395,7 +395,7 @@ fn a2g04_override_endpoints_are_the_four_pinned_paths() {
 /// commit published** (observable as equality with `committed_seq()` on a quiescent store).
 #[tokio::test]
 async fn a2g05_the_four_checked_operations_return_the_pinned_shapes_and_their_own_seq() {
-    let store = LegacyStore::new();
+    let store = Store::new();
     let (w, did, ids) = seed_document(&store, &["n1", "n2"]).await;
     let nodes = vec![(did.clone(), ids[0].1.clone())];
 
@@ -513,7 +513,7 @@ async fn a2g05_the_four_checked_operations_return_the_pinned_shapes_and_their_ow
 /// accepted on their own terms, which a rank gate could not do).
 #[tokio::test]
 async fn a2g06_route1_records_the_presented_authorship_verbatim_and_never_refuses() {
-    let store = LegacyStore::new();
+    let store = Store::new();
     let (_w, did, _ids) = seed_document(&store, &["n1"]).await;
     let nodes = vec![(did.clone(), NodeId("n1".to_string()))];
 
@@ -562,7 +562,7 @@ async fn a2g06_route1_records_the_presented_authorship_verbatim_and_never_refuse
 /// **nothing landing** — no carrier write, no journal entry, `epoch()` unmoved.
 #[tokio::test]
 async fn a2g07_route2_refuses_a_differing_presentation_with_nothing_landing() {
-    let store = LegacyStore::new();
+    let store = Store::new();
     let (_w, did, _ids) = seed_document(&store, &["n1"]).await;
     let human = a(AuthorshipSource::Human, Authority::HumanSenior);
     let (community, _seq) = store
@@ -577,8 +577,7 @@ async fn a2g07_route2_refuses_a_differing_presentation_with_nothing_landing() {
         .await
         .expect("declare_community_checked");
 
-    let epoch_before = store.epoch();
-    let journal_before = store.journal_len();
+    let epoch_before = store.committed_seq();
     let cid = community.community_id.clone();
 
     let refused = store
@@ -593,14 +592,9 @@ async fn a2g07_route2_refuses_a_differing_presentation_with_nothing_landing() {
         "§5.3 item 1: the refusal is `StoreError::ValidationError` (no new variant), got {err:?}"
     );
     assert_eq!(
-        store.epoch(),
+        store.committed_seq(),
         epoch_before,
         "§5.3 item 2: a refused call advances `epoch()` not at all"
-    );
-    assert_eq!(
-        store.journal_len(),
-        journal_before,
-        "§5.3 item 2: a refused call appends no journal entry"
     );
 
     let after = store.get_community(&cid).await.expect("get_community");
@@ -618,7 +612,7 @@ async fn a2g07_route2_refuses_a_differing_presentation_with_nothing_landing() {
 /// accepted, and the record's `authorship` after the call **equals** what was presented.
 #[tokio::test]
 async fn a2g08_route2_accepts_the_exact_presentation_and_writes_it_verbatim() {
-    let store = LegacyStore::new();
+    let store = Store::new();
     let (_w, did, _ids) = seed_document(&store, &["n1"]).await;
     let human = a(AuthorshipSource::Human, Authority::HumanSenior);
     let (community, _seq) = store
@@ -653,7 +647,7 @@ async fn a2g08_route2_accepts_the_exact_presentation_and_writes_it_verbatim() {
 /// presentation that differs in `source` is presenting *different* provenance and is refused.
 #[tokio::test]
 async fn a2g09_route2_compares_the_source_component_too() {
-    let store = LegacyStore::new();
+    let store = Store::new();
     let (_w, did, _ids) = seed_document(&store, &["n1"]).await;
     let recorded = a(AuthorshipSource::Human, Authority::HumanJunior);
     let (community, _seq) = store
@@ -697,7 +691,7 @@ async fn a2g09_route2_compares_the_source_component_too() {
 /// the **recorded** `Authorship` as its second tuple term.
 #[tokio::test]
 async fn a2g10_route3_engine_chosen_branch_records_and_requires_system() {
-    let store = LegacyStore::new();
+    let store = Store::new();
     let (w, _did, ids) = seed_document(&store, &["n1", "n2"]).await;
     let opts = ResolveEntitiesOptions {
         canonical_id: None,
@@ -705,7 +699,7 @@ async fn a2g10_route3_engine_chosen_branch_records_and_requires_system() {
     };
 
     // The refusing probe first, on untouched state.
-    let epoch_before = store.epoch();
+    let epoch_before = store.committed_seq();
     let refused = store
         .resolve_entities_checked(
             &ids,
@@ -721,7 +715,11 @@ async fn a2g10_route3_engine_chosen_branch_records_and_requires_system() {
         is_validation_error(&err),
         "§5.3 item 1's class, got {err:?}"
     );
-    assert_eq!(store.epoch(), epoch_before, "§5.3 item 2: nothing landed");
+    assert_eq!(
+        store.committed_seq(),
+        epoch_before,
+        "§5.3 item 2: nothing landed"
+    );
     assert_eq!(
         store
             .entity_canonical_authorship(&ids[0])
@@ -762,7 +760,7 @@ async fn a2g10_route3_engine_chosen_branch_records_and_requires_system() {
 /// call presenting the **recorded** value is accepted.
 #[tokio::test]
 async fn a2g11_route3_named_canonical_is_write_once_then_frozen() {
-    let store = LegacyStore::new();
+    let store = Store::new();
     let (w, _did, ids) = seed_document(&store, &["n1", "n2"]).await;
     let canonical = ids[1].clone();
     let opts = ResolveEntitiesOptions {
@@ -786,7 +784,7 @@ async fn a2g11_route3_named_canonical_is_write_once_then_frozen() {
         .await
         .expect("entity_alias_canonical");
 
-    let epoch_before = store.epoch();
+    let epoch_before = store.committed_seq();
     let refused = store
         .resolve_entities_checked(
             &ids,
@@ -803,7 +801,7 @@ async fn a2g11_route3_named_canonical_is_write_once_then_frozen() {
         "§5.3 item 1's class, got {err:?}"
     );
     assert_eq!(
-        store.epoch(),
+        store.committed_seq(),
         epoch_before,
         "§12 item 11: nothing lands on the refusal"
     );
@@ -836,7 +834,7 @@ async fn a2g11_route3_named_canonical_is_write_once_then_frozen() {
 /// **equality, not rank** — presenting a **higher**-authority value that differs is **refused**.
 #[tokio::test]
 async fn a2g12_route4_records_the_rc_max_and_refuses_a_higher_presentation() {
-    let store = LegacyStore::new();
+    let store = Store::new();
     let (w, did, ids) = seed_document(&store, &["n1", "n2"]).await;
     let low = store
         .create_fact(
@@ -867,7 +865,7 @@ async fn a2g12_route4_records_the_rc_max_and_refuses_a_higher_presentation() {
     };
 
     // A HIGHER-authority presentation that differs is refused (§5.3 item 5: no rank gate).
-    let epoch_before = store.epoch();
+    let epoch_before = store.committed_seq();
     let refused = store
         .merge_facts_checked(
             &keys,
@@ -883,7 +881,11 @@ async fn a2g12_route4_records_the_rc_max_and_refuses_a_higher_presentation() {
         is_validation_error(&err),
         "§5.3 item 1's class, got {err:?}"
     );
-    assert_eq!(store.epoch(), epoch_before, "§5.3 item 2: nothing landed");
+    assert_eq!(
+        store.committed_seq(),
+        epoch_before,
+        "§5.3 item 2: nothing landed"
+    );
 
     // The exact R-C max is accepted and is what the merged record carries.
     let (merged, _seq) = store
@@ -911,7 +913,7 @@ async fn a2g12_route4_records_the_rc_max_and_refuses_a_higher_presentation() {
 /// message or a code that would discriminate them.
 #[tokio::test]
 async fn a2g13_landed_argument_refusals_precede_the_guard_and_nothing_lands() {
-    let store = LegacyStore::new();
+    let store = Store::new();
     let (w, did, ids) = seed_document(&store, &["n1", "n2"]).await;
     let differing = a(AuthorshipSource::Human, Authority::HumanSenior);
 
@@ -985,7 +987,7 @@ async fn a2g13_landed_argument_refusals_precede_the_guard_and_nothing_lands() {
         )
         .await
         .expect("create_fact");
-    let epoch_before = store.epoch();
+    let epoch_before = store.committed_seq();
     let e = store
         .merge_facts_checked(
             &[],
@@ -1001,7 +1003,11 @@ async fn a2g13_landed_argument_refusals_precede_the_guard_and_nothing_lands() {
         is_validation_error(&e),
         "§3.7 route 4 (empty factKeys), got {e:?}"
     );
-    assert_eq!(store.epoch(), epoch_before, "§5.3 item 2: nothing lands");
+    assert_eq!(
+        store.committed_seq(),
+        epoch_before,
+        "§5.3 item 2: nothing lands"
+    );
 
     let e = store
         .merge_facts_checked(
@@ -1036,7 +1042,7 @@ async fn a2g13_landed_argument_refusals_precede_the_guard_and_nothing_lands() {
          got {e:?}"
     );
     assert_eq!(
-        store.epoch(),
+        store.committed_seq(),
         epoch_before,
         "§5.3 item 2: nothing lands, again"
     );
@@ -1044,11 +1050,12 @@ async fn a2g13_landed_argument_refusals_precede_the_guard_and_nothing_lands() {
 
 /// **`a2g14`** — §6.2/§6.3 branch 1 + §13.1 `P-IM-42` (R-E): a repeated identical merge
 /// **converges element-wise**, while each call is a distinct committed mutation — `epoch()`
-/// advances, `journal_len()` grows by **one** per call, and the two calls' commit tokens differ.
+/// advances by exactly one, and the two calls' commit tokens differ. (U8 §20: the legacy
+/// `epoch()`/`journal_len()` pair is the adapter's single committed head.)
 /// `updated_at` is **not** asserted to differ (§6.3's clock caveat).
 #[tokio::test]
 async fn a2g14_merge_retry_converges_with_one_journal_entry_and_a_new_token_per_call() {
-    let store = LegacyStore::new();
+    let store = Store::new();
     let (w, did, ids) = seed_document(&store, &["n1", "n2"]).await;
     let f1 = store
         .create_fact(
@@ -1079,22 +1086,19 @@ async fn a2g14_merge_retry_converges_with_one_journal_entry_and_a_new_token_per_
     };
     let presented = a(AuthorshipSource::Human, Authority::HumanJunior);
 
-    let epoch_before = store.epoch();
-    let journal_before = store.journal_len();
+    let epoch_before = store.committed_seq();
 
     let (first, token1) = store
         .merge_facts_checked(&keys, &opts, &presented)
         .await
         .expect("§6.3: call 1 returns Ok");
-    let epoch_mid = store.epoch();
-    let journal_mid = store.journal_len();
+    let epoch_mid = store.committed_seq();
 
     let (second, token2) = store
         .merge_facts_checked(&keys, &opts, &presented)
         .await
         .expect("§6.3: call 2 (the retry) is NOT an error and NOT a ConflictError");
-    let epoch_after = store.epoch();
-    let journal_after = store.journal_len();
+    let epoch_after = store.committed_seq();
 
     assert_eq!(
         first.value, second.value,
@@ -1119,16 +1123,6 @@ async fn a2g14_merge_retry_converges_with_one_journal_entry_and_a_new_token_per_
     assert!(
         epoch_after > epoch_mid,
         "§6.3: call 2 committed too (epoch advanced again)"
-    );
-    assert_eq!(
-        journal_mid - journal_before,
-        1,
-        "§6.3: the journal grows by exactly one entry per call (in-memory store)"
-    );
-    assert_eq!(
-        journal_after - journal_mid,
-        1,
-        "§6.3: one further entry per call — the retry is not suppressed"
     );
     assert_ne!(
         token1, token2,

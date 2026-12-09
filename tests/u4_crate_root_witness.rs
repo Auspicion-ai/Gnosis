@@ -1,10 +1,9 @@
 //! §5 U4 (`docs/specs/relate-cutover-spec.md`) — the crate-root flip witness.
 //!
 //! After U4, `gnosis::Store` **is** the relate-backed adapter (`PortStore`) and
-//! the legacy engine is only reachable as the `#[doc(hidden)]` differential test
-//! oracle `gnosis::LegacyStore` (Q-2). This target pins the flip at the type
-//! level (so a future rename cannot silently move the crate-root name back to
-//! the legacy store) and smokes the adapter's construction.
+//! the legacy engine is gone (U8, `relate-cutover-spec.md` §20). This target pins
+//! the flip at the type level (so a future rename cannot silently move the
+//! crate-root name back to a legacy engine) and smokes the adapter's construction.
 
 use gnosis::{RagStore, Store};
 

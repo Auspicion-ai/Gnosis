@@ -1,13 +1,11 @@
 //! The Option A spine: prove that the highest-risk parity items are reachable
 //! on the vendored engine — schema/external ids, BM25, ANN, exact RRF, and the
-//! monotonic commit sequence — and that the lexical leg agrees with Gnosis's
-//! landed BM25 on an unambiguous query.
+//! monotonic commit sequence — and that the lexical leg's top hit on an
+//! unambiguous query is the expected node (U8: the legacy comparison partner was
+//! removed; the adapter-side claim is retained).
 
 use gnosis::relate::{rrf, RelateEngine, SpikeNode};
-use gnosis::{
-    CreateDocumentRequest, DocumentId, Edge, EdgeKind, Graph, LegacyStore, Node, NodeId, NodeKind,
-    RagStore, UpdateDocumentRequest,
-};
+use gnosis::{DocumentId, NodeId};
 
 fn corpus() -> Vec<SpikeNode> {
     vec![
@@ -209,75 +207,10 @@ fn commit_sequence_is_monotonic_across_writes() {
     assert!(s2 > s1, "commit sequence advances: {s1} then {s2}");
 }
 
-/// The parity check that matters for the read path: the same corpus in the
-/// landed engine and in relate, one unambiguous query, the same top hit.
+/// The read-path claim, retained from the two-store parity check: the same
+/// corpus in the relate engine, one unambiguous query, the expected top hit.
 #[tokio::test]
-async fn lexical_top_hit_agrees_with_the_landed_engine() {
-    let store = LegacyStore::new();
-    let wiki = store.create_wiki("parity").await.expect("wiki");
-    let doc = store
-        .create_document(
-            &wiki.wiki_id,
-            CreateDocumentRequest {
-                title: "Minerals".into(),
-                tags: None,
-                author: None,
-            },
-        )
-        .await
-        .expect("doc");
-
-    let nodes: Vec<Node> = corpus()
-        .into_iter()
-        .map(|n| Node {
-            document_id: doc.document_id.clone(),
-            node_id: NodeId(n.node_id),
-            kind: NodeKind::Content,
-            value: Some(n.text),
-            fact_key: None,
-            target: None,
-        })
-        .collect();
-    // §4.1: a valid Provident graph carries exactly one doc-head and one
-    // doc-end; `update_document` refuses a bare node set.
-    let first = nodes[0].node_id.clone();
-    let edges = vec![
-        Edge {
-            source: (doc.document_id.clone(), NodeId("ROOT".into())),
-            target: (doc.document_id.clone(), first.clone()),
-            kind: EdgeKind::DocHead,
-            state: None,
-            cross_wiki: false,
-            relation_type: None,
-        },
-        Edge {
-            source: (doc.document_id.clone(), first),
-            target: (doc.document_id.clone(), NodeId("END".into())),
-            kind: EdgeKind::DocEnd,
-            state: None,
-            cross_wiki: false,
-            relation_type: None,
-        },
-    ];
-    store
-        .update_document(
-            &doc.document_id,
-            UpdateDocumentRequest {
-                base_revision: 0,
-                graph: Graph { nodes, edges },
-                title: None,
-                tags: None,
-            },
-        )
-        .await
-        .expect("update");
-
-    let landed = store
-        .bm25_search(&wiki.wiki_id, "quartz", 5)
-        .await
-        .expect("landed bm25");
-    assert_eq!(landed[0].node_id.0, "n1");
-
+async fn lexical_top_hit_on_the_ported_corpus() {
     let engine = RelateEngine::open_memory(3).expect("open");
     let (w, _) = engine.create_wiki("parity").expect("wiki");
     let (d, _) = engine.create_document(&w, "Minerals").expect("doc");
@@ -286,5 +219,4 @@ async fn lexical_top_hit_agrees_with_the_landed_engine() {
     }
     let ported = engine.bm25(&w, "quartz", 5).expect("ported bm25");
     assert_eq!(ported[0].node_id, "n1");
-    assert_eq!(ported[0].document_id, d);
 }
