@@ -42,6 +42,7 @@ TARGETS=(
     relate_live_feed
     relate_ragstore
     u2b_durability
+    u10_finite_scores
 )
 
 select=()

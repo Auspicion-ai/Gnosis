@@ -1147,3 +1147,74 @@ surfaces relate-open and lexical-rebuild failures (boot stderr + `exit(1)`
 before the bind; the maintenance route's own error body). (4) The named U2
 remainder — change rows for plain fact/triple/reference/embed/community
 mutations — is untouched by this unit.
+
+## 22. U10 landed (2026-12-09) — `P-9` closed: the engine rejects a non-finite score
+
+**`P-9` is fixed.** The defect row's own permitted fix — "validate
+`score.is_finite()` at the leg boundary and reject through an existing variant" —
+landed as the adapter's pre-emission guard. `RelateStore::ensure_finite_scores`
+(`src/relate/store.rs`) is a single O(n) pass over the already-merged result set;
+it is called at **`rag_query`'s return** (before the audit row and before the
+`RagResult` leaves the engine) and at **`rag_stream`'s `RagChunk::Result`
+emission**. A non-finite score is `StoreError::EngineError` — FS-9's
+malformed-result class, wire **502 / `engine_error`** — for **every mode**
+(flat/graph/vector/hybrid), every leg, every multi-query variant, and after
+compression/expansion (neither rewrites `score`). The stream's contract holds
+both ways: no panic, no partially-emitted `Result`; a rejected query is an
+`Error` chunk followed by `Done`. Graph/hybrid literals (`1.0`, `1/61`) are
+finite by construction; flat/vector scores are the relate hit rows, the only
+non-finite producer.
+
+**Measured correction to the row's premise.** On the landed dependency set
+(serde_json **1.0.151**), `serde_json::to_value` does **not** return `Err` for a
+non-finite `f64`; it coerces the value to JSON `null`. The pre-U10 wire symptom
+was therefore a **silent 200 with `"score": null`** (measured: the red run
+returned `200` and `payload.results[0].score == null`), not a panic in
+`encode_result`'s `expect`. That is a §4.5 `score: number` violation the
+decode-side validator does not catch, so the guard is still the load-bearing
+invariant — it is what keeps the field numeric, and 502 is the §11 outcome.
+`encode_result`'s public shape is unchanged; its comment now names the guard as
+the invariant and records the measured serde behaviour. (The row's alternative —
+map the serialization failure inside the codec — is not needed and was not
+taken.)
+
+**Reachability, corrected.** U9's re-derivation said `set_node_embedding` accepts
+non-finite components. It does **not**: the setter's `vector($vec, dim, FLOAT32)`
+runs relate's `VectorCoordKind::coerce`, which returns `CoordError::NonFinite`
+for `NaN`/`±inf` (`tests/u10_finite_scores.rs::
+set_node_embedding_rejects_non_finite_vectors` pins all three). A non-finite
+score is still reachable from **finite** coordinates whose square under- or
+overflows, because relate's zero-norm guard is the exact `all(|v| v == 0.0)`
+test: `[1e-320, 0.0]` scored against `[1.0, 0.0]` is `±inf`; `[1e308, 1e308]`
+scored against `[1.0, 1.0]` is `NaN`. The tests seed those through a raw relate
+write (the direct-seed shape the old `VectorIndex` fixtures had, and the only
+seam that can carry them). A provider that returns `NaN`/`±inf` is rejected by
+relate's query-operand check and also maps to 502 / `engine_error`.
+
+**Evidence (`tests/u10_finite_scores.rs`, 8 tests).**
+`rag_query_rejects_infinite_score` (+inf), `rag_query_rejects_negative_infinite_score`
+(−inf), `rag_query_rejects_nan_score` (NaN), `rag_stream_emits_error_chunk_for_non_finite_score`,
+`wire_rag_query_returns_mapped_status_for_non_finite_score` (502 /
+`engine_error`), `wire_rag_query_maps_non_finite_provider_vector` (provider
+`NaN`/`±inf`), `set_node_embedding_rejects_non_finite_vectors` (the typed seam),
+`finite_scores_still_return_results` (control). Red evidence: with the two guard
+calls removed, all five guard tests fail (the query returns `Ok` with an
+`inf`/`-inf`/`NaN` score; the wire returns 200 with `score: null`).
+
+**Measured totals.** Full suite **829 → 837 / 0 / 2** on **56** targets
+(55 + the new target); delta **+8** passed, failed unchanged, ignored unchanged
+(the binary-field case and the duplicate determinism twin). Moved targets
+**289 → 297 / 0 / 2**; `scripts/test-relate.sh` gained `u10_finite_scores` as its
+16th target. `cargo build`, `cargo clippy --all-targets` and `cargo fmt --check`
+are clean; no leftover processes. Tracker close-out: `docs/defects.md`'s two
+`P-9` rows (dated U10 markers) and `docs/pending.md`'s three `P-9` references.
+
+**Residuals.** (1) `U5-ADV-3` (the `Degraded` + `embedding:true` + generic
+`lastError` contradiction) stays **OPEN** — the user-deferred golden move; U10
+does not touch it. (2) The named U2 remainder — change rows for plain
+fact/triple/reference/embed/community mutations — is untouched. (3) The
+**defensive** nature of the guard is recorded rather than hidden: the supported
+typed/provider seams cannot produce a non-finite score on the current relate rev,
+so the guard protects a future producer (a new leg, a relaxed coercion, or a
+direct engine seed) and keeps the codec's `score: number` invariant true by
+construction.

@@ -4235,6 +4235,23 @@ impl RelateStore {
         }
     }
 
+    /// FS-9 / §11 **malformed result**: no `RagResultItem.score` may leave the
+    /// engine unless it is finite. A `NaN`/`±inf` score would serialize as JSON
+    /// `null` (measured on serde_json 1.0.151 — `to_value` coerces non-finite
+    /// f64 rather than erroring), silently violating §4.5's `score: number`
+    /// shape; the engine boundary rejects it here as `StoreError::EngineError`
+    /// (502 / `engine_error`) instead (P-9). This is the one pre-emission check
+    /// every mode/leg runs — flat/vector scores come from relate's hit rows (a
+    /// zero-norm or under/overflowing cosine is non-finite), graph/hybrid
+    /// literals are finite by construction. O(n) over the already-merged result
+    /// set, outside every per-item hot loop.
+    fn ensure_finite_scores(results: &[RagResultItem]) -> SpikeResult<()> {
+        if results.iter().any(|r| !r.score.is_finite()) {
+            return Err(SpikeError::Store(StoreError::EngineError));
+        }
+        Ok(())
+    }
+
     pub async fn rag_query(
         &self,
         query: &str,
@@ -4325,6 +4342,9 @@ impl RelateStore {
             trace,
             blocked_by,
         };
+        // FS-9: reject a malformed (non-finite-score) result before it is
+        // audited or returned — never a panic in `encode_result`.
+        Self::ensure_finite_scores(&result.results)?;
         self.append_audit(query, options, mode, result.results.len() as u64)?;
         Ok(result)
     }
@@ -4661,7 +4681,15 @@ impl RelateStore {
         validate_rag_options(query, options)?;
         let outcome = self.rag_query(query, options, provider).await;
         let chunks = match outcome {
-            Ok(result) => vec![RagChunk::Result(result), RagChunk::Done],
+            // FS-9: the guard also sits at the emission site, so a `Result`
+            // chunk can never carry a non-finite score (the stream contract is
+            // an `Error` chunk, never a panic and never a partially-emitted
+            // result). `rag_query` already rejects this; the check is the
+            // stream's own invariant, not a duplicate path.
+            Ok(result) => match Self::ensure_finite_scores(&result.results) {
+                Ok(()) => vec![RagChunk::Result(result), RagChunk::Done],
+                Err(e) => vec![RagChunk::Error(store_error_of(e)), RagChunk::Done],
+            },
             Err(e) => vec![RagChunk::Error(store_error_of(e)), RagChunk::Done],
         };
         Ok(Box::pin(futures::stream::iter(chunks)))

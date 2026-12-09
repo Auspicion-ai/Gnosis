@@ -101,6 +101,13 @@ loss is invisible to `/engine/status` — **OPEN**, owner = a later transport/st
 re-probe on the status read or pin an explicit staleness window) and `P-9` (`encode_result`'s `expect`
 panic path for a non-finite `score` — **OPEN**, owner = the F2 wire foundation / the transport unit), both in
 `docs/defects.md` §OPEN and cross-filed in `docs/HANDOFF.md` §"U3 documentation pass (2026-09-17)".
+***(U10 CLOSURE, 2026-12-09 — the `P-9` half of the sentence above is **superseded in fact and kept
+verbatim as the dated record**: `P-9` is **FIXED** by U10's engine-side guard
+(`RelateStore::ensure_finite_scores` → `StoreError::EngineError`, FS-9 → 502 / `engine_error`; the codec is
+shape-stable and its `expect` names the guard as the invariant). Measured on serde_json 1.0.151, a non-finite
+score did **not** panic `to_value` — it serialized to `"score": null` — so the guard is what preserves §4.5's
+numeric `score` and 502 is the §11 outcome. Evidence: `tests/u10_finite_scores.rs` (8 tests). Cutover record:
+`docs/specs/relate-cutover-spec.md` §22. `P-8`'s row is untouched.***)
 **The U3 post-greens documentation review (gate 8, 2026-09-17) verified these statuses against the tree** —
 record: `archive/reviews/2026-09-17-u3-status-honesty-doc-review.md`.
 
@@ -160,6 +167,19 @@ obsolete in this pass; items 1–3 and 5–6 remain owned by the evidence pass:
    Owner/trigger unchanged (F2 wire foundation / the next codec unit). No test
    is added here; this pass only re-derives the premise the old `VectorIndex`
    spelling carried.
+   **U10 (2026-12-09) — CLOSED; the U9 re-derivation above is corrected in fact.**
+   `set_node_embedding` does **not** accept a non-finite component: its
+   `vector($vec, dim, FLOAT32)` call runs relate's `VectorCoordKind::coerce`,
+   which returns `CoordError::NonFinite` for `NaN`/`±inf`
+   (`tests/u10_finite_scores.rs::set_node_embedding_rejects_non_finite_vectors`
+   pins it), so `gnosis_eval` cannot inject one through the typed seam. The
+   non-finite score is still reachable from **finite** coordinates whose square
+   under/overflows (`[1e-320, 0.0]` → ±inf, `[1e308, 1e308]` → NaN), and U10
+   closed `P-9` with the engine-side guard (`RelateStore::ensure_finite_scores`
+   → `StoreError::EngineError`, FS-9 → 502 / `engine_error`), applied at
+   `rag_query`'s return and `rag_stream`'s `RagChunk::Result` emission for every
+   mode/leg. The codec is shape-stable; its `expect` names the guard as the
+   invariant. Cutover record: `docs/specs/relate-cutover-spec.md` §22.
 2. `docs/defects.md` **`U5-ADV-3`** — cites the deleted failed-build branch
    (`src/bin/gnosis_server.rs:425-432`). Whether the `Degraded` +
    `embedding:true` + generic `lastError` contradiction survives on the adapter
@@ -235,3 +255,13 @@ CLOSED because the adapter surfaces both open and rebuild failures), and items
 5–6 are CLOSED with the forward-pointer block in `docs/decisions.md` and the
 in-cell pointer + stale-sentence corrections in `docs/HANDOFF.md`. The cutover
 record is `docs/specs/relate-cutover-spec.md` §21.**)*
+
+***(U10, 2026-12-09 — item 1's `P-9` half is CLOSED. The engine-side guard
+(`RelateStore::ensure_finite_scores` → `StoreError::EngineError`, FS-9 →
+502 / `engine_error`) landed at `rag_query`'s return and at `rag_stream`'s
+`RagChunk::Result` emission; item 1's re-derived reachability is corrected in
+place above (the typed setter rejects non-finite at relate's coercion; the
+reachable producer is a finite under/overflowing cosine). The codec is
+shape-stable and its `expect` names the guard as the invariant. Item 2
+(`U5-ADV-3`) stays OPEN as the user-deferred golden; items 3, 5–6 stay CLOSED.
+The cutover record is `docs/specs/relate-cutover-spec.md` §22.**)*
