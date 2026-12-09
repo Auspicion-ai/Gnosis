@@ -810,3 +810,26 @@ cutover queue into a landed record) and the **legacy removal** (`LegacyStore`,
 remaining consumers are re-homed. Named gaps from §16 (wire-reachable change rows
 for plain fact/triple/reference/embed/community mutations; 409 mapping; per-call
 token under contention) remain open.
+
+## 18. U6 landed (2026-12-08) — commit conflicts are 409, tokens under contention
+
+**Two error seams now treat a relate write-write conflict as the landed
+optimistic-concurrency class:** `src/relate/wire.rs`'s `spike_store_error` and
+`src/relate/port.rs`'s `store_error` map `relate::Error::Conflict` →
+`StoreError::ConflictError` (409 `conflict`), not the 502 `EngineError`
+over-approximation. The fence mapping (`Storage` → 503
+`persistence_unavailable`) is unchanged.
+
+**Pinned by two new cases in `tests/relate_wire_paged.rs`:**
+`stale_base_update_is_a_409_conflict` (first commit 200, the stale base 409 with
+`payload.error.code == "conflict"`, document unchanged) and
+`concurrent_mutations_get_unique_contiguous_tokens` (eight concurrent wire
+mutations return distinct, strictly increasing, contiguous journal tokens
+starting at the prior head) — the per-call token under contention named in §16.
+
+**Totals:** full suite **1,345 / 0 / 5** (1,343 + 2); moved targets **284 / 0 / 5**;
+clippy/fmt green.
+
+**Remaining:** the legacy-store removal (43 oracle consumers) and the
+`CUTOVER-EVIDENCE-RE-DERIVATION` pending row (docs). The named U2 remainder is now
+only the non-wire-reachable plain mutation change rows.

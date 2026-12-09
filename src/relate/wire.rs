@@ -158,6 +158,9 @@ fn spike_store_error(e: crate::relate::SpikeError) -> StoreError {
         crate::relate::SpikeError::Relate(relate::Error::Storage(_)) => {
             StoreError::PersistenceUnavailable
         }
+        // A write-write conflict detected by relate's commit is the landed
+        // optimistic-concurrency class (409 `conflict`), never 502.
+        crate::relate::SpikeError::Relate(relate::Error::Conflict) => StoreError::ConflictError,
         _ => StoreError::EngineError,
     }
 }

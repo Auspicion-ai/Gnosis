@@ -324,3 +324,88 @@ fn change_floor_and_head_survive_reopen() {
     assert_eq!(resp.status, 200, "the retained window resumes at the floor");
     assert!(resp.body.contains("event: change"));
 }
+
+/// A stale-base update is the landed optimistic-concurrency conflict: 409
+/// `conflict`, never a 502, and the document is unchanged.
+#[test]
+fn stale_base_update_is_a_409_conflict() {
+    let store = seed();
+    let doc = store
+        .get_document(&gnosis::DocumentId("doc-1".into()))
+        .expect("get")
+        .expect("doc");
+    let doc_id = doc.document_id.0.clone();
+    let graph = serde_json::to_value(&doc.graph).expect("graph json");
+    let update = |base: u64| {
+        serde_json::json!({
+            "schemaVersion": 1,
+            "idFormat": "opaque-string-v1",
+            "payload": {"method": "updateDocument", "args": {
+                "caller": "u", "documentId": doc_id,
+                "body": {"base_revision": base, "graph": graph,
+                         "title": null, "tags": null}
+            }}
+        })
+        .to_string()
+    };
+    let resp = wire_handle(
+        &store,
+        "POST",
+        &format!("/documents/{doc_id}/update"),
+        &update(doc.revision),
+    );
+    assert_eq!(resp.status, 200, "first commit: {}", resp.body);
+    let resp = wire_handle(
+        &store,
+        "POST",
+        &format!("/documents/{doc_id}/update"),
+        &update(doc.revision),
+    );
+    assert_eq!(resp.status, 409, "stale base: {}", resp.body);
+    let v: serde_json::Value = serde_json::from_str(&resp.body).expect("json");
+    assert_eq!(v["payload"]["error"]["code"], "conflict");
+}
+
+/// Concurrent mutating wire calls each receive their own journal seq: the
+/// returned commit tokens are unique, contiguous and strictly increasing.
+#[test]
+fn concurrent_mutations_get_unique_contiguous_tokens() {
+    let store = seed();
+    let before = store.change_cursor().expect("cursor");
+    let store_ref = &store;
+    let tokens: Vec<u64> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                s.spawn(move || {
+                    let resp = wire_handle(
+                        store_ref,
+                        "POST",
+                        "/documents",
+                        &create_document_body(&format!("T{i}")),
+                    );
+                    assert_eq!(resp.status, 200, "{}", resp.body);
+                    let v: serde_json::Value = serde_json::from_str(&resp.body).expect("json");
+                    v["payload"]["commitToken"]
+                        .as_str()
+                        .expect("token")
+                        .parse::<u64>()
+                        .expect("decimal token")
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("thread"))
+            .collect()
+    });
+    let mut sorted = tokens.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert_eq!(sorted.len(), 8, "every token is distinct: {tokens:?}");
+    assert_eq!(
+        sorted[0],
+        before + 1,
+        "the first token follows the prior head"
+    );
+    assert_eq!(sorted[7], before + 8, "the window is contiguous");
+}

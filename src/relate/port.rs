@@ -1086,6 +1086,8 @@ fn store_error(e: SpikeError) -> StoreError {
         // C-4: a relate fence is the landed persistence-unavailable class (503),
         // never the 502 engine-error over-approximation.
         SpikeError::Relate(relate::Error::Storage(_)) => StoreError::PersistenceUnavailable,
+        // A relate commit conflict is a domain concurrency conflict (409).
+        SpikeError::Relate(relate::Error::Conflict) => StoreError::ConflictError,
         _ => StoreError::EngineError,
     }
 }
