@@ -133,16 +133,21 @@ record: `archive/reviews/2026-09-17-u3-status-honesty-doc-review.md`.
 
 | **`AG-UG-1` INDEX TIDY DEBT — the deferred move of the index's oversized reconciliation blocks into the archive** | 2026-09-28 | **PARKED — a recorded debt with an owner and a revisit condition.** The original tidy pass damaged (and this session repaired) about 42 characters of a **duplicated** annotation block in `docs/user-guide/README.md`; the tidy itself remains undone because every retrieval path in this session truncates a single line at ~2000 bytes, and the index's blocks are 3,000–8,500 characters on one line. **Owner:** the next documentation pass **with a shell-capable tool wall** (`sed -n 'Np'`/`awk`/`git show`), or the Astrographer landing pass. **Revisit condition:** any pass that can read a byte-exact oversized line; it must move the superseded-figure narrative to `archive/reviews/2026-09-28-ag-ug-1-doc-review.md` and leave a one-line pointer in the index. **Recorded constraint:** the damage is flagged in the index, in the gate-8 record and in the `docs/next-steps.md` DONE row — no unique claim, figure or status was lost, and the figures in force are `26 PASS / 9 FAIL / 20 not driven / 418 n/a = 473` over `473` claims / `54` `live-unverified`. |
 
-## `CUTOVER-EVIDENCE-RE-DERIVATION` — OPEN (filed 2026-12-08, U5a doc review)
+## `CUTOVER-EVIDENCE-RE-DERIVATION` — OPEN (filed 2026-12-08, U5a doc review; re-derived at U8)
 
 The cutover's U3/U2a/U4 units deleted the legacy boot build and re-pointed
 `gnosis_eval`; six tracker cells still carry evidence that no longer exists. Each
-row's **status is unchanged** until a unit re-derives its claim on the adapter:
+row's **status is unchanged** until a unit re-derives its claim on the adapter.
+**U8 (`docs/specs/relate-cutover-spec.md` §20) fired this row's trigger** — the
+legacy engine and its oracle are deleted, so the adapter is the only store and
+there is no second implementation a claim could still mean. Item 4 is closed as
+obsolete in this pass; items 1–3 and 5–6 remain owned by the evidence pass:
 
 1. `docs/defects.md` **`P-9`** — the "reachable in-repo today" argument
    (`gnosis_eval` seeds a `VectorIndex` directly) is superseded: after U4
-   `gnosis_eval` is adapter-based (`open_memory(dim)` + `set_node_embedding`).
-   The row stays OPEN (F2-owned); its reachability must be re-derived.
+   `gnosis_eval` is adapter-based (`open_memory(dim)` + `set_node_embedding`), and
+   after U8 the `VectorIndex` type itself is deleted. The row stays OPEN
+   (F2-owned); its reachability must be re-derived on `set_node_embedding`.
 2. `docs/defects.md` **`U5-ADV-3`** — cites the deleted failed-build branch
    (`src/bin/gnosis_server.rs:425-432`). Whether the `Degraded` +
    `embedding:true` + generic `lastError` contradiction survives on the adapter
@@ -150,10 +155,13 @@ row's **status is unchanged** until a unit re-derives its claim on the adapter:
 3. `docs/defects.md` **`U5-ADV-4`** — the build's `Err` discard is gone with the
    build; whether the adapter surfaces relate-open/lexical-rebuild failures is
    **UNVERIFIED** (the row's DISCHARGED status stands as a dated record).
-4. `docs/defects.md` **`U5-ADV-6`** — cites `vector_index_is_fresh` and
-   `build_boot_vector_index`, both deleted; the wired-but-degenerate-provider
-   class plausibly survives on the adapter (the ANN leg is served), evidence
-   owed; status OPEN.
+4. `docs/defects.md` **`U5-ADV-6`** — **CLOSED (U8, 2026-12-08) as obsolete.**
+   Its cited evidence (`vector_index_is_fresh`, `build_boot_vector_index`) was
+   deleted at U3/U4; U8 deletes the remaining legacy engine, so the
+   derived-index freshness class has no second implementation left to inhabit.
+   The residue it named — a wired-but-degenerate provider — is the adapter's
+   `Degraded` question already tracked by item 2 (`U5-ADV-3`), not a separate
+   freshness defect. No claim of the row's DISCHARGED record is re-opened.
 5. `docs/decisions.md` — the 2026-12-08 `RELATE-CUTOVER-*` section supersedes the
    D-2/D-3-era rows **by name**; per-cell forward markers were deliberately not
    added in U5a (line-number discipline). A later pass may add them.
@@ -161,12 +169,18 @@ row's **status is unchanged** until a unit re-derives its claim on the adapter:
    has no in-cell pointer to the new store-format block (the block points at it).
    Cosmetic; no claim is stale.
 
-**Owner:** the next documentation/evidence pass, after the legacy-store removal
-re-homes the oracle's 43 consumers. **Trigger:** that unit, or any consumer report
-that depends on one of these claims.
+**Owner:** the next documentation/evidence pass. **Trigger:** that pass, or any
+consumer report that depends on one of these claims.
 
 ***(U7, 2026-12-08 — the ledger is `docs/specs/relate-cutover-spec.md` §19. After
-the first fixture migration the remaining legacy-store consumers are **42 files /
+the first fixture migration the remaining legacy-store consumers were **42 files /
 680 occurrences** (44 files / 725 at the U6 head); the six rows' statuses above
-are unchanged. Two adapter-vs-legacy divergences found by that migration are
+were unchanged. Two adapter-vs-legacy divergences found by that migration are
 recorded in §19, not filed here.**)*
+
+***(U8, 2026-12-08 — the trigger has fired and the census is zero:
+`grep -rn "LegacyStore" src tests examples` returns nothing. §20 records the
+retirement and the three divergence dispositions (both U7 divergences fixed on the
+adapter, plus `merge_facts`' unknown-wiki 400 found here). Item 4 is closed above;
+items 1–3 and 5–6 remain the evidence pass's, now with a single store to
+re-derive them on.**)*

@@ -76,12 +76,13 @@ pub use self::server::{request_decode_status, route_bijection, server_status};
 //     it; there is no index-presence/freshness term and no derived snapshot;
 //   * **the second element is the DERIVED vector, not a mask the boot writes**
 //     (BLOCKING item 4 of the second remand): the boot applies **only** the
-//     returned `EngineState` plus its own wiring (`set_engine_state`,
-//     `install_vector_index`, and `set_embedding_provider` only in the
-//     `Reachable` case) and **never** calls `set_subsystems`; the returned
-//     `EngineSubsystems` exists as the **assertion surface** that a lib test
-//     compares against the store's own independent derived read
-//     (`get_engine_status().subsystems`).
+//     returned `EngineState` plus its own wiring (`set_engine_state` and
+//     `set_embedding_provider` only in the `Reachable` case) and **never** calls
+//     `set_subsystems`; the returned `EngineSubsystems` exists as the
+//     **assertion surface** that a lib test compares against the store's own
+//     independent read (`get_engine_status().subsystems`). U8: the legacy
+//     `install_vector_index` the sentence used to name retired with the
+//     derived index — the relate adapter's ANN is the graph's own.
 
 /// §7.2 P2 §9.5.2 U3 — what the boot's provider probe found (`P-IM-9`).
 pub enum BootProvider {
@@ -130,13 +131,9 @@ pub use self::retrieval::{rrf_fuse, RRF_K};
 pub use self::retrieval::{contextual_precision, contextual_recall, mrr_at_k, ndcg_at_k};
 
 // §4.1 document-store public API surface (re-exported for the shell / tests).
-// `build_vector_index` is the in-memory vector-index build the boot runs for a
-// `Reachable` provider (D-3 replaced U5's boot-index build and its derived-cache
-// fallback): its **body** lives in `src/store/`'s module (where
-// `LegacyStore.shards`/`StoreShard.docs` are visible, so no accessor or test hook is
-// added) and only its **name** is re-exported here — the F11 lib-seam precedent,
-// exactly as `boot_wiring` is, so the boot's `[[bin]]`-only path stays assertable
-// from `tests/`.
+// U8 (`relate-cutover-spec.md` §20): the legacy engine's `build_vector_index`
+// and its `shards` internals retired with the engine; the types below are the
+// shared contract the relate adapter and the wire layers both speak.
 //
 // **A1** — the three authorship-provenance types (`Authorship`, `Authority`,
 // `AuthorshipSource`) join this re-export set: they are the carriers' payload,
@@ -145,31 +142,24 @@ pub use self::retrieval::{contextual_precision, contextual_recall, mrr_at_k, ndc
 // `gnosis::AuthorshipSource`. The read accessor (`entity_canonical_authorship`)
 // is a `RagStore` method and needs no separate re-export.
 pub use self::store::{
-    build_vector_index, Alias, Authority, Authorship, AuthorshipSource, BlockedBy, CandidateFact,
-    Community, CommunityContext, CommunityId, CommunityState, CompressionMode,
-    ConsistencyReferenceReport, CreateDocumentRequest, CursorRetention, DeclareCommunityOptions,
-    DocState, Document, DocumentId, DocumentList, DocumentSummary, Edge, EdgeIdRef, EdgeKind,
-    EmbeddingCache, EmbeddingProvider, EngineState, EngineStatus, EngineSubsystems, EntityPair,
-    ExpandMode, Fact, FactList, FieldType, FirstPassOptions, GetTriplesFilter, Graph,
-    GraphTraceStep, HybridTrace, JournalEntry, ListDocumentsFilter, ListFactsFilter,
-    MergeFactsOptions, MultiQueryOptions, Node, NodeId, NodeKind, ProfileSummary, ProposalOutcome,
-    QueryAuditEntry, QueryAuditFilters, QueryMode, QueryTriplesOptions, RagChunk, RagParent,
-    RagQueryOptions, RagResult, RagResultItem, RagStore, RagStream, RagTrace, ReferenceState,
-    Rejection, ResolutionResult, ResolveEntitiesOptions, ResolveOptions, ResolvedFact, Source,
-    StoreError, SubTaskDagOptions, TraceDescriptor, Triple, TripleDirection, TriplePattern,
-    UpdateDocumentRequest, UpdateFactRequest, VectorIndex, Wiki, WikiId,
+    Alias, Authority, Authorship, AuthorshipSource, BlockedBy, CandidateFact, Community,
+    CommunityContext, CommunityId, CommunityState, CompressionMode, ConsistencyReferenceReport,
+    CreateDocumentRequest, CursorRetention, DeclareCommunityOptions, DocState, Document,
+    DocumentId, DocumentList, DocumentSummary, Edge, EdgeIdRef, EdgeKind, EmbeddingProvider,
+    EngineState, EngineStatus, EngineSubsystems, EntityPair, ExpandMode, Fact, FactList,
+    FirstPassOptions, GetTriplesFilter, Graph, GraphTraceStep, HybridTrace, ListDocumentsFilter,
+    ListFactsFilter, MergeFactsOptions, MultiQueryOptions, Node, NodeId, NodeKind, ProfileSummary,
+    ProposalOutcome, QueryAuditEntry, QueryAuditFilters, QueryMode, QueryTriplesOptions, RagChunk,
+    RagParent, RagQueryOptions, RagResult, RagResultItem, RagStore, RagStream, RagTrace,
+    ReferenceState, Rejection, ResolutionResult, ResolveEntitiesOptions, ResolveOptions,
+    ResolvedFact, Source, StoreError, SubTaskDagOptions, TraceDescriptor, Triple, TripleDirection,
+    TriplePattern, UpdateDocumentRequest, UpdateFactRequest, Wiki, WikiId,
 };
 
-// The legacy engine is `pub` but **not** part of the documented API: it survives
-// only as the Q-2 differential test oracle (`tests/*` name it explicitly).
-#[doc(hidden)]
-pub use self::store::LegacyStore;
-
 // §5 U4 (`relate-cutover-spec.md`) — **the crate-root flip.** `gnosis::Store` is
-// the relate-backed adapter (`PortStore`); the legacy in-memory/durable engine is
-// retained only as the differential **test oracle** under its own name,
-// `gnosis::LegacyStore` (`#[doc(hidden)]`, Q-2). `PortStore` and `RelateStore`
-// stay reachable through `gnosis::relate`.
+// the relate-backed adapter (`PortStore`); U8 retired the legacy in-memory/durable
+// engine that used to stand beside it. `PortStore` and `RelateStore` stay
+// reachable through `gnosis::relate`.
 //
 // The witness that the alias really is an `RagStore` implementation lives in
 // `tests/u4_crate_root_witness.rs` (a compile-time bound plus a construction
@@ -191,18 +181,10 @@ pub use self::provider::{provider_client, resolve_provider_timeout, PROVIDER_REQ
 // lib-visible-seam precedent): `docs/specs/u4-cursor-paged-reads.md` §2.1.
 pub use self::store::classify_cursor;
 
-// §D-D1 §3.1 — the durable store's lib-visible surface, re-exported at the crate
-// root (`gnosis::open_store`, `gnosis::StoreConfig`, …): the same F11
-// lib-visible-seam precedent. `open_store` is the ONLY durable constructor.
-// **D-3 (`relate-cutover-spec.md` §13):** the §2.12 load seam
-// (`load_derived_artifacts`), the boot composition (`compose_boot_indexes`), the
-// operator re-derivation (`rebuild_vector_index`) and their report types
-// (`DerivedLoadOutcome`/`DerivedMismatch`) are **retired** with the derived cache
-// they served. `POST /engine/maintenance` is re-homed to the lexical index
-// (`Store::rebuild_lexical_index`).
-pub use self::store::durable::{
-    open_store, CommitFailure, OpenError, ProviderIdentity, StoreConfig, StoreDurability, StoreMode,
-};
+// U8 (`relate-cutover-spec.md` §20) — the D-D1 durable store's lib-visible
+// surface (`open_store`, `StoreConfig`, the open taxonomy) retired with the
+// legacy engine. `gnosis::Store` is the relate adapter, whose own durable mode
+// (`Store::open_path`) is the one durable constructor.
 
 // §AUTH (`docs/specs/engine-transport-auth-spec.md` §4.4 / §6.1 row 1) — the
 // transport-authentication seam, re-exported at the crate root under the same

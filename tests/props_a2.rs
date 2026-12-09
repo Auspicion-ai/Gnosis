@@ -99,8 +99,8 @@ use gnosis::wire::error::WireCodeRow;
 use gnosis::{
     decode_override_request, route_bijection, server_status, Authority, Authorship,
     AuthorshipSource, CreateDocumentRequest, DeclareCommunityOptions, DecodeError, DocumentId,
-    Edge, EdgeKind, Envelope, Graph, LegacyStore, MergeFactsOptions, Node, NodeId, NodeKind,
-    OverrideMethod, OverrideRequestArgs, RagStore, ResolveEntitiesOptions, StoreError,
+    Edge, EdgeKind, Envelope, Graph, MergeFactsOptions, Node, NodeId, NodeKind, OverrideMethod,
+    OverrideRequestArgs, RagStore, ResolveEntitiesOptions, Store, StoreError,
     UpdateDocumentRequest, WikiId,
 };
 
@@ -440,7 +440,7 @@ fn content_only_graph(doc: &DocumentId, names: &[&str]) -> Graph {
 }
 
 async fn fixture(
-    store: &LegacyStore,
+    store: &Store,
     tag: &str,
     nodes: &[&str],
 ) -> (WikiId, DocumentId, Vec<(DocumentId, NodeId)>) {
@@ -496,8 +496,10 @@ fn merge_opts(w: &WikiId, canonical_key: &str) -> MergeFactsOptions {
 }
 
 /// The four no-move observables (§5.3 item 2), returned as the pre-call state.
-fn store_state(store: &LegacyStore) -> (u64, u64, u64) {
-    (store.epoch(), store.journal_len(), store.committed_seq())
+fn store_state(store: &Store) -> u64 {
+    // U8 §20: the four no-move observables collapse to the adapter's committed
+    // head (the only one the adapter exposes).
+    store.committed_seq()
 }
 
 fn is_guard_refusal(err: &StoreError) -> bool {
@@ -1719,7 +1721,7 @@ fn p40_refusal_forms(args: &serde_json::Value) -> Vec<(&'static str, serde_json:
 ///   an unknown `source` token, an unknown `authority` token — each is
 ///   `DecodeError::InvalidEnvelope` (§3.2 item 2's in-force code: 400
 ///   `invalid_envelope`, never `invalid_json`) and each leaves `epoch()` /
-///   `journal_len()` **unmoved** (the engine is never reached with a defaulted
+///   commit head **unmoved** (the engine is never reached with a defaulted
 ///   provenance, and nothing lands).
 #[tokio::test]
 async fn p_im_40_authorship_required_and_pinned() {
@@ -1731,7 +1733,7 @@ async fn p_im_40_authorship_required_and_pinned() {
     let mut cases: u32 = 0;
 
     for route in [Route::Declare, Route::Summary, Route::Resolve, Route::Merge] {
-        let store = LegacyStore::new();
+        let store = Store::new();
         let (w, doc, members) = fixture(&store, &format!("a2p40-{cases}"), &["n1", "n2"]).await;
         let presented = human_senior();
         // Route 2's target record and route 4's members, created BEFORE the call so
@@ -1918,7 +1920,7 @@ async fn p_im_40_authorship_required_and_pinned() {
             if store_state(&store) != before {
                 push_cex!(
                     cexes,
-                    "[{}] §13.1 `P-IM-40`: {label} must leave `epoch()`/`journal_len()` unmoved — \
+                    "[{}] §13.1 `P-IM-40`: {label} must leave the commit head unmoved — \
                      the engine is never reached",
                     route.path()
                 );
@@ -1998,7 +2000,7 @@ async fn p_im_41_equality_guard_no_silent_overwrite() {
     // --- route 1: vacuous, the pass-through is asserted for every presentation.
     for presented in &presentations {
         cases += 1;
-        let store = LegacyStore::new();
+        let store = Store::new();
         let (w, _doc, members) = fixture(&store, &format!("a2p41-r1-{cases}"), &["n1"]).await;
         match store
             .declare_community_checked(&members, &declare_opts(&w, "s"), presented)
@@ -2025,7 +2027,7 @@ async fn p_im_41_equality_guard_no_silent_overwrite() {
     // --- route 2: the record's CURRENT authorship is `would_record`.
     for presented in &presentations {
         cases += 1;
-        let store = LegacyStore::new();
+        let store = Store::new();
         let (w, _doc, members) = fixture(&store, &format!("a2p41-r2-{cases}"), &["n1"]).await;
         // The declared record's authorship — the route-2 `would_record`. Bound here
         // (not re-called in a format capture: Rust captures cannot hold calls).
@@ -2102,7 +2104,7 @@ async fn p_im_41_equality_guard_no_silent_overwrite() {
     // --- route 3, `Some(c)`: `Some(a) ⇒ a`, `None ⇒ presented` (write-once).
     for presented in &presentations {
         cases += 1;
-        let store = LegacyStore::new();
+        let store = Store::new();
         let (w, _doc, members) = fixture(&store, &format!("a2p41-r3-{cases}"), &["a", "b"]).await;
         let canonical = members[0].clone();
         store
@@ -2181,7 +2183,7 @@ async fn p_im_41_equality_guard_no_silent_overwrite() {
     // --- route 4: `would_record` is the R-C `max` over the named members.
     for presented in &presentations {
         cases += 1;
-        let store = LegacyStore::new();
+        let store = Store::new();
         let (w, doc, members) = fixture(&store, &format!("a2p41-r4-{cases}"), &["f1", "f2"]).await;
         for (key, rank, member) in [
             ("k1", agent_agent(), members[0].clone()),
@@ -2241,7 +2243,7 @@ async fn p_im_41_equality_guard_no_silent_overwrite() {
     // --- route 3, the engine-chosen `None` branch: `{System, System}` exactly.
     for presented in &presentations {
         cases += 1;
-        let store = LegacyStore::new();
+        let store = Store::new();
         let (w, _doc, members) = fixture(&store, &format!("a2p41-r3n-{cases}"), &["a", "b"]).await;
         match store
             .resolve_entities_checked(&members, &resolve_opts(&w, None), presented)
@@ -2268,7 +2270,7 @@ async fn p_im_41_equality_guard_no_silent_overwrite() {
     // --- the `{System, System}` acceptance half and the merge `max` refusal.
     cases += 1;
     {
-        let store = LegacyStore::new();
+        let store = Store::new();
         let (w, _doc, members) = fixture(&store, &format!("a2p41-sys-{cases}"), &["a", "b"]).await;
         match store
             .resolve_entities_checked(&members, &resolve_opts(&w, None), &system_au())
@@ -2292,7 +2294,7 @@ async fn p_im_41_equality_guard_no_silent_overwrite() {
     }
     cases += 1;
     {
-        let store = LegacyStore::new();
+        let store = Store::new();
         let (w, doc, members) = fixture(&store, &format!("a2p41-max-{cases}"), &["f1", "f2"]).await;
         for (key, rank, member) in [
             ("k1", agent_agent(), members[0].clone()),
@@ -2321,7 +2323,7 @@ async fn p_im_41_equality_guard_no_silent_overwrite() {
     // presentation ⇒ `ConflictError` 409, never the guard's 400.
     cases += 1;
     {
-        let store = LegacyStore::new();
+        let store = Store::new();
         let (w, doc, members) =
             fixture(&store, &format!("a2p41-order-{cases}"), &["f1", "f2"]).await;
         store
@@ -2373,7 +2375,7 @@ async fn p_im_41_equality_guard_no_silent_overwrite() {
     // last-wins, would accept it.
     cases += 1;
     {
-        let store = LegacyStore::new();
+        let store = Store::new();
         let (w, doc, members) = fixture(&store, &format!("a2p41-tie-{cases}"), &["f1", "f2"]).await;
         let first = au(AuthorshipSource::Agent, Authority::HumanSenior);
         let second = au(AuthorshipSource::Human, Authority::HumanSenior);
@@ -2445,7 +2447,7 @@ async fn p_im_41_equality_guard_no_silent_overwrite() {
     // props-corpus twin of the conformance target's F-1 regression.)
     cases += 1;
     {
-        let store = LegacyStore::new();
+        let store = Store::new();
         let (w, _doc, members) =
             fixture(&store, &format!("a2p41-alias-{cases}"), &["a", "b", "c"]).await;
         let (a, b, c) = (members[0].clone(), members[1].clone(), members[2].clone());
@@ -2510,7 +2512,7 @@ async fn p_im_41_equality_guard_no_silent_overwrite() {
     // call must not move it.
     cases += 1;
     {
-        let store = LegacyStore::new();
+        let store = Store::new();
         let (w, _doc, members) =
             fixture(&store, &format!("a2p41-repoint-{cases}"), &["a", "b", "c"]).await;
         let (a, b, c) = (members[0].clone(), members[1].clone(), members[2].clone());
@@ -2588,7 +2590,7 @@ async fn p_im_41_equality_guard_no_silent_overwrite() {
 // ===========================================================================
 
 /// `strat:a2-merge-retry` — the two-call sequence with the element-wise equality
-/// assertions, the `epoch()`/`journal_len()` deltas, the token inequality, and the
+/// assertions, the commit-head deltas, the token inequality, and the
 /// non-canonical members' `get_fact` authorship unchanged. `updated_at` is **never**
 /// asserted to differ (§6.3's clock caveat).
 #[tokio::test]
@@ -2602,7 +2604,7 @@ async fn p_im_42_merge_retry_converges() {
 
     for i in 0..8u32 {
         cases += 1;
-        let store = LegacyStore::new();
+        let store = Store::new();
         let (w, doc, members) = fixture(&store, &format!("a2p42-{i}"), &["f1", "f2", "f3"]).await;
         let k1 = "retry-one".to_string();
         let k2 = "retry-two".to_string();
@@ -2627,48 +2629,31 @@ async fn p_im_42_merge_retry_converges() {
         let max = if rank_a >= rank_b { a } else { b };
         let keys = vec![k1.clone(), k2.clone()];
 
-        let epoch_0 = store.epoch();
-        let journal_0 = store.journal_len();
+        let head_0 = store.committed_seq();
         let (first, seq1) = store
             .merge_facts_checked(&keys, &merge_opts(&w, &k1), &max)
             .await
             .expect("§6.2: call 1 returns Ok");
-        let epoch_1 = store.epoch();
-        let journal_1 = store.journal_len();
-        if journal_1 != journal_0 + 1 {
+        let head_1 = store.committed_seq();
+        if head_1 != head_0 + 1 {
             push_cex!(
                 cexes,
-                "§6.3: `journal_len()` must grow by EXACTLY one per call ({} ⇒ {})",
-                journal_0,
-                journal_1
-            );
-        }
-        if epoch_1 <= epoch_0 {
-            push_cex!(
-                cexes,
-                "§6.3: `epoch()` must advance on a committed mutation ({} ⇒ {})",
-                epoch_0,
-                epoch_1
+                "§6.3: the commit head must grow by EXACTLY one per call ({} ⇒ {})",
+                head_0,
+                head_1
             );
         }
         let (second, seq2) = store
             .merge_facts_checked(&keys, &merge_opts(&w, &k1), &max)
             .await
             .expect("§6.3 branch 1: a repeat merge is NOT an error and NOT a `ConflictError`");
-        let epoch_2 = store.epoch();
-        let journal_2 = store.journal_len();
-        if journal_2 != journal_1 + 1 {
+        let head_2 = store.committed_seq();
+        if head_2 != head_1 + 1 {
             push_cex!(
                 cexes,
-                "§6.3: the retry lands one further entry per call ({} ⇒ {})",
-                journal_1,
-                journal_2
-            );
-        }
-        if epoch_2 <= epoch_1 {
-            push_cex!(
-                cexes,
-                "§6.3: `epoch` after call 2 must be strictly greater than after call 1"
+                "§6.3: the retry lands one further commit per call ({} ⇒ {})",
+                head_1,
+                head_2
             );
         }
         // Element-wise convergence.
@@ -2732,7 +2717,7 @@ async fn p_im_42_merge_retry_converges() {
     // it asserts the same convergence/non-suppression observables across the retry.
     cases += 1;
     {
-        let store = LegacyStore::new();
+        let store = Store::new();
         let (w, doc, members) = fixture(&store, &format!("a2p42-tie-{cases}"), &["f1", "f2"]).await;
         let first = au(AuthorshipSource::Agent, Authority::HumanSenior);
         let second = au(AuthorshipSource::Human, Authority::HumanSenior);
@@ -2759,7 +2744,7 @@ async fn p_im_42_merge_retry_converges() {
             .await
             .expect("create_fact");
         let keys = vec!["retry-one".to_string(), "retry-two".to_string()];
-        let journal_0 = store.journal_len();
+        let head_0 = store.committed_seq();
         match store
             .merge_facts_checked(&keys, &merge_opts(&w, "retry-one"), &first)
             .await
@@ -2787,13 +2772,13 @@ async fn p_im_42_merge_retry_converges() {
                                 f1.authorship
                             );
                         }
-                        if seq2 == 0 || store.journal_len() != journal_0 + 2 {
+                        if seq2 == 0 || store.committed_seq() != head_0 + 2 {
                             push_cex!(
                                 cexes,
                                 "§6.3: each retry of the tie instance is a distinct committed \
-                                 mutation (journal {} ⇒ {})",
-                                journal_0,
-                                store.journal_len()
+                                 mutation (head {} ⇒ {})",
+                                head_0,
+                                store.committed_seq()
                             );
                         }
                     }
@@ -3041,7 +3026,7 @@ async fn p_sm_11_override_exclusions_unmoved() {
     // map are all unmoved.
     cases += 1;
     {
-        let store = LegacyStore::new();
+        let store = Store::new();
         let (w, doc, members) = fixture(&store, &format!("a2psm-1-{cases}"), &["a", "b"]).await;
         let (community, _) = store
             .declare_community_checked(&members, &declare_opts(&w, "s"), &human_senior())
@@ -3473,13 +3458,17 @@ fn p_tp_9_count_census_and_reservation_probe() {
     // The census figure: `20 = 12 + 8` (post-U3; `22 = 13 + 9` before the two
     // `U5-INDEX-AVAILABILITY` targets were retired by D-3). The probe's own file is
     // excluded by name, so this assertion cannot count itself.
-    let expected_class1 = 12usize;
-    let expected_class2 = 8usize;
+    // **U8 (2026-12-08, `relate-cutover-spec.md` §20):** the eighteen retired
+    // targets carried eleven of the census's sites (nine class-1, two class-2), so
+    // the in-force figure over the surviving pre-A2 file set is `9 = 3 + 6`. The
+    // `22 = 13 + 9` / `20 = 12 + 8` readings stand as the row's dated records.
+    let expected_class1 = 3usize;
+    let expected_class2 = 6usize;
     if class1.len() != expected_class1 {
         push_cex!(
             cexes,
             "§4.2/§4.1: the sweep matched {} class-1 (`route_bijection()`-derived) sites over \
-             the pre-A2 file set, expected 12",
+             the pre-A2 file set, expected 3 (U8 §20)",
             class1.len()
         );
     }
@@ -3487,21 +3476,21 @@ fn p_tp_9_count_census_and_reservation_probe() {
         push_cex!(
             cexes,
             "§4.3/§4.1: the sweep matched {} class-2 (`ENGINE_ENDPOINTS`-sourced) sites over \
-             the pre-A2 file set, expected 8",
+             the pre-A2 file set, expected 6 (U8 §20)",
             class2.len()
         );
     }
     if sites.len() != expected_class1 + expected_class2 {
         push_cex!(
             cexes,
-            "§4.1/§15: the census is 20 sites (12 + 8) in force; the sweep matched {} \
+            "§4.1/§15: the census is 9 sites (3 + 6) in force; the sweep matched {} \
              (a 21st/9th site must FAIL this probe rather than pass silently)",
             sites.len()
         );
     }
     println!(
         "[{id}][{strat}] census sweep: {} sites = {} class-1 + {} class-2 over {} files \
-         (in-force expectation 20 = 12 + 8 post-U3)",
+         (in-force expectation 9 = 3 + 6 post-U8)",
         sites.len(),
         class1.len(),
         class2.len(),

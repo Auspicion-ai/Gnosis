@@ -1145,7 +1145,7 @@ async fn main() {
     // (recover-or-refuse). A failed open — including a refused legacy artifact —
     // is a stderr diagnostic + a non-zero exit BEFORE the loopback bind: no port
     // is listening, so no HTTP status is produced at all (F-7). **U1c:** the
-    // adapter is the only served store; the legacy `LegacyStore` stays a test oracle.
+    // adapter is the only served store; the legacy engine is gone (U8).
     let store = match store_path {
         Some(path) => {
             if legacy_artifact_at(&path) {

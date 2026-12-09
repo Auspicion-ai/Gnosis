@@ -184,7 +184,7 @@ use gnosis::wire::status::health;
 use gnosis::{
     generate_declared_secret, request_decode_code, request_decode_status, route_bijection,
     server_status, try_from_declared_bytes, wrap_with_transport_auth, write_secret_line, AuthToken,
-    CreateDocumentRequest, LegacyStore, RagStore, TransportAuthError,
+    CreateDocumentRequest, Store, TransportAuthError,
 };
 
 // ---------------------------------------------------------------------------
@@ -766,7 +766,7 @@ async fn stub() -> Response {
     (StatusCode::OK, Json(serde_json::json!({}))).into_response()
 }
 
-fn register_rows(mut router: Router<Arc<LegacyStore>>, store: Arc<LegacyStore>) -> Router {
+fn register_rows(mut router: Router<Arc<Store>>, store: Arc<Store>) -> Router {
     for (verb_path, _handler) in route_bijection() {
         let path = path_of(verb_path);
         if path == EXEMPT_PATH {
@@ -786,14 +786,14 @@ fn register_rows(mut router: Router<Arc<LegacyStore>>, store: Arc<LegacyStore>) 
     router.with_state(store)
 }
 
-async fn engine_status_handler(State(store): State<Arc<LegacyStore>>) -> Response {
+async fn engine_status_handler(State(store): State<Arc<Store>>) -> Response {
     let status = store.get_engine_status().await;
     let report = health(&status);
     (StatusCode::OK, Json(report)).into_response()
 }
 
 fn test_router() -> Router {
-    register_rows(Router::new(), Arc::new(LegacyStore::new()))
+    register_rows(Router::new(), Arc::new(Store::new()))
 }
 
 async fn serve(app: Router) -> std::net::SocketAddr {
@@ -1464,7 +1464,7 @@ async fn p_im_45_auth_failure_is_byte_identical() {
 
     let token = usable_token();
     let real = token_hex(&token);
-    let store = Arc::new(LegacyStore::new());
+    let store = Arc::new(Store::new());
     let wrapped = must_ok(
         wrap_with_transport_auth(register_rows(Router::new(), store.clone()), token),
         "§4.4 item (6): Ok on a usable token",
@@ -1570,8 +1570,7 @@ async fn p_im_45_auth_failure_is_byte_identical() {
         push_cex!(cexes, "§4.6/§13.1: the corpus must be the ELEVEN forms");
     }
 
-    let epoch_before = store.epoch();
-    let journal_before = store.journal_len();
+    let head_before = store.committed_seq();
 
     let mut probed: Vec<(String, Resp)> = Vec::new();
     for (name, headers) in &forms {
@@ -1801,15 +1800,9 @@ async fn p_im_45_auth_failure_is_byte_identical() {
         cases += 1;
     }
 
-    // §5.1's side-effect clause
-    if store.epoch() != epoch_before {
-        push_cex!(cexes, "§5.1: `epoch()` moved on a refused request");
-    }
-    if store.journal_len() != journal_before {
-        push_cex!(
-            cexes,
-            "§5.1: a journal entry was written on a refused request"
-        );
+    // §5.1's side-effect clause (U8 §20: the adapter's committed head).
+    if store.committed_seq() != head_before {
+        push_cex!(cexes, "§5.1: the commit head moved on a refused request");
     }
 
     verdict(
@@ -2275,7 +2268,7 @@ async fn p_im_47_auth_secret_lifecycle() {
     cases += 1;
 
     // ---- the 3 residence sweeps (§7.4; §9.2 (vi)'s LIB-LEVEL half) --------
-    let store = Arc::new(LegacyStore::new());
+    let store = Arc::new(Store::new());
     let wrapped = must_ok(
         wrap_with_transport_auth(register_rows(Router::new(), store.clone()), token_a),
         "§4.4 item (6): Ok on a usable token",
@@ -2491,10 +2484,10 @@ async fn p_im_47_auth_secret_lifecycle() {
             "§7.4: the engine's status render must carry no byte of the token"
         );
     }
-    if !store.journal_entries_after(0).is_empty() {
+    if !store.changes_since(0).expect("change rows").is_empty() {
         push_cex!(
             cexes,
-            "§7.4: no token-derived value is written into the journal"
+            "§7.4: no token-derived value is written into the change log"
         );
     }
     let token_artifacts = std::fs::read_dir(repo_root().join("src"))
@@ -2863,7 +2856,7 @@ async fn p_sm_12_auth_exempt_status_has_no_content() {
     let mut cases: u32 = 0;
 
     // ---- seed the corpus through the LIB API -----------------------------
-    let store = Arc::new(LegacyStore::new());
+    let store = Arc::new(Store::new());
     let wiki_name = format!("auth-exempt-probe-wiki-{}", rng.below(1_000));
     let wiki = match store.create_wiki(&wiki_name).await {
         Ok(w) => w,
@@ -2884,7 +2877,12 @@ async fn p_sm_12_auth_exempt_status_has_no_content() {
         .expect("the document is seeded");
     let wiki_id = wiki.wiki_id.to_string();
     let doc_id = doc.document_id.to_string();
-    if store.epoch() == 0 && store.journal_entries_after(0).is_empty() {
+    if store
+        .get_document(&doc.document_id)
+        .await
+        .map(|d| d.document_id)
+        != Ok(doc.document_id.clone())
+    {
         push_cex!(
             cexes,
             "§13.1 P-SM-12: the corpus must make the store non-empty before the predicate runs"
@@ -3037,13 +3035,13 @@ async fn p_sm_12_auth_exempt_status_has_no_content() {
         ("the seeded document id", &doc_id),
         (
             "a journal/`seq` value",
-            &format!("\"seq\":{}", store.journal_len()),
+            &format!("\"seq\":{}", store.committed_seq()),
         ),
         ("the seeded title", "auth-exempt-probe"),
         ("a file path", "src/"),
         (
             "a cursor value",
-            &format!("cursor:{}", store.change_cursor()),
+            &format!("cursor:{}", store.change_cursor().expect("cursor")),
         ),
         // The reach is a length-8 prefix — 32 bits of the secret — for the same
         // reason this layer's other sweeps use it: a one- or two-character needle
@@ -3072,7 +3070,7 @@ async fn p_sm_12_auth_exempt_status_has_no_content() {
     // `seq`s seeded through the lib API, asserted ABSENT from the exempt body. A
     // `∀`-over-the-corpus on ONE subject (the status body) is ONE case with its
     // per-needle comparisons as sub-checks (§13.1 note 2).
-    let corpus_store = LegacyStore::new();
+    let corpus_store = Store::new();
     let mut corpus_wiki = corpus_store
         .create_wiki("auth-exempt-generated")
         .await
@@ -3114,11 +3112,7 @@ async fn p_sm_12_auth_exempt_status_has_no_content() {
             Err(e) => push_cex!(cexes, "§4.4: a generated wiki must seed: {e}"),
         }
     }
-    generated_needles.push((
-        "the generated corpus's journal length".to_string(),
-        format!("{}", corpus_store.journal_len()),
-    ));
-    if corpus_store.journal_len() == 0 && corpus_store.epoch() == 0 {
+    if corpus_store.get_wiki(&corpus_wiki.wiki_id).await.is_err() {
         push_cex!(
             cexes,
             "§13.1 P-SM-12: the generated corpus must leave the store NON-EMPTY, or the absence is \

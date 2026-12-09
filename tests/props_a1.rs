@@ -416,8 +416,6 @@ const STORE_SRC: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/s
 /// gone with the oracle.
 const ADAPTER_SRC: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/relate/store.rs"));
 const LIB_SRC: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/lib.rs"));
-const DURABLE_SRC: &str =
-    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/store/durable.rs"));
 const BIN_SRC: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/src/bin/gnosis_server.rs"
@@ -1934,12 +1932,6 @@ async fn p_im_37_non_fabricability() {
                 "probe (b'): {name} carries an `Option<Authorship>`-shaped field (spelling-tolerant match) — §2.1 note 1 forbids it: {decl}"
             );
         }
-    }
-    if !DURABLE_SRC.contains("entity_authorship") {
-        push_cex!(
-            cexes,
-            "probe (b'): the persisted corpus does not name the entity_authorship term"
-        );
     }
     // Probe (c): all seven declarations carry `authorship: &Authorship`.
     cases += 1;

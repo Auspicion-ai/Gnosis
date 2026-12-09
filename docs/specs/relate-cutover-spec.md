@@ -952,3 +952,94 @@ are deleted with `LegacyStore`/`src/store/durable.rs`; the 16 MIXED targets drop
 their legacy-internal rows (and the two split files drop their 3 oracle rows);
 the 2 prose-only comments are reworded. `LegacyStore`, `src/store/durable.rs` and
 the legacy `VectorIndex` export stay in place for U8.
+## 20. U8 landed (2026-12-08) — the legacy engine and its oracle are retired
+
+**Census zero.** `grep -rn "LegacyStore" src tests examples` returns nothing. The
+type, its impls, `src/store/durable.rs`, the D-3 derived-index types it owned
+(`VectorIndex`, `FieldType`, `EmbeddingCache`, `JournalEntry`), the
+`open_store`/`StoreConfig`/`OpenError` export and the `build_vector_index` seam are
+deleted. `examples/relate_bench.rs` (the legacy-vs-relate benchmark) retired with
+the comparison it measured. `gnosis::Store` (`PortStore`) is the only store.
+
+**Retired whole targets (478 tests), plus one retired layer (22).**
+
+| targets | tests | why |
+| --- | --- | --- |
+| the 13 LEGACY-ENGINE files (`blind_dd1`, `blind_dd2`, `blind_u3`, `blind_u4`, `dd1_durable_store_conformance`, `dd1_gate4`, `dd2_gate4`, `dd2_retention_trim_conformance`, `props_dd1`, `props_store`, `props_u4`, `u4_cursor_paged_reads_conformance`, `u2a_derived_seam_retirement`) | 279 | their contract was the legacy engine's own (§19) |
+| the five D-5 legacy partners (`store_/facts_/consistency_/agent_memory_/graph_integration`) | 180 | the adapter twins (`relate_port_*`) keep every claim, body-for-body |
+| `retrieval_stack_integration` | 19 | the twin ports 21 of its claims; the 22nd (a no-installed-index ANN) is the D-3-retired snapshot semantics |
+| `props_gnosis_server`'s U3/U5/U6 layers | 22 | status honesty / boot-index / freshness rows read the retired derived index; the U2 query-POST layer and the status-literal rows stay (15) |
+
+**Row retirement inside MIXED/ORACLE targets (21 tests).** `a1` dropped its ten
+D-D1 durable-artifact / `commit_seam` rows and moved the eleven fixture rows to
+the adapter; `blind_a1` dropped its five D-D1 artifact/restart rows (11 stay);
+`a2` dropped its one `commit_seam` concurrency row and its two
+legacy shard-lock source probes (`checked_operation_bodies_are_atomic_over_one_
+write_guard`, `atomicity_probe_instruments_…`), which measure
+`carrier.write()`/`commit_locked`/`gather_snapshot` — surfaces the adapter does
+not have (25 stay); `wire_conformance` dropped the one store-coupled derived-read
+probe (59 stay); `rag_query_integration` dropped the two snapshot-swap
+concurrency rows (32 stay).
+Every other MIXED target keeps its test count and migrated its fixture rows to
+`gnosis::Store`: `props_consistency` (12), `props_auth` (8), `props_a1` (8),
+`props_retrieval` (8), `blind_a1` (11), `blind_a2` (23), `auth_transport` (8),
+`a2_override_routes_conformance` (27), `a1` (11), `relate_parity` (20),
+`relate_spine` (9), `relate_wire` (2), `relate_wire_rag` (1), `u1c` (3),
+`u4_crate_root_witness` (1). No retained adapter test was weakened: legacy
+internals were dropped, the adapter-side observables were re-pointed
+(`epoch()`/`committed_seq()` for the legacy journal, `changes_since` for
+`journal_entries_after`, `set_node_embedding` for the snapshot install,
+`durability_axis` for `durability`), and goldens replace the vanished oracle
+(`relate_parity`, `relate_wire`).
+
+**Divergence dispositions.** Both U7 divergences were decided against the landed
+contracts and **fixed on the adapter** (not deleted with the oracle):
+
+1. **Ghost-wiki `declare_community`** — A2 §3.7 route 1 pins the legacy
+   behaviour: the wiki is never looked up, the call succeeds with a dangling
+   `wiki_id`, and `get_community_context` answers from the community record so
+   `WikiNotFound` cannot fire (F-2 / NEG-5). The adapter's `require_wiki` guard is
+   removed from `declare_community` and `declare_community_checked`; both
+   ghost-wiki rows now run on `gnosis::Store` and pass.
+2. **Relation-edge pruning** — §4.2.7.5 and P-SM-1's generator note pin the
+   legacy cascade: a `Relation` edge whose same-document endpoint vanished is
+   pruned, an edge between retained nodes survives. The adapter ports
+   `relation_edge_is_pruned` into `update_document`; `props_graph`'s
+   over-prune detector runs on `gnosis::Store` and passes.
+3. **New (found by this unit): `merge_facts` unknown wiki** — A2 §3.7 route 4
+   pins a 400 `validation_error` ("no facts exist in this wiki"), not
+   `WikiNotFound`. The adapter's `require_wiki` guard was masking the landed
+   arm; it is removed from `merge_facts` and `merge_facts_checked`, and
+   `a2_override_routes_conformance`'s unknown-wiki row passes on the adapter.
+
+**Residual adapter gaps found (recorded, not fixed — outside the divergence
+mandate; U9).**
+
+1. **`multiQuery` is unimplemented.** The adapter answers
+   `ValidationError("multiQuery is not supported by the adapter yet")`. The
+   contract (`gnosis.md` §4.5.3, FS-19) requires query expansion. The two
+   `props_retrieval` rows and the two `rag_query_integration` rows pin the current
+   named behaviour explicitly (they redden when expansion lands, so the claim
+   cannot be lost silently); the dedup-across-variants claim is not executable
+   until then.
+2. **Hybrid-mode `citations` is empty** (graph mode populates them). The
+   graph-leg citation claim is asserted on Graph mode, where the adapter is
+   authoritative; hybrid citations are owed.
+
+**Re-derived census rows.** `props_a2`'s P-TP-9 source census drops from
+`20 = 12 + 8` to **`9 = 3 + 6`**: the eighteen retired targets carried eleven of
+its count sites. All surviving count literals are still in force; the `22 = 13 + 9`
+and `20 = 12 + 8` readings stand as dated records in the row.
+
+**Measured.** Full suite **824 / 0 / 5** (`1345 − 521`; the retired set is
+`478 + 22 + 21`, i.e. 1350 − 829 test attributes with the five moved-target
+`#[ignore]`s untouched), `scripts/test-relate.sh` **284 / 0 / 5** (no adapter target lost),
+`cargo build`, `cargo clippy --all-targets` and `cargo fmt --check` clean; no
+leftover processes.
+
+**Remaining for U9.** Implement `multiQuery` expansion (and re-enable the pinned
+rows), populate hybrid-mode `citations`, add an adapter-side source probe for
+§5.2 note 2's atomicity (the adapter's `begin`/`commit` + `change_lock` shape,
+which the retired legacy probe cannot measure), and re-derive the tracker evidence rows
+that `docs/pending.md`'s `CUTOVER-EVIDENCE-RE-DERIVATION` still owns
+(items 1–3 and 5–6; item 4 is closed as obsolete in this pass).

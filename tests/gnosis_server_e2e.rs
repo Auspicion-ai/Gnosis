@@ -388,7 +388,7 @@ async fn conflict_error_returns_409() {
 
     // Update with a stale base revision (0) twice: the second is a conflict.
     // The graph must be a valid Provident graph (exactly one doc-head and one
-    // doc-end edge, per `LegacyStore::valid_provident_graph` at src/store/mod.rs:5429).
+    // doc-end edge — the Provident-graph validity rule).
     let node_id = gnosis::NodeId("n1".to_string());
     let doc = did(&doc_id);
     let graph = gnosis::Graph {

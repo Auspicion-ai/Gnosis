@@ -51,7 +51,7 @@
 //! third resolution commit a different value on that same key inside the parked
 //! window, and asserts the pre-image is **not** restored. **Its red is measured, not
 //! claimed:** with `if false && …` at the authorship rollback's compare-and-set
-//! guard in `resolve_entities` (`impl RagStore for LegacyStore`; the comparison inside
+//! guard in `resolve_entities` (the store's `RagStore` impl; the comparison inside
 //! the `if let Err(failure) = self.commit_locked("resolve_entities", …)` block —
 //! `src/store/mod.rs:4922` at this writing, a **pass-time** anchor: the construct,
 //! resolved by content never by position, is the target) it fails
@@ -132,8 +132,7 @@
 //! discipline) and **no test reads an environment variable**; the suite behaves
 //! identically with and without `GNOSIS_SERVER_OLLAMA_URL` /
 //! `GNOSIS_SERVER_OLLAMA_TIMEOUT_MS` / `GNOSIS_SERVER_STORE_PATH`, and the unset
-//! store path keeps today's in-memory behaviour (`LegacyStore::new()` /
-//! `StoreConfig::in_memory()`).
+//! store path keeps today's in-memory behaviour (`Store::new()`).
 //!
 //! ## The consumer appendix, as asserted here (`engine-wire-contract.md` §14.3)
 //!
