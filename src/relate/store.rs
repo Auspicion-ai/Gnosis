@@ -6922,7 +6922,7 @@ impl RelateStore {
             QueryMode::Vector => {
                 let provider =
                     provider.ok_or(SpikeError::Store(StoreError::EmbeddingUnavailable))?;
-                let qvec = embed_query(query, options, provider, self.engine.dim()).await?;
+                let qvec = embed_query(self, query, options, provider, self.engine.dim()).await?;
                 // §4.5.3a.3: `binaryFirstPass` takes the coarse-to-fine path —
                 // Hamming over the `binary` field narrows the pool, then the full
                 // cosine re-ranks it. The default path is unchanged.
@@ -6972,7 +6972,7 @@ impl RelateStore {
                 // The landed hybrid degrades the vector leg to empty when the
                 // provider is absent; it is not a query failure.
                 if let Some(p) = provider {
-                    let qvec = embed_query(query, options, p, self.engine.dim()).await?;
+                    let qvec = embed_query(self, query, options, p, self.engine.dim()).await?;
                     let dense = if options.binary_first_pass == Some(true) {
                         self.engine.vector_binary_first_pass(
                             wiki_str,
@@ -7338,6 +7338,39 @@ impl RelateStore {
     pub fn set_status_unusable(&self, unusable: bool) {
         self.status_unusable
             .store(unusable, std::sync::atomic::Ordering::Release);
+    }
+
+    /// U14 — the **runtime reachability** latch at the adapter's provider
+    /// crossing. A provider embed that fails with `EmbeddingUnavailable`
+    /// (FS-13: unreachable/refused/timed-out) marks the configured provider
+    /// unreachable, so the status projection reports `Degraded` + the existing
+    /// `the configured embedding provider is unreachable` sentence instead of a
+    /// green status over a failing leg. A subsequent **successful** embed clears
+    /// only this latch.
+    ///
+    /// It deliberately does **not** clear `set_status_unusable`: that latch is
+    /// R-3's boot verdict about the provider's vectors (a capability fact, not a
+    /// statement about the last request), so a later success must not erase it.
+    /// R-1/R-2 rejections (a provider that answered with an unusable vector) do
+    /// not move this latch either — the provider is reachable; the request still
+    /// refuses with FS-13 at the boundary.
+    pub(crate) async fn embed_with_latch(
+        &self,
+        provider: &dyn EmbeddingProvider,
+        text: &str,
+    ) -> SpikeResult<Vec<f32>> {
+        match provider.embed(text).await {
+            Ok(vector) => {
+                self.set_status_degraded(false);
+                Ok(vector)
+            }
+            Err(e) => {
+                if matches!(e, StoreError::EmbeddingUnavailable) {
+                    self.set_status_degraded(true);
+                }
+                Err(SpikeError::Store(e))
+            }
+        }
     }
 
     /// The one authority for the `Degraded` sentence. Cause precedence: the
@@ -7864,6 +7897,7 @@ pub(crate) fn check_provider_vector(vector: &[f32], width: usize) -> Result<(), 
 }
 
 async fn embed_query(
+    store: &RelateStore,
     query: &str,
     options: &RagQueryOptions,
     provider: &dyn EmbeddingProvider,
@@ -7874,7 +7908,10 @@ async fn embed_query(
     } else {
         query.to_string()
     };
-    let vector = provider.embed(&text).await?;
+    // U14: the provider call runs through the runtime reachability latch, so a
+    // mid-session failure flips the status honest and a later success clears the
+    // unreachable cause.
+    let vector = store.embed_with_latch(provider, &text).await?;
     // R-1/R-2 at the query planner's one ingest point (vector mode, the hybrid
     // dense leg, and `hyde` alike): a bad provider vector never reaches the ANN.
     check_provider_vector(&vector, width)?;

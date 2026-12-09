@@ -75,6 +75,41 @@ struct CountingProvider {
     vector: Vec<f32>,
 }
 
+/// U14 — the runtime reachability witness: the **first** embed fails with the
+/// named FS-13 outcome, every later one succeeds with a usable vector. One
+/// shared instance drives the failed request and the recovery, so the latch's
+/// set/clear rule is exercised through real request traffic.
+struct FlakyProvider {
+    calls: AtomicUsize,
+}
+
+impl FlakyProvider {
+    fn new() -> Self {
+        Self {
+            calls: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl EmbeddingProvider for FlakyProvider {
+    fn embed(
+        &self,
+        _text: &str,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<f32>, StoreError>> + Send + '_>> {
+        let n = self.calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            if n == 0 {
+                Err(StoreError::EmbeddingUnavailable)
+            } else {
+                Ok(vec![1.0, 0.0, 0.0, 0.0])
+            }
+        })
+    }
+    fn is_available(&self) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        Box::pin(async { true })
+    }
+}
+
 impl EmbeddingProvider for CountingProvider {
     fn embed(
         &self,
@@ -570,5 +605,102 @@ async fn p_tp14_query_text_changes_the_hit_set() {
     assert_ne!(
         alpha.results, beta.results,
         "the hit set follows the query text when the provider discriminates"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// U14 — the runtime reachability latch (`U6-RESID-1`, §25 residual 3 closed)
+// ---------------------------------------------------------------------------
+
+/// A mid-session `EmbeddingUnavailable` sets the **Unreachable** cause, so the
+/// status stops reading green; the failed request still returns the named
+/// FS-13 error (no swallowed failure), and a later successful embed clears the
+/// latch so the status reads `Ready` again (with `embedding:true` throughout).
+#[tokio::test]
+async fn mid_session_embed_failure_degrades_then_success_recovers() {
+    let store = Store::open_memory(4).expect("store");
+    let wiki = store.create_wiki("w").await.expect("wiki").wiki_id;
+    store.set_engine_state(EngineState::Ready);
+    store.set_embedding_provider(Arc::new(FlakyProvider::new()));
+
+    let ready = store.get_engine_status().await;
+    assert_eq!(ready.state, EngineState::Ready, "the boot is green");
+    assert!(ready.subsystems.vector && ready.subsystems.embedding);
+
+    // The first request's embed fails: the request is still refused loudly…
+    let err = store
+        .rag_query("alpha", &vector_options(&wiki))
+        .await
+        .expect_err("a failed embed is never swallowed");
+    assert_eq!(
+        err,
+        StoreError::EmbeddingUnavailable,
+        "the failing request keeps its named FS-13 outcome"
+    );
+
+    // …and the status is now honest: Degraded / unreachable / vector:false,
+    // while `embedding` stays the wired capability.
+    let degraded = store.get_engine_status().await;
+    assert_eq!(degraded.state, EngineState::Degraded);
+    assert!(
+        !degraded.subsystems.vector,
+        "U14: a mid-session failure subtracts the vector leg"
+    );
+    assert!(
+        degraded.subsystems.embedding,
+        "the provider is still wired — the flag is the capability, not the last request"
+    );
+    assert_eq!(
+        degraded.last_error.as_deref(),
+        Some("the configured embedding provider is unreachable"),
+        "the existing Unreachable literal (U11), byte-identical"
+    );
+
+    // The next embed succeeds and clears the reachability latch.
+    store
+        .rag_query("alpha", &vector_options(&wiki))
+        .await
+        .expect("the recovered provider serves the query");
+    let recovered = store.get_engine_status().await;
+    assert_eq!(
+        recovered.state,
+        EngineState::Ready,
+        "a successful embed clears the Unreachable latch"
+    );
+    assert!(recovered.subsystems.vector && recovered.subsystems.embedding);
+    assert!(
+        recovered.last_error.is_none(),
+        "no cause remains once the reachability latch is clear"
+    );
+}
+
+/// The clear rule is **scoped**: a successful embed clears only the runtime
+/// reachability latch. The `Unusable` (R-3 capability) latch is a verdict about
+/// the provider's vectors and stays sticky across a later success.
+#[tokio::test]
+async fn a_later_success_does_not_clear_the_unusable_latch() {
+    let store = RelateStore::open_memory(4).expect("store");
+    store.set_status_unusable(true);
+    let provider = FixedProvider(vec![1.0, 0.0, 0.0, 0.0]);
+    let options = RagQueryOptions {
+        mode: Some(QueryMode::Vector),
+        top_k: Some(5),
+        ..Default::default()
+    };
+
+    // The provider embeds successfully (fixed, width-correct, non-zero)…
+    store
+        .rag_query("q", &options, Some(&provider))
+        .await
+        .expect("the provider answers");
+    // …which clears the reachability latch but must leave R-3's verdict standing.
+    let status = store.get_engine_status_with(true);
+    assert_eq!(status.state, EngineState::Degraded);
+    assert!(!status.subsystems.vector);
+    assert!(status.subsystems.embedding);
+    assert_eq!(
+        status.last_error.as_deref(),
+        Some("the configured embedding provider cannot produce usable embeddings"),
+        "the Unusable cause outranks the (now clear) Unreachable one"
     );
 }
