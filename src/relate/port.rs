@@ -471,6 +471,91 @@ impl PortStore {
             .map_err(store_error)
     }
 
+    /// O3 — declare a custom property for one `(entity, type)` (spec
+    /// §4.2/§3.4). Content-identical repeat is a no-op; a changed definition is
+    /// `409 conflict`; only an accepted declaration commits.
+    #[allow(clippy::too_many_arguments)]
+    pub fn declare_ontology_property(
+        &self,
+        entity: crate::ontology::OntologyEntity,
+        type_name: &str,
+        name: &str,
+        value_type: crate::ontology::OntologyValueType,
+        required: bool,
+        default: Option<serde_json::Value>,
+    ) -> Result<crate::relate::OntologyPropertyDeclareOutcome, StoreError> {
+        self.inner
+            .declare_ontology_property(entity, type_name, name, value_type, required, default)
+            .map_err(store_error)
+    }
+
+    /// O3 — the one instance-write boundary (`POST /ontology/instances`). Each
+    /// successful call is its own commit with its own token; a refusal writes
+    /// nothing and returns no token.
+    pub fn assign_ontology_instance(
+        &self,
+        entity: crate::ontology::OntologyEntity,
+        type_name: &str,
+        identity: &crate::ontology::OntologyIdentity,
+        properties: &std::collections::BTreeMap<String, serde_json::Value>,
+    ) -> Result<crate::relate::OntologyInstanceWriteOutcome, StoreError> {
+        self.inner
+            .assign_ontology_instance(entity, type_name, identity, properties)
+            .map_err(store_error)
+    }
+
+    /// O3 — the paged instance read (`GET /ontology/instances`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_ontology_instances(
+        &self,
+        type_name: &str,
+        page: u64,
+        page_size: u64,
+        document_id: Option<&str>,
+        node_id: Option<&str>,
+    ) -> Result<(Vec<crate::ontology::OntologyInstance>, u64), StoreError> {
+        self.inner
+            .list_ontology_instances(type_name, page, page_size, document_id, node_id)
+            .map_err(store_error)
+    }
+
+    /// O3 — the §6.4 integrity read (orphans reported, never an error).
+    pub fn ontology_integrity(
+        &self,
+    ) -> Result<crate::ontology::OntologyIntegrityReport, StoreError> {
+        self.inner.ontology_integrity().map_err(store_error)
+    }
+
+    /// O3 test seam — set an undeclared column on an existing annotation,
+    /// standing in for a hand-edited store (the read must ignore it).
+    #[doc(hidden)]
+    pub fn seed_ontology_annotation_column_for_test(
+        &self,
+        identity: &crate::ontology::OntologyIdentity,
+        type_name: &str,
+        column: &str,
+        value: serde_json::Value,
+    ) -> Result<(), StoreError> {
+        self.inner
+            .seed_ontology_annotation_column_for_test(identity, type_name, column, value)
+            .map_err(store_error)
+    }
+
+    /// O3 test seam — seed one property declaration with an explicit content
+    /// hash (the `409` branch).
+    #[doc(hidden)]
+    pub fn seed_ontology_property_for_test(
+        &self,
+        entity: crate::ontology::OntologyEntity,
+        type_name: &str,
+        name: &str,
+        content_hash: &str,
+    ) -> Result<(), StoreError> {
+        self.inner
+            .seed_ontology_property_for_test(entity, type_name, name, content_hash)
+            .map_err(store_error)
+    }
+
     /// O2 test seam — seed one declaration with an explicit content hash so the
     /// `409` branch is reachable without a wire definition term. No production
     /// caller (`#[doc(hidden)]`).

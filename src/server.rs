@@ -98,6 +98,13 @@ pub fn request_decode_status(e: &DecodeError) -> Option<u16> {
 /// `POST /ontology/types` -> `declare_ontology_type_handler`, the custom-type
 /// declaration surface (spec §3.1 row 24). Rows 1–23 keep their positions and
 /// bytes; the `23`-row census in the moved suites is this unit's dated record.
+///
+/// **O3 (`ONTOLOGY-SURFACE`, 2026-12-11)** appends rows **25/27/28** in path
+/// order — `POST /ontology/properties` (property declaration),
+/// `GET /ontology/instances` (paged instance read) and
+/// `POST /ontology/instances` (instance write). Rows 1–24 keep their positions
+/// and bytes; the table carries **27** rows and the live `router()` **24**
+/// registrations (the instances path carries two verbs).
 pub fn route_bijection() -> &'static [(&'static str, &'static str)] {
     &[
         // 11 CRUD paths (verbatim from P1a `ENGINE_ENDPOINTS`).
@@ -154,5 +161,19 @@ pub fn route_bijection() -> &'static [(&'static str, &'static str)] {
         // committed mutation with a commit bookmark, an identical redeclaration is
         // the read-only no-op shape, and **no `/changes` frame is emitted** (§3.4).
         ("POST /ontology/types", "declare_ontology_type_handler"),
+        // **O3 (`docs/specs/ontology-surface-spec.md` §3.1 rows 25/27/28)** —
+        // the property-declaration and instance rows, APPENDED in path order so
+        // rows 1–24 keep their positions and bytes. The two `/ontology/instances`
+        // rows share one path but carry distinct handlers (GET read / POST
+        // write); the handler bijection stays pairwise distinct.
+        (
+            "POST /ontology/properties",
+            "declare_ontology_property_handler",
+        ),
+        ("GET /ontology/instances", "list_ontology_instances_handler"),
+        (
+            "POST /ontology/instances",
+            "assign_ontology_instance_handler",
+        ),
     ]
 }

@@ -46,7 +46,8 @@ pub use self::wire::graph::{
 // method discriminator.
 pub use self::wire::ontology::{
     decode_ontology_request, encode_ontology_applied, encode_ontology_error, encode_ontology_noop,
-    ontology_result_value, DeclareOntologyTypeArgs, OntologyMethod, OntologyRequestArgs,
+    ontology_result_value, AssignOntologyInstanceArgs, DeclareOntologyPropertyArgs,
+    DeclareOntologyTypeArgs, OntologyMethod, OntologyRequestArgs,
 };
 // §5.3 U2 — the shared `ragQuery` decode seam (LANDED; contract
 // `docs/specs/p2-gnosis-server.md` §5.3–§5.5).

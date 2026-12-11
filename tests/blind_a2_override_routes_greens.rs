@@ -92,6 +92,11 @@ const ONTOLOGY_ROWS: [&str; 1] = ["GET /ontology"];
 /// **O2 (`ONTOLOGY-SURFACE`, 2026-12-11)** — the ontology declaration row.
 const ONTOLOGY_TYPE_ROWS: [&str; 1] = ["POST /ontology/types"];
 
+/// **O3 (`ONTOLOGY-SURFACE`, 2026-12-11)** — the property declaration and the
+/// two instance rows (one shared path).
+const ONTOLOGY_PROPERTY_ROWS: [&str; 1] = ["POST /ontology/properties"];
+const ONTOLOGY_INSTANCE_ROWS: [&str; 2] = ["GET /ontology/instances", "POST /ontology/instances"];
+
 fn a(source: AuthorshipSource, authority: Authority) -> Authorship {
     Authorship { source, authority }
 }
@@ -213,9 +218,9 @@ fn a2g01_route_bijection_carries_the_21_pinned_rows_with_the_four_appended() {
     let table = route_bijection();
     assert_eq!(
         table.len(),
-        24,
-        "§2.3 / O2: route_bijection() carries 17 + 4 + 1 + 1 + 1 = 24 rows (the pre-unit 23 is the \
-         dated record)"
+        27,
+        "§2.3 / O3: route_bijection() carries 17 + 4 + 1 + 1 + 1 + 1 + 2 = 27 rows (the pre-unit 26 \
+         is the dated record)"
     );
 
     let rows: Vec<&str> = table.iter().map(|(p, _)| *p).collect();
@@ -250,8 +255,8 @@ fn a2g01_route_bijection_carries_the_21_pinned_rows_with_the_four_appended() {
     sorted_rows.dedup();
     assert_eq!(
         sorted_rows.len(),
-        24,
-        "§13.1 P-IM-38 / O2: the table's rows stay pairwise distinct"
+        27,
+        "§13.1 P-IM-38 / O3: the table's rows stay pairwise distinct"
     );
 
     let mut sorted_handlers = handlers.clone();
@@ -259,7 +264,7 @@ fn a2g01_route_bijection_carries_the_21_pinned_rows_with_the_four_appended() {
     sorted_handlers.dedup();
     assert_eq!(
         sorted_handlers.len(),
-        24,
+        27,
         "§2.2 note 2: every handler is reachable by exactly one path — the handler bijection \
          (§2.2's four rows may not share one generic handler)"
     );
@@ -282,11 +287,13 @@ fn a2g02_route_surface_is_closed_at_the_pinned_paths() {
     expected.extend(MAINTENANCE_ROWS.iter().map(|p| (*p).to_string()));
     expected.extend(ONTOLOGY_ROWS.iter().map(|p| (*p).to_string()));
     expected.extend(ONTOLOGY_TYPE_ROWS.iter().map(|p| (*p).to_string()));
+    expected.extend(ONTOLOGY_PROPERTY_ROWS.iter().map(|p| (*p).to_string()));
+    expected.extend(ONTOLOGY_INSTANCE_ROWS.iter().map(|p| (*p).to_string()));
     expected.sort();
     assert_eq!(
         expected.len(),
-        24,
-        "§2.3 / O2: 11 + 3 + 3 + 4 + 1 + 1 + 1 = 24 pinned paths"
+        27,
+        "§2.3 / O3: 11 + 3 + 3 + 4 + 1 + 1 + 1 + 1 + 2 = 27 pinned paths"
     );
 
     let mut actual: Vec<String> = route_rows().iter().map(|p| (*p).to_string()).collect();

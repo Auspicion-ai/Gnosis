@@ -207,11 +207,21 @@ const ONTOLOGY_ROW_GROWTH: usize = 1;
 /// `POST /ontology/types`, handler `declare_ontology_type_handler` — after O1's
 /// read row, so the in-force count moves `23 ⇒ 24` and the roster grows with it.
 const ONTOLOGY_TYPE_ROW_GROWTH: usize = 1;
+/// **O3 (`ONTOLOGY-SURFACE`, 2026-12-11).** Appends `POST /ontology/properties`
+/// after O2's row (row 25), so the in-force count moves `24 ⇒ 25` and the roster
+/// grows with it.
+const ONTOLOGY_PROPERTY_ROW_GROWTH: usize = 1;
+/// **O3 (`ONTOLOGY-SURFACE`, 2026-12-11).** Appends `GET /ontology/instances`
+/// (row 27) and `POST /ontology/instances` (row 28) after the property row, so
+/// the in-force count moves `25 ⇒ 27` and the roster grows by two.
+const ONTOLOGY_INSTANCE_ROW_GROWTH: usize = 2;
 const IN_FORCE_ROWS: usize = LANDED_ROWS
     + A2_ROW_GROWTH
     + MAINTENANCE_ROW_GROWTH
     + ONTOLOGY_ROW_GROWTH
-    + ONTOLOGY_TYPE_ROW_GROWTH; // 24
+    + ONTOLOGY_TYPE_ROW_GROWTH
+    + ONTOLOGY_PROPERTY_ROW_GROWTH
+    + ONTOLOGY_INSTANCE_ROW_GROWTH; // 27
 
 /// The unit's appended row, in the table's own `(verb + path, handler)` spelling.
 const MAINTENANCE_ROWS: [(&str, &str); 1] =
@@ -223,6 +233,19 @@ const ONTOLOGY_ROWS: [(&str, &str); 1] = [("GET /ontology", "ontology_read_handl
 /// O2's appended row (the 24th), same spelling.
 const ONTOLOGY_TYPE_ROWS: [(&str, &str); 1] =
     [("POST /ontology/types", "declare_ontology_type_handler")];
+
+/// O3's appended rows 25/27/28, same spelling.
+const ONTOLOGY_PROPERTY_ROWS: [(&str, &str); 1] = [(
+    "POST /ontology/properties",
+    "declare_ontology_property_handler",
+)];
+const ONTOLOGY_INSTANCE_ROWS: [(&str, &str); 2] = [
+    ("GET /ontology/instances", "list_ontology_instances_handler"),
+    (
+        "POST /ontology/instances",
+        "assign_ontology_instance_handler",
+    ),
+];
 
 /// §2.3 / §3.1: `ENGINE_ENDPOINTS` stays **11** (A2 adds no `CrudMethod`).
 const ENGINE_ENDPOINT_ROWS: usize = 11;
@@ -838,6 +861,10 @@ fn route_surface_is_closed_at_the_21_pinned_rows() {
     // **O2 (`ONTOLOGY-SURFACE`, 2026-12-11):** the ontology declaration row is the
     // 24th path, appended after O1's read row.
     pinned.extend(ONTOLOGY_TYPE_ROWS.iter().map(|(vp, _)| *vp));
+    // **O3 (`ONTOLOGY-SURFACE`, 2026-12-11):** rows 25/27/28 — the property
+    // declaration and the two instance rows (one shared path).
+    pinned.extend(ONTOLOGY_PROPERTY_ROWS.iter().map(|(vp, _)| *vp));
+    pinned.extend(ONTOLOGY_INSTANCE_ROWS.iter().map(|(vp, _)| *vp));
     assert_eq!(
         pinned.len(),
         IN_FORCE_ROWS,

@@ -39,7 +39,8 @@ pub use self::graph::{
 // method discriminator.
 pub use self::ontology::{
     decode_ontology_request, encode_ontology_applied, encode_ontology_error, encode_ontology_noop,
-    ontology_result_value, DeclareOntologyTypeArgs, OntologyMethod, OntologyRequestArgs,
+    ontology_result_value, AssignOntologyInstanceArgs, DeclareOntologyPropertyArgs,
+    DeclareOntologyTypeArgs, OntologyMethod, OntologyRequestArgs,
 };
 pub use self::query::{
     decode_query_request, encode_result_checked, request_decode_code, request_decode_message,

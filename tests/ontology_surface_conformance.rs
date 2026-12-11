@@ -15,10 +15,11 @@
 
 use gnosis::ontology::{
     constraint_names, is_reserved_type_name, reserved_type_names, type_content_hash, OntologyBody,
-    OntologyBuiltins, OntologyCounts, OntologyEntity, REGISTRY_SCHEMA_VERSION, RESERVED_EDGE_KINDS,
-    RESERVED_NODE_KINDS, RESERVED_ROUTE_COUNT, RESERVED_WIRE_CODE_COUNT,
+    OntologyBuiltins, OntologyCounts, OntologyEntity, OntologyIdentity, OntologyValueType,
+    REGISTRY_SCHEMA_VERSION, RESERVED_EDGE_KINDS, RESERVED_NODE_KINDS, RESERVED_ROUTE_COUNT,
+    RESERVED_WIRE_CODE_COUNT,
 };
-use gnosis::relate::OntologyDeclareOutcome;
+use gnosis::relate::{OntologyDeclareOutcome, OntologyPropertyDeclareOutcome, RelateStore};
 use gnosis::wire::crud::{
     encode_crud_response, encode_crud_response_with_token, CrudMethod, CrudResult,
 };
@@ -27,6 +28,7 @@ use gnosis::{
     route_bijection, DocState, Document, DocumentId, EdgeKind, Graph, NodeKind, Store, StoreError,
     WikiId,
 };
+use gnosis::{Edge, Node, NodeId};
 
 /// A unit variant's own serde token, measured through its `Serialize` impl.
 fn token<T: serde::Serialize>(value: &T) -> String {
@@ -233,8 +235,8 @@ fn reserved_set_matches_the_tree() {
     );
     assert_eq!(
         routes.len(),
-        RESERVED_ROUTE_COUNT + 2,
-        "O1 appends GET /ontology; O2 appends POST /ontology/types after it"
+        RESERVED_ROUTE_COUNT + 5,
+        "O1 appends GET /ontology; O2 appends POST /ontology/types; O3 appends rows 25/27/28"
     );
     assert_eq!(
         routes[RESERVED_ROUTE_COUNT],
@@ -245,6 +247,27 @@ fn reserved_set_matches_the_tree() {
         routes[RESERVED_ROUTE_COUNT + 1],
         ("POST /ontology/types", "declare_ontology_type_handler"),
         "§3.1 row 24: O2's declaration row is appended after O1's (never interleaved)"
+    );
+    assert_eq!(
+        routes[RESERVED_ROUTE_COUNT + 2],
+        (
+            "POST /ontology/properties",
+            "declare_ontology_property_handler"
+        ),
+        "§3.1 row 25: O3's property declaration row follows O2's"
+    );
+    assert_eq!(
+        routes[RESERVED_ROUTE_COUNT + 3],
+        ("GET /ontology/instances", "list_ontology_instances_handler"),
+        "§3.1 row 27: O3's instance read row follows the property row"
+    );
+    assert_eq!(
+        routes[RESERVED_ROUTE_COUNT + 4],
+        (
+            "POST /ontology/instances",
+            "assign_ontology_instance_handler"
+        ),
+        "§3.1 row 28: O3's instance write row follows the read row"
     );
     assert_eq!(
         &routes[..RESERVED_ROUTE_COUNT],
@@ -678,4 +701,635 @@ fn declared_type_survives_reopen() {
         .expect("the reopened declaration is still idempotent");
     assert!(matches!(repeat, OntologyDeclareOutcome::Unchanged { .. }));
     assert_eq!(reopened.ontology_registry().version, 1);
+}
+
+// ---------------------------------------------------------------------------
+// O3 — properties, instance writes and reads (§4, §6.4)
+// ---------------------------------------------------------------------------
+
+fn content_node(doc: &DocumentId, id: &str, value: &str) -> Node {
+    Node {
+        document_id: doc.clone(),
+        node_id: NodeId(id.to_string()),
+        kind: NodeKind::Content,
+        value: Some(value.to_string()),
+        fact_key: None,
+        target: None,
+    }
+}
+
+fn link_edge(source: (DocumentId, NodeId), target: (DocumentId, NodeId)) -> Edge {
+    Edge {
+        source,
+        target,
+        kind: EdgeKind::Link,
+        state: None,
+        cross_wiki: false,
+        relation_type: None,
+    }
+}
+
+/// A valid Provident graph: exactly one DocHead and one DocEnd around `nodes`.
+fn graph_with(doc: &DocumentId, nodes: Vec<Node>, extra_edges: Vec<Edge>) -> Graph {
+    let first = nodes
+        .first()
+        .map(|n| n.node_id.clone())
+        .unwrap_or_else(|| NodeId("ROOT".to_string()));
+    let mut edges = vec![
+        Edge {
+            source: (doc.clone(), NodeId("ROOT".to_string())),
+            target: (doc.clone(), first.clone()),
+            kind: EdgeKind::DocHead,
+            state: None,
+            cross_wiki: false,
+            relation_type: None,
+        },
+        Edge {
+            source: (doc.clone(), first),
+            target: (doc.clone(), NodeId("END".to_string())),
+            kind: EdgeKind::DocEnd,
+            state: None,
+            cross_wiki: false,
+            relation_type: None,
+        },
+    ];
+    edges.extend(extra_edges);
+    Graph { nodes, edges }
+}
+
+/// A store with one wiki + document, rewritten once to a valid graph.
+fn fixture(nodes: &[&str]) -> (RelateStore, WikiId, DocumentId) {
+    let store = RelateStore::open_memory(4).expect("the in-memory adapter opens");
+    let wiki = store.create_wiki("W").expect("wiki").wiki_id;
+    let doc = store
+        .create_document(&wiki, "T", &[], None)
+        .expect("document")
+        .document_id;
+    let graph = graph_with(
+        &doc,
+        nodes.iter().map(|n| content_node(&doc, n, "v")).collect(),
+        Vec::new(),
+    );
+    let current = store.get_document(&doc).unwrap().unwrap();
+    store
+        .update_document(&doc, &graph, &[], current.revision)
+        .expect("the valid graph lands");
+    (store, wiki, doc)
+}
+
+fn declare_type_property(
+    store: &RelateStore,
+    name: &str,
+    value_type: OntologyValueType,
+    required: bool,
+    default: Option<serde_json::Value>,
+) {
+    store
+        .declare_ontology_type(OntologyEntity::Node, "Person")
+        .expect("the Person type is declared");
+    store
+        .declare_ontology_property(
+            OntologyEntity::Node,
+            "Person",
+            name,
+            value_type,
+            required,
+            default,
+        )
+        .expect("the property is declared");
+}
+
+fn node_identity(doc: &DocumentId, id: &str) -> OntologyIdentity {
+    OntologyIdentity::Node {
+        document_id: doc.0.clone(),
+        node_id: id.to_string(),
+    }
+}
+
+fn read_one(store: &RelateStore, doc: &DocumentId, id: &str) -> gnosis::ontology::OntologyInstance {
+    let (items, _) = store
+        .list_ontology_instances("Person", 1, 100, Some(&doc.0), Some(id))
+        .expect("the instance read succeeds");
+    items.into_iter().next().expect("the annotation exists")
+}
+
+/// §7 O3 `property_value_types_round_trip` — every §4.1 token round-trips, with
+/// its declared scalar/list type intact.
+#[test]
+fn property_value_types_round_trip() {
+    let (store, _wiki, doc) = fixture(&["n1"]);
+    let declared = [
+        ("s", OntologyValueType::String, serde_json::json!("hello")),
+        ("i", OntologyValueType::Int, serde_json::json!(42)),
+        ("f", OntologyValueType::Float, serde_json::json!(1.5)),
+        ("b", OntologyValueType::Bool, serde_json::json!(true)),
+        (
+            "ls",
+            OntologyValueType::ListString,
+            serde_json::json!(["a", "b"]),
+        ),
+        ("li", OntologyValueType::ListInt, serde_json::json!([1, 2])),
+        (
+            "lf",
+            OntologyValueType::ListFloat,
+            serde_json::json!([1.0, 2.5]),
+        ),
+        (
+            "lb",
+            OntologyValueType::ListBool,
+            serde_json::json!([true, false]),
+        ),
+    ];
+    for (name, value_type, _) in &declared {
+        declare_type_property(&store, name, *value_type, false, None);
+    }
+    let mut supplied = std::collections::BTreeMap::new();
+    for (name, _, value) in &declared {
+        supplied.insert((*name).to_string(), value.clone());
+    }
+    let outcome = store
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &node_identity(&doc, "n1"),
+            &supplied,
+        )
+        .expect("the instance write lands");
+    assert!(outcome.token > 0, "a write carries its own commit token");
+    assert!(
+        store
+            .changes_since(0)
+            .expect("the change feed is readable")
+            .is_empty(),
+        "§3.4: an instance write emits no `/changes` frame"
+    );
+    let stored = read_one(&store, &doc, "n1");
+    for (name, _, value) in &declared {
+        assert_eq!(
+            stored.properties.get(*name),
+            Some(value),
+            "§4.1: {name} round-trips as its declared type"
+        );
+    }
+}
+
+/// §7 O3 `nested_list_is_validation_error_not_engine_error` — a nested list (and
+/// a map) is refused at the one validation boundary, never surfaced as a relate
+/// 502, and nothing is written.
+#[test]
+fn nested_list_is_validation_error_not_engine_error() {
+    let (store, _wiki, doc) = fixture(&["n1"]);
+    declare_type_property(&store, "tags", OntologyValueType::ListString, false, None);
+    for bad in [
+        serde_json::json!([["nested"]]),
+        serde_json::json!(["ok", ["nested"]]),
+        serde_json::json!([{"a": 1}]),
+    ] {
+        let mut supplied = std::collections::BTreeMap::new();
+        supplied.insert("tags".to_string(), bad);
+        let err = store
+            .assign_ontology_instance(
+                OntologyEntity::Node,
+                "Person",
+                &node_identity(&doc, "n1"),
+                &supplied,
+            )
+            .expect_err("a nested list is refused");
+        assert!(
+            matches!(
+                err,
+                gnosis::relate::SpikeError::Store(StoreError::ValidationError(_))
+            ),
+            "§4.1: a nested list is 400 validation_error, not an engine error: {err:?}"
+        );
+    }
+    // A mixed int/float list under `list<int>` is refused, not silently coerced.
+    declare_type_property(&store, "numbers", OntologyValueType::ListInt, false, None);
+    let mut supplied = std::collections::BTreeMap::new();
+    supplied.insert("numbers".to_string(), serde_json::json!([1, 2.5]));
+    let err = store
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &node_identity(&doc, "n1"),
+            &supplied,
+        )
+        .expect_err("a mixed list is refused");
+    assert!(matches!(
+        err,
+        gnosis::relate::SpikeError::Store(StoreError::ValidationError(_))
+    ));
+
+    let (items, total) = store
+        .list_ontology_instances("Person", 1, 20, None, None)
+        .expect("the read succeeds");
+    assert_eq!(total, 0, "a refusal writes nothing");
+    assert!(items.is_empty());
+}
+
+/// §7 O3 `required_without_default_is_refused` — absence of a required property
+/// with no default is a 400 and writes nothing; supplying it succeeds.
+#[test]
+fn required_without_default_is_refused() {
+    let (store, _wiki, doc) = fixture(&["n1"]);
+    declare_type_property(&store, "email", OntologyValueType::String, true, None);
+    let err = store
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &node_identity(&doc, "n1"),
+            &std::collections::BTreeMap::new(),
+        )
+        .expect_err("a missing required property is refused");
+    assert!(matches!(
+        err,
+        gnosis::relate::SpikeError::Store(StoreError::ValidationError(_))
+    ));
+    let (_, total) = store
+        .list_ontology_instances("Person", 1, 20, None, None)
+        .unwrap();
+    assert_eq!(total, 0, "nothing landed on refusal");
+
+    let mut supplied = std::collections::BTreeMap::new();
+    supplied.insert("email".to_string(), serde_json::json!("a@b"));
+    store
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &node_identity(&doc, "n1"),
+            &supplied,
+        )
+        .expect("the supplied required property lands");
+}
+
+/// §7 O3 `default_is_applied_on_instance_write` — an absent property with a
+/// default is materialized and stored, so reads are total.
+#[test]
+fn default_is_applied_on_instance_write() {
+    let (store, _wiki, doc) = fixture(&["n1"]);
+    declare_type_property(
+        &store,
+        "role",
+        OntologyValueType::String,
+        false,
+        Some(serde_json::json!("member")),
+    );
+    store
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &node_identity(&doc, "n1"),
+            &std::collections::BTreeMap::new(),
+        )
+        .expect("the defaulted instance lands");
+    let stored = read_one(&store, &doc, "n1");
+    assert_eq!(
+        stored.properties.get("role"),
+        Some(&serde_json::json!("member")),
+        "§4.3: an absent default is materialized and stored"
+    );
+}
+
+/// §7 O3 `undeclared_property_is_refused_on_write_and_ignored_on_read` — an
+/// undeclared supplied key is a 400; an undeclared stored column is ignored by
+/// the projection (never an error).
+#[test]
+fn undeclared_property_is_refused_on_write_and_ignored_on_read() {
+    let (store, _wiki, doc) = fixture(&["n1"]);
+    declare_type_property(&store, "email", OntologyValueType::String, false, None);
+    let mut supplied = std::collections::BTreeMap::new();
+    supplied.insert("email".to_string(), serde_json::json!("a@b"));
+    supplied.insert("undeclared".to_string(), serde_json::json!("nope"));
+    let err = store
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &node_identity(&doc, "n1"),
+            &supplied,
+        )
+        .expect_err("an undeclared property is refused");
+    assert!(matches!(
+        err,
+        gnosis::relate::SpikeError::Store(StoreError::ValidationError(_))
+    ));
+
+    let mut ok = std::collections::BTreeMap::new();
+    ok.insert("email".to_string(), serde_json::json!("a@b"));
+    store
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &node_identity(&doc, "n1"),
+            &ok,
+        )
+        .expect("the declared property lands");
+    // Stand in for a hand-edited store: an undeclared column exists.
+    store
+        .seed_ontology_annotation_column_for_test(
+            &node_identity(&doc, "n1"),
+            "Person",
+            "undeclared_note",
+            serde_json::json!("ignored"),
+        )
+        .expect("the hand-edit seed lands");
+    let stored = read_one(&store, &doc, "n1");
+    assert_eq!(
+        stored.properties.get("email"),
+        Some(&serde_json::json!("a@b"))
+    );
+    assert!(
+        !stored.properties.contains_key("undeclared_note"),
+        "§4.5: an undeclared stored column is ignored on read"
+    );
+}
+
+/// §7 O3 `annotation_survives_document_rewrite` — `updateDocument` deletes and
+/// recreates `:N`, but the annotation is a separate labelled record keyed by
+/// identity, so the rewrite leaves it intact.
+#[test]
+fn annotation_survives_document_rewrite() {
+    let (store, _wiki, doc) = fixture(&["n1"]);
+    declare_type_property(&store, "email", OntologyValueType::String, false, None);
+    let mut supplied = std::collections::BTreeMap::new();
+    supplied.insert("email".to_string(), serde_json::json!("a@b"));
+    store
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &node_identity(&doc, "n1"),
+            &supplied,
+        )
+        .expect("the annotation lands");
+
+    let before = store.get_document(&doc).unwrap().unwrap();
+    assert_eq!(before.revision, 1);
+    let rewritten = graph_with(
+        &doc,
+        vec![
+            content_node(&doc, "n1", "rewritten-value"),
+            content_node(&doc, "n2", "new-node"),
+        ],
+        Vec::new(),
+    );
+    let after = store
+        .update_document(&doc, &rewritten, &[], before.revision)
+        .expect("the document really rewrites");
+    assert_eq!(after.revision, 2, "the rewrite bumped the revision");
+    assert_eq!(
+        after
+            .graph
+            .nodes
+            .iter()
+            .find(|n| n.node_id.0 == "n1")
+            .and_then(|n| n.value.as_deref()),
+        Some("rewritten-value"),
+        "the document's own :N row was genuinely recreated"
+    );
+
+    let stored = read_one(&store, &doc, "n1");
+    assert_eq!(
+        stored.properties.get("email"),
+        Some(&serde_json::json!("a@b")),
+        "§2.3/C-4: the annotation is untouched by updateDocument's :N rewrite"
+    );
+}
+
+/// §7 O3 `custom_type_is_never_written_to_kind` — the annotation path never
+/// writes a custom value to `n.kind`; structural kinds stay the reserved set.
+#[test]
+fn custom_type_is_never_written_to_kind() {
+    let (store, _wiki, doc) = fixture(&["n1"]);
+    declare_type_property(&store, "email", OntologyValueType::String, false, None);
+    store
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &node_identity(&doc, "n1"),
+            &std::collections::BTreeMap::new(),
+        )
+        .expect("the annotation lands");
+    let document = store.get_document(&doc).unwrap().unwrap();
+    for node in &document.graph.nodes {
+        assert_eq!(
+            node.kind,
+            NodeKind::Content,
+            "C-3/C-4: the custom type is an annotation, never n.kind"
+        );
+    }
+    assert_eq!(
+        RESERVED_NODE_KINDS.iter().map(token).collect::<Vec<_>>(),
+        vec!["Content", "Fact", "Reference", "Community"],
+        "the structural token set is unmoved"
+    );
+}
+
+/// O3 — a relationship annotation round-trips its six-term identity.
+#[test]
+fn relationship_instance_round_trips_six_term_identity() {
+    let (store, _wiki, doc) = fixture(&["n1", "n2"]);
+    let extra = link_edge(
+        (doc.clone(), NodeId("n1".into())),
+        (doc.clone(), NodeId("n2".into())),
+    );
+    let current = store.get_document(&doc).unwrap().unwrap();
+    let graph = graph_with(
+        &doc,
+        vec![content_node(&doc, "n1", "v"), content_node(&doc, "n2", "v")],
+        vec![extra.clone()],
+    );
+    store
+        .update_document(&doc, &graph, &[], current.revision)
+        .expect("the graph with a Link edge lands");
+    store
+        .declare_ontology_type(OntologyEntity::Relationship, "Employment")
+        .expect("the relationship type is declared");
+    store
+        .declare_ontology_property(
+            OntologyEntity::Relationship,
+            "Employment",
+            "role",
+            OntologyValueType::String,
+            false,
+            None,
+        )
+        .expect("the relationship property is declared");
+    let identity = OntologyIdentity::Relationship(gnosis::EdgeIdRef::of(&extra));
+    let mut supplied = std::collections::BTreeMap::new();
+    supplied.insert("role".to_string(), serde_json::json!("engineer"));
+    store
+        .assign_ontology_instance(
+            OntologyEntity::Relationship,
+            "Employment",
+            &identity,
+            &supplied,
+        )
+        .expect("the edge annotation lands");
+    let (items, total) = store
+        .list_ontology_instances("Employment", 1, 20, None, None)
+        .expect("the relationship read succeeds");
+    assert_eq!(total, 1);
+    assert_eq!(items[0].identity, identity);
+    assert_eq!(
+        items[0].properties.get("role"),
+        Some(&serde_json::json!("engineer"))
+    );
+}
+
+/// O3 — a property declaration is idempotent, a changed definition is a 409,
+/// and the accepted declaration appears in `GET /ontology`.
+#[test]
+fn property_declaration_is_idempotent_and_conflicts() {
+    let store = Store::open_memory(4).expect("the in-memory adapter opens");
+    store
+        .declare_ontology_type(OntologyEntity::Node, "Person")
+        .expect("type");
+    let first = store
+        .declare_ontology_property(
+            OntologyEntity::Node,
+            "Person",
+            "email",
+            OntologyValueType::String,
+            false,
+            None,
+        )
+        .expect("the first declaration lands");
+    assert!(matches!(
+        first,
+        OntologyPropertyDeclareOutcome::Applied { .. }
+    ));
+    let repeat = store
+        .declare_ontology_property(
+            OntologyEntity::Node,
+            "Person",
+            "email",
+            OntologyValueType::String,
+            false,
+            None,
+        )
+        .expect("identical redeclaration is a no-op");
+    assert!(matches!(
+        repeat,
+        OntologyPropertyDeclareOutcome::Unchanged { .. }
+    ));
+    let conflict = store
+        .declare_ontology_property(
+            OntologyEntity::Node,
+            "Person",
+            "email",
+            OntologyValueType::Int,
+            false,
+            None,
+        )
+        .expect_err("a changed definition is a 409");
+    assert_eq!(conflict, StoreError::ConflictError);
+    let body = store.ontology_registry();
+    assert_eq!(body.counts.properties, 1);
+    assert_eq!(body.properties[0]["entity"], "node");
+    assert_eq!(body.properties[0]["type"], "Person");
+    assert_eq!(body.properties[0]["name"], "email");
+    assert_eq!(body.properties[0]["valueType"], "string");
+    assert_eq!(
+        body.versions.len(),
+        2,
+        "type + property, one log entry each"
+    );
+    assert!(
+        store
+            .changes_since(0)
+            .expect("the change feed is readable")
+            .is_empty(),
+        "§3.4: property declarations emit no `/changes` frame"
+    );
+}
+
+/// O3 — a property declaration and its instance annotation survive a durable
+/// reopen, and the read still returns every declared key.
+#[test]
+fn property_and_instance_survive_reopen() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let path = tmp.path().join("store");
+    let path = path.to_str().expect("utf8 path");
+    let doc_id;
+    {
+        let store = RelateStore::open_path(path, 4).expect("the durable store opens");
+        let wiki = store.create_wiki("W").unwrap().wiki_id;
+        let doc = store
+            .create_document(&wiki, "T", &[], None)
+            .unwrap()
+            .document_id;
+        let graph = graph_with(&doc, vec![content_node(&doc, "n1", "v")], Vec::new());
+        let current = store.get_document(&doc).unwrap().unwrap();
+        store
+            .update_document(&doc, &graph, &[], current.revision)
+            .unwrap();
+        store
+            .declare_ontology_type(OntologyEntity::Node, "Person")
+            .unwrap();
+        store
+            .declare_ontology_property(
+                OntologyEntity::Node,
+                "Person",
+                "email",
+                OntologyValueType::String,
+                false,
+                None,
+            )
+            .unwrap();
+        let mut supplied = std::collections::BTreeMap::new();
+        supplied.insert("email".to_string(), serde_json::json!("a@b"));
+        store
+            .assign_ontology_instance(
+                OntologyEntity::Node,
+                "Person",
+                &node_identity(&doc, "n1"),
+                &supplied,
+            )
+            .unwrap();
+        doc_id = doc;
+    }
+    let reopened = RelateStore::open_path(path, 4).expect("the durable store reopens");
+    let body = reopened.ontology_registry();
+    assert_eq!(body.counts.properties, 1);
+    assert_eq!(body.properties[0]["name"], "email");
+    let stored = read_one(&reopened, &doc_id, "n1");
+    assert_eq!(
+        stored.properties.get("email"),
+        Some(&serde_json::json!("a@b"))
+    );
+}
+
+/// O3 §6.4 — an orphan is reported by the integrity read without erroring and
+/// without deleting the annotation.
+#[test]
+fn orphan_annotation_is_reported_without_error() {
+    let (store, _wiki, doc) = fixture(&["n1"]);
+    declare_type_property(&store, "email", OntologyValueType::String, false, None);
+    let mut supplied = std::collections::BTreeMap::new();
+    supplied.insert("email".to_string(), serde_json::json!("a@b"));
+    store
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &node_identity(&doc, "n1"),
+            &supplied,
+        )
+        .unwrap();
+    // Rewrite the document without n1: the annotation's identity is now gone.
+    let before = store.get_document(&doc).unwrap().unwrap();
+    let graph = graph_with(&doc, vec![content_node(&doc, "n2", "v")], Vec::new());
+    store
+        .update_document(&doc, &graph, &[], before.revision)
+        .unwrap();
+    let report = store
+        .ontology_integrity()
+        .expect("the integrity read never errors");
+    assert!(!report.valid);
+    assert_eq!(report.orphans.len(), 1);
+    assert_eq!(report.orphans[0].type_name, "Person");
+    // Reported, not silently deleted: the annotation row still exists.
+    let (items, total) = store
+        .list_ontology_instances("Person", 1, 20, None, None)
+        .unwrap();
+    assert_eq!(total, 1);
+    assert_eq!(items.len(), 1);
 }

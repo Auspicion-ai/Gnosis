@@ -382,9 +382,9 @@ fn s2_route_bijection_17_rows() {
     // moves; in particular the `== 11` CRUD-path guard below stays untouched.
     assert_eq!(
         table.len(),
-        24,
-        "S2: exactly 24 rows (11 CRUD + 3 retrieval + U4's 3 + A2's 4 override rows + U5's \
-         maintenance row + O1's GET /ontology + O2's POST /ontology/types)"
+        27,
+        "S2: exactly 27 rows (11 CRUD + 3 retrieval + U4's 3 + A2's 4 override rows + U5's \
+         maintenance row + the five ontology rows)"
     );
     let mut paths: Vec<&str> = Vec::new();
     let mut handlers: Vec<&str> = Vec::new();

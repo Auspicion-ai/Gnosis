@@ -1,4 +1,6 @@
-//! O2 — the ontology declaration wire family (`POST /ontology/types`).
+//! O2/O3 — the ontology wire family: type/property declarations and the
+//! instance read/write rows (`POST /ontology/types`, `POST /ontology/properties`,
+//! `GET /ontology/instances`, `POST /ontology/instances`).
 //!
 //! Contract: `docs/specs/ontology-surface-spec.md` §1.5 (wire spellings), §3.1
 //! row 24, §3.2 (camelCase bodies, `caller` required), §3.4 (content-addressed
@@ -21,6 +23,8 @@
 //!   **not** a `/changes` cursor: a declaration is global (spec Q2), so no change
 //!   row is written and the feed never sees it (§3.4).
 
+use std::collections::BTreeMap;
+
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -38,6 +42,10 @@ use crate::wire::envelope::{Envelope, CURRENT_SCHEMA_VERSION, ID_FORMAT_OPAQUE_S
 pub enum OntologyMethod {
     /// `declareOntologyType` — `POST /ontology/types` (§3.1 row 24).
     DeclareOntologyType,
+    /// `declareOntologyProperty` — `POST /ontology/properties` (row 25).
+    DeclareOntologyProperty,
+    /// `assignOntologyInstance` — `POST /ontology/instances` (row 28).
+    AssignOntologyInstance,
 }
 
 impl OntologyMethod {
@@ -45,6 +53,8 @@ impl OntologyMethod {
     pub fn method_str(&self) -> &'static str {
         match self {
             Self::DeclareOntologyType => "declareOntologyType",
+            Self::DeclareOntologyProperty => "declareOntologyProperty",
+            Self::AssignOntologyInstance => "assignOntologyInstance",
         }
     }
 
@@ -53,6 +63,8 @@ impl OntologyMethod {
     pub fn from_str_token(s: &str) -> Option<Self> {
         match s {
             "declareOntologyType" => Some(Self::DeclareOntologyType),
+            "declareOntologyProperty" => Some(Self::DeclareOntologyProperty),
+            "assignOntologyInstance" => Some(Self::AssignOntologyInstance),
             _ => None,
         }
     }
@@ -73,11 +85,67 @@ pub struct DeclareOntologyTypeArgs {
     pub name: String,
 }
 
+/// `declareOntologyProperty`'s args (§4.2): `{caller, entity, type, name,
+/// valueType, required, default}`. `required` defaults to false and a `null`
+/// `default` means "no default"; both are checked/typed by the store.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct DeclareOntologyPropertyArgs {
+    pub caller: String,
+    pub entity: String,
+    #[serde(rename = "type")]
+    pub type_name: String,
+    pub name: String,
+    #[serde(rename = "valueType")]
+    pub value_type: String,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub default: Option<Value>,
+}
+
+/// `assignOntologyInstance`'s args (§3.1/§4.4): a node is named by
+/// `documentId`+`nodeId`; an edge by its six-term `edgeKey`. `properties` is the
+/// caller's supplied map; absent optional properties are simply not keys.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct AssignOntologyInstanceArgs {
+    pub caller: String,
+    pub entity: String,
+    #[serde(rename = "type")]
+    pub type_name: String,
+    #[serde(rename = "documentId", default)]
+    pub document_id: Option<String>,
+    #[serde(rename = "nodeId", default)]
+    pub node_id: Option<String>,
+    #[serde(rename = "edgeKey", default)]
+    pub edge_key: Option<Value>,
+    #[serde(default)]
+    pub properties: BTreeMap<String, Value>,
+}
+
 /// The typed per-method request-args surface. `caller` is decoded and dropped,
 /// the CRUD/A2 precedent.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum OntologyRequestArgs {
-    DeclareOntologyType { entity: String, name: String },
+    DeclareOntologyType {
+        entity: String,
+        name: String,
+    },
+    DeclareOntologyProperty {
+        entity: String,
+        type_name: String,
+        name: String,
+        value_type: String,
+        required: bool,
+        default: Option<Value>,
+    },
+    AssignOntologyInstance {
+        entity: String,
+        type_name: String,
+        document_id: Option<String>,
+        node_id: Option<String>,
+        edge_key: Option<Value>,
+        properties: BTreeMap<String, Value>,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -129,6 +197,30 @@ fn decode_ontology_args(
             Ok(OntologyRequestArgs::DeclareOntologyType {
                 entity: a.entity,
                 name: a.name,
+            })
+        }
+        OntologyMethod::DeclareOntologyProperty => {
+            let a: DeclareOntologyPropertyArgs =
+                serde_json::from_value(args.clone()).map_err(invalid)?;
+            Ok(OntologyRequestArgs::DeclareOntologyProperty {
+                entity: a.entity,
+                type_name: a.type_name,
+                name: a.name,
+                value_type: a.value_type,
+                required: a.required,
+                default: a.default,
+            })
+        }
+        OntologyMethod::AssignOntologyInstance => {
+            let a: AssignOntologyInstanceArgs =
+                serde_json::from_value(args.clone()).map_err(invalid)?;
+            Ok(OntologyRequestArgs::AssignOntologyInstance {
+                entity: a.entity,
+                type_name: a.type_name,
+                document_id: a.document_id,
+                node_id: a.node_id,
+                edge_key: a.edge_key,
+                properties: a.properties,
             })
         }
     }

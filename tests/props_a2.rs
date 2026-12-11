@@ -307,7 +307,7 @@ const U5IA_MAINTENANCE_ROW: &str = "POST /engine/maintenance";
 
 /// §2.3's arithmetic.
 const LANDED_ROWS: usize = 17;
-const IN_FORCE_ROWS: usize = 24;
+const IN_FORCE_ROWS: usize = 27;
 const ENGINE_ENDPOINT_ROWS: usize = 11;
 
 /// §3.3's token sets, in the §3.2 table's order.
@@ -2886,10 +2886,14 @@ fn p_im_43_route_surface_closed() {
     // named here as well. **O2** names the 24th row (`POST /ontology/types`).
     pinned.push("GET /ontology");
     pinned.push("POST /ontology/types");
+    // **O3 (`ONTOLOGY-SURFACE`, 2026-12-11):** rows 25/27/28.
+    pinned.push("POST /ontology/properties");
+    pinned.push("GET /ontology/instances");
+    pinned.push("POST /ontology/instances");
     if pinned.len() != IN_FORCE_ROWS {
         push_cex!(
             cexes,
-            "§2.3: the pinned set is 24 paths, not {}",
+            "§2.3: the pinned set is 27 paths, not {}",
             pinned.len()
         );
     }
@@ -3308,8 +3312,8 @@ fn p_tp_9_count_census_and_reservation_probe() {
     // **`U5-INDEX-AVAILABILITY` RED STAGE (2026-09-27 — coupled edit (iii)):** the two
     // runtime-built needles move with the in-force literals (`22` / `17 + 5`), and so
     // does the in-force expectation prose below. `expected_class1` is NOT lowered.
-    let row_count = needle(&["2", "4"]); // 24 — the in-force `route_bijection()` row count
-    let arithmetic = needle(&["1", "7", " + ", "7"]); // 17 + 7
+    let row_count = needle(&["2", "7"]); // 27 — the in-force `route_bijection()` row count
+    let arithmetic = needle(&["1", "7", " + ", "1", "0"]); // 17 + 10
     let endpoints = needle(&["1", "1"]); // 11 — the `ENGINE_ENDPOINTS` count
 
     // (i) the sweep.
@@ -3322,11 +3326,11 @@ fn p_tp_9_count_census_and_reservation_probe() {
     // executed count is unchanged.)
     {
         let len_needle = needle(&[".", "len", "()"]);
-        let one_line = ["    assert_eq!(rows.len(), 17 + 7, \"the in-force arithmetic\");"];
+        let one_line = ["    assert_eq!(rows.len(), 17 + 10, \"the in-force arithmetic\");"];
         let multi_line = [
             "    assert_eq!(",
             "        rows.len(),",
-            "        17 + 7,",
+            "        17 + 10,",
             "    );",
         ];
         for (label, lines) in [
@@ -3341,8 +3345,8 @@ fn p_tp_9_count_census_and_reservation_probe() {
             if condense(&read) != condense(&arithmetic) {
                 push_cex!(
                     cexes,
-                    "§13.1 P-TP-9(i)/N-8: {label} (`rows.len(), 17 + 7`) must read the WHOLE count \
-                     expression `17 + 7`, got `{read}` — a reader that stops at the first digit run \
+                    "§13.1 P-TP-9(i)/N-8: {label} (`rows.len(), 17 + 10`) must read the WHOLE count \
+                     expression `17 + 10`, got `{read}` — a reader that stops at the first digit run \
                      reports a conforming site STALE"
                 );
             }
@@ -3382,7 +3386,7 @@ fn p_tp_9_count_census_and_reservation_probe() {
             "fn comment_only_route_list() {",
             "    // the table's own rows, read off the live router",
             "    let probes = [(\"GET\", \"/engine/status\")];",
-            "    assert_eq!(probes.len(), 17 + 7, \"the route rows\");",
+            "    assert_eq!(probes.len(), 17 + 10, \"the route rows\");",
             "}",
         ];
         for (label, lines, want) in [
@@ -3444,7 +3448,7 @@ fn p_tp_9_count_census_and_reservation_probe() {
                     push_cex!(
                         cexes,
                         "§13.1 P-TP-9(i): {}:{} carries a STALE row-count literal ({}) — the \
-                         in-force value is 22 / 17 + 5",
+                         in-force value is 27 / 17 + 10",
                         site.file,
                         site.line,
                         site.text

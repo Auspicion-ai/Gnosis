@@ -1,5 +1,6 @@
-//! O1/O2 — the ontology registry: the reserved built-ins as data + the read
-//! surface + custom-type declarations.
+//! O1/O2/O3 — the ontology registry: the reserved built-ins as data, the read
+//! surface, custom-type/property declarations, and the type-scoped annotation
+//! records that carry instance values.
 //!
 //! Contract: `docs/specs/ontology-surface-spec.md` §2.3 (Option C — a registry
 //! beside the structural kinds), §3.1/§3.2 (the `GET /ontology` body and the
@@ -20,9 +21,11 @@
 //! impl), the constraints are the real init-time names, and the counts are
 //! measured from the existing route/wire tables at read time.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
-use crate::store::{EdgeKind, NodeKind};
+use crate::store::{DocumentId, EdgeIdRef, EdgeKind, NodeId, NodeKind};
 
 /// The reserved `:Meta` node's `name` key (the adapter's metadata pattern).
 pub const REGISTRY_META_NAME: &str = "ontology_registry";
@@ -209,17 +212,22 @@ pub fn is_reserved_type_name(name: &str) -> bool {
         .any(|reserved| reserved == name)
 }
 
-/// The canonical content hash of a type declaration (spec §3.4). The canonical
-/// content is the natural key `(entity, name)`; the separator is a byte that
-/// cannot occur in either term. FNV-1a, so the value is stable across a durable
-/// reopen and carries no dependency (spec C-8).
-pub fn type_content_hash(entity: OntologyEntity, name: &str) -> String {
+/// FNV-1a over a byte stream. The one hash helper for declarations (spec §3.4);
+/// stable across a durable reopen and carrying no dependency (spec C-8).
+fn fnv1a(bytes: impl IntoIterator<Item = u8>) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in entity.as_str().bytes().chain([0x1f]).chain(name.bytes()) {
+    for byte in bytes {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     format!("{hash:016x}")
+}
+
+/// The canonical content hash of a type declaration (spec §3.4). The canonical
+/// content is the natural key `(entity, name)`; the separator is a byte that
+/// cannot occur in either term.
+pub fn type_content_hash(entity: OntologyEntity, name: &str) -> String {
+    fnv1a(entity.as_str().bytes().chain([0x1f]).chain(name.bytes()))
 }
 
 /// The number of §11 wire codes reserved by spec §1.5 (the `StoreError`
@@ -308,7 +316,7 @@ impl OntologyBody {
     /// The empty registry's body: version 0, `registrySchemaVersion` 1, the
     /// reserved built-ins, and zero custom entries in every array/count.
     pub fn empty(version: u64, valid: bool, errors: Vec<String>) -> Self {
-        Self::from_parts(version, valid, errors, &[], &[])
+        Self::from_parts(version, valid, errors, &[], &[], &[])
     }
 
     /// The served body from the registry's accepted declarations and version
@@ -320,6 +328,7 @@ impl OntologyBody {
         valid: bool,
         errors: Vec<String>,
         types: &[OntologyTypeDeclaration],
+        properties: &[OntologyPropertyDeclaration],
         versions: &[OntologyVersionEntry],
     ) -> Self {
         let to_value = |v: &OntologyVersionEntry| {
@@ -335,6 +344,10 @@ impl OntologyBody {
                 OntologyEntity::Relationship => relationship_types.push(value),
             }
         }
+        let properties: Vec<serde_json::Value> = properties
+            .iter()
+            .map(|p| serde_json::to_value(p).expect("an ontology property declaration serializes"))
+            .collect();
         let skip = versions.len().saturating_sub(MAX_VERSION_ENTRIES);
         Self {
             version,
@@ -345,14 +358,415 @@ impl OntologyBody {
             counts: OntologyCounts {
                 node_types: node_types.len() as u64,
                 relationship_types: relationship_types.len() as u64,
-                properties: 0,
+                properties: properties.len() as u64,
                 constraints: 0,
             },
             node_types,
             relationship_types,
-            properties: Vec::new(),
+            properties,
             constraints: Vec::new(),
             versions: versions[skip..].iter().map(to_value).collect(),
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// O3 — properties, value types, annotation identities and instance reads
+// (spec §4.1–§4.6)
+// ---------------------------------------------------------------------------
+
+/// The closed §4.1 value-type set. The wire token is exactly the declared
+/// `valueType` string; `list<…>` is one level, homogeneous and null-free.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum OntologyValueType {
+    #[serde(rename = "string")]
+    String,
+    #[serde(rename = "int")]
+    Int,
+    #[serde(rename = "float")]
+    Float,
+    #[serde(rename = "bool")]
+    Bool,
+    #[serde(rename = "list<string>")]
+    ListString,
+    #[serde(rename = "list<int>")]
+    ListInt,
+    #[serde(rename = "list<float>")]
+    ListFloat,
+    #[serde(rename = "list<bool>")]
+    ListBool,
+}
+
+impl OntologyValueType {
+    /// The canonical §4.1 wire token.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::String => "string",
+            Self::Int => "int",
+            Self::Float => "float",
+            Self::Bool => "bool",
+            Self::ListString => "list<string>",
+            Self::ListInt => "list<int>",
+            Self::ListFloat => "list<float>",
+            Self::ListBool => "list<bool>",
+        }
+    }
+
+    /// Parse the closed token set. Anything else is a declaration-time
+    /// `validation_error` (§4.1/§3.5), never a second vocabulary.
+    pub fn from_wire(token: &str) -> Option<Self> {
+        match token {
+            "string" => Some(Self::String),
+            "int" => Some(Self::Int),
+            "float" => Some(Self::Float),
+            "bool" => Some(Self::Bool),
+            "list<string>" => Some(Self::ListString),
+            "list<int>" => Some(Self::ListInt),
+            "list<float>" => Some(Self::ListFloat),
+            "list<bool>" => Some(Self::ListBool),
+            _ => None,
+        }
+    }
+
+    /// Whether this is a list type (never a legal `unique`/`key` target, §5.1).
+    pub fn is_list(&self) -> bool {
+        matches!(
+            self,
+            Self::ListString | Self::ListInt | Self::ListFloat | Self::ListBool
+        )
+    }
+}
+
+/// One accepted custom property declaration, stored in the registry's
+/// `properties` JSON-text field and served in `GET /ontology`'s `properties`
+/// array (spec §3.1/§4.2). The natural key is `(entity, type, name)` and the
+/// content hash covers `valueType`/`required`/`default` (§3.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OntologyPropertyDeclaration {
+    pub entity: OntologyEntity,
+    #[serde(rename = "type")]
+    pub type_name: String,
+    pub name: String,
+    pub value_type: OntologyValueType,
+    pub required: bool,
+    pub default: Option<serde_json::Value>,
+    pub content_hash: String,
+    pub version: u64,
+    pub at: String,
+}
+
+/// The `properties` registry field (spec §6.1; a JSON-text field because relate
+/// rejects nested lists — a format field, never a second source of truth).
+pub const REGISTRY_PROPERTIES_FIELD: &str = "properties";
+
+/// The §4.2 property-name grammar (Q1, in force): a lower-case letter followed
+/// by up to 62 lower-case ASCII letters, digits or underscores.
+pub fn validate_property_name(name: &str) -> Result<(), String> {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_lowercase() => {}
+        _ => {
+            return Err(format!(
+                "ontology property name {name:?} must start with an ASCII lower-case letter"
+            ))
+        }
+    }
+    if !chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') {
+        return Err(format!(
+            "ontology property name {name:?} may contain only lower-case ASCII letters, digits and underscores"
+        ));
+    }
+    if name.len() > 63 {
+        return Err(format!(
+            "ontology property name {name:?} exceeds 63 characters"
+        ));
+    }
+    Ok(())
+}
+
+/// The annotation/storage columns plus the reserved table names a property may
+/// not shadow (spec §3.5). Labels are capitalised and therefore cannot pass the
+/// property grammar; the lower-case constraint/index names and the annotation's
+/// own identity columns are the collision surface.
+pub fn reserved_property_names() -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    names.extend(constraint_names());
+    names.extend(RESERVED_INDEXES.iter().map(|s| (*s).to_string()));
+    names.extend(
+        [
+            "doc_id",
+            "node_id",
+            "src_doc",
+            "src_node",
+            "tgt_doc",
+            "tgt_node",
+            "kind",
+            "relation_type",
+            "edge_key",
+            "edge_id",
+            "entity",
+            "type",
+        ]
+        .iter()
+        .map(|s| (*s).to_string()),
+    );
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// Whether `name` collides with a reserved property/storage name (§3.5).
+pub fn is_reserved_property_name(name: &str) -> bool {
+    reserved_property_names()
+        .iter()
+        .any(|reserved| reserved == name)
+}
+
+/// The canonical content hash of a property declaration (spec §3.4). The
+/// canonical content is the natural key plus the definition terms; a changed
+/// `valueType`/`required`/`default` is a different hash and therefore a `409`.
+pub fn property_content_hash(
+    entity: OntologyEntity,
+    type_name: &str,
+    name: &str,
+    value_type: OntologyValueType,
+    required: bool,
+    default: Option<&serde_json::Value>,
+) -> String {
+    let canonical = serde_json::json!([
+        entity.as_str(),
+        type_name,
+        name,
+        value_type.as_str(),
+        required,
+        default,
+    ]);
+    let text = serde_json::to_string(&canonical)
+        .unwrap_or_else(|_| format!("{entity:?}\u{1f}{type_name}\u{1f}{name}"));
+    fnv1a(text.bytes())
+}
+
+/// Validate one JSON value against a declared §4.1 type and return its
+/// normalized form (floats become `f64`, `list<float>` admits integers, an
+/// integer list refuses a float — never a silent mixed-list coercion).
+///
+/// `null` is **not** a value: it is the absence sentinel §4.3/§4.5 use. Callers
+/// treat a supplied `null` as an omitted property before reaching this helper.
+pub fn normalize_property_value(
+    value_type: OntologyValueType,
+    value: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    use serde_json::Value;
+    fn float_value(f: f64) -> Result<Value, String> {
+        if !f.is_finite() {
+            return Err("float values must be finite".to_string());
+        }
+        serde_json::Number::from_f64(f)
+            .map(Value::Number)
+            .ok_or_else(|| "float values must be finite".to_string())
+    }
+    match value_type {
+        OntologyValueType::String => match value {
+            Value::String(s) => Ok(Value::String(s.clone())),
+            _ => Err("expected a string".to_string()),
+        },
+        OntologyValueType::Int => match value {
+            Value::Number(n) if n.as_i64().is_some() => Ok(Value::Number(n.clone())),
+            _ => Err("expected a 64-bit integer".to_string()),
+        },
+        OntologyValueType::Float => match value {
+            Value::Number(n) => n
+                .as_f64()
+                .ok_or_else(|| "expected a finite number".to_string())
+                .and_then(float_value),
+            _ => Err("expected a finite number".to_string()),
+        },
+        OntologyValueType::Bool => match value {
+            Value::Bool(b) => Ok(Value::Bool(*b)),
+            _ => Err("expected a boolean".to_string()),
+        },
+        OntologyValueType::ListString => normalize_list(value, OntologyValueType::String),
+        OntologyValueType::ListInt => normalize_list(value, OntologyValueType::Int),
+        OntologyValueType::ListFloat => normalize_list(value, OntologyValueType::Float),
+        OntologyValueType::ListBool => normalize_list(value, OntologyValueType::Bool),
+    }
+}
+
+fn normalize_list(
+    value: &serde_json::Value,
+    element: OntologyValueType,
+) -> Result<serde_json::Value, String> {
+    let items = match value {
+        serde_json::Value::Array(items) => items,
+        _ => return Err(format!("expected a {} list", element.as_str())),
+    };
+    let mut normalized = Vec::with_capacity(items.len());
+    for item in items {
+        if item.is_null() {
+            return Err("list values may not contain null".to_string());
+        }
+        normalized.push(normalize_property_value(element, item)?);
+    }
+    Ok(serde_json::Value::Array(normalized))
+}
+
+/// The annotation record's Cypher label for a custom type (Q1: `Ont_<type>`).
+/// The type name is grammar-validated before this is ever interpolated; the
+/// same rule makes the property-name interpolation in the store safe.
+pub fn annotation_label(type_name: &str) -> String {
+    format!("Ont_{type_name}")
+}
+
+/// A graph identity an annotation is keyed by (spec §2.3): a node's
+/// `(documentId, nodeId)` or an edge's canonical six-term `EdgeIdRef`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OntologyIdentity {
+    Node {
+        document_id: String,
+        node_id: String,
+    },
+    Relationship(EdgeIdRef),
+}
+
+impl OntologyIdentity {
+    /// The declaration surface this identity belongs to.
+    pub fn entity(&self) -> OntologyEntity {
+        match self {
+            Self::Node { .. } => OntologyEntity::Node,
+            Self::Relationship(_) => OntologyEntity::Relationship,
+        }
+    }
+
+    /// The §3.1 wire identity: `{documentId,nodeId}` or `{edgeKey:[…six…]}`.
+    pub fn to_wire(&self) -> serde_json::Value {
+        match self {
+            Self::Node {
+                document_id,
+                node_id,
+            } => serde_json::json!({
+                "documentId": document_id,
+                "nodeId": node_id,
+            }),
+            Self::Relationship(edge) => serde_json::json!({
+                "edgeKey": [
+                    edge.source_document_id.0,
+                    edge.source_node_id.0,
+                    edge.target_document_id.0,
+                    edge.target_node_id.0,
+                    edge.kind,
+                    edge.relation_type,
+                ],
+            }),
+        }
+    }
+}
+
+/// One stored annotation as the read/write wire projects it: every declared
+/// property key present (`null` when the stored column is absent) and the
+/// identity/type terms (spec §4.5).
+#[derive(Debug, Clone, PartialEq)]
+pub struct OntologyInstance {
+    pub identity: OntologyIdentity,
+    pub type_name: String,
+    pub properties: BTreeMap<String, serde_json::Value>,
+}
+
+impl OntologyInstance {
+    /// The §3.1/§4.5 wire body `{identity, type, properties}` (camelCase).
+    pub fn to_wire(&self) -> serde_json::Value {
+        let properties: serde_json::Map<String, serde_json::Value> = self
+            .properties
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        serde_json::json!({
+            "identity": self.identity.to_wire(),
+            "type": self.type_name,
+            "properties": properties,
+        })
+    }
+}
+
+/// The §3.1/§4.5 page shape `{items,total,page,pageSize}` — the `DocumentList`
+/// four fields in the ontology family's camelCase spelling, never U4's cursor
+/// shape (instances are not journal-ordered).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OntologyInstancePage {
+    pub items: Vec<serde_json::Value>,
+    pub total: u64,
+    pub page: u64,
+    pub page_size: u64,
+}
+
+/// One orphaned annotation reported by the §6.4 integrity read. An orphan is an
+/// annotation whose identity no longer exists in the graph (a dropped node or a
+/// rewritten edge); it is **reported, never silently deleted**.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OntologyOrphan {
+    pub entity: OntologyEntity,
+    #[serde(rename = "type")]
+    pub type_name: String,
+    pub identity: serde_json::Value,
+}
+
+/// The §6.4 integrity read: orphans plus the registry's own validity. It never
+/// errors on an orphan — it reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OntologyIntegrityReport {
+    pub valid: bool,
+    pub errors: Vec<String>,
+    pub orphans: Vec<OntologyOrphan>,
+}
+
+/// Parse the §3.1 `edgeKey` identity: either the six-term JSON array or its
+/// canonical single-line encoding (`EdgeIdRef::encode()`). Every term is
+/// validated before the identity is used; an unknown `EdgeKind` token or a
+/// wrong term count is a `validation_error`, never an engine error.
+pub fn parse_edge_key_wire(value: &serde_json::Value) -> Result<EdgeIdRef, String> {
+    let parsed;
+    let array = match value {
+        serde_json::Value::Array(items) => items,
+        serde_json::Value::String(text) => {
+            parsed = serde_json::from_str::<serde_json::Value>(text)
+                .map_err(|e| format!("edgeKey is not a canonical JSON array: {e}"))?;
+            match &parsed {
+                serde_json::Value::Array(items) => items,
+                _ => return Err("edgeKey must be a six-term JSON array".to_string()),
+            }
+        }
+        _ => return Err("edgeKey must be a six-term JSON array".to_string()),
+    };
+    if array.len() != 6 {
+        return Err("edgeKey must carry exactly six terms".to_string());
+    }
+    let string_term = |index: usize, name: &str| -> Result<String, String> {
+        array[index]
+            .as_str()
+            .map(|s| s.to_string())
+            .ok_or_else(|| format!("edgeKey term {name} must be a string"))
+    };
+    let source_document_id = DocumentId(string_term(0, "srcDoc")?);
+    let source_node_id = NodeId(string_term(1, "srcNode")?);
+    let target_document_id = DocumentId(string_term(2, "targetDoc")?);
+    let target_node_id = NodeId(string_term(3, "targetNode")?);
+    let kind_token = string_term(4, "kind")?;
+    let kind: EdgeKind = serde_json::from_value(serde_json::Value::String(kind_token.clone()))
+        .map_err(|_| format!("edgeKey kind {kind_token:?} is not an edge kind token"))?;
+    let relation_type = match &array[5] {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(s) => Some(s.clone()),
+        _ => return Err("edgeKey relationType must be a string or null".to_string()),
+    };
+    Ok(EdgeIdRef {
+        source_document_id,
+        source_node_id,
+        target_document_id,
+        target_node_id,
+        kind,
+        relation_type,
+    })
 }

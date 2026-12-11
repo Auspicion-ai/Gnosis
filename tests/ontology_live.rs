@@ -275,3 +275,247 @@ async fn live_ontology_declaration_round_trip() {
 
     drop(guard);
 }
+
+// ---------------------------------------------------------------------------
+// O3 — properties + instance write/read over the live transport
+// ---------------------------------------------------------------------------
+
+async fn post_json(client: &reqwest::Client, base: &str, path: &str, body: &Value) -> (u16, Value) {
+    let resp = client
+        .post(format!("{base}{path}"))
+        .json(body)
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("POST {path}: {e}"));
+    let status = resp.status().as_u16();
+    let text = resp.text().await.expect("the response body");
+    let json: Value = serde_json::from_str(&text)
+        .unwrap_or_else(|e| panic!("{path} must return JSON ({e}): {text}"));
+    (status, json)
+}
+
+async fn crud(
+    client: &reqwest::Client,
+    base: &str,
+    path: &str,
+    method: &str,
+    args: Value,
+) -> (u16, Value) {
+    post_json(client, base, path, &envelope(method, args)).await
+}
+
+/// O3 — declare a type + property, annotate a real node, read the instance
+/// page, then genuinely rewrite the document and confirm the annotation
+/// survives; undeclared/refused writes return no token.
+#[tokio::test]
+async fn live_ontology_property_and_instance_round_trip() {
+    let (guard, base, token) = spawn_server().await;
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::AUTHORIZATION,
+        reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
+            .expect("a valid bearer header"),
+    );
+    let client = reqwest::Client::builder()
+        .default_headers(headers)
+        .build()
+        .expect("build the transport client");
+
+    // createWiki → createDocument → updateDocument with one node.
+    let (status, wiki) = crud(
+        &client,
+        &base,
+        "/wikis",
+        "createWiki",
+        serde_json::json!({ "caller": "shell:user:alice", "name": "W" }),
+    )
+    .await;
+    assert_eq!(status, 200, "createWiki: {wiki}");
+    let wiki_id = wiki["payload"]["result"]["wiki_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (status, doc) = crud(
+        &client,
+        &base,
+        "/documents",
+        "createDocument",
+        serde_json::json!({
+            "caller": "shell:user:alice",
+            "wikiId": wiki_id,
+            "body": { "title": "T", "tags": [], "author": "alice" }
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "createDocument: {doc}");
+    let doc_id = doc["payload"]["result"]["document_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let graph = serde_json::json!({
+        "nodes": [{
+            "document_id": doc_id,
+            "node_id": "n1",
+            "kind": "Content",
+            "value": "v",
+            "fact_key": null,
+            "target": null
+        }],
+        "edges": [
+            { "source": [doc_id, "ROOT"], "target": [doc_id, "n1"], "kind": "DocHead", "state": null, "cross_wiki": false, "relation_type": null },
+            { "source": [doc_id, "n1"], "target": [doc_id, "END"], "kind": "DocEnd", "state": null, "cross_wiki": false, "relation_type": null }
+        ]
+    });
+    let (status, updated) = crud(
+        &client,
+        &base,
+        &format!("/documents/{doc_id}/update"),
+        "updateDocument",
+        serde_json::json!({
+            "caller": "shell:user:alice",
+            "documentId": doc_id,
+            "body": { "base_revision": 0, "graph": graph, "title": null, "tags": null }
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "updateDocument: {updated}");
+
+    // Type + property declarations, each the token-carrying shape.
+    let (status, type_env) = crud(
+        &client,
+        &base,
+        "/ontology/types",
+        "declareOntologyType",
+        serde_json::json!({ "caller": "c", "entity": "node", "name": "Person" }),
+    )
+    .await;
+    assert_eq!(status, 200, "declareOntologyType: {type_env}");
+    let (status, property_env) = crud(
+        &client,
+        &base,
+        "/ontology/properties",
+        "declareOntologyProperty",
+        serde_json::json!({
+            "caller": "c", "entity": "node", "type": "Person",
+            "name": "email", "valueType": "string", "required": true, "default": null
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "declareOntologyProperty: {property_env}");
+    let property_token = property_env["payload"]["commitToken"]
+        .as_str()
+        .expect("the property declaration carries a token");
+    assert!(property_token.chars().all(|c| c.is_ascii_digit()));
+
+    let (status, instance_env) = crud(
+        &client,
+        &base,
+        "/ontology/instances",
+        "assignOntologyInstance",
+        serde_json::json!({
+            "caller": "c", "entity": "node", "type": "Person",
+            "documentId": doc_id, "nodeId": "n1",
+            "properties": { "email": "a@b" }
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "assignOntologyInstance: {instance_env}");
+    assert_eq!(instance_env["payload"]["resultVersion"], 2);
+    let token = instance_env["payload"]["commitToken"]
+        .as_str()
+        .expect("the instance write carries a token");
+    assert!(token.chars().all(|c| c.is_ascii_digit()));
+    assert_eq!(instance_env["payload"]["result"]["type"], "Person");
+    assert_eq!(
+        instance_env["payload"]["result"]["properties"]["email"],
+        "a@b"
+    );
+
+    // A refused write: undeclared property → 400 validation_error, no token.
+    let (status, refused) = crud(
+        &client,
+        &base,
+        "/ontology/instances",
+        "assignOntologyInstance",
+        serde_json::json!({
+            "caller": "c", "entity": "node", "type": "Person",
+            "documentId": doc_id, "nodeId": "n1",
+            "properties": { "undeclared": "x" }
+        }),
+    )
+    .await;
+    assert_eq!(status, 400, "undeclared property: {refused}");
+    assert_eq!(refused["payload"]["error"]["code"], "validation_error");
+    assert!(
+        refused["payload"].get("commitToken").is_none(),
+        "a refusal carries no token"
+    );
+
+    // GET /ontology/instances page shape and projection.
+    let resp = client
+        .get(format!("{base}/ontology/instances"))
+        .query(&[("type", "Person"), ("page", "1"), ("pageSize", "20")])
+        .send()
+        .await
+        .expect("GET /ontology/instances");
+    assert_eq!(resp.status().as_u16(), 200);
+    let page: Value = resp.json().await.expect("the instance page");
+    assert_eq!(page["total"], 1);
+    assert_eq!(page["page"], 1);
+    assert_eq!(page["pageSize"], 20);
+    assert_eq!(page["items"][0]["identity"]["documentId"], doc_id);
+    assert_eq!(page["items"][0]["identity"]["nodeId"], "n1");
+    assert_eq!(page["items"][0]["properties"]["email"], "a@b");
+
+    // Genuinely rewrite the document (new node value + a second node), then
+    // confirm the annotation survived the :N delete/recreate.
+    let graph2 = serde_json::json!({
+        "nodes": [
+            { "document_id": doc_id, "node_id": "n1", "kind": "Content", "value": "rewritten", "fact_key": null, "target": null },
+            { "document_id": doc_id, "node_id": "n2", "kind": "Content", "value": "new", "fact_key": null, "target": null }
+        ],
+        "edges": [
+            { "source": [doc_id, "ROOT"], "target": [doc_id, "n1"], "kind": "DocHead", "state": null, "cross_wiki": false, "relation_type": null },
+            { "source": [doc_id, "n1"], "target": [doc_id, "END"], "kind": "DocEnd", "state": null, "cross_wiki": false, "relation_type": null }
+        ]
+    });
+    let (status, rewritten) = crud(
+        &client,
+        &base,
+        &format!("/documents/{doc_id}/update"),
+        "updateDocument",
+        serde_json::json!({
+            "caller": "shell:user:alice",
+            "documentId": doc_id,
+            "body": { "base_revision": 1, "graph": graph2, "title": null, "tags": null }
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "rewrite: {rewritten}");
+    assert_eq!(rewritten["payload"]["result"]["revision"], 2);
+
+    let resp = client
+        .get(format!("{base}/ontology/instances"))
+        .query(&[("type", "Person")])
+        .send()
+        .await
+        .expect("GET /ontology/instances after rewrite");
+    let page: Value = resp.json().await.expect("the instance page");
+    assert_eq!(page["total"], 1, "the annotation survives the rewrite");
+    assert_eq!(page["items"][0]["properties"]["email"], "a@b");
+
+    // GET /ontology projects the property declaration and its count.
+    let registry: Value = client
+        .get(format!("{base}/ontology"))
+        .send()
+        .await
+        .expect("GET /ontology")
+        .json()
+        .await
+        .expect("the registry body");
+    assert_eq!(registry["counts"]["properties"], 1);
+    assert_eq!(registry["properties"][0]["type"], "Person");
+    assert_eq!(registry["properties"][0]["valueType"], "string");
+
+    drop(guard);
+}

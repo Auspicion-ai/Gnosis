@@ -53,6 +53,7 @@ fn ontology_request_decode_matrix() {
             assert_eq!(entity, "node");
             assert_eq!(name, "Person");
         }
+        other => panic!("expected the type args, got {other:?}"),
     }
 
     // Absent caller ⇒ invalid_envelope (a required decode field, not a default).
@@ -318,4 +319,321 @@ fn ontology_envelope_key_sets_are_exact() {
         vec!["applied", "method", "result"],
         "§3.4: the no-op payload is the read-only shape plus applied:false"
     );
+}
+
+// ---------------------------------------------------------------------------
+// O3 — property + instance wire family
+// ---------------------------------------------------------------------------
+
+fn property_body(args: serde_json::Value) -> String {
+    envelope("declareOntologyProperty", args)
+}
+
+fn instance_body(args: serde_json::Value) -> String {
+    envelope("assignOntologyInstance", args)
+}
+
+/// The O3 methods join the family's closed discriminator; the two existing
+/// tokens are unmoved.
+#[test]
+fn ontology_method_tokens_are_closed() {
+    assert_eq!(
+        OntologyMethod::DeclareOntologyType.method_str(),
+        "declareOntologyType"
+    );
+    assert_eq!(
+        OntologyMethod::DeclareOntologyProperty.method_str(),
+        "declareOntologyProperty"
+    );
+    assert_eq!(
+        OntologyMethod::AssignOntologyInstance.method_str(),
+        "assignOntologyInstance"
+    );
+    for method in [
+        OntologyMethod::DeclareOntologyType,
+        OntologyMethod::DeclareOntologyProperty,
+        OntologyMethod::AssignOntologyInstance,
+    ] {
+        assert_eq!(
+            OntologyMethod::from_str_token(method.method_str()),
+            Some(method)
+        );
+    }
+    assert_eq!(OntologyMethod::from_str_token("declareSomething"), None);
+}
+
+/// §4.2 — the property args decode; `required` defaults false; a `null` default
+/// is "no default"; an absent caller is `invalid_envelope`.
+#[test]
+fn ontology_property_request_decode_matrix() {
+    let env = Envelope::from_json(&property_body(serde_json::json!({
+        "caller": "shell:user:alice",
+        "entity": "node",
+        "type": "Person",
+        "name": "email",
+        "valueType": "string",
+        "default": null
+    })))
+    .expect("the envelope parses");
+    let (method, args) = decode_ontology_request(&env).expect("the request decodes");
+    assert_eq!(method, OntologyMethod::DeclareOntologyProperty);
+    match args {
+        OntologyRequestArgs::DeclareOntologyProperty {
+            entity,
+            type_name,
+            name,
+            value_type,
+            required,
+            default,
+        } => {
+            assert_eq!(entity, "node");
+            assert_eq!(type_name, "Person");
+            assert_eq!(name, "email");
+            assert_eq!(value_type, "string");
+            assert!(!required, "§4.2: required defaults to false");
+            assert_eq!(default, None);
+        }
+        other => panic!("expected the property args, got {other:?}"),
+    }
+
+    let no_caller = property_body(serde_json::json!({
+        "entity": "node", "type": "Person", "name": "email", "valueType": "string"
+    }));
+    let env = Envelope::from_json(&no_caller).expect("the envelope parses");
+    assert!(matches!(
+        decode_ontology_request(&env),
+        Err(DecodeError::InvalidEnvelope(_))
+    ));
+}
+
+/// §3.1/§4.4 — the instance args decode both identity shapes (node and the
+/// six-term edgeKey), and a missing caller is `invalid_envelope`.
+#[test]
+fn ontology_instance_request_decode_matrix() {
+    let env = Envelope::from_json(&instance_body(serde_json::json!({
+        "caller": "shell:user:alice",
+        "entity": "node",
+        "type": "Person",
+        "documentId": "doc-1",
+        "nodeId": "n1",
+        "properties": { "email": "a@b" }
+    })))
+    .expect("the envelope parses");
+    let (method, args) = decode_ontology_request(&env).expect("the request decodes");
+    assert_eq!(method, OntologyMethod::AssignOntologyInstance);
+    match args {
+        OntologyRequestArgs::AssignOntologyInstance {
+            entity,
+            type_name,
+            document_id,
+            node_id,
+            edge_key,
+            properties,
+        } => {
+            assert_eq!(entity, "node");
+            assert_eq!(type_name, "Person");
+            assert_eq!(document_id.as_deref(), Some("doc-1"));
+            assert_eq!(node_id.as_deref(), Some("n1"));
+            assert!(edge_key.is_none());
+            assert_eq!(properties["email"], "a@b");
+        }
+        other => panic!("expected the instance args, got {other:?}"),
+    }
+
+    let expected_edge_key = serde_json::json!(["d1", "n1", "d2", "n2", "Link", null]);
+    let env = Envelope::from_json(&instance_body(serde_json::json!({
+        "caller": "c",
+        "entity": "relationship",
+        "type": "Employment",
+        "edgeKey": expected_edge_key.clone(),
+        "properties": {}
+    })))
+    .expect("the envelope parses");
+    let (_, args) = decode_ontology_request(&env).expect("the edge request decodes");
+    match args {
+        OntologyRequestArgs::AssignOntologyInstance { edge_key, .. } => {
+            assert_eq!(edge_key, Some(expected_edge_key))
+        }
+        other => panic!("expected the instance args, got {other:?}"),
+    }
+}
+
+/// A property declaration carries the token-carrying applied shape; an identical
+/// redeclaration carries the read-only no-op shape (no token, no version bump).
+#[test]
+fn property_declaration_envelopes_match_the_two_shapes() {
+    use gnosis::ontology::{OntologyEntity, OntologyValueType};
+    let store = Store::open_memory(4).expect("the in-memory adapter opens");
+    store
+        .declare_ontology_type(OntologyEntity::Node, "Person")
+        .expect("type");
+    let first = store
+        .declare_ontology_property(
+            OntologyEntity::Node,
+            "Person",
+            "email",
+            OntologyValueType::String,
+            false,
+            None,
+        )
+        .expect("the property lands");
+    let (declaration, token) = match first {
+        gnosis::relate::OntologyPropertyDeclareOutcome::Applied { declaration, token } => {
+            (declaration, token)
+        }
+        other => panic!("expected an applied property, got {other:?}"),
+    };
+    let env = encode_ontology_applied(
+        OntologyMethod::DeclareOntologyProperty,
+        ontology_result_value(&declaration),
+        token,
+    );
+    let payload = env.payload.as_object().expect("payload object");
+    assert_eq!(payload["resultVersion"], 2);
+    assert_eq!(payload["commitToken"], token.to_string());
+    assert_eq!(payload["method"], "declareOntologyProperty");
+    assert_eq!(payload["result"]["valueType"], "string");
+
+    let repeat = store
+        .declare_ontology_property(
+            OntologyEntity::Node,
+            "Person",
+            "email",
+            OntologyValueType::String,
+            false,
+            None,
+        )
+        .expect("the identical redeclaration is a no-op");
+    let declaration = match repeat {
+        gnosis::relate::OntologyPropertyDeclareOutcome::Unchanged { declaration } => declaration,
+        other => panic!("expected the unchanged property, got {other:?}"),
+    };
+    let env = encode_ontology_noop(
+        OntologyMethod::DeclareOntologyProperty,
+        ontology_result_value(&declaration),
+    );
+    let payload = env.payload.as_object().expect("payload object");
+    assert!(!payload.contains_key("commitToken"));
+    assert!(!payload.contains_key("resultVersion"));
+    assert_eq!(payload["applied"], false);
+}
+
+/// Each successful instance write is its own commit with its own advancing
+/// token; a refusal renders the `validation_error` envelope with **no** token.
+#[test]
+fn instance_writes_carry_their_own_advancing_token() {
+    use gnosis::ontology::{OntologyEntity, OntologyIdentity, OntologyValueType};
+    use gnosis::relate::RelateStore;
+    use gnosis::{EdgeKind, Graph, Node, NodeId};
+
+    let store = RelateStore::open_memory(4).expect("the in-memory adapter opens");
+    let wiki = store.create_wiki("W").unwrap().wiki_id;
+    let doc = store
+        .create_document(&wiki, "T", &[], None)
+        .unwrap()
+        .document_id;
+    let node = Node {
+        document_id: doc.clone(),
+        node_id: NodeId("n1".into()),
+        kind: gnosis::NodeKind::Content,
+        value: Some("v".into()),
+        fact_key: None,
+        target: None,
+    };
+    let graph = Graph {
+        nodes: vec![node],
+        edges: vec![
+            gnosis::Edge {
+                source: (doc.clone(), NodeId("ROOT".into())),
+                target: (doc.clone(), NodeId("n1".into())),
+                kind: EdgeKind::DocHead,
+                state: None,
+                cross_wiki: false,
+                relation_type: None,
+            },
+            gnosis::Edge {
+                source: (doc.clone(), NodeId("n1".into())),
+                target: (doc.clone(), NodeId("END".into())),
+                kind: EdgeKind::DocEnd,
+                state: None,
+                cross_wiki: false,
+                relation_type: None,
+            },
+        ],
+    };
+    let current = store.get_document(&doc).unwrap().unwrap();
+    store
+        .update_document(&doc, &graph, &[], current.revision)
+        .unwrap();
+    store
+        .declare_ontology_type(OntologyEntity::Node, "Person")
+        .unwrap();
+    store
+        .declare_ontology_property(
+            OntologyEntity::Node,
+            "Person",
+            "email",
+            OntologyValueType::String,
+            false,
+            None,
+        )
+        .unwrap();
+    let identity = OntologyIdentity::Node {
+        document_id: doc.0.clone(),
+        node_id: "n1".into(),
+    };
+    let mut supplied = std::collections::BTreeMap::new();
+    supplied.insert("email".to_string(), serde_json::json!("a@b"));
+    let first = store
+        .assign_ontology_instance(OntologyEntity::Node, "Person", &identity, &supplied)
+        .unwrap();
+    let second = store
+        .assign_ontology_instance(OntologyEntity::Node, "Person", &identity, &supplied)
+        .unwrap();
+    assert!(
+        second.token > first.token,
+        "§3.4: each instance write is its own commit ({} -> {})",
+        first.token,
+        second.token
+    );
+    assert_eq!(
+        first.instance, second.instance,
+        "an at-least-once identical write is a fresh commit, never a no-op"
+    );
+
+    // A refusal: no token, no write.
+    let mut bad = std::collections::BTreeMap::new();
+    bad.insert("undeclared".to_string(), serde_json::json!("x"));
+    let err = store
+        .assign_ontology_instance(OntologyEntity::Node, "Person", &identity, &bad)
+        .expect_err("an undeclared property is refused");
+    let err = match err {
+        gnosis::relate::SpikeError::Store(e) => e,
+        other => panic!("expected a validation error, got {other:?}"),
+    };
+    let env = encode_ontology_error(OntologyMethod::AssignOntologyInstance, err);
+    let payload = env.payload.as_object().expect("payload object");
+    assert!(
+        !payload.contains_key("commitToken"),
+        "a refusal carries no token"
+    );
+    assert_eq!(payload["error"]["code"], "validation_error");
+}
+
+/// A malformed `edgeKey` is a `validation_error` at the route level, not an
+/// engine error; the parser itself is unit-checked here.
+#[test]
+fn malformed_edge_key_is_a_validation_error() {
+    let good = serde_json::json!(["d1", "n1", "d2", "n2", "Link", null]);
+    assert!(gnosis::ontology::parse_edge_key_wire(&good).is_ok());
+    for bad in [
+        serde_json::json!(["d1", "n1"]),
+        serde_json::json!(["d1", "n1", "d2", "n2", "NotAKind", null]),
+        serde_json::json!([1, 2, 3, 4, "Link", null]),
+    ] {
+        assert!(
+            gnosis::ontology::parse_edge_key_wire(&bad).is_err(),
+            "a malformed edgeKey is refused: {bad}"
+        );
+    }
 }
