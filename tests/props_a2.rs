@@ -307,7 +307,7 @@ const U5IA_MAINTENANCE_ROW: &str = "POST /engine/maintenance";
 
 /// §2.3's arithmetic.
 const LANDED_ROWS: usize = 17;
-const IN_FORCE_ROWS: usize = 22;
+const IN_FORCE_ROWS: usize = 23;
 const ENGINE_ENDPOINT_ROWS: usize = 11;
 
 /// §3.3's token sets, in the §3.2 table's order.
@@ -666,12 +666,17 @@ fn scoped_test_files() -> Vec<PathBuf> {
     // falsifiability — a *second* such site appearing inside a pre-`A2` file still
     // fails it — is untouched. `AUTH` asserts the same two invariants in its own
     // register (`P-IM-44`'s route-table check, `P-TP-10`'s closed-set limb).
-    const EXCLUDED: [&str; 7] = [
+    const EXCLUDED: [&str; 8] = [
         "a2_override_routes_conformance.rs",
         "props_a2.rs",
         "blind_a2_override_routes_greens.rs",
         "auth_transport_conformance.rs",
         "props_auth.rs",
+        // **O1 (`ONTOLOGY-SURFACE`, 2026-12-11):** this unit's new target joins the
+        // exclusion by NAME (the `AUTH`/U5 precedent): its `route_bijection()` count
+        // is the post-growth **23**, not the pre-`A2` corpus's reserved figure, so
+        // registering it keeps this census measuring the file set it documents.
+        "ontology_surface_conformance.rs",
         // **`U5-INDEX-AVAILABILITY` RED STAGE (2026-09-27 — coupled edit (ii)): this
         // unit's two new targets join the exclusion by NAME.** The scope rule is the
         // pre-`A2` file set *as it reads in force*, NOT a count: the new unit's
@@ -2876,10 +2881,14 @@ fn p_im_43_route_surface_closed() {
     // The route-surface closure means the table's path set must EQUAL the pinned set
     // exactly, so a roster left at 21 paths reddens the moment the 22nd row lands.
     pinned.push(U5IA_MAINTENANCE_ROW);
+    // **O1 (`ONTOLOGY-SURFACE`, 2026-12-11):** the ontology read row joins the
+    // pinned roster too — the closure is set equality, so the 23rd row must be
+    // named here as well.
+    pinned.push("GET /ontology");
     if pinned.len() != IN_FORCE_ROWS {
         push_cex!(
             cexes,
-            "§2.3: the pinned set is 22 paths, not {}",
+            "§2.3: the pinned set is 23 paths, not {}",
             pinned.len()
         );
     }
@@ -3298,8 +3307,8 @@ fn p_tp_9_count_census_and_reservation_probe() {
     // **`U5-INDEX-AVAILABILITY` RED STAGE (2026-09-27 — coupled edit (iii)):** the two
     // runtime-built needles move with the in-force literals (`22` / `17 + 5`), and so
     // does the in-force expectation prose below. `expected_class1` is NOT lowered.
-    let row_count = needle(&["2", "2"]); // 22 — the in-force `route_bijection()` row count
-    let arithmetic = needle(&["1", "7", " + ", "5"]); // 17 + 5
+    let row_count = needle(&["2", "3"]); // 23 — the in-force `route_bijection()` row count
+    let arithmetic = needle(&["1", "7", " + ", "6"]); // 17 + 6
     let endpoints = needle(&["1", "1"]); // 11 — the `ENGINE_ENDPOINTS` count
 
     // (i) the sweep.
@@ -3312,11 +3321,11 @@ fn p_tp_9_count_census_and_reservation_probe() {
     // executed count is unchanged.)
     {
         let len_needle = needle(&[".", "len", "()"]);
-        let one_line = ["    assert_eq!(rows.len(), 17 + 5, \"the in-force arithmetic\");"];
+        let one_line = ["    assert_eq!(rows.len(), 17 + 6, \"the in-force arithmetic\");"];
         let multi_line = [
             "    assert_eq!(",
             "        rows.len(),",
-            "        17 + 5,",
+            "        17 + 6,",
             "    );",
         ];
         for (label, lines) in [
@@ -3372,7 +3381,7 @@ fn p_tp_9_count_census_and_reservation_probe() {
             "fn comment_only_route_list() {",
             "    // the table's own rows, read off the live router",
             "    let probes = [(\"GET\", \"/engine/status\")];",
-            "    assert_eq!(probes.len(), 17 + 5, \"the route rows\");",
+            "    assert_eq!(probes.len(), 17 + 6, \"the route rows\");",
             "}",
         ];
         for (label, lines, want) in [

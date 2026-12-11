@@ -449,6 +449,13 @@ impl PortStore {
         self.inner.set_change_retention(n);
     }
 
+    /// O1 — the ontology read surface (`GET /ontology`). The registry's version,
+    /// validity and reserved built-ins were loaded at open; this accessor scans
+    /// no graph, and the declaration arrays stay empty until O2.
+    pub fn ontology_registry(&self) -> crate::ontology::OntologyBody {
+        self.inner.ontology_registry()
+    }
+
     /// The paged wiki-scoped node read (U4's route surface). The adapter bounds
     /// `page >= 1` and `page_size ∈ 1..=100` and returns `(items, total)`.
     pub fn list_wiki_nodes(

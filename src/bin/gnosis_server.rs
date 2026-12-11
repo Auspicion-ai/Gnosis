@@ -92,6 +92,17 @@ async fn engine_maintenance_handler(State(store): State<AppState>) -> Response {
     }
 }
 
+/// O1 (`docs/specs/ontology-surface-spec.md` §3.1/§3.2) — `GET /ontology`: the
+/// ontology registry read surface. **Plain JSON** (`application/json` exactly,
+/// no envelope, no `schemaVersion`), status **200**, no request body and no
+/// graph scan. Transport authentication applies through the one outermost layer
+/// (§3.3); policy authorization stays shell-side. The body is the registry's
+/// version/validity plus the reserved built-ins; declaration arrays are empty in
+/// O1 (no write route exists yet).
+async fn ontology_read_handler(State(store): State<AppState>) -> Response {
+    (StatusCode::OK, Json(store.ontology_registry())).into_response()
+}
+
 /// Parse the `--port <port>` CLI arg (default 8080). The bind address is fixed
 /// to loopback `127.0.0.1` (not configurable to a non-loopback value).
 fn parse_port() -> u16 {
@@ -977,6 +988,11 @@ fn router(store: Arc<Store>) -> Router {
         // outside `boot_region`), so a wrong-verb probe answers **405** on a known
         // path (§4.1's per-row precedent).
         .route("/engine/maintenance", post(engine_maintenance_handler))
+        // O1 (`docs/specs/ontology-surface-spec.md` §3.1) — the ontology read
+        // route, APPENDED as the **20th** registration so no pre-growth
+        // registration moves. GET-only, its OWN distinct handler defined outside
+        // the counted span, so a wrong-verb probe answers **405** on a known path.
+        .route("/ontology", get(ontology_read_handler))
         .with_state(store)
 }
 

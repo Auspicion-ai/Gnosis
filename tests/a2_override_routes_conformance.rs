@@ -199,11 +199,19 @@ const A2_ROW_GROWTH: usize = 4;
 /// A2_ROW_GROWTH` reading, kept as the dated record above) so a moved neighbour
 /// cannot leave this target asserting the pre-unit count.
 const MAINTENANCE_ROW_GROWTH: usize = 1;
-const IN_FORCE_ROWS: usize = LANDED_ROWS + A2_ROW_GROWTH + MAINTENANCE_ROW_GROWTH; // 22
+/// **O1 (`ONTOLOGY-SURFACE`, 2026-12-11).** The unit appends one GET row —
+/// `GET /ontology`, handler `ontology_read_handler` — after the maintenance row,
+/// so the in-force count moves `22 ⇒ 23` and the pinned path roster grows with it.
+const ONTOLOGY_ROW_GROWTH: usize = 1;
+const IN_FORCE_ROWS: usize =
+    LANDED_ROWS + A2_ROW_GROWTH + MAINTENANCE_ROW_GROWTH + ONTOLOGY_ROW_GROWTH; // 23
 
 /// The unit's appended row, in the table's own `(verb + path, handler)` spelling.
 const MAINTENANCE_ROWS: [(&str, &str); 1] =
     [("POST /engine/maintenance", "engine_maintenance_handler")];
+
+/// O1's appended row (the 23rd), same spelling.
+const ONTOLOGY_ROWS: [(&str, &str); 1] = [("GET /ontology", "ontology_read_handler")];
 
 /// §2.3 / §3.1: `ENGINE_ENDPOINTS` stays **11** (A2 adds no `CrudMethod`).
 const ENGINE_ENDPOINT_ROWS: usize = 11;
@@ -813,6 +821,9 @@ fn route_surface_is_closed_at_the_21_pinned_rows() {
     // pinned roster, so the set-equality below stays exact (`21 ⇒ 22` paths) rather
     // than reddening on the landed extra.
     pinned.extend(MAINTENANCE_ROWS.iter().map(|(vp, _)| *vp));
+    // **O1 (`ONTOLOGY-SURFACE`, 2026-12-11):** the ontology read row is the
+    // 23rd path, appended after the maintenance row.
+    pinned.extend(ONTOLOGY_ROWS.iter().map(|(vp, _)| *vp));
     assert_eq!(
         pinned.len(),
         IN_FORCE_ROWS,

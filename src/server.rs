@@ -66,7 +66,7 @@ pub fn request_decode_status(e: &DecodeError) -> Option<u16> {
     Some(status)
 }
 
-/// The 22-row (path, handler) routing table — a bijection (§5.2): the 11 CRUD
+/// The (path, handler) routing table — a bijection (§5.2): the 11 CRUD
 /// paths equal the P1a `ENGINE_ENDPOINTS` paths verbatim, plus the 3 retrieval
 /// trio paths, plus U4's 3 rows (`GET /changes`, `GET /wikis/:id/nodes`,
 /// `GET /wikis/:id/edges` — `docs/specs/u4-cursor-paged-reads.md` §2.2/§2.3/§7:
@@ -81,12 +81,18 @@ pub fn request_decode_status(e: &DecodeError) -> Option<u16> {
 /// dated record). **`U5-INDEX-AVAILABILITY` (2026-09-27) adds a 22nd row —
 /// `POST /engine/maintenance` -> `engine_maintenance_handler`, the operator-only
 /// repair route (`docs/specs/u5-index-availability.md` §4; `engine-wire-contract.md`
-/// §14.6), so in force the table carries **22** rows (`17 + 4 + 1`; the
+/// §14.6), so in force the table carries **23** rows (`17 + 4 + 1 + 1`; the
 /// `21`-row spelling is this unit's dated record), and `ENGINE_ENDPOINTS` stays
 /// **11** — the maintenance row is not a `CrudMethod` and not a CRUD path, so it
 /// joins `A2`'s override family's side of the table as its own operator family
 /// (`A2`'s four rows keep their own `OverrideMethod` discriminator and their own
 /// `OVERRIDE_ENDPOINTS` constant, `src/wire/graph.rs`).
+///
+/// **O1 (`ONTOLOGY-SURFACE`, 2026-12-11)** appends the **23rd** row —
+/// `GET /ontology` -> `ontology_read_handler`, the registry read surface
+/// (`docs/specs/ontology-surface-spec.md` §3.1). Rows 1–22 keep their positions
+/// and bytes; the `22`-row census in the moved suites is this unit's dated
+/// record.
 pub fn route_bijection() -> &'static [(&'static str, &'static str)] {
     &[
         // 11 CRUD paths (verbatim from P1a `ENGINE_ENDPOINTS`).
@@ -127,5 +133,12 @@ pub fn route_bijection() -> &'static [(&'static str, &'static str)] {
         // with it). The route reads STORE STATE (`embedding_provider()`), never
         // configuration, and it is OPERATOR-ONLY — part of no consumer interface.
         ("POST /engine/maintenance", "engine_maintenance_handler"),
+        // **O1 (`docs/specs/ontology-surface-spec.md` §3.1)** — the ontology read
+        // surface, APPENDED as the **23rd** row so rows 1–22 keep their positions
+        // and bytes. It is GET-only, carries its own distinct handler name
+        // (`ontology_read_handler`) and is registered with a **20th** `.route(`
+        // inside the bin's `fn router`. The body is the registry only (plain
+        // `application/json`, no envelope, no graph scan).
+        ("GET /ontology", "ontology_read_handler"),
     ]
 }

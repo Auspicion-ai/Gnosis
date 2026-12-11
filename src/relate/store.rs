@@ -93,6 +93,14 @@ pub struct RelateStore {
     /// two causes carry their own fixed `lastError` literal; a derived flag,
     /// never data (the `durability` shape, `P-SM-16`).
     status_unusable: std::sync::atomic::AtomicBool,
+    /// O1 — the ontology registry's `ontologyVersion` (0 until a declaration
+    /// lands in O2). Loaded from the `:Meta` registry node at open, so the read
+    /// surface never scans the graph.
+    ontology_version: std::sync::atomic::AtomicU64,
+    /// O1 — the boot validation's error list (`valid` is `errors.is_empty()`).
+    /// A readable-but-unsupported record is data inconsistency (`valid:false`);
+    /// an unreadable one refuses the open (spec §6.4).
+    ontology_errors: std::sync::Mutex<Vec<String>>,
 }
 
 /// The metadata a `:Change` row carries (the landed frame's fields).
@@ -141,10 +149,16 @@ impl RelateStore {
             fail_next_commit: std::sync::atomic::AtomicBool::new(false),
             status_degraded: std::sync::atomic::AtomicBool::new(false),
             status_unusable: std::sync::atomic::AtomicBool::new(false),
+            ontology_version: std::sync::atomic::AtomicU64::new(
+                crate::ontology::INITIAL_ONTOLOGY_VERSION,
+            ),
+            ontology_errors: std::sync::Mutex::new(Vec::new()),
         };
         // Learn the live write epoch (schema-init commits have already consumed
         // relate sequences) before any change-aware mutation predicts one.
         store.engine.probe_sequence()?;
+        // O1: load and validate the registry node `init_schema` just created.
+        store.load_ontology_registry()?;
         Ok(store)
     }
 
@@ -161,14 +175,91 @@ impl RelateStore {
             fail_next_commit: std::sync::atomic::AtomicBool::new(false),
             status_degraded: std::sync::atomic::AtomicBool::new(false),
             status_unusable: std::sync::atomic::AtomicBool::new(false),
+            ontology_version: std::sync::atomic::AtomicU64::new(
+                crate::ontology::INITIAL_ONTOLOGY_VERSION,
+            ),
+            ontology_errors: std::sync::Mutex::new(Vec::new()),
         };
         // Learn the live write epoch before predicting the first change seq.
         store.engine.probe_sequence()?;
+        // O1: load and validate the persisted registry node BEFORE the store is
+        // served, so a durable reopen keeps the version and a corrupt registry
+        // refuses the open (spec §6.4).
+        store.load_ontology_registry()?;
         // Restore the persisted retention floor and the change head, so a
         // reopened durable store refuses a pre-floor cursor and a subscription
         // resumes from the right epoch; the token is initialized from the head.
         store.restore_change_meta()?;
         Ok(store)
+    }
+
+    /// O1 — load and validate the ontology registry from its `:Meta` node
+    /// (created idempotently by `init_schema` at every open, memory and
+    /// durable). A missing or unreadable node is **corruption**: the open
+    /// refuses, the durable-store precedent (spec §6.4). A readable node whose
+    /// `registry_schema_version` is not this build's is **data inconsistency**:
+    /// recorded in `errors` so the read surface answers `valid:false`.
+    fn load_ontology_registry(&self) -> SpikeResult<()> {
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert(
+            "name".to_string(),
+            Value::String(crate::ontology::REGISTRY_META_NAME.into()),
+        );
+        let r = self.engine.write(
+            &mut c,
+            "MATCH (m:Meta {name: $name}) \
+             RETURN m.version AS version, m.registry_schema_version AS rsv",
+            p,
+        )?;
+        let row = r.rows.first().ok_or_else(|| {
+            SpikeError::Relate(relate::Error::Semantic(
+                "the ontology registry metadata node is missing".into(),
+            ))
+        })?;
+        let version = as_i64(&row[0])
+            .filter(|v| *v >= 0)
+            .map(|v| v as u64)
+            .ok_or_else(|| {
+                SpikeError::Relate(relate::Error::Semantic(
+                    "the ontology registry version is unreadable".into(),
+                ))
+            })?;
+        let mut errors: Vec<String> = Vec::new();
+        match as_i64(&row[1]) {
+            Some(rsv) if rsv == crate::ontology::REGISTRY_SCHEMA_VERSION as i64 => {}
+            Some(rsv) => errors.push(format!(
+                "unsupported ontology registry schema version: expected {}, found {rsv}",
+                crate::ontology::REGISTRY_SCHEMA_VERSION
+            )),
+            None => errors.push("the ontology registry schema version is unreadable".to_string()),
+        }
+        self.ontology_version
+            .store(version, std::sync::atomic::Ordering::Release);
+        let mut slot = match self.ontology_errors.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *slot = errors;
+        Ok(())
+    }
+
+    /// O1 — the ontology read surface (`GET /ontology`, spec §3.1): the
+    /// registry's version, validity and reserved built-ins. **No graph scan**:
+    /// the version/errors were loaded at open, and the built-ins are the one
+    /// in-repo reserved table (`crate::ontology`). Declarations are empty until
+    /// O2 lands a write route.
+    pub fn ontology_registry(&self) -> crate::ontology::OntologyBody {
+        let errors = match self.ontology_errors.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        crate::ontology::OntologyBody::empty(
+            self.ontology_version
+                .load(std::sync::atomic::Ordering::Acquire),
+            errors.is_empty(),
+            errors,
+        )
     }
 
     fn restore_change_meta(&self) -> SpikeResult<()> {

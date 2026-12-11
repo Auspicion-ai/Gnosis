@@ -12,6 +12,7 @@ pub mod auth; // §AUTH — transport authentication (the per-boot token + the p
 pub mod consistency; // §4.4 consistency enforcement
 pub mod facts; // §4.3 fact/citation tracking
 pub mod graph; // §4.2 knowledge graph (subject-relation model, entity resolution)
+pub mod ontology; // O1 — the ontology registry: reserved built-ins + `GET /ontology`
 pub mod provider; // §7.2 P2 §9.5.6 — the provider request bound + the knob's pure resolver
 pub mod relate; // relate-backed adapter (folded in from the former `gnosis-relate` package)
 pub mod retrieval; // §4.5 RAG/agent-memory retrieval (query modes + vector fields)
