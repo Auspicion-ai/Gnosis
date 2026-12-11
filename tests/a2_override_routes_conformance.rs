@@ -215,13 +215,18 @@ const ONTOLOGY_PROPERTY_ROW_GROWTH: usize = 1;
 /// (row 27) and `POST /ontology/instances` (row 28) after the property row, so
 /// the in-force count moves `25 ⇒ 27` and the roster grows by two.
 const ONTOLOGY_INSTANCE_ROW_GROWTH: usize = 2;
+/// **O4 (`ONTOLOGY-SURFACE`, 2026-12-11).** Inserts `POST /ontology/constraints`
+/// at its numeric path position (row 26), so the in-force count moves `27 ⇒ 28`
+/// and the roster grows by one.
+const ONTOLOGY_CONSTRAINT_ROW_GROWTH: usize = 1;
 const IN_FORCE_ROWS: usize = LANDED_ROWS
     + A2_ROW_GROWTH
     + MAINTENANCE_ROW_GROWTH
     + ONTOLOGY_ROW_GROWTH
     + ONTOLOGY_TYPE_ROW_GROWTH
     + ONTOLOGY_PROPERTY_ROW_GROWTH
-    + ONTOLOGY_INSTANCE_ROW_GROWTH; // 27
+    + ONTOLOGY_CONSTRAINT_ROW_GROWTH
+    + ONTOLOGY_INSTANCE_ROW_GROWTH; // 28
 
 /// The unit's appended row, in the table's own `(verb + path, handler)` spelling.
 const MAINTENANCE_ROWS: [(&str, &str); 1] =
@@ -238,6 +243,11 @@ const ONTOLOGY_TYPE_ROWS: [(&str, &str); 1] =
 const ONTOLOGY_PROPERTY_ROWS: [(&str, &str); 1] = [(
     "POST /ontology/properties",
     "declare_ontology_property_handler",
+)];
+/// O4's inserted row 26, same spelling.
+const ONTOLOGY_CONSTRAINT_ROWS: [(&str, &str); 1] = [(
+    "POST /ontology/constraints",
+    "declare_ontology_constraint_handler",
 )];
 const ONTOLOGY_INSTANCE_ROWS: [(&str, &str); 2] = [
     ("GET /ontology/instances", "list_ontology_instances_handler"),
@@ -814,7 +824,7 @@ fn wrong_verb_expectation_is_the_three_way_split() {
         other_rows,
         IN_FORCE_ROWS - A2_ROW_GROWTH - ENGINE_ENDPOINT_ROWS,
         "§13.1 P-IM-38(c): the retrieval trio + the 3 U4 rows + the unit's one \
-         POST-only maintenance row (22 − 4 − 11 = 7) answer 405"
+         POST-only maintenance row + the ontology rows (28 − 4 − 11 = 13) answer 405"
     );
     assert_eq!(
         override_rows + crud_rows + other_rows,
@@ -864,6 +874,9 @@ fn route_surface_is_closed_at_the_21_pinned_rows() {
     // **O3 (`ONTOLOGY-SURFACE`, 2026-12-11):** rows 25/27/28 — the property
     // declaration and the two instance rows (one shared path).
     pinned.extend(ONTOLOGY_PROPERTY_ROWS.iter().map(|(vp, _)| *vp));
+    // **O4 (`ONTOLOGY-SURFACE`, 2026-12-11):** the constraint declaration row is
+    // inserted at row 26, between the property and instance rows.
+    pinned.extend(ONTOLOGY_CONSTRAINT_ROWS.iter().map(|(vp, _)| *vp));
     pinned.extend(ONTOLOGY_INSTANCE_ROWS.iter().map(|(vp, _)| *vp));
     assert_eq!(
         pinned.len(),

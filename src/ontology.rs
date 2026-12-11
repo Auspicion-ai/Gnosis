@@ -316,19 +316,21 @@ impl OntologyBody {
     /// The empty registry's body: version 0, `registrySchemaVersion` 1, the
     /// reserved built-ins, and zero custom entries in every array/count.
     pub fn empty(version: u64, valid: bool, errors: Vec<String>) -> Self {
-        Self::from_parts(version, valid, errors, &[], &[], &[])
+        Self::from_parts(version, valid, errors, &[], &[], &[], &[])
     }
 
     /// The served body from the registry's accepted declarations and version
     /// log. `nodeTypes` / `relationshipTypes` are the declaration records split
     /// by entity; `counts` are custom entries only and `versions` is bounded to
     /// the most recent [`MAX_VERSION_ENTRIES`] entries (spec §3.1/§6.1).
+    #[allow(clippy::too_many_arguments)]
     pub fn from_parts(
         version: u64,
         valid: bool,
         errors: Vec<String>,
         types: &[OntologyTypeDeclaration],
         properties: &[OntologyPropertyDeclaration],
+        constraints: &[OntologyConstraintDeclaration],
         versions: &[OntologyVersionEntry],
     ) -> Self {
         let to_value = |v: &OntologyVersionEntry| {
@@ -348,6 +350,12 @@ impl OntologyBody {
             .iter()
             .map(|p| serde_json::to_value(p).expect("an ontology property declaration serializes"))
             .collect();
+        let constraints: Vec<serde_json::Value> = constraints
+            .iter()
+            .map(|c| {
+                serde_json::to_value(c).expect("an ontology constraint declaration serializes")
+            })
+            .collect();
         let skip = versions.len().saturating_sub(MAX_VERSION_ENTRIES);
         Self {
             version,
@@ -359,12 +367,12 @@ impl OntologyBody {
                 node_types: node_types.len() as u64,
                 relationship_types: relationship_types.len() as u64,
                 properties: properties.len() as u64,
-                constraints: 0,
+                constraints: constraints.len() as u64,
             },
             node_types,
             relationship_types,
             properties,
-            constraints: Vec::new(),
+            constraints,
             versions: versions[skip..].iter().map(to_value).collect(),
         }
     }
@@ -436,6 +444,76 @@ impl OntologyValueType {
         )
     }
 }
+
+/// The three creatable constraint kinds (spec §5.1): `unique` (at most one
+/// instance of the type per value), `exists` (every instance has the property)
+/// and `key` (`unique` + `exists`). Every kind is scalar-property-only; a list
+/// property may carry only `exists` (§5.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OntologyConstraintKind {
+    Unique,
+    Exists,
+    Key,
+}
+
+impl OntologyConstraintKind {
+    /// The canonical wire token.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Unique => "unique",
+            Self::Exists => "exists",
+            Self::Key => "key",
+        }
+    }
+
+    /// Parse the closed §5.1 token set. Anything else is a declaration-time
+    /// `validation_error`, never a second vocabulary.
+    pub fn from_wire(token: &str) -> Option<Self> {
+        match token {
+            "unique" => Some(Self::Unique),
+            "exists" => Some(Self::Exists),
+            "key" => Some(Self::Key),
+            _ => None,
+        }
+    }
+
+    /// Whether the kind requires every instance to carry the property (`exists`
+    /// and `key`, §5.1/§5.6).
+    pub fn requires_presence(&self) -> bool {
+        matches!(self, Self::Exists | Self::Key)
+    }
+
+    /// Whether the kind requires the property's values to be unique (`unique`
+    /// and `key`, §5.1).
+    pub fn requires_uniqueness(&self) -> bool {
+        matches!(self, Self::Unique | Self::Key)
+    }
+}
+
+/// One accepted custom constraint declaration, stored in the registry's
+/// `constraints` JSON-text field and served in `GET /ontology`'s `constraints`
+/// array (spec §3.1/§5.3). The natural key is
+/// `(entity, type, property, kind)`; `name` is the deterministic compiled
+/// relate constraint name (`ont_<type>_<property>_<kind>`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OntologyConstraintDeclaration {
+    pub entity: OntologyEntity,
+    #[serde(rename = "type")]
+    pub type_name: String,
+    pub property: String,
+    pub kind: OntologyConstraintKind,
+    pub name: String,
+    pub content_hash: String,
+    pub version: u64,
+    pub at: String,
+}
+
+/// The `constraints` registry field (spec §6.1; a JSON-text field because
+/// relate rejects nested lists — a format field, never a second source of
+/// truth).
+pub const REGISTRY_CONSTRAINTS_FIELD: &str = "constraints";
 
 /// One accepted custom property declaration, stored in the registry's
 /// `properties` JSON-text field and served in `GET /ontology`'s `properties`
@@ -545,6 +623,64 @@ pub fn property_content_hash(
     let text = serde_json::to_string(&canonical)
         .unwrap_or_else(|_| format!("{entity:?}\u{1f}{type_name}\u{1f}{name}"));
     fnv1a(text.bytes())
+}
+
+/// The deterministic compiled constraint name (spec §5.3):
+/// `ont_<type>_<property>_<kind>`. The type is lower-cased so the name matches
+/// the documented `ont_person_email_unique` example; every term is a validated
+/// identifier (never raw input).
+pub fn constraint_name(type_name: &str, property: &str, kind: OntologyConstraintKind) -> String {
+    format!(
+        "ont_{}_{}_{}",
+        type_name.to_ascii_lowercase(),
+        property,
+        kind.as_str()
+    )
+}
+
+/// The canonical content hash of a constraint declaration (spec §3.4). The
+/// content is the natural key `(entity, type, property, kind)`; the separator
+/// is a byte that cannot occur in any term.
+pub fn constraint_content_hash(
+    entity: OntologyEntity,
+    type_name: &str,
+    property: &str,
+    kind: OntologyConstraintKind,
+) -> String {
+    fnv1a(
+        entity
+            .as_str()
+            .bytes()
+            .chain([0x1f])
+            .chain(type_name.bytes())
+            .chain([0x1f])
+            .chain(property.bytes())
+            .chain([0x1f])
+            .chain(kind.as_str().bytes()),
+    )
+}
+
+/// The compiled `CREATE CONSTRAINT` statement for a declaration (spec §5.3).
+/// The label and property are interpolated only after the §9 Q1 grammar checks
+/// (safe identifiers); values are always parameters (this DDL has none). The
+/// name is the deterministic [`constraint_name`] and `IF NOT EXISTS` is the
+/// equivalence short-circuit.
+pub fn compile_constraint_cypher(
+    type_name: &str,
+    property: &str,
+    kind: OntologyConstraintKind,
+) -> String {
+    let name = constraint_name(type_name, property, kind);
+    let label = annotation_label(type_name);
+    let requirement = match kind {
+        OntologyConstraintKind::Unique => "IS UNIQUE",
+        OntologyConstraintKind::Exists => "IS NOT NULL",
+        OntologyConstraintKind::Key => "IS KEY",
+    };
+    format!(
+        "CREATE CONSTRAINT {name} IF NOT EXISTS FOR (v:{label}) \
+         REQUIRE v.{property} {requirement}"
+    )
 }
 
 /// Validate one JSON value against a declared §4.1 type and return its

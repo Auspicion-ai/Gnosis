@@ -346,12 +346,17 @@ fn ontology_method_tokens_are_closed() {
         "declareOntologyProperty"
     );
     assert_eq!(
+        OntologyMethod::DeclareOntologyConstraint.method_str(),
+        "declareOntologyConstraint"
+    );
+    assert_eq!(
         OntologyMethod::AssignOntologyInstance.method_str(),
         "assignOntologyInstance"
     );
     for method in [
         OntologyMethod::DeclareOntologyType,
         OntologyMethod::DeclareOntologyProperty,
+        OntologyMethod::DeclareOntologyConstraint,
         OntologyMethod::AssignOntologyInstance,
     ] {
         assert_eq!(
@@ -636,4 +641,169 @@ fn malformed_edge_key_is_a_validation_error() {
             "a malformed edgeKey is refused: {bad}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// O4 — constraint wire family
+// ---------------------------------------------------------------------------
+
+fn constraint_body(args: serde_json::Value) -> String {
+    envelope("declareOntologyConstraint", args)
+}
+
+fn declare_person_email(store: &Store) {
+    use gnosis::ontology::{OntologyEntity, OntologyValueType};
+    store
+        .declare_ontology_type(OntologyEntity::Node, "Person")
+        .expect("type");
+    store
+        .declare_ontology_property(
+            OntologyEntity::Node,
+            "Person",
+            "email",
+            OntologyValueType::String,
+            false,
+            None,
+        )
+        .expect("property");
+}
+
+/// §5.1/§5.3 — the constraint args decode; the kind is a string so an unknown
+/// token is a store-side `validation_error`, and an absent `caller` is
+/// `invalid_envelope`.
+#[test]
+fn ontology_constraint_request_decode_matrix() {
+    let env = Envelope::from_json(&constraint_body(serde_json::json!({
+        "caller": "shell:user:alice",
+        "entity": "node",
+        "type": "Person",
+        "property": "email",
+        "kind": "unique"
+    })))
+    .expect("the envelope parses");
+    let (method, args) = decode_ontology_request(&env).expect("the request decodes");
+    assert_eq!(method, OntologyMethod::DeclareOntologyConstraint);
+    assert_eq!(method.method_str(), "declareOntologyConstraint");
+    match args {
+        OntologyRequestArgs::DeclareOntologyConstraint {
+            entity,
+            type_name,
+            property,
+            kind,
+        } => {
+            assert_eq!(entity, "node");
+            assert_eq!(type_name, "Person");
+            assert_eq!(property, "email");
+            assert_eq!(kind, "unique");
+        }
+        other => panic!("expected the constraint args, got {other:?}"),
+    }
+
+    let no_caller = constraint_body(serde_json::json!({
+        "entity": "node", "type": "Person", "property": "email", "kind": "unique"
+    }));
+    let env = Envelope::from_json(&no_caller).expect("the envelope parses");
+    assert!(matches!(
+        decode_ontology_request(&env),
+        Err(DecodeError::InvalidEnvelope(_))
+    ));
+}
+
+/// A constraint declaration carries the token-carrying applied shape; an
+/// identical redeclaration carries the read-only no-op shape with no token and
+/// no version bump (§3.4/§5.4).
+#[test]
+fn constraint_declaration_envelopes_match_the_two_shapes() {
+    use gnosis::ontology::{OntologyConstraintKind, OntologyEntity};
+    let store = Store::open_memory(4).expect("the in-memory adapter opens");
+    declare_person_email(&store);
+    let first = store
+        .declare_ontology_constraint(
+            OntologyEntity::Node,
+            "Person",
+            "email",
+            OntologyConstraintKind::Unique,
+        )
+        .expect("the constraint lands");
+    let (declaration, token) = match first {
+        gnosis::relate::OntologyConstraintDeclareOutcome::Applied { declaration, token } => {
+            (declaration, token)
+        }
+        other => panic!("expected an applied constraint, got {other:?}"),
+    };
+    let env = encode_ontology_applied(
+        OntologyMethod::DeclareOntologyConstraint,
+        ontology_result_value(&declaration),
+        token,
+    );
+    let payload = env.payload.as_object().expect("payload object");
+    assert_eq!(payload["method"], "declareOntologyConstraint");
+    assert_eq!(payload["resultVersion"], 2);
+    assert_eq!(payload["commitToken"], token.to_string());
+    assert_eq!(payload["result"]["kind"], "unique");
+    assert_eq!(payload["result"]["name"], "ont_person_email_unique");
+
+    let version = store.ontology_registry().version;
+    let repeat = store
+        .declare_ontology_constraint(
+            OntologyEntity::Node,
+            "Person",
+            "email",
+            OntologyConstraintKind::Unique,
+        )
+        .expect("the identical redeclaration is a no-op");
+    let declaration = match repeat {
+        gnosis::relate::OntologyConstraintDeclareOutcome::Unchanged { declaration } => declaration,
+        other => panic!("expected the unchanged constraint, got {other:?}"),
+    };
+    let env = encode_ontology_noop(
+        OntologyMethod::DeclareOntologyConstraint,
+        ontology_result_value(&declaration),
+    );
+    let payload = env.payload.as_object().expect("payload object");
+    assert!(!payload.contains_key("commitToken"));
+    assert!(!payload.contains_key("resultVersion"));
+    assert_eq!(payload["applied"], false);
+    assert_eq!(store.ontology_registry().version, version);
+}
+
+/// §5.4 — a conflict renders the landed `conflict` code (no new §11 row).
+#[test]
+fn constraint_conflict_renders_conflict_code() {
+    use gnosis::ontology::{OntologyConstraintKind, OntologyEntity, OntologyValueType};
+    let store = Store::open_memory(4).expect("the in-memory adapter opens");
+    declare_person_email(&store);
+    store
+        .declare_ontology_type(OntologyEntity::Relationship, "Person")
+        .expect("relationship type");
+    store
+        .declare_ontology_property(
+            OntologyEntity::Relationship,
+            "Person",
+            "email",
+            OntologyValueType::String,
+            false,
+            None,
+        )
+        .expect("relationship property");
+    store
+        .declare_ontology_constraint(
+            OntologyEntity::Node,
+            "Person",
+            "email",
+            OntologyConstraintKind::Unique,
+        )
+        .expect("first constraint");
+    let conflict = store
+        .declare_ontology_constraint(
+            OntologyEntity::Relationship,
+            "Person",
+            "email",
+            OntologyConstraintKind::Unique,
+        )
+        .expect_err("the same compiled name conflicts");
+    let env = encode_ontology_error(OntologyMethod::DeclareOntologyConstraint, conflict);
+    let payload = env.payload.as_object().expect("payload object");
+    assert_eq!(payload["method"], "declareOntologyConstraint");
+    assert_eq!(payload["error"]["code"], "conflict");
 }

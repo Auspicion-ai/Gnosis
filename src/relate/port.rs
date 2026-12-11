@@ -489,6 +489,23 @@ impl PortStore {
             .map_err(store_error)
     }
 
+    /// O4 — declare a custom `unique`/`exists`/`key` constraint
+    /// (`POST /ontology/constraints`, spec §5). Content-identical repeat is a
+    /// no-op; a same-name/same-key different declaration is `409 conflict`; an
+    /// undeclared/reserved type or property, a list property under `unique`/
+    /// `key`, and a §5.6 existing-data violation are `400 validation_error`.
+    pub fn declare_ontology_constraint(
+        &self,
+        entity: crate::ontology::OntologyEntity,
+        type_name: &str,
+        property: &str,
+        kind: crate::ontology::OntologyConstraintKind,
+    ) -> Result<crate::relate::OntologyConstraintDeclareOutcome, StoreError> {
+        self.inner
+            .declare_ontology_constraint(entity, type_name, property, kind)
+            .map_err(store_error)
+    }
+
     /// O3 — the one instance-write boundary (`POST /ontology/instances`). Each
     /// successful call is its own commit with its own token; a refusal writes
     /// nothing and returns no token.

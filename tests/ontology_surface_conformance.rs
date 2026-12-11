@@ -14,12 +14,15 @@
 //! outside the reserved 22, and it is asserted to sit **after** them.
 
 use gnosis::ontology::{
-    constraint_names, is_reserved_type_name, reserved_type_names, type_content_hash, OntologyBody,
-    OntologyBuiltins, OntologyCounts, OntologyEntity, OntologyIdentity, OntologyValueType,
-    REGISTRY_SCHEMA_VERSION, RESERVED_EDGE_KINDS, RESERVED_NODE_KINDS, RESERVED_ROUTE_COUNT,
-    RESERVED_WIRE_CODE_COUNT,
+    compile_constraint_cypher, constraint_name, constraint_names, is_reserved_type_name,
+    reserved_type_names, type_content_hash, OntologyBody, OntologyBuiltins, OntologyConstraintKind,
+    OntologyCounts, OntologyEntity, OntologyIdentity, OntologyValueType, REGISTRY_SCHEMA_VERSION,
+    RESERVED_EDGE_KINDS, RESERVED_NODE_KINDS, RESERVED_ROUTE_COUNT, RESERVED_WIRE_CODE_COUNT,
 };
-use gnosis::relate::{OntologyDeclareOutcome, OntologyPropertyDeclareOutcome, RelateStore};
+use gnosis::relate::{
+    OntologyConstraintDeclareOutcome, OntologyDeclareOutcome, OntologyPropertyDeclareOutcome,
+    RelateStore,
+};
 use gnosis::wire::crud::{
     encode_crud_response, encode_crud_response_with_token, CrudMethod, CrudResult,
 };
@@ -235,8 +238,9 @@ fn reserved_set_matches_the_tree() {
     );
     assert_eq!(
         routes.len(),
-        RESERVED_ROUTE_COUNT + 5,
-        "O1 appends GET /ontology; O2 appends POST /ontology/types; O3 appends rows 25/27/28"
+        RESERVED_ROUTE_COUNT + 6,
+        "O1 appends GET /ontology; O2 appends POST /ontology/types; O3 appends rows 25/27/28; \
+         O4 inserts row 26"
     );
     assert_eq!(
         routes[RESERVED_ROUTE_COUNT],
@@ -258,11 +262,19 @@ fn reserved_set_matches_the_tree() {
     );
     assert_eq!(
         routes[RESERVED_ROUTE_COUNT + 3],
-        ("GET /ontology/instances", "list_ontology_instances_handler"),
-        "§3.1 row 27: O3's instance read row follows the property row"
+        (
+            "POST /ontology/constraints",
+            "declare_ontology_constraint_handler"
+        ),
+        "§3.1 row 26: O4's constraint declaration row sits at its numeric path position"
     );
     assert_eq!(
         routes[RESERVED_ROUTE_COUNT + 4],
+        ("GET /ontology/instances", "list_ontology_instances_handler"),
+        "§3.1 row 27: O3's instance read row follows the constraint row"
+    );
+    assert_eq!(
+        routes[RESERVED_ROUTE_COUNT + 5],
         (
             "POST /ontology/instances",
             "assign_ontology_instance_handler"
@@ -1332,4 +1344,547 @@ fn orphan_annotation_is_reported_without_error() {
         .unwrap();
     assert_eq!(total, 1);
     assert_eq!(items.len(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// O4 — constraints (§5.1–§5.6)
+// ---------------------------------------------------------------------------
+
+fn declare_person_email(store: &RelateStore) {
+    store
+        .declare_ontology_type(OntologyEntity::Node, "Person")
+        .expect("the Person type is declared");
+    store
+        .declare_ontology_property(
+            OntologyEntity::Node,
+            "Person",
+            "email",
+            OntologyValueType::String,
+            false,
+            None,
+        )
+        .expect("the email property is declared");
+}
+
+fn with_email(value: &str) -> std::collections::BTreeMap<String, serde_json::Value> {
+    let mut supplied = std::collections::BTreeMap::new();
+    supplied.insert("email".to_string(), serde_json::json!(value));
+    supplied
+}
+
+/// §7 O4 `unique_constraint_rejects_duplicate_value` — the declaration compiles
+/// the deterministic label-scoped Cypher, lands in `GET /ontology`, and a second
+/// instance with the same value is refused (400, nothing written).
+#[test]
+fn unique_constraint_rejects_duplicate_value() {
+    let (store, _wiki, doc) = fixture(&["n1", "n2"]);
+    declare_person_email(&store);
+
+    assert_eq!(
+        compile_constraint_cypher("Person", "email", OntologyConstraintKind::Unique),
+        "CREATE CONSTRAINT ont_person_email_unique IF NOT EXISTS FOR (v:Ont_Person) \
+         REQUIRE v.email IS UNIQUE",
+        "§5.3: the compiled statement is the deterministic label-scoped form"
+    );
+    assert_eq!(
+        constraint_name("Person", "email", OntologyConstraintKind::Unique),
+        "ont_person_email_unique"
+    );
+
+    let outcome = store
+        .declare_ontology_constraint(
+            OntologyEntity::Node,
+            "Person",
+            "email",
+            OntologyConstraintKind::Unique,
+        )
+        .expect("the unique constraint is declared");
+    assert!(matches!(
+        outcome,
+        OntologyConstraintDeclareOutcome::Applied { .. }
+    ));
+
+    let body = store.ontology_registry();
+    assert_eq!(
+        body.counts.constraints, 1,
+        "§3.1: the constraint is counted"
+    );
+    assert_eq!(body.constraints[0]["kind"], "unique");
+    assert_eq!(body.constraints[0]["type"], "Person");
+    assert_eq!(body.constraints[0]["property"], "email");
+    assert_eq!(body.constraints[0]["name"], "ont_person_email_unique");
+
+    store
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &node_identity(&doc, "n1"),
+            &with_email("a@b"),
+        )
+        .expect("the first value lands");
+    let err = store
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &node_identity(&doc, "n2"),
+            &with_email("a@b"),
+        )
+        .expect_err("the duplicate value is refused");
+    assert!(
+        matches!(
+            err,
+            gnosis::relate::SpikeError::Store(StoreError::ValidationError(_))
+        ),
+        "§5.1: a duplicate is 400 validation_error, not a 502: {err:?}"
+    );
+    let (_, total) = store
+        .list_ontology_instances("Person", 1, 20, None, None)
+        .unwrap();
+    assert_eq!(total, 1, "a refused write lands nothing");
+}
+
+/// §7 O4 `exists_constraint_rejects_missing_value` — an existing annotation that
+/// lacks the property refuses the declaration (§5.6's validate-first branch,
+/// listing the identity); on a clean type the `exists` lands and a later write
+/// without the property is refused.
+#[test]
+fn exists_constraint_rejects_missing_value() {
+    // (a) existing-data validation: n1 has email, n2 does not.
+    let (store, _wiki, doc) = fixture(&["n1", "n2"]);
+    declare_person_email(&store);
+    store
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &node_identity(&doc, "n1"),
+            &with_email("a@b"),
+        )
+        .unwrap();
+    store
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &node_identity(&doc, "n2"),
+            &std::collections::BTreeMap::new(),
+        )
+        .unwrap();
+    let err = store
+        .declare_ontology_constraint(
+            OntologyEntity::Node,
+            "Person",
+            "email",
+            OntologyConstraintKind::Exists,
+        )
+        .expect_err("an existing violating annotation refuses the declaration");
+    match &err {
+        gnosis::relate::SpikeError::Store(StoreError::ValidationError(message)) => {
+            assert!(
+                message.contains("n2"),
+                "§5.6: the refusal lists the offending identity, got {message:?}"
+            );
+        }
+        other => panic!("expected validation_error, got {other:?}"),
+    }
+    assert_eq!(
+        store.ontology_registry().counts.constraints,
+        0,
+        "§5.6: a refused declaration creates no constraint"
+    );
+
+    // (b) a clean type: the exists lands, then a missing value is refused.
+    let (clean, _wiki, clean_doc) = fixture(&["n1", "n2"]);
+    declare_person_email(&clean);
+    clean
+        .declare_ontology_constraint(
+            OntologyEntity::Node,
+            "Person",
+            "email",
+            OntologyConstraintKind::Exists,
+        )
+        .expect("a clean type accepts the exists constraint");
+    clean
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &node_identity(&clean_doc, "n1"),
+            &with_email("a@b"),
+        )
+        .unwrap();
+    let err = clean
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &node_identity(&clean_doc, "n2"),
+            &std::collections::BTreeMap::new(),
+        )
+        .expect_err("a missing value is refused");
+    assert!(
+        matches!(
+            err,
+            gnosis::relate::SpikeError::Store(StoreError::ValidationError(_))
+        ),
+        "§5.1: a missing exists value is 400 validation_error: {err:?}"
+    );
+}
+
+/// §7 O4 `reserved_constraint_name_is_refused` — a built-in/reserved type or
+/// property is never a legal constraint target; the refusal is 400 and writes
+/// nothing.
+#[test]
+fn reserved_constraint_name_is_refused() {
+    let store = RelateStore::open_memory(4).expect("the in-memory adapter opens");
+    store
+        .declare_ontology_type(OntologyEntity::Node, "Person")
+        .unwrap();
+    store
+        .declare_ontology_property(
+            OntologyEntity::Node,
+            "Person",
+            "email",
+            OntologyValueType::String,
+            false,
+            None,
+        )
+        .unwrap();
+
+    for (type_name, property) in [
+        ("Content", "email"),
+        ("N", "email"),
+        ("Doc", "email"),
+        ("Person", "wiki_id"),
+        ("Person", "doc_id"),
+        ("Person", "node_key"),
+    ] {
+        let err = store
+            .declare_ontology_constraint(
+                OntologyEntity::Node,
+                type_name,
+                property,
+                OntologyConstraintKind::Unique,
+            )
+            .expect_err("a reserved type/property is refused");
+        assert!(
+            matches!(
+                err,
+                gnosis::relate::SpikeError::Store(StoreError::ValidationError(_))
+            ),
+            "§5.5: {type_name}.{property} must be 400 validation_error, got {err:?}"
+        );
+    }
+    assert_eq!(
+        store.ontology_registry().counts.constraints,
+        0,
+        "§5.5: no reserved name creates a constraint"
+    );
+
+    // A list property may carry `exists` but never `unique`/`key` (§5.1).
+    store
+        .declare_ontology_property(
+            OntologyEntity::Node,
+            "Person",
+            "tags",
+            OntologyValueType::ListString,
+            false,
+            None,
+        )
+        .unwrap();
+    for kind in [OntologyConstraintKind::Unique, OntologyConstraintKind::Key] {
+        let err = store
+            .declare_ontology_constraint(OntologyEntity::Node, "Person", "tags", kind)
+            .expect_err("a list property refuses unique/key");
+        assert!(matches!(
+            err,
+            gnosis::relate::SpikeError::Store(StoreError::ValidationError(_))
+        ));
+    }
+    store
+        .declare_ontology_constraint(
+            OntologyEntity::Node,
+            "Person",
+            "tags",
+            OntologyConstraintKind::Exists,
+        )
+        .expect("a list property may carry exists");
+}
+
+/// §7 O4 `equivalent_constraint_is_idempotent` — an identical redeclaration is
+/// the read-only no-op branch: no token, no version bump, no second entry.
+#[test]
+fn equivalent_constraint_is_idempotent() {
+    let store = RelateStore::open_memory(4).expect("the in-memory adapter opens");
+    declare_person_email(&store);
+    let first = store
+        .declare_ontology_constraint(
+            OntologyEntity::Node,
+            "Person",
+            "email",
+            OntologyConstraintKind::Unique,
+        )
+        .expect("the first declaration lands");
+    assert!(matches!(
+        first,
+        OntologyConstraintDeclareOutcome::Applied { .. }
+    ));
+    let version = store.ontology_registry().version;
+    let repeat = store
+        .declare_ontology_constraint(
+            OntologyEntity::Node,
+            "Person",
+            "email",
+            OntologyConstraintKind::Unique,
+        )
+        .expect("the identical redeclaration is a no-op");
+    assert!(matches!(
+        repeat,
+        OntologyConstraintDeclareOutcome::Unchanged { .. }
+    ));
+    let body = store.ontology_registry();
+    assert_eq!(
+        body.version, version,
+        "§3.4: a no-op does not bump the version"
+    );
+    assert_eq!(body.counts.constraints, 1);
+    assert!(
+        store
+            .changes_since(0)
+            .expect("the change feed is readable")
+            .is_empty(),
+        "§3.4: a constraint declaration emits no `/changes` frame"
+    );
+}
+
+/// §7 O4 `constraint_conflict_is_409` — a second declaration that owns the same
+/// deterministic compiled name but a different natural key is `409 conflict`.
+/// A node and relationship type with the same name share the annotation label,
+/// so their same-property constraints collide by name.
+#[test]
+fn constraint_conflict_is_409() {
+    let store = RelateStore::open_memory(4).expect("the in-memory adapter opens");
+    declare_person_email(&store);
+    store
+        .declare_ontology_type(OntologyEntity::Relationship, "Person")
+        .expect("the relationship type is declared");
+    store
+        .declare_ontology_property(
+            OntologyEntity::Relationship,
+            "Person",
+            "email",
+            OntologyValueType::String,
+            false,
+            None,
+        )
+        .expect("the relationship property is declared");
+
+    store
+        .declare_ontology_constraint(
+            OntologyEntity::Node,
+            "Person",
+            "email",
+            OntologyConstraintKind::Unique,
+        )
+        .expect("the first constraint lands");
+    let conflict = store
+        .declare_ontology_constraint(
+            OntologyEntity::Relationship,
+            "Person",
+            "email",
+            OntologyConstraintKind::Unique,
+        )
+        .expect_err("the same compiled name with a different key is refused");
+    assert!(
+        matches!(
+            conflict,
+            gnosis::relate::SpikeError::Store(StoreError::ConflictError)
+        ),
+        "§5.4: a same-name different-schema declaration is 409 conflict, got {conflict:?}"
+    );
+    assert_eq!(
+        store.ontology_registry().counts.constraints,
+        1,
+        "a conflict lands nothing"
+    );
+}
+
+/// §7 O4 `reserved_seven_are_never_droppable` — there is no drop route, the
+/// seven init-time constraints stay exactly seven, and `src/` contains no drop
+/// or graph-type DDL (the O1 boot re-assert remains the repair path).
+#[test]
+fn reserved_seven_are_never_droppable() {
+    let routes = route_bijection();
+    for (verb_path, _) in routes {
+        let lower = verb_path.to_ascii_lowercase();
+        assert!(
+            !lower.contains("drop"),
+            "§5.4: no ontology drop route may exist, found {verb_path:?}"
+        );
+        assert!(
+            !verb_path.starts_with("DELETE /ontology"),
+            "§5.4: the ontology family exposes no DELETE, found {verb_path:?}"
+        );
+    }
+    assert_eq!(
+        gnosis::ontology::INIT_CONSTRAINTS.len(),
+        7,
+        "§1.4/§5.5: exactly seven init-time constraints"
+    );
+    let builtins = Store::open_memory(4).unwrap().ontology_registry().builtins;
+    for name in constraint_names() {
+        assert!(
+            builtins.constraints.contains(&name),
+            "§5.5: the reserved {name:?} is never a legal target"
+        );
+    }
+
+    // The measured sweep (§5.4): no drop/graph-type DDL anywhere in `src/`.
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    fn walk(dir: &std::path::Path, hits: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).expect("src is readable") {
+            let path = entry.expect("a dir entry").path();
+            if path.is_dir() {
+                walk(&path, hits);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                let text = std::fs::read_to_string(&path).expect("a source file is readable");
+                for needle in ["DROP CONSTRAINT", "DROP INDEX", "ALTER CURRENT GRAPH TYPE"] {
+                    if text.contains(needle) {
+                        hits.push(format!("{}: {needle}", path.display()));
+                    }
+                }
+            }
+        }
+    }
+    let mut hits = Vec::new();
+    walk(&src, &mut hits);
+    assert!(
+        hits.is_empty(),
+        "§5.4: no drop/graph-type DDL may occur in src/, found {hits:?}"
+    );
+}
+
+/// O4 — the `key` kind compiles to `IS KEY` and enforces both uniqueness and
+/// presence, proving the vendored relate supports the third creatable kind.
+#[test]
+fn key_constraint_enforces_uniqueness_and_presence() {
+    let (store, _wiki, doc) = fixture(&["n1", "n2", "n3"]);
+    declare_person_email(&store);
+    assert_eq!(
+        compile_constraint_cypher("Person", "email", OntologyConstraintKind::Key),
+        "CREATE CONSTRAINT ont_person_email_key IF NOT EXISTS FOR (v:Ont_Person) \
+         REQUIRE v.email IS KEY",
+        "§5.3: the key kind compiles to the IS KEY form"
+    );
+    store
+        .declare_ontology_constraint(
+            OntologyEntity::Node,
+            "Person",
+            "email",
+            OntologyConstraintKind::Key,
+        )
+        .expect("relate supports the key kind");
+
+    let err = store
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &node_identity(&doc, "n1"),
+            &std::collections::BTreeMap::new(),
+        )
+        .expect_err("key requires presence");
+    assert!(matches!(
+        err,
+        gnosis::relate::SpikeError::Store(StoreError::ValidationError(_))
+    ));
+
+    store
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &node_identity(&doc, "n1"),
+            &with_email("a@b"),
+        )
+        .expect("a present unique value lands");
+    let err = store
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &node_identity(&doc, "n2"),
+            &with_email("a@b"),
+        )
+        .expect_err("key requires uniqueness");
+    assert!(matches!(
+        err,
+        gnosis::relate::SpikeError::Store(StoreError::ValidationError(_))
+    ));
+    store
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &node_identity(&doc, "n3"),
+            &with_email("c@d"),
+        )
+        .expect("a distinct value lands");
+}
+
+/// O4 — a constraint declaration and its enforcement survive a durable reopen:
+/// the registry still serves it and the compiled constraint still rejects a
+/// duplicate on the reopened store.
+#[test]
+fn constraint_survives_reopen() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let path = tmp.path().join("store");
+    let path = path.to_str().expect("utf8 path");
+    let doc_id;
+    {
+        let store = RelateStore::open_path(path, 4).expect("the durable store opens");
+        let wiki = store.create_wiki("W").unwrap().wiki_id;
+        let doc = store
+            .create_document(&wiki, "T", &[], None)
+            .unwrap()
+            .document_id;
+        let graph = graph_with(
+            &doc,
+            vec![content_node(&doc, "n1", "v"), content_node(&doc, "n2", "v")],
+            Vec::new(),
+        );
+        let current = store.get_document(&doc).unwrap().unwrap();
+        store
+            .update_document(&doc, &graph, &[], current.revision)
+            .unwrap();
+        declare_person_email(&store);
+        store
+            .declare_ontology_constraint(
+                OntologyEntity::Node,
+                "Person",
+                "email",
+                OntologyConstraintKind::Unique,
+            )
+            .unwrap();
+        doc_id = doc;
+    }
+    let reopened = RelateStore::open_path(path, 4).expect("the durable store reopens");
+    let body = reopened.ontology_registry();
+    assert_eq!(
+        body.counts.constraints, 1,
+        "the constraint survives the reopen"
+    );
+    assert_eq!(body.constraints[0]["kind"], "unique");
+    reopened
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &node_identity(&doc_id, "n1"),
+            &with_email("a@b"),
+        )
+        .expect("the first value lands after reopen");
+    let err = reopened
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &node_identity(&doc_id, "n2"),
+            &with_email("a@b"),
+        )
+        .expect_err("the reopened constraint still rejects a duplicate");
+    assert!(matches!(
+        err,
+        gnosis::relate::SpikeError::Store(StoreError::ValidationError(_))
+    ));
 }

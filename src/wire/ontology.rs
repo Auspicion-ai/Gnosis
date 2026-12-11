@@ -44,6 +44,8 @@ pub enum OntologyMethod {
     DeclareOntologyType,
     /// `declareOntologyProperty` — `POST /ontology/properties` (row 25).
     DeclareOntologyProperty,
+    /// `declareOntologyConstraint` — `POST /ontology/constraints` (row 26).
+    DeclareOntologyConstraint,
     /// `assignOntologyInstance` — `POST /ontology/instances` (row 28).
     AssignOntologyInstance,
 }
@@ -54,6 +56,7 @@ impl OntologyMethod {
         match self {
             Self::DeclareOntologyType => "declareOntologyType",
             Self::DeclareOntologyProperty => "declareOntologyProperty",
+            Self::DeclareOntologyConstraint => "declareOntologyConstraint",
             Self::AssignOntologyInstance => "assignOntologyInstance",
         }
     }
@@ -64,6 +67,7 @@ impl OntologyMethod {
         match s {
             "declareOntologyType" => Some(Self::DeclareOntologyType),
             "declareOntologyProperty" => Some(Self::DeclareOntologyProperty),
+            "declareOntologyConstraint" => Some(Self::DeclareOntologyConstraint),
             "assignOntologyInstance" => Some(Self::AssignOntologyInstance),
             _ => None,
         }
@@ -103,6 +107,19 @@ pub struct DeclareOntologyPropertyArgs {
     pub default: Option<Value>,
 }
 
+/// `declareOntologyConstraint`'s args (§5.1/§5.3):
+/// `{caller, entity, type, property, kind}`. `kind` is decoded as a string so
+/// an unknown token is a `validation_error` (§5.1), not an `invalid_envelope`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct DeclareOntologyConstraintArgs {
+    pub caller: String,
+    pub entity: String,
+    #[serde(rename = "type")]
+    pub type_name: String,
+    pub property: String,
+    pub kind: String,
+}
+
 /// `assignOntologyInstance`'s args (§3.1/§4.4): a node is named by
 /// `documentId`+`nodeId`; an edge by its six-term `edgeKey`. `properties` is the
 /// caller's supplied map; absent optional properties are simply not keys.
@@ -137,6 +154,12 @@ pub enum OntologyRequestArgs {
         value_type: String,
         required: bool,
         default: Option<Value>,
+    },
+    DeclareOntologyConstraint {
+        entity: String,
+        type_name: String,
+        property: String,
+        kind: String,
     },
     AssignOntologyInstance {
         entity: String,
@@ -209,6 +232,16 @@ fn decode_ontology_args(
                 value_type: a.value_type,
                 required: a.required,
                 default: a.default,
+            })
+        }
+        OntologyMethod::DeclareOntologyConstraint => {
+            let a: DeclareOntologyConstraintArgs =
+                serde_json::from_value(args.clone()).map_err(invalid)?;
+            Ok(OntologyRequestArgs::DeclareOntologyConstraint {
+                entity: a.entity,
+                type_name: a.type_name,
+                property: a.property,
+                kind: a.kind,
             })
         }
         OntologyMethod::AssignOntologyInstance => {

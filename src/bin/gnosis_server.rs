@@ -45,7 +45,10 @@ use gnosis::wire::envelope::Envelope;
 // encoders, the four §3.4 wire bodies and its own method discriminator. The
 // `authorship` argument rides each request's `args` as a sibling of `caller`
 // (§3.2), so no new configuration read and no new dependency is owed.
-use gnosis::ontology::{parse_edge_key_wire, OntologyEntity, OntologyIdentity, OntologyValueType};
+use gnosis::ontology::{
+    parse_edge_key_wire, OntologyConstraintKind, OntologyEntity, OntologyIdentity,
+    OntologyValueType,
+};
 use gnosis::wire::graph::{
     decode_override_request, encode_override_error, encode_override_response_with_token,
     override_result_value, CommunityWireBody, FactWireBody, OverrideMethod, OverrideRequestArgs,
@@ -248,6 +251,82 @@ async fn declare_ontology_property_handler(
                 .into_response()
         }
         Ok(gnosis::relate::OntologyPropertyDeclareOutcome::Unchanged { declaration }) => {
+            let result = ontology_result_value(&declaration);
+            (StatusCode::OK, Json(encode_ontology_noop(method, result))).into_response()
+        }
+        Err(e) => ontology_error_response(method, &e),
+    }
+}
+
+/// O4 (`docs/specs/ontology-surface-spec.md` §3.1 row 26, §5.1–§5.6) —
+/// `POST /ontology/constraints` (`declareOntologyConstraint`).
+///
+/// An accepted declaration commits inside one relate transaction (the registry
+/// write and the label-scoped `CREATE CONSTRAINT`), rendering the
+/// token-carrying mutating envelope. An identical redeclaration is the
+/// read-only no-op shape (no commit, no token, no version bump). A same-name or
+/// same-key different declaration is `409 conflict`; a reserved/undeclared
+/// type or property, a list property under `unique`/`key`, an invalid kind and
+/// a §5.6 existing-data violation are `400 validation_error`. No `/changes`
+/// frame is emitted (§3.4).
+async fn declare_ontology_constraint_handler(
+    State(store): State<AppState>,
+    body: String,
+) -> Response {
+    let env = match Envelope::from_json(&body) {
+        Ok(env) => env,
+        Err(e) => return decode_error_response(&e),
+    };
+    let (method, args) = match decode_ontology_request(&env) {
+        Ok(x) => x,
+        Err(e) => return decode_error_response(&e),
+    };
+    let (entity, type_name, property, kind) = match args {
+        OntologyRequestArgs::DeclareOntologyConstraint {
+            entity,
+            type_name,
+            property,
+            kind,
+        } => (entity, type_name, property, kind),
+        _ => {
+            return ontology_error_response(
+                method,
+                &StoreError::ValidationError("the request method does not match the route".into()),
+            )
+        }
+    };
+    let entity = match OntologyEntity::from_wire(&entity) {
+        Some(entity) => entity,
+        None => {
+            return ontology_error_response(
+                method,
+                &StoreError::ValidationError(format!(
+                    "unknown ontology entity {entity:?}: expected \"node\" or \"relationship\""
+                )),
+            )
+        }
+    };
+    let kind = match OntologyConstraintKind::from_wire(&kind) {
+        Some(kind) => kind,
+        None => {
+            return ontology_error_response(
+                method,
+                &StoreError::ValidationError(format!(
+                    "unknown ontology constraint kind {kind:?}: expected \"unique\", \"exists\" or \"key\""
+                )),
+            )
+        }
+    };
+    match store.declare_ontology_constraint(entity, &type_name, &property, kind) {
+        Ok(gnosis::relate::OntologyConstraintDeclareOutcome::Applied { declaration, token }) => {
+            let result = ontology_result_value(&declaration);
+            (
+                StatusCode::OK,
+                Json(encode_ontology_applied(method, result, token)),
+            )
+                .into_response()
+        }
+        Ok(gnosis::relate::OntologyConstraintDeclareOutcome::Unchanged { declaration }) => {
             let result = ontology_result_value(&declaration);
             (StatusCode::OK, Json(encode_ontology_noop(method, result))).into_response()
         }
@@ -1291,10 +1370,20 @@ fn router(store: Arc<Store>) -> Router {
         // property-declaration and instance rows, APPENDED after O2's row so
         // rows 1–24 keep their positions and bytes. Three registrations (the
         // instances path carries two verbs, registered separately; axum merges
-        // them) make the in-force registration count 24 for 27 rows.
+        // them) make the in-force registration count 25 for 28 rows (O4 inserts
+        // the constraint route between them, a 25th registration).
         .route(
             "/ontology/properties",
             post(declare_ontology_property_handler),
+        )
+        // O4 (`docs/specs/ontology-surface-spec.md` §3.1 row 26) — the
+        // constraint declaration route, inserted at its numeric path position
+        // between the property and instance rows, so the O3 registrations keep
+        // their identities. POST-only, its OWN distinct handler; it compiles a
+        // label-scoped relate constraint and exposes **no drop route** (§5.4).
+        .route(
+            "/ontology/constraints",
+            post(declare_ontology_constraint_handler),
         )
         .route("/ontology/instances", get(list_ontology_instances_handler))
         .route(

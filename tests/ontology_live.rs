@@ -519,3 +519,179 @@ async fn live_ontology_property_and_instance_round_trip() {
 
     drop(guard);
 }
+
+// ---------------------------------------------------------------------------
+// O4 — constraint declaration + enforcement over the live transport
+// ---------------------------------------------------------------------------
+
+/// O4 — declare a type/property/constraint over the live transport; the applied
+/// branch carries `resultVersion:2` + a decimal token, the redeclaration is the
+/// token-less no-op, the registry projects the constraint, and the compiled
+/// constraint genuinely refuses a duplicate instance write with 400.
+#[tokio::test]
+async fn live_ontology_constraint_round_trip() {
+    let (guard, base, transport_token) = spawn_server().await;
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::AUTHORIZATION,
+        reqwest::header::HeaderValue::from_str(&format!("Bearer {transport_token}"))
+            .expect("a valid bearer header"),
+    );
+    let client = reqwest::Client::builder()
+        .default_headers(headers)
+        .build()
+        .expect("build the transport client");
+
+    let (_, wiki) = crud(
+        &client,
+        &base,
+        "/wikis",
+        "createWiki",
+        serde_json::json!({ "caller": "c", "name": "W" }),
+    )
+    .await;
+    let wiki_id = wiki["payload"]["result"]["wiki_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (_, doc) = crud(
+        &client,
+        &base,
+        "/documents",
+        "createDocument",
+        serde_json::json!({
+            "caller": "c", "wikiId": wiki_id,
+            "body": { "title": "T", "tags": [], "author": "alice" }
+        }),
+    )
+    .await;
+    let doc_id = doc["payload"]["result"]["document_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let graph = serde_json::json!({
+        "nodes": [
+            { "document_id": doc_id, "node_id": "n1", "kind": "Content", "value": "a", "fact_key": null, "target": null },
+            { "document_id": doc_id, "node_id": "n2", "kind": "Content", "value": "b", "fact_key": null, "target": null }
+        ],
+        "edges": [
+            { "source": [doc_id, "ROOT"], "target": [doc_id, "n1"], "kind": "DocHead", "state": null, "cross_wiki": false, "relation_type": null },
+            { "source": [doc_id, "n2"], "target": [doc_id, "END"], "kind": "DocEnd", "state": null, "cross_wiki": false, "relation_type": null }
+        ]
+    });
+    let (status, updated) = crud(
+        &client,
+        &base,
+        &format!("/documents/{doc_id}/update"),
+        "updateDocument",
+        serde_json::json!({
+            "caller": "c",
+            "documentId": doc_id,
+            "body": { "base_revision": 0, "graph": graph, "title": null, "tags": null }
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "updateDocument: {updated}");
+
+    for (path, method, args) in [
+        (
+            "/ontology/types",
+            "declareOntologyType",
+            serde_json::json!({ "caller": "c", "entity": "node", "name": "Person" }),
+        ),
+        (
+            "/ontology/properties",
+            "declareOntologyProperty",
+            serde_json::json!({
+                "caller": "c", "entity": "node", "type": "Person",
+                "name": "email", "valueType": "string", "required": false, "default": null
+            }),
+        ),
+    ] {
+        let (status, env) = crud(&client, &base, path, method, args).await;
+        assert_eq!(status, 200, "{method}: {env}");
+    }
+
+    let constraint_args = serde_json::json!({
+        "caller": "c", "entity": "node", "type": "Person",
+        "property": "email", "kind": "unique"
+    });
+    let (status, applied) = crud(
+        &client,
+        &base,
+        "/ontology/constraints",
+        "declareOntologyConstraint",
+        constraint_args.clone(),
+    )
+    .await;
+    assert_eq!(status, 200, "declareOntologyConstraint: {applied}");
+    assert_eq!(applied["payload"]["method"], "declareOntologyConstraint");
+    assert_eq!(applied["payload"]["resultVersion"], 2);
+    let token = applied["payload"]["commitToken"]
+        .as_str()
+        .expect("the applied constraint carries a token");
+    assert!(token.chars().all(|c| c.is_ascii_digit()));
+    assert_eq!(applied["payload"]["result"]["kind"], "unique");
+    assert_eq!(
+        applied["payload"]["result"]["name"],
+        "ont_person_email_unique"
+    );
+
+    // An identical redeclaration is the read-only no-op shape.
+    let (status, noop) = crud(
+        &client,
+        &base,
+        "/ontology/constraints",
+        "declareOntologyConstraint",
+        constraint_args,
+    )
+    .await;
+    assert_eq!(status, 200, "redeclaration: {noop}");
+    assert_eq!(noop["payload"]["applied"], false);
+    assert!(noop["payload"].get("commitToken").is_none());
+    assert!(noop["payload"].get("resultVersion").is_none());
+
+    // The registry projects the constraint.
+    let registry: Value = client
+        .get(format!("{base}/ontology"))
+        .send()
+        .await
+        .expect("GET /ontology")
+        .json()
+        .await
+        .expect("the registry body");
+    assert_eq!(registry["counts"]["constraints"], 1);
+    assert_eq!(registry["constraints"][0]["kind"], "unique");
+    assert_eq!(registry["constraints"][0]["property"], "email");
+
+    // The compiled constraint genuinely rejects a duplicate value.
+    let write = |node: &str, email: &str| {
+        serde_json::json!({
+            "caller": "c", "entity": "node", "type": "Person",
+            "documentId": doc_id, "nodeId": node,
+            "properties": { "email": email }
+        })
+    };
+    let (status, first) = crud(
+        &client,
+        &base,
+        "/ontology/instances",
+        "assignOntologyInstance",
+        write("n1", "a@b"),
+    )
+    .await;
+    assert_eq!(status, 200, "first instance: {first}");
+    let (status, refused) = crud(
+        &client,
+        &base,
+        "/ontology/instances",
+        "assignOntologyInstance",
+        write("n2", "a@b"),
+    )
+    .await;
+    assert_eq!(status, 400, "duplicate must be refused: {refused}");
+    assert_eq!(refused["payload"]["error"]["code"], "validation_error");
+    assert!(refused["payload"].get("commitToken").is_none());
+
+    drop(guard);
+}

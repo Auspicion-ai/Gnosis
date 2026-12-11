@@ -769,9 +769,9 @@ fn p_im_3_route_bijection() {
     let mut cexes: Vec<String> = Vec::new();
     for _ in 0..B_IM3 {
         let table = route_bijection();
-        if table.len() != 27 {
+        if table.len() != 28 {
             cexes.push(format!(
-                "routing table has {} rows, expected 27",
+                "routing table has {} rows, expected 28",
                 table.len()
             ));
         }

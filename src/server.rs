@@ -103,8 +103,15 @@ pub fn request_decode_status(e: &DecodeError) -> Option<u16> {
 /// order — `POST /ontology/properties` (property declaration),
 /// `GET /ontology/instances` (paged instance read) and
 /// `POST /ontology/instances` (instance write). Rows 1–24 keep their positions
-/// and bytes; the table carries **27** rows and the live `router()` **24**
-/// registrations (the instances path carries two verbs).
+/// and bytes.
+///
+/// **O4 (`ONTOLOGY-SURFACE`, 2026-12-11)** inserts row **26** —
+/// `POST /ontology/constraints` -> `declare_ontology_constraint_handler` — at
+/// its numeric path position, between the property row (25) and the instance
+/// rows (27/28), so rows 1–25 keep their positions and the O3 rows keep their
+/// identities. The table carries **28** rows and the live `router()` **25**
+/// registrations (the instances path carries two verbs). No drop route exists
+/// (§5.4).
 pub fn route_bijection() -> &'static [(&'static str, &'static str)] {
     &[
         // 11 CRUD paths (verbatim from P1a `ENGINE_ENDPOINTS`).
@@ -169,6 +176,18 @@ pub fn route_bijection() -> &'static [(&'static str, &'static str)] {
         (
             "POST /ontology/properties",
             "declare_ontology_property_handler",
+        ),
+        // **O4 (`docs/specs/ontology-surface-spec.md` §3.1 row 26)** — the
+        // constraint declaration surface, INSERTED at its numeric path position
+        // (after the property row, before the instances rows) so the table's
+        // rows 1–25 keep their positions and the O3 rows 27/28 keep their
+        // identities. POST-only, its own distinct handler
+        // (`declare_ontology_constraint_handler`), one more `.route(` in the
+        // bin. It compiles a label-scoped relate constraint; **there is no drop
+        // route** (§5.4).
+        (
+            "POST /ontology/constraints",
+            "declare_ontology_constraint_handler",
         ),
         ("GET /ontology/instances", "list_ontology_instances_handler"),
         (
