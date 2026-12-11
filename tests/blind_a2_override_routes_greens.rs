@@ -89,6 +89,9 @@ const MAINTENANCE_ROWS: [&str; 1] = ["POST /engine/maintenance"];
 /// below gains it by construction.
 const ONTOLOGY_ROWS: [&str; 1] = ["GET /ontology"];
 
+/// **O2 (`ONTOLOGY-SURFACE`, 2026-12-11)** — the ontology declaration row.
+const ONTOLOGY_TYPE_ROWS: [&str; 1] = ["POST /ontology/types"];
+
 fn a(source: AuthorshipSource, authority: Authority) -> Authorship {
     Authorship { source, authority }
 }
@@ -210,8 +213,8 @@ fn a2g01_route_bijection_carries_the_21_pinned_rows_with_the_four_appended() {
     let table = route_bijection();
     assert_eq!(
         table.len(),
-        23,
-        "§2.3 / O1: route_bijection() carries 17 + 4 + 1 + 1 = 23 rows (the pre-unit 22 is the \
+        24,
+        "§2.3 / O2: route_bijection() carries 17 + 4 + 1 + 1 + 1 = 24 rows (the pre-unit 23 is the \
          dated record)"
     );
 
@@ -247,8 +250,8 @@ fn a2g01_route_bijection_carries_the_21_pinned_rows_with_the_four_appended() {
     sorted_rows.dedup();
     assert_eq!(
         sorted_rows.len(),
-        23,
-        "§13.1 P-IM-38 / O1: the table's rows stay pairwise distinct"
+        24,
+        "§13.1 P-IM-38 / O2: the table's rows stay pairwise distinct"
     );
 
     let mut sorted_handlers = handlers.clone();
@@ -256,7 +259,7 @@ fn a2g01_route_bijection_carries_the_21_pinned_rows_with_the_four_appended() {
     sorted_handlers.dedup();
     assert_eq!(
         sorted_handlers.len(),
-        23,
+        24,
         "§2.2 note 2: every handler is reachable by exactly one path — the handler bijection \
          (§2.2's four rows may not share one generic handler)"
     );
@@ -278,11 +281,12 @@ fn a2g02_route_surface_is_closed_at_the_pinned_paths() {
     expected.extend(FOUR_ROWS.iter().map(|p| (*p).to_string()));
     expected.extend(MAINTENANCE_ROWS.iter().map(|p| (*p).to_string()));
     expected.extend(ONTOLOGY_ROWS.iter().map(|p| (*p).to_string()));
+    expected.extend(ONTOLOGY_TYPE_ROWS.iter().map(|p| (*p).to_string()));
     expected.sort();
     assert_eq!(
         expected.len(),
-        23,
-        "§2.3 / O1: 11 + 3 + 3 + 4 + 1 + 1 = 23 pinned paths"
+        24,
+        "§2.3 / O2: 11 + 3 + 3 + 4 + 1 + 1 + 1 = 24 pinned paths"
     );
 
     let mut actual: Vec<String> = route_rows().iter().map(|p| (*p).to_string()).collect();

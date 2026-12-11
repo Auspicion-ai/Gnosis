@@ -449,11 +449,41 @@ impl PortStore {
         self.inner.set_change_retention(n);
     }
 
-    /// O1 — the ontology read surface (`GET /ontology`). The registry's version,
-    /// validity and reserved built-ins were loaded at open; this accessor scans
-    /// no graph, and the declaration arrays stay empty until O2.
+    /// O1/O2 — the ontology read surface (`GET /ontology`). The registry's
+    /// version, validity, reserved built-ins and accepted declarations were
+    /// loaded at open and refreshed by the declaration write path; this accessor
+    /// scans no graph.
     pub fn ontology_registry(&self) -> crate::ontology::OntologyBody {
         self.inner.ontology_registry()
+    }
+
+    /// O2 — declare a custom node/relationship type (`POST /ontology/types`,
+    /// spec §3.4/§3.5). A content-identical repeat is a no-op (no commit, no
+    /// token, no version bump); a same-key/different-content repeat is
+    /// `409 conflict`.
+    pub fn declare_ontology_type(
+        &self,
+        entity: crate::ontology::OntologyEntity,
+        name: &str,
+    ) -> Result<crate::relate::OntologyDeclareOutcome, StoreError> {
+        self.inner
+            .declare_ontology_type(entity, name)
+            .map_err(store_error)
+    }
+
+    /// O2 test seam — seed one declaration with an explicit content hash so the
+    /// `409` branch is reachable without a wire definition term. No production
+    /// caller (`#[doc(hidden)]`).
+    #[doc(hidden)]
+    pub fn seed_ontology_type_for_test(
+        &self,
+        entity: crate::ontology::OntologyEntity,
+        name: &str,
+        content_hash: &str,
+    ) -> Result<(), StoreError> {
+        self.inner
+            .seed_ontology_type_for_test(entity, name, content_hash)
+            .map_err(store_error)
     }
 
     /// The paged wiki-scoped node read (U4's route surface). The adapter bounds

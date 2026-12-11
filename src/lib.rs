@@ -12,7 +12,7 @@ pub mod auth; // §AUTH — transport authentication (the per-boot token + the p
 pub mod consistency; // §4.4 consistency enforcement
 pub mod facts; // §4.3 fact/citation tracking
 pub mod graph; // §4.2 knowledge graph (subject-relation model, entity resolution)
-pub mod ontology; // O1 — the ontology registry: reserved built-ins + `GET /ontology`
+pub mod ontology; // O1/O2 — the ontology registry: reserved built-ins + `GET /ontology` + type declarations
 pub mod provider; // §7.2 P2 §9.5.6 — the provider request bound + the knob's pure resolver
 pub mod relate; // relate-backed adapter (folded in from the former `gnosis-relate` package)
 pub mod retrieval; // §4.5 RAG/agent-memory retrieval (query modes + vector fields)
@@ -40,6 +40,13 @@ pub use self::wire::graph::{
     decode_override_request, encode_override_error, encode_override_response_with_token,
     override_result_value, OverrideAuthorship, OverrideMethod, OverrideRequestArgs,
     OVERRIDE_ENDPOINTS,
+};
+// O2 (`docs/specs/ontology-surface-spec.md` §3.1 row 24) — the ontology
+// declaration family's decoder, applied/no-op response codecs, error codec and
+// method discriminator.
+pub use self::wire::ontology::{
+    decode_ontology_request, encode_ontology_applied, encode_ontology_error, encode_ontology_noop,
+    ontology_result_value, DeclareOntologyTypeArgs, OntologyMethod, OntologyRequestArgs,
 };
 // §5.3 U2 — the shared `ragQuery` decode seam (LANDED; contract
 // `docs/specs/p2-gnosis-server.md` §5.3–§5.5).

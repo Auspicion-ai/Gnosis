@@ -203,8 +203,15 @@ const MAINTENANCE_ROW_GROWTH: usize = 1;
 /// `GET /ontology`, handler `ontology_read_handler` — after the maintenance row,
 /// so the in-force count moves `22 ⇒ 23` and the pinned path roster grows with it.
 const ONTOLOGY_ROW_GROWTH: usize = 1;
-const IN_FORCE_ROWS: usize =
-    LANDED_ROWS + A2_ROW_GROWTH + MAINTENANCE_ROW_GROWTH + ONTOLOGY_ROW_GROWTH; // 23
+/// **O2 (`ONTOLOGY-SURFACE`, 2026-12-11).** The unit appends one POST row —
+/// `POST /ontology/types`, handler `declare_ontology_type_handler` — after O1's
+/// read row, so the in-force count moves `23 ⇒ 24` and the roster grows with it.
+const ONTOLOGY_TYPE_ROW_GROWTH: usize = 1;
+const IN_FORCE_ROWS: usize = LANDED_ROWS
+    + A2_ROW_GROWTH
+    + MAINTENANCE_ROW_GROWTH
+    + ONTOLOGY_ROW_GROWTH
+    + ONTOLOGY_TYPE_ROW_GROWTH; // 24
 
 /// The unit's appended row, in the table's own `(verb + path, handler)` spelling.
 const MAINTENANCE_ROWS: [(&str, &str); 1] =
@@ -212,6 +219,10 @@ const MAINTENANCE_ROWS: [(&str, &str); 1] =
 
 /// O1's appended row (the 23rd), same spelling.
 const ONTOLOGY_ROWS: [(&str, &str); 1] = [("GET /ontology", "ontology_read_handler")];
+
+/// O2's appended row (the 24th), same spelling.
+const ONTOLOGY_TYPE_ROWS: [(&str, &str); 1] =
+    [("POST /ontology/types", "declare_ontology_type_handler")];
 
 /// §2.3 / §3.1: `ENGINE_ENDPOINTS` stays **11** (A2 adds no `CrudMethod`).
 const ENGINE_ENDPOINT_ROWS: usize = 11;
@@ -824,6 +835,9 @@ fn route_surface_is_closed_at_the_21_pinned_rows() {
     // **O1 (`ONTOLOGY-SURFACE`, 2026-12-11):** the ontology read row is the
     // 23rd path, appended after the maintenance row.
     pinned.extend(ONTOLOGY_ROWS.iter().map(|(vp, _)| *vp));
+    // **O2 (`ONTOLOGY-SURFACE`, 2026-12-11):** the ontology declaration row is the
+    // 24th path, appended after O1's read row.
+    pinned.extend(ONTOLOGY_TYPE_ROWS.iter().map(|(vp, _)| *vp));
     assert_eq!(
         pinned.len(),
         IN_FORCE_ROWS,

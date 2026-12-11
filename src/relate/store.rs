@@ -10,6 +10,10 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use crate::ontology::{
+    OntologyEntity, OntologyTypeDeclaration, OntologyVersionEntry, REGISTRY_SCHEMA_VERSION,
+    REGISTRY_TYPES_FIELD, REGISTRY_VERSIONS_FIELD,
+};
 use crate::{
     Alias, Authority, Authorship, AuthorshipSource, BlockedBy, CandidateFact, Community,
     CommunityContext, CommunityId, CommunityState, ConsistencyReferenceReport,
@@ -101,6 +105,17 @@ pub struct RelateStore {
     /// A readable-but-unsupported record is data inconsistency (`valid:false`);
     /// an unreadable one refuses the open (spec §6.4).
     ontology_errors: std::sync::Mutex<Vec<String>>,
+    /// O2 — the accepted custom-type declarations, loaded from the registry's
+    /// `types` JSON-text field at open and refreshed after each committed
+    /// declaration. The read surface never scans the graph (spec §2.6/§3.1).
+    ontology_types: std::sync::Mutex<Vec<OntologyTypeDeclaration>>,
+    /// O2 — the append-only version log, loaded/refreshed with the declarations
+    /// (spec §6.1).
+    ontology_versions: std::sync::Mutex<Vec<OntologyVersionEntry>>,
+    /// O2 — serializes declaration writers in this process so the cache update
+    /// after a commit is ordered; the read-modify-write itself is one relate
+    /// transaction, which is what maps a cross-thread race to `409 conflict`.
+    ontology_lock: std::sync::Mutex<()>,
 }
 
 /// The metadata a `:Change` row carries (the landed frame's fields).
@@ -135,6 +150,69 @@ pub struct ChangeRow {
     pub timestamp: String,
 }
 
+/// O2 — the outcome of a type declaration (spec §3.4). `Applied` is a committed
+/// mutation and carries the write's own commit bookmark; `Unchanged` is the
+/// content-identical repeat, which writes nothing and therefore has no token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OntologyDeclareOutcome {
+    Applied {
+        declaration: OntologyTypeDeclaration,
+        token: u64,
+    },
+    Unchanged {
+        declaration: OntologyTypeDeclaration,
+    },
+}
+
+/// The transaction's internal branch, before the commit decision.
+enum DeclarePlan {
+    Applied {
+        declaration: OntologyTypeDeclaration,
+        next_version: u64,
+        types: Vec<OntologyTypeDeclaration>,
+        versions: Vec<OntologyVersionEntry>,
+    },
+    Unchanged {
+        declaration: OntologyTypeDeclaration,
+    },
+}
+
+/// Parse a registry JSON-text array field. A missing/null field is the empty
+/// array (an O1 node); a malformed field is an unreadable registry and refuses
+/// the open (spec §6.4).
+fn parse_registry_json_array<T: serde::de::DeserializeOwned>(
+    raw: Option<&str>,
+    field: &str,
+) -> SpikeResult<Vec<T>> {
+    match raw {
+        None => Ok(Vec::new()),
+        Some("") => Ok(Vec::new()),
+        Some(text) => serde_json::from_str(text).map_err(|e| {
+            SpikeError::Relate(relate::Error::Semantic(format!(
+                "the ontology registry {field} field is unreadable: {e}"
+            )))
+        }),
+    }
+}
+
+/// Replace the in-memory declaration/version caches atomically-enough for the
+/// read surface (declarations are serialized by `ontology_lock`).
+fn replace_ontology_caches(
+    slot_types: &std::sync::Mutex<Vec<OntologyTypeDeclaration>>,
+    slot_versions: &std::sync::Mutex<Vec<OntologyVersionEntry>>,
+    types: Vec<OntologyTypeDeclaration>,
+    versions: Vec<OntologyVersionEntry>,
+) {
+    match slot_types.lock() {
+        Ok(mut guard) => *guard = types,
+        Err(poisoned) => *poisoned.into_inner() = types,
+    }
+    match slot_versions.lock() {
+        Ok(mut guard) => *guard = versions,
+        Err(poisoned) => *poisoned.into_inner() = versions,
+    }
+}
+
 impl RelateStore {
     pub fn open_memory(dim: usize) -> SpikeResult<Self> {
         let store = Self {
@@ -153,6 +231,9 @@ impl RelateStore {
                 crate::ontology::INITIAL_ONTOLOGY_VERSION,
             ),
             ontology_errors: std::sync::Mutex::new(Vec::new()),
+            ontology_types: std::sync::Mutex::new(Vec::new()),
+            ontology_versions: std::sync::Mutex::new(Vec::new()),
+            ontology_lock: std::sync::Mutex::new(()),
         };
         // Learn the live write epoch (schema-init commits have already consumed
         // relate sequences) before any change-aware mutation predicts one.
@@ -179,6 +260,9 @@ impl RelateStore {
                 crate::ontology::INITIAL_ONTOLOGY_VERSION,
             ),
             ontology_errors: std::sync::Mutex::new(Vec::new()),
+            ontology_types: std::sync::Mutex::new(Vec::new()),
+            ontology_versions: std::sync::Mutex::new(Vec::new()),
+            ontology_lock: std::sync::Mutex::new(()),
         };
         // Learn the live write epoch before predicting the first change seq.
         store.engine.probe_sequence()?;
@@ -193,12 +277,16 @@ impl RelateStore {
         Ok(store)
     }
 
-    /// O1 — load and validate the ontology registry from its `:Meta` node
+    /// O1/O2 — load and validate the ontology registry from its `:Meta` node
     /// (created idempotently by `init_schema` at every open, memory and
     /// durable). A missing or unreadable node is **corruption**: the open
     /// refuses, the durable-store precedent (spec §6.4). A readable node whose
     /// `registry_schema_version` is not this build's is **data inconsistency**:
     /// recorded in `errors` so the read surface answers `valid:false`.
+    ///
+    /// O2 adds the `types`/`versions` JSON-text fields; a malformed array is a
+    /// registry that cannot be read at all, so it refuses the open (fail closed,
+    /// §6.4), never silently serving a partial registry.
     fn load_ontology_registry(&self) -> SpikeResult<()> {
         let mut c = self.engine.connection()?;
         let mut p = BTreeMap::new();
@@ -209,7 +297,8 @@ impl RelateStore {
         let r = self.engine.write(
             &mut c,
             "MATCH (m:Meta {name: $name}) \
-             RETURN m.version AS version, m.registry_schema_version AS rsv",
+             RETURN m.version AS version, m.registry_schema_version AS rsv, \
+                    m.types AS types, m.versions AS versions",
             p,
         )?;
         let row = r.rows.first().ok_or_else(|| {
@@ -227,13 +316,22 @@ impl RelateStore {
             })?;
         let mut errors: Vec<String> = Vec::new();
         match as_i64(&row[1]) {
-            Some(rsv) if rsv == crate::ontology::REGISTRY_SCHEMA_VERSION as i64 => {}
+            Some(rsv) if rsv == REGISTRY_SCHEMA_VERSION as i64 => {}
             Some(rsv) => errors.push(format!(
                 "unsupported ontology registry schema version: expected {}, found {rsv}",
-                crate::ontology::REGISTRY_SCHEMA_VERSION
+                REGISTRY_SCHEMA_VERSION
             )),
             None => errors.push("the ontology registry schema version is unreadable".to_string()),
         }
+        let types: Vec<OntologyTypeDeclaration> =
+            parse_registry_json_array::<OntologyTypeDeclaration>(
+                as_str(&row[2]).as_deref(),
+                REGISTRY_TYPES_FIELD,
+            )?;
+        let versions: Vec<OntologyVersionEntry> = parse_registry_json_array::<OntologyVersionEntry>(
+            as_str(&row[3]).as_deref(),
+            REGISTRY_VERSIONS_FIELD,
+        )?;
         self.ontology_version
             .store(version, std::sync::atomic::Ordering::Release);
         let mut slot = match self.ontology_errors.lock() {
@@ -241,25 +339,231 @@ impl RelateStore {
             Err(poisoned) => poisoned.into_inner(),
         };
         *slot = errors;
+        replace_ontology_caches(
+            &self.ontology_types,
+            &self.ontology_versions,
+            types,
+            versions,
+        );
         Ok(())
     }
 
-    /// O1 — the ontology read surface (`GET /ontology`, spec §3.1): the
-    /// registry's version, validity and reserved built-ins. **No graph scan**:
-    /// the version/errors were loaded at open, and the built-ins are the one
-    /// in-repo reserved table (`crate::ontology`). Declarations are empty until
-    /// O2 lands a write route.
+    /// O1/O2 — the ontology read surface (`GET /ontology`, spec §3.1): the
+    /// registry's version, validity, reserved built-ins and accepted
+    /// declarations. **No graph scan**: the version/errors/declarations were
+    /// loaded at open and are refreshed by the declaration write path.
     pub fn ontology_registry(&self) -> crate::ontology::OntologyBody {
         let errors = match self.ontology_errors.lock() {
             Ok(guard) => guard.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
         };
-        crate::ontology::OntologyBody::empty(
+        let types = match self.ontology_types.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        let versions = match self.ontology_versions.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        crate::ontology::OntologyBody::from_parts(
             self.ontology_version
                 .load(std::sync::atomic::Ordering::Acquire),
             errors.is_empty(),
             errors,
+            &types,
+            &versions,
         )
+    }
+
+    /// O2 — declare a custom node/relationship type (spec §3.4/§3.5/§7 O2).
+    ///
+    /// The **validate → duplicate-check → append → version-bump** read-modify-
+    /// write runs in one relate transaction, so a concurrent declaration of the
+    /// same key is refused as `Error::Conflict` and mapped to `409 conflict`. The
+    /// identity branch is content-addressed: same `(entity, name)` + same content
+    /// hash is a no-op (no write, no version bump, no token), while a different
+    /// hash is the `409`.
+    pub fn declare_ontology_type(
+        &self,
+        entity: OntologyEntity,
+        name: &str,
+    ) -> SpikeResult<OntologyDeclareOutcome> {
+        let content_hash = crate::ontology::type_content_hash(entity, name);
+        self.declare_ontology_type_hashed(entity, name, &content_hash)
+    }
+
+    /// The transaction half of [`Self::declare_ontology_type`], lifted so the
+    /// conflict branch is reachable in tests without inventing a wire
+    /// definition term (the content hash is an input here; the wire computes it
+    /// from the natural key).
+    fn declare_ontology_type_hashed(
+        &self,
+        entity: OntologyEntity,
+        name: &str,
+        content_hash: &str,
+    ) -> SpikeResult<OntologyDeclareOutcome> {
+        let _guard = match self.ontology_lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let mut c = self.engine.connection()?;
+        c.begin()?;
+        let outcome = (|| -> SpikeResult<DeclarePlan> {
+            // Validation is the first step of the one transaction (spec §3.4):
+            // grammar then the reserved-name check, before any read/write.
+            crate::ontology::validate_type_name(name)
+                .map_err(|message| SpikeError::Store(StoreError::ValidationError(message)))?;
+            if crate::ontology::is_reserved_type_name(name) {
+                return Err(SpikeError::Store(StoreError::ValidationError(format!(
+                    "ontology type name {name:?} is reserved"
+                ))));
+            }
+            let mut p = BTreeMap::new();
+            p.insert(
+                "name".to_string(),
+                Value::String(crate::ontology::REGISTRY_META_NAME.into()),
+            );
+            let r = self.engine.write(
+                &mut c,
+                "MATCH (m:Meta {name: $name}) \
+                 RETURN m.version AS version, m.types AS types, m.versions AS versions",
+                p,
+            )?;
+            let row = r.rows.first().ok_or_else(|| {
+                SpikeError::Relate(relate::Error::Semantic(
+                    "the ontology registry metadata node is missing".into(),
+                ))
+            })?;
+            let current_version = as_i64(&row[0])
+                .filter(|v| *v >= 0)
+                .map(|v| v as u64)
+                .ok_or_else(|| {
+                    SpikeError::Relate(relate::Error::Semantic(
+                        "the ontology registry version is unreadable".into(),
+                    ))
+                })?;
+            let mut types: Vec<OntologyTypeDeclaration> =
+                parse_registry_json_array(as_str(&row[1]).as_deref(), REGISTRY_TYPES_FIELD)?;
+            let mut versions: Vec<OntologyVersionEntry> =
+                parse_registry_json_array(as_str(&row[2]).as_deref(), REGISTRY_VERSIONS_FIELD)?;
+            if let Some(existing) = types
+                .iter()
+                .find(|d| d.entity == entity && d.name == name)
+                .cloned()
+            {
+                return if existing.content_hash == content_hash {
+                    Ok(DeclarePlan::Unchanged {
+                        declaration: existing,
+                    })
+                } else {
+                    Err(SpikeError::Store(StoreError::ConflictError))
+                };
+            }
+            let next = current_version.saturating_add(1);
+            let at = now();
+            let declaration = OntologyTypeDeclaration {
+                entity,
+                name: name.to_string(),
+                content_hash: content_hash.to_string(),
+                version: next,
+                at: at.clone(),
+            };
+            types.push(declaration.clone());
+            versions.push(OntologyVersionEntry {
+                version: next,
+                op: "add".to_string(),
+                entity,
+                name: name.to_string(),
+                at,
+                content_hash: content_hash.to_string(),
+            });
+            let types_json = serde_json::to_string(&types).map_err(|e| {
+                SpikeError::Relate(relate::Error::Semantic(format!(
+                    "the ontology declarations do not serialize: {e}"
+                )))
+            })?;
+            let versions_json = serde_json::to_string(&versions).map_err(|e| {
+                SpikeError::Relate(relate::Error::Semantic(format!(
+                    "the ontology version log does not serialize: {e}"
+                )))
+            })?;
+            let mut w = BTreeMap::new();
+            w.insert(
+                "name".to_string(),
+                Value::String(crate::ontology::REGISTRY_META_NAME.into()),
+            );
+            w.insert("version".to_string(), Value::Int(next as i64));
+            w.insert("types".to_string(), Value::String(types_json.into()));
+            w.insert("versions".to_string(), Value::String(versions_json.into()));
+            self.engine.write(
+                &mut c,
+                "MATCH (m:Meta {name: $name}) \
+                 SET m.version = $version, m.types = $types, m.versions = $versions",
+                w,
+            )?;
+            Ok(DeclarePlan::Applied {
+                declaration,
+                next_version: next,
+                types,
+                versions,
+            })
+        })();
+        match outcome {
+            Ok(DeclarePlan::Unchanged { declaration }) => {
+                // A no-op is a read of the existing declaration: nothing was
+                // written, so nothing commits and no token is produced.
+                let _ = c.rollback();
+                Ok(OntologyDeclareOutcome::Unchanged { declaration })
+            }
+            Ok(DeclarePlan::Applied {
+                declaration,
+                next_version,
+                types,
+                versions,
+            }) => {
+                let bookmark = self.commit(&mut c)?;
+                self.engine.record_bookmark(bookmark.clone());
+                let token = bookmark
+                    .as_deref()
+                    .and_then(RelateEngine::commit_seq_of)
+                    // Defensive: a commit with writes should publish a bookmark;
+                    // the version is a decimal, monotone fallback (never a feed
+                    // cursor — spec §3.4).
+                    .unwrap_or(next_version);
+                self.ontology_version
+                    .store(next_version, std::sync::atomic::Ordering::Release);
+                replace_ontology_caches(
+                    &self.ontology_types,
+                    &self.ontology_versions,
+                    types,
+                    versions,
+                );
+                Ok(OntologyDeclareOutcome::Applied { declaration, token })
+            }
+            Err(e) => {
+                let _ = c.rollback();
+                Err(e)
+            }
+        }
+    }
+
+    /// O2 test seam (no production caller): seed one declaration with an
+    /// explicit content hash, so the "same key, different definition ⇒ 409"
+    /// branch is reachable without adding a definition term to the wire
+    /// contract. Mirrors `fail_next_commit_for_test`'s `#[doc(hidden)]` shape.
+    #[doc(hidden)]
+    pub fn seed_ontology_type_for_test(
+        &self,
+        entity: OntologyEntity,
+        name: &str,
+        content_hash: &str,
+    ) -> SpikeResult<()> {
+        match self.declare_ontology_type_hashed(entity, name, content_hash)? {
+            OntologyDeclareOutcome::Applied { .. } => Ok(()),
+            OntologyDeclareOutcome::Unchanged { .. } => Err(SpikeError::Store(
+                StoreError::ValidationError("the seeded declaration already exists".into()),
+            )),
+        }
     }
 
     fn restore_change_meta(&self) -> SpikeResult<()> {

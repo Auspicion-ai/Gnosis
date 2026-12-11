@@ -45,10 +45,15 @@ use gnosis::wire::envelope::Envelope;
 // encoders, the four §3.4 wire bodies and its own method discriminator. The
 // `authorship` argument rides each request's `args` as a sibling of `caller`
 // (§3.2), so no new configuration read and no new dependency is owed.
+use gnosis::ontology::OntologyEntity;
 use gnosis::wire::graph::{
     decode_override_request, encode_override_error, encode_override_response_with_token,
     override_result_value, CommunityWireBody, FactWireBody, OverrideMethod, OverrideRequestArgs,
     ResolutionResultWireBody,
+};
+use gnosis::wire::ontology::{
+    decode_ontology_request, encode_ontology_applied, encode_ontology_error, encode_ontology_noop,
+    ontology_result_value, OntologyMethod, OntologyRequestArgs,
 };
 use gnosis::wire::sse::encode_event;
 use gnosis::wire::status::health;
@@ -97,10 +102,77 @@ async fn engine_maintenance_handler(State(store): State<AppState>) -> Response {
 /// no envelope, no `schemaVersion`), status **200**, no request body and no
 /// graph scan. Transport authentication applies through the one outermost layer
 /// (§3.3); policy authorization stays shell-side. The body is the registry's
-/// version/validity plus the reserved built-ins; declaration arrays are empty in
-/// O1 (no write route exists yet).
+/// version/validity, the reserved built-ins and the accepted declarations.
 async fn ontology_read_handler(State(store): State<AppState>) -> Response {
     (StatusCode::OK, Json(store.ontology_registry())).into_response()
+}
+
+/// Map an ontology `StoreError` through the landed §11 table, in the family's
+/// `{method, error: {code, message}}` envelope.
+fn ontology_error_response(method: OntologyMethod, e: &StoreError) -> Response {
+    let (status, _) = server_status(e).unwrap_or((500, ""));
+    let env = encode_ontology_error(method, e.clone());
+    (
+        StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+        Json(env),
+    )
+        .into_response()
+}
+
+/// O2 (`docs/specs/ontology-surface-spec.md` §3.1 row 24, §3.4/§3.5) —
+/// `POST /ontology/types` (`declareOntologyType`).
+///
+/// A valid new declaration commits inside one relate transaction and renders the
+/// token-carrying mutating envelope (`resultVersion: 2` + a decimal
+/// `commitToken`). An identical redeclaration renders the **read-only** shape
+/// (`applied:false`, no `resultVersion`, no `commitToken`) because nothing was
+/// written. A same-key/different-content repeat is **409 `conflict`**; a bad
+/// entity or name grammar is **400 `validation_error`**; an absent `caller` or a
+/// malformed envelope is **400 `invalid_envelope`**; an unknown method is the
+/// closed decode outcome.
+///
+/// **No `/changes` frame is emitted** (§3.4): the token is the declaration
+/// transaction's own write bookmark, **not** a feed cursor. The ontology is
+/// global (Q2), so the change feed never carries a declaration; a consumer polls
+/// `GET /ontology`, exactly as it polls the status route.
+async fn declare_ontology_type_handler(State(store): State<AppState>, body: String) -> Response {
+    let env = match Envelope::from_json(&body) {
+        Ok(env) => env,
+        Err(e) => return decode_error_response(&e),
+    };
+    let (method, args) = match decode_ontology_request(&env) {
+        Ok(x) => x,
+        Err(e) => return decode_error_response(&e),
+    };
+    let (entity, name) = match args {
+        OntologyRequestArgs::DeclareOntologyType { entity, name } => (entity, name),
+    };
+    let entity = match OntologyEntity::from_wire(&entity) {
+        Some(entity) => entity,
+        None => {
+            return ontology_error_response(
+                method,
+                &StoreError::ValidationError(format!(
+                    "unknown ontology entity {entity:?}: expected \"node\" or \"relationship\""
+                )),
+            )
+        }
+    };
+    match store.declare_ontology_type(entity, &name) {
+        Ok(gnosis::relate::OntologyDeclareOutcome::Applied { declaration, token }) => {
+            let result = ontology_result_value(&declaration);
+            (
+                StatusCode::OK,
+                Json(encode_ontology_applied(method, result, token)),
+            )
+                .into_response()
+        }
+        Ok(gnosis::relate::OntologyDeclareOutcome::Unchanged { declaration }) => {
+            let result = ontology_result_value(&declaration);
+            (StatusCode::OK, Json(encode_ontology_noop(method, result))).into_response()
+        }
+        Err(e) => ontology_error_response(method, &e),
+    }
 }
 
 /// Parse the `--port <port>` CLI arg (default 8080). The bind address is fixed
@@ -993,6 +1065,13 @@ fn router(store: Arc<Store>) -> Router {
         // registration moves. GET-only, its OWN distinct handler defined outside
         // the counted span, so a wrong-verb probe answers **405** on a known path.
         .route("/ontology", get(ontology_read_handler))
+        // O2 (`docs/specs/ontology-surface-spec.md` §3.1 row 24) — the ontology
+        // declaration route, APPENDED as the **21st** registration so no
+        // pre-growth registration moves. POST-only, its OWN distinct handler
+        // defined outside the counted span, so a wrong-verb probe answers **405**
+        // on a known path. A declaration commits a write bookmark but emits **no**
+        // `/changes` frame (§3.4).
+        .route("/ontology/types", post(declare_ontology_type_handler))
         .with_state(store)
 }
 

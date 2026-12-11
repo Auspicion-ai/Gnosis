@@ -30,7 +30,7 @@ mod wire;
 
 pub use lexical::LexicalIndex;
 pub use port::PortStore;
-pub use store::{ChangeRow, RelateStore};
+pub use store::{ChangeRow, OntologyDeclareOutcome, RelateStore};
 pub use wire::{
     change_frame, cursor_frame, handle as wire_handle, handle_async as wire_handle_async,
     WireResponse,
@@ -175,7 +175,7 @@ impl RelateEngine {
         // open (memory and durable), so a durable reopen keeps the stored version.
         c.query(&format!(
             "MERGE (m:Meta {{name: '{}'}}) ON CREATE SET m.version = {}, \
-             m.registry_schema_version = {}",
+             m.registry_schema_version = {}, m.types = '[]', m.versions = '[]'",
             crate::ontology::REGISTRY_META_NAME,
             crate::ontology::INITIAL_ONTOLOGY_VERSION,
             crate::ontology::REGISTRY_SCHEMA_VERSION

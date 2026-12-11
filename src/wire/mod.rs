@@ -16,6 +16,11 @@ pub mod error;
 // **separate family** from `CrudMethod` (§3.1): `ENGINE_ENDPOINTS` stays 11 and
 // no `CrudMethod` variant is added.
 pub mod graph;
+// O2 (`docs/specs/ontology-surface-spec.md` §3.1 row 24) — the ontology
+// declaration family: `declareOntologyType` (one method), its camelCase args,
+// the applied/no-op envelope codecs and the error codec. A separate family from
+// `CrudMethod`/`OverrideMethod`: `ENGINE_ENDPOINTS` stays 11.
+pub mod ontology;
 // §7.2 P2 U2 — the shared `ragQuery` decode seam (RED-stage stub).
 pub mod query;
 pub mod sse;
@@ -28,6 +33,13 @@ pub use self::graph::{
     decode_override_request, encode_override_error, encode_override_response_with_token,
     override_result_value, OverrideAuthorship, OverrideMethod, OverrideRequestArgs,
     OVERRIDE_ENDPOINTS,
+};
+// O2 (`docs/specs/ontology-surface-spec.md` §3.1 row 24) — the ontology
+// declaration family's decoder, applied/no-op response codecs, error codec and
+// method discriminator.
+pub use self::ontology::{
+    decode_ontology_request, encode_ontology_applied, encode_ontology_error, encode_ontology_noop,
+    ontology_result_value, DeclareOntologyTypeArgs, OntologyMethod, OntologyRequestArgs,
 };
 pub use self::query::{
     decode_query_request, encode_result_checked, request_decode_code, request_decode_message,

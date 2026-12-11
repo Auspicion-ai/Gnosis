@@ -93,6 +93,11 @@ pub fn request_decode_status(e: &DecodeError) -> Option<u16> {
 /// (`docs/specs/ontology-surface-spec.md` §3.1). Rows 1–22 keep their positions
 /// and bytes; the `22`-row census in the moved suites is this unit's dated
 /// record.
+///
+/// **O2 (`ONTOLOGY-SURFACE`, 2026-12-11)** appends the **24th** row —
+/// `POST /ontology/types` -> `declare_ontology_type_handler`, the custom-type
+/// declaration surface (spec §3.1 row 24). Rows 1–23 keep their positions and
+/// bytes; the `23`-row census in the moved suites is this unit's dated record.
 pub fn route_bijection() -> &'static [(&'static str, &'static str)] {
     &[
         // 11 CRUD paths (verbatim from P1a `ENGINE_ENDPOINTS`).
@@ -140,5 +145,14 @@ pub fn route_bijection() -> &'static [(&'static str, &'static str)] {
         // inside the bin's `fn router`. The body is the registry only (plain
         // `application/json`, no envelope, no graph scan).
         ("GET /ontology", "ontology_read_handler"),
+        // **O2 (`docs/specs/ontology-surface-spec.md` §3.1 row 24)** — the custom
+        // type declaration surface, APPENDED as the **24th** row so rows 1–23
+        // keep their positions and bytes. POST-only, its own distinct handler
+        // (`declare_ontology_type_handler`) and registered with a **21st**
+        // `.route(` inside the bin's `fn router`. The body is the F2 envelope with
+        // `payload.method = "declareOntologyType"`; an applied declaration is a
+        // committed mutation with a commit bookmark, an identical redeclaration is
+        // the read-only no-op shape, and **no `/changes` frame is emitted** (§3.4).
+        ("POST /ontology/types", "declare_ontology_type_handler"),
     ]
 }
