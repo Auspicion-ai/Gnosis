@@ -902,3 +902,20 @@ file; only then may the user authorize O1.
   the vendored `relate/relate/relate-model`, `-executor` (catalog/props),
   `-ontology` (model) and `-executor/src/exec/procedures/ontology.rs`, and the
   named tests.
+
+## 9.1 Decisions (2026-12-11) — Q1–Q6 resolved
+
+The user accepted all six recommendations; they are now the contract:
+
+| Q | Decision (in force) |
+|---|---|
+| Q1 | Types match `^[A-Z][A-Za-z0-9]{0,63}$`, case-sensitive; properties match `^[a-z][a-z0-9_]{0,62}$`; the annotation label derives from the type (`Ont_<type>`). Immutable once data exists. |
+| Q2 | **One global registry per engine store** (schema, not content); no per-wiki scope key, no second version axis. |
+| Q3 | **Per-type properties only**; a type with no properties is legal; a global property layer is deferred. |
+| Q4 | **Tombstone-first** deletion; a hard remove is a separate breaking migration and only after zero instances. |
+| Q5 | `caller` is required; the A1 `{source, authority}` provenance is **optional** in v1 (no equality guard). |
+| Q6 | Custom types are **not** added to the `filters` grammar in v1; typed reads use `GET /ontology/instances`. |
+
+The gate-1 verdict stands (`APPROVE-WITH-CONDITIONS`); conditions C-1…C-9 are the
+units' acceptance criteria, and **O1 is the first unit**. No unit's code is yet
+authorized by this record.
