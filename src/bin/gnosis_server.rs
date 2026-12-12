@@ -45,10 +45,18 @@ use gnosis::wire::envelope::Envelope;
 // encoders, the four §3.4 wire bodies and its own method discriminator. The
 // `authorship` argument rides each request's `args` as a sibling of `caller`
 // (§3.2), so no new configuration read and no new dependency is owed.
+use gnosis::ontology::{
+    parse_edge_key_wire, OntologyConstraintKind, OntologyEntity, OntologyIdentity,
+    OntologyValueType,
+};
 use gnosis::wire::graph::{
     decode_override_request, encode_override_error, encode_override_response_with_token,
     override_result_value, CommunityWireBody, FactWireBody, OverrideMethod, OverrideRequestArgs,
     ResolutionResultWireBody,
+};
+use gnosis::wire::ontology::{
+    decode_ontology_request, encode_ontology_applied, encode_ontology_error, encode_ontology_noop,
+    ontology_result_value, OntologyMethod, OntologyRequestArgs,
 };
 use gnosis::wire::sse::encode_event;
 use gnosis::wire::status::health;
@@ -87,6 +95,375 @@ async fn engine_maintenance_handler(State(store): State<AppState>) -> Response {
                 body,
             )
                 .into_response()
+        }
+        Err(e) => transport_error_response(&e),
+    }
+}
+
+/// O1 (`docs/specs/ontology-surface-spec.md` §3.1/§3.2) — `GET /ontology`: the
+/// ontology registry read surface. **Plain JSON** (`application/json` exactly,
+/// no envelope, no `schemaVersion`), status **200**, no request body and no
+/// graph scan. Transport authentication applies through the one outermost layer
+/// (§3.3); policy authorization stays shell-side. The body is the registry's
+/// version/validity, the reserved built-ins and the accepted declarations.
+async fn ontology_read_handler(State(store): State<AppState>) -> Response {
+    (StatusCode::OK, Json(store.ontology_registry())).into_response()
+}
+
+/// Map an ontology `StoreError` through the landed §11 table, in the family's
+/// `{method, error: {code, message}}` envelope.
+fn ontology_error_response(method: OntologyMethod, e: &StoreError) -> Response {
+    let (status, _) = server_status(e).unwrap_or((500, ""));
+    let env = encode_ontology_error(method, e.clone());
+    (
+        StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+        Json(env),
+    )
+        .into_response()
+}
+
+/// O2 (`docs/specs/ontology-surface-spec.md` §3.1 row 24, §3.4/§3.5) —
+/// `POST /ontology/types` (`declareOntologyType`).
+///
+/// A valid new declaration commits inside one relate transaction and renders the
+/// token-carrying mutating envelope (`resultVersion: 2` + a decimal
+/// `commitToken`). An identical redeclaration renders the **read-only** shape
+/// (`applied:false`, no `resultVersion`, no `commitToken`) because nothing was
+/// written. A same-key/different-content repeat is **409 `conflict`**; a bad
+/// entity or name grammar is **400 `validation_error`**; an absent `caller` or a
+/// malformed envelope is **400 `invalid_envelope`**; an unknown method is the
+/// closed decode outcome.
+///
+/// **No `/changes` frame is emitted** (§3.4): the token is the declaration
+/// transaction's own write bookmark, **not** a feed cursor. The ontology is
+/// global (Q2), so the change feed never carries a declaration; a consumer polls
+/// `GET /ontology`, exactly as it polls the status route.
+async fn declare_ontology_type_handler(State(store): State<AppState>, body: String) -> Response {
+    let env = match Envelope::from_json(&body) {
+        Ok(env) => env,
+        Err(e) => return decode_error_response(&e),
+    };
+    let (method, args) = match decode_ontology_request(&env) {
+        Ok(x) => x,
+        Err(e) => return decode_error_response(&e),
+    };
+    let (entity, name) = match args {
+        OntologyRequestArgs::DeclareOntologyType { entity, name } => (entity, name),
+        _ => {
+            return ontology_error_response(
+                method,
+                &StoreError::ValidationError("the request method does not match the route".into()),
+            )
+        }
+    };
+    let entity = match OntologyEntity::from_wire(&entity) {
+        Some(entity) => entity,
+        None => {
+            return ontology_error_response(
+                method,
+                &StoreError::ValidationError(format!(
+                    "unknown ontology entity {entity:?}: expected \"node\" or \"relationship\""
+                )),
+            )
+        }
+    };
+    match store.declare_ontology_type(entity, &name) {
+        Ok(gnosis::relate::OntologyDeclareOutcome::Applied { declaration, token }) => {
+            let result = ontology_result_value(&declaration);
+            (
+                StatusCode::OK,
+                Json(encode_ontology_applied(method, result, token)),
+            )
+                .into_response()
+        }
+        Ok(gnosis::relate::OntologyDeclareOutcome::Unchanged { declaration }) => {
+            let result = ontology_result_value(&declaration);
+            (StatusCode::OK, Json(encode_ontology_noop(method, result))).into_response()
+        }
+        Err(e) => ontology_error_response(method, &e),
+    }
+}
+
+/// O3 (`docs/specs/ontology-surface-spec.md` §3.1 row 25, §4.2/§3.4) —
+/// `POST /ontology/properties` (`declareOntologyProperty`).
+///
+/// An accepted declaration commits inside one relate transaction and renders
+/// the token-carrying mutating envelope; an identical redeclaration is the
+/// read-only no-op shape; a changed definition is `409 conflict`; an unknown
+/// value type / type / name grammar is `400 validation_error`. No `/changes`
+/// frame is emitted (§3.4).
+async fn declare_ontology_property_handler(
+    State(store): State<AppState>,
+    body: String,
+) -> Response {
+    let env = match Envelope::from_json(&body) {
+        Ok(env) => env,
+        Err(e) => return decode_error_response(&e),
+    };
+    let (method, args) = match decode_ontology_request(&env) {
+        Ok(x) => x,
+        Err(e) => return decode_error_response(&e),
+    };
+    let (entity, type_name, name, value_type, required, default) = match args {
+        OntologyRequestArgs::DeclareOntologyProperty {
+            entity,
+            type_name,
+            name,
+            value_type,
+            required,
+            default,
+        } => (entity, type_name, name, value_type, required, default),
+        _ => {
+            return ontology_error_response(
+                method,
+                &StoreError::ValidationError("the request method does not match the route".into()),
+            )
+        }
+    };
+    let entity = match OntologyEntity::from_wire(&entity) {
+        Some(entity) => entity,
+        None => {
+            return ontology_error_response(
+                method,
+                &StoreError::ValidationError(format!(
+                    "unknown ontology entity {entity:?}: expected \"node\" or \"relationship\""
+                )),
+            )
+        }
+    };
+    let value_type = match OntologyValueType::from_wire(&value_type) {
+        Some(value_type) => value_type,
+        None => {
+            return ontology_error_response(
+                method,
+                &StoreError::ValidationError(format!("unknown ontology value type {value_type:?}")),
+            )
+        }
+    };
+    match store.declare_ontology_property(entity, &type_name, &name, value_type, required, default)
+    {
+        Ok(gnosis::relate::OntologyPropertyDeclareOutcome::Applied { declaration, token }) => {
+            let result = ontology_result_value(&declaration);
+            (
+                StatusCode::OK,
+                Json(encode_ontology_applied(method, result, token)),
+            )
+                .into_response()
+        }
+        Ok(gnosis::relate::OntologyPropertyDeclareOutcome::Unchanged { declaration }) => {
+            let result = ontology_result_value(&declaration);
+            (StatusCode::OK, Json(encode_ontology_noop(method, result))).into_response()
+        }
+        Err(e) => ontology_error_response(method, &e),
+    }
+}
+
+/// O4 (`docs/specs/ontology-surface-spec.md` §3.1 row 26, §5.1–§5.6) —
+/// `POST /ontology/constraints` (`declareOntologyConstraint`).
+///
+/// An accepted declaration commits inside one relate transaction (the registry
+/// write and the label-scoped `CREATE CONSTRAINT`), rendering the
+/// token-carrying mutating envelope. An identical redeclaration is the
+/// read-only no-op shape (no commit, no token, no version bump). A same-name or
+/// same-key different declaration is `409 conflict`; a reserved/undeclared
+/// type or property, a list property under `unique`/`key`, an invalid kind and
+/// a §5.6 existing-data violation are `400 validation_error`. No `/changes`
+/// frame is emitted (§3.4).
+async fn declare_ontology_constraint_handler(
+    State(store): State<AppState>,
+    body: String,
+) -> Response {
+    let env = match Envelope::from_json(&body) {
+        Ok(env) => env,
+        Err(e) => return decode_error_response(&e),
+    };
+    let (method, args) = match decode_ontology_request(&env) {
+        Ok(x) => x,
+        Err(e) => return decode_error_response(&e),
+    };
+    let (entity, type_name, property, kind) = match args {
+        OntologyRequestArgs::DeclareOntologyConstraint {
+            entity,
+            type_name,
+            property,
+            kind,
+        } => (entity, type_name, property, kind),
+        _ => {
+            return ontology_error_response(
+                method,
+                &StoreError::ValidationError("the request method does not match the route".into()),
+            )
+        }
+    };
+    let entity = match OntologyEntity::from_wire(&entity) {
+        Some(entity) => entity,
+        None => {
+            return ontology_error_response(
+                method,
+                &StoreError::ValidationError(format!(
+                    "unknown ontology entity {entity:?}: expected \"node\" or \"relationship\""
+                )),
+            )
+        }
+    };
+    let kind = match OntologyConstraintKind::from_wire(&kind) {
+        Some(kind) => kind,
+        None => {
+            return ontology_error_response(
+                method,
+                &StoreError::ValidationError(format!(
+                    "unknown ontology constraint kind {kind:?}: expected \"unique\", \"exists\" or \"key\""
+                )),
+            )
+        }
+    };
+    match store.declare_ontology_constraint(entity, &type_name, &property, kind) {
+        Ok(gnosis::relate::OntologyConstraintDeclareOutcome::Applied { declaration, token }) => {
+            let result = ontology_result_value(&declaration);
+            (
+                StatusCode::OK,
+                Json(encode_ontology_applied(method, result, token)),
+            )
+                .into_response()
+        }
+        Ok(gnosis::relate::OntologyConstraintDeclareOutcome::Unchanged { declaration }) => {
+            let result = ontology_result_value(&declaration);
+            (StatusCode::OK, Json(encode_ontology_noop(method, result))).into_response()
+        }
+        Err(e) => ontology_error_response(method, &e),
+    }
+}
+
+/// O3 (`docs/specs/ontology-surface-spec.md` §3.1 row 28, §4.4) —
+/// `POST /ontology/instances` (`assignOntologyInstance`).
+///
+/// Every successful call is its own commit with its own `commitToken` (an
+/// at-least-once write, never a no-op branch, §3.4). A refusal writes nothing
+/// and returns no token. The method writes a type-scoped annotation record
+/// keyed by identity, never `n.kind`/`e.kind`.
+async fn assign_ontology_instance_handler(State(store): State<AppState>, body: String) -> Response {
+    let env = match Envelope::from_json(&body) {
+        Ok(env) => env,
+        Err(e) => return decode_error_response(&e),
+    };
+    let (method, args) = match decode_ontology_request(&env) {
+        Ok(x) => x,
+        Err(e) => return decode_error_response(&e),
+    };
+    let (entity, type_name, document_id, node_id, edge_key, properties) = match args {
+        OntologyRequestArgs::AssignOntologyInstance {
+            entity,
+            type_name,
+            document_id,
+            node_id,
+            edge_key,
+            properties,
+        } => (
+            entity,
+            type_name,
+            document_id,
+            node_id,
+            edge_key,
+            properties,
+        ),
+        _ => {
+            return ontology_error_response(
+                method,
+                &StoreError::ValidationError("the request method does not match the route".into()),
+            )
+        }
+    };
+    let entity = match OntologyEntity::from_wire(&entity) {
+        Some(entity) => entity,
+        None => {
+            return ontology_error_response(
+                method,
+                &StoreError::ValidationError(format!(
+                    "unknown ontology entity {entity:?}: expected \"node\" or \"relationship\""
+                )),
+            )
+        }
+    };
+    let identity = match entity {
+        OntologyEntity::Node => match (document_id, node_id) {
+            (Some(document_id), Some(node_id)) => OntologyIdentity::Node {
+                document_id,
+                node_id,
+            },
+            _ => {
+                return ontology_error_response(
+                    method,
+                    &StoreError::ValidationError(
+                        "a node instance requires documentId and nodeId".into(),
+                    ),
+                )
+            }
+        },
+        OntologyEntity::Relationship => match edge_key {
+            Some(edge_key) => match parse_edge_key_wire(&edge_key) {
+                Ok(edge) => OntologyIdentity::Relationship(edge),
+                Err(message) => {
+                    return ontology_error_response(method, &StoreError::ValidationError(message))
+                }
+            },
+            None => {
+                return ontology_error_response(
+                    method,
+                    &StoreError::ValidationError("a relationship instance requires edgeKey".into()),
+                )
+            }
+        },
+    };
+    match store.assign_ontology_instance(entity, &type_name, &identity, &properties) {
+        Ok(outcome) => {
+            let result = outcome.instance.to_wire();
+            (
+                StatusCode::OK,
+                Json(encode_ontology_applied(method, result, outcome.token)),
+            )
+                .into_response()
+        }
+        Err(e) => ontology_error_response(method, &e),
+    }
+}
+
+/// O3 (`docs/specs/ontology-surface-spec.md` §3.1 row 27/§4.5) —
+/// `GET /ontology/instances`. Plain JSON (`application/json`), the page shape
+/// `{items,total,page,pageSize}`. `type` is required; `page`/`pageSize` carry
+/// the `listDocuments` bounds rule; optional identity filters are
+/// `documentId`/`nodeId`; an unknown param is ignored (the U4 rule).
+async fn list_ontology_instances_handler(
+    State(store): State<AppState>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let type_name = match params.get("type") {
+        Some(type_name) if !type_name.is_empty() => type_name.clone(),
+        _ => {
+            return transport_error_response(&StoreError::ValidationError(
+                "the \"type\" query parameter is required".to_string(),
+            ))
+        }
+    };
+    let page = params.get("page").and_then(|p| p.parse::<u64>().ok());
+    let page_size = params.get("pageSize").and_then(|p| p.parse::<u64>().ok());
+    let page = page.unwrap_or(1);
+    let page_size = page_size.unwrap_or(20);
+    if page < 1 || !(1..=100).contains(&page_size) {
+        return transport_error_response(&StoreError::ValidationError(
+            "page must be >= 1 and page_size must be in 1..=100".to_string(),
+        ));
+    }
+    let document_id = params.get("documentId").map(String::as_str);
+    let node_id = params.get("nodeId").map(String::as_str);
+    match store.list_ontology_instances(&type_name, page, page_size, document_id, node_id) {
+        Ok((items, total)) => {
+            let body = gnosis::ontology::OntologyInstancePage {
+                items: items.iter().map(|item| item.to_wire()).collect(),
+                total,
+                page,
+                page_size,
+            };
+            (StatusCode::OK, Json(body)).into_response()
         }
         Err(e) => transport_error_response(&e),
     }
@@ -553,7 +930,7 @@ async fn engine_status_handler(State(store): State<AppState>) -> Response {
     // write path + its handle's health, derived here beside the status read (the
     // same read-time manner as the six flags; never a stored mask, never a
     // function of `state`).
-    let report = health(&status);
+    let report = health(&status, &store.ontology_status());
     (StatusCode::OK, Json(report)).into_response()
 }
 
@@ -977,6 +1354,42 @@ fn router(store: Arc<Store>) -> Router {
         // outside `boot_region`), so a wrong-verb probe answers **405** on a known
         // path (§4.1's per-row precedent).
         .route("/engine/maintenance", post(engine_maintenance_handler))
+        // O1 (`docs/specs/ontology-surface-spec.md` §3.1) — the ontology read
+        // route, APPENDED as the **20th** registration so no pre-growth
+        // registration moves. GET-only, its OWN distinct handler defined outside
+        // the counted span, so a wrong-verb probe answers **405** on a known path.
+        .route("/ontology", get(ontology_read_handler))
+        // O2 (`docs/specs/ontology-surface-spec.md` §3.1 row 24) — the ontology
+        // declaration route, APPENDED as the **21st** registration so no
+        // pre-growth registration moves. POST-only, its OWN distinct handler
+        // defined outside the counted span, so a wrong-verb probe answers **405**
+        // on a known path. A declaration commits a write bookmark but emits **no**
+        // `/changes` frame (§3.4).
+        .route("/ontology/types", post(declare_ontology_type_handler))
+        // O3 (`docs/specs/ontology-surface-spec.md` §3.1 rows 25/27/28) — the
+        // property-declaration and instance rows, APPENDED after O2's row so
+        // rows 1–24 keep their positions and bytes. Three registrations (the
+        // instances path carries two verbs, registered separately; axum merges
+        // them) make the in-force registration count 25 for 28 rows (O4 inserts
+        // the constraint route between them, a 25th registration).
+        .route(
+            "/ontology/properties",
+            post(declare_ontology_property_handler),
+        )
+        // O4 (`docs/specs/ontology-surface-spec.md` §3.1 row 26) — the
+        // constraint declaration route, inserted at its numeric path position
+        // between the property and instance rows, so the O3 registrations keep
+        // their identities. POST-only, its OWN distinct handler; it compiles a
+        // label-scoped relate constraint and exposes **no drop route** (§5.4).
+        .route(
+            "/ontology/constraints",
+            post(declare_ontology_constraint_handler),
+        )
+        .route("/ontology/instances", get(list_ontology_instances_handler))
+        .route(
+            "/ontology/instances",
+            post(assign_ontology_instance_handler),
+        )
         .with_state(store)
 }
 

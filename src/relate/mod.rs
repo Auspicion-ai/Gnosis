@@ -30,7 +30,10 @@ mod wire;
 
 pub use lexical::LexicalIndex;
 pub use port::PortStore;
-pub use store::{ChangeRow, RelateStore};
+pub use store::{
+    ChangeRow, OntologyConstraintDeclareOutcome, OntologyDeclareOutcome,
+    OntologyInstanceWriteOutcome, OntologyPropertyDeclareOutcome, RelateStore,
+};
 pub use wire::{
     change_frame, cursor_frame, handle as wire_handle, handle_async as wire_handle_async,
     WireResponse,
@@ -159,20 +162,28 @@ impl RelateEngine {
     /// is the dense leg (the lexical leg is the tantivy sidecar).
     fn init_schema(&self) -> SpikeResult<()> {
         let mut c = self.db.connect()?;
-        c.query(
-            "CREATE CONSTRAINT wiki_id IF NOT EXISTS FOR (w:Wiki) REQUIRE w.wiki_id IS UNIQUE",
-        )?;
-        c.query("CREATE CONSTRAINT doc_id IF NOT EXISTS FOR (d:Doc) REQUIRE d.doc_id IS UNIQUE")?;
-        c.query("CREATE CONSTRAINT node_key IF NOT EXISTS FOR (n:N) REQUIRE n.key IS UNIQUE")?;
-        c.query(
-            "CREATE CONSTRAINT community_id IF NOT EXISTS FOR (c:Community) \
-             REQUIRE c.community_id IS UNIQUE",
-        )?;
-        c.query("CREATE CONSTRAINT alias_key IF NOT EXISTS FOR (a:Alias) REQUIRE a.key IS UNIQUE")?;
-        c.query(
-            "CREATE CONSTRAINT canonical_key IF NOT EXISTS FOR (c:Canonical) REQUIRE c.key IS UNIQUE",
-        )?;
-        c.query("CREATE CONSTRAINT fact_uid IF NOT EXISTS FOR (f:Fact) REQUIRE f.uid IS UNIQUE")?;
+        // O1 (spec §5.5): the seven init-time constraints are compiled from the
+        // ONE in-repo source (`crate::ontology::INIT_CONSTRAINTS`), so an eighth
+        // name is impossible to add here without moving the registry's table and
+        // reddening the reservation test. Names, labels and properties are
+        // byte-identical to the landed seven.
+        for (name, label, property) in crate::ontology::INIT_CONSTRAINTS {
+            c.query(&format!(
+                "CREATE CONSTRAINT {name} IF NOT EXISTS FOR (n:{label}) \
+                 REQUIRE n.{property} IS UNIQUE"
+            ))?;
+        }
+        // O1 (spec §2.3/§7): the ontology registry's metadata node, following the
+        // adapter's `:Meta` auxiliary-label pattern. Created idempotently at every
+        // open (memory and durable), so a durable reopen keeps the stored version.
+        c.query(&format!(
+            "MERGE (m:Meta {{name: '{}'}}) ON CREATE SET m.version = {}, \
+             m.registry_schema_version = {}, m.types = '[]', m.properties = '[]', \
+             m.constraints = '[]', m.versions = '[]'",
+            crate::ontology::REGISTRY_META_NAME,
+            crate::ontology::INITIAL_ONTOLOGY_VERSION,
+            crate::ontology::REGISTRY_SCHEMA_VERSION
+        ))?;
         // Kept only for the D-6(b) comparison (`bm25_relate`); the port does not
         // use relate FTS (it is a scan).
         c.query("CREATE FULLTEXT INDEX node_text IF NOT EXISTS FOR (n:N) ON EACH [n.text]")?;

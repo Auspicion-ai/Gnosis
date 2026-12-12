@@ -324,7 +324,11 @@ fn request_decode_status_is_total_and_never_502() {
 #[test]
 fn route_bijection_has_17_rows() {
     let table = route_bijection();
-    assert_eq!(table.len(), 22, "the routing table has exactly 21 rows");
+    // **O1 (`ONTOLOGY-SURFACE`, 2026-12-11):** the pre-unit reading was **22**
+    // (kept as the dated record); O1 appended `GET /ontology` after row 22.
+    // **O2** appends `POST /ontology/types` after row 23 (24), **O3** appends
+    // rows 25/27/28, and **O4** inserts row 26, so the in-force count is **28**.
+    assert_eq!(table.len(), 28, "the routing table has exactly 28 rows");
 }
 
 /// §5.2 — the 17 paths are pairwise distinct (a bijection: each path maps to

@@ -449,6 +449,145 @@ impl PortStore {
         self.inner.set_change_retention(n);
     }
 
+    /// O1/O2 — the ontology read surface (`GET /ontology`). The registry's
+    /// version, validity, reserved built-ins and accepted declarations were
+    /// loaded at open and refreshed by the declaration write path; this accessor
+    /// scans no graph.
+    pub fn ontology_registry(&self) -> crate::ontology::OntologyBody {
+        self.inner.ontology_registry()
+    }
+
+    /// O2 — declare a custom node/relationship type (`POST /ontology/types`,
+    /// spec §3.4/§3.5). A content-identical repeat is a no-op (no commit, no
+    /// token, no version bump); a same-key/different-content repeat is
+    /// `409 conflict`.
+    pub fn declare_ontology_type(
+        &self,
+        entity: crate::ontology::OntologyEntity,
+        name: &str,
+    ) -> Result<crate::relate::OntologyDeclareOutcome, StoreError> {
+        self.inner
+            .declare_ontology_type(entity, name)
+            .map_err(store_error)
+    }
+
+    /// O3 — declare a custom property for one `(entity, type)` (spec
+    /// §4.2/§3.4). Content-identical repeat is a no-op; a changed definition is
+    /// `409 conflict`; only an accepted declaration commits.
+    #[allow(clippy::too_many_arguments)]
+    pub fn declare_ontology_property(
+        &self,
+        entity: crate::ontology::OntologyEntity,
+        type_name: &str,
+        name: &str,
+        value_type: crate::ontology::OntologyValueType,
+        required: bool,
+        default: Option<serde_json::Value>,
+    ) -> Result<crate::relate::OntologyPropertyDeclareOutcome, StoreError> {
+        self.inner
+            .declare_ontology_property(entity, type_name, name, value_type, required, default)
+            .map_err(store_error)
+    }
+
+    /// O4 — declare a custom `unique`/`exists`/`key` constraint
+    /// (`POST /ontology/constraints`, spec §5). Content-identical repeat is a
+    /// no-op; a same-name/same-key different declaration is `409 conflict`; an
+    /// undeclared/reserved type or property, a list property under `unique`/
+    /// `key`, and a §5.6 existing-data violation are `400 validation_error`.
+    pub fn declare_ontology_constraint(
+        &self,
+        entity: crate::ontology::OntologyEntity,
+        type_name: &str,
+        property: &str,
+        kind: crate::ontology::OntologyConstraintKind,
+    ) -> Result<crate::relate::OntologyConstraintDeclareOutcome, StoreError> {
+        self.inner
+            .declare_ontology_constraint(entity, type_name, property, kind)
+            .map_err(store_error)
+    }
+
+    /// O3 — the one instance-write boundary (`POST /ontology/instances`). Each
+    /// successful call is its own commit with its own token; a refusal writes
+    /// nothing and returns no token.
+    pub fn assign_ontology_instance(
+        &self,
+        entity: crate::ontology::OntologyEntity,
+        type_name: &str,
+        identity: &crate::ontology::OntologyIdentity,
+        properties: &std::collections::BTreeMap<String, serde_json::Value>,
+    ) -> Result<crate::relate::OntologyInstanceWriteOutcome, StoreError> {
+        self.inner
+            .assign_ontology_instance(entity, type_name, identity, properties)
+            .map_err(store_error)
+    }
+
+    /// O3 — the paged instance read (`GET /ontology/instances`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_ontology_instances(
+        &self,
+        type_name: &str,
+        page: u64,
+        page_size: u64,
+        document_id: Option<&str>,
+        node_id: Option<&str>,
+    ) -> Result<(Vec<crate::ontology::OntologyInstance>, u64), StoreError> {
+        self.inner
+            .list_ontology_instances(type_name, page, page_size, document_id, node_id)
+            .map_err(store_error)
+    }
+
+    /// O3 — the §6.4 integrity read (orphans reported, never an error).
+    pub fn ontology_integrity(
+        &self,
+    ) -> Result<crate::ontology::OntologyIntegrityReport, StoreError> {
+        self.inner.ontology_integrity().map_err(store_error)
+    }
+
+    /// O3 test seam — set an undeclared column on an existing annotation,
+    /// standing in for a hand-edited store (the read must ignore it).
+    #[doc(hidden)]
+    pub fn seed_ontology_annotation_column_for_test(
+        &self,
+        identity: &crate::ontology::OntologyIdentity,
+        type_name: &str,
+        column: &str,
+        value: serde_json::Value,
+    ) -> Result<(), StoreError> {
+        self.inner
+            .seed_ontology_annotation_column_for_test(identity, type_name, column, value)
+            .map_err(store_error)
+    }
+
+    /// O3 test seam — seed one property declaration with an explicit content
+    /// hash (the `409` branch).
+    #[doc(hidden)]
+    pub fn seed_ontology_property_for_test(
+        &self,
+        entity: crate::ontology::OntologyEntity,
+        type_name: &str,
+        name: &str,
+        content_hash: &str,
+    ) -> Result<(), StoreError> {
+        self.inner
+            .seed_ontology_property_for_test(entity, type_name, name, content_hash)
+            .map_err(store_error)
+    }
+
+    /// O2 test seam — seed one declaration with an explicit content hash so the
+    /// `409` branch is reachable without a wire definition term. No production
+    /// caller (`#[doc(hidden)]`).
+    #[doc(hidden)]
+    pub fn seed_ontology_type_for_test(
+        &self,
+        entity: crate::ontology::OntologyEntity,
+        name: &str,
+        content_hash: &str,
+    ) -> Result<(), StoreError> {
+        self.inner
+            .seed_ontology_type_for_test(entity, name, content_hash)
+            .map_err(store_error)
+    }
+
     /// The paged wiki-scoped node read (U4's route surface). The adapter bounds
     /// `page >= 1` and `page_size ∈ 1..=100` and returns `(items, total)`.
     pub fn list_wiki_nodes(
@@ -637,8 +776,16 @@ impl PortStore {
     pub async fn get_engine_status(&self) -> EngineStatus {
         let state = *self.state.lock().unwrap();
         let embedding = self.provider.lock().unwrap().is_some();
+        // O5 §6.5: an invalid registry never reads `Ready`; the producer (not
+        // `health`) downgrades and names the fixed sentence.
+        let ontology_invalid = !self.inner.ontology_status().valid;
+        let effective_state = if ontology_invalid {
+            EngineState::Degraded
+        } else {
+            state
+        };
         EngineStatus {
-            state,
+            state: effective_state,
             version: env!("CARGO_PKG_VERSION").to_string(),
             subsystems: EngineSubsystems {
                 store: true,
@@ -653,16 +800,16 @@ impl PortStore {
                 // adapter's own read (`RelateStore::get_engine_status_with`).
                 // FS-14 (`VectorIndexUnavailable`) is reserved/unreachable on a
                 // ready store (C-6); no derived index is required.
-                vector: embedding && state != EngineState::Degraded,
+                vector: embedding && effective_state != EngineState::Degraded,
                 embedding,
                 reranker: false,
             },
             // U11 (2026-12-09) + U13b (R-3): the same truthful cause as the
             // adapter's read. The adapter's latch is the one authority for the
-            // fixed sentence (`Unreachable` vs `Unusable`); a `Degraded` state
-            // set directly through `set_engine_state` carries no latch and
-            // therefore no sentence.
-            last_error: if state == EngineState::Degraded {
+            // fixed sentence (`Unreachable` vs `Unusable` vs O5's invalid
+            // registry); a `Degraded` state set directly through
+            // `set_engine_state` carries no latch and therefore no sentence.
+            last_error: if effective_state == EngineState::Degraded {
                 self.inner.status_last_error()
             } else {
                 None
@@ -672,6 +819,12 @@ impl PortStore {
             // a fenced handle reads `disabled`, never a silent `durable`.
             durability: self.inner.durability_axis().to_string(),
         }
+    }
+
+    /// O5 §6.5 — the status projection of the registry (the additive `ontology`
+    /// key's value), read from the adapter's own registry caches.
+    pub fn ontology_status(&self) -> crate::ontology::OntologyStatus {
+        self.inner.ontology_status()
     }
 
     pub async fn get_query_audit_log(&self) -> Result<Vec<QueryAuditEntry>, StoreError> {

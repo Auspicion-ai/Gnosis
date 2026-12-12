@@ -758,13 +758,13 @@ fn p_sm_3_health_determinism() {
             },
             durability: "in-memory".to_string(),
         };
-        let h1 = gnosis::status::health(&status);
-        let h2 = gnosis::status::health(&status);
+        let h1 = gnosis::status::health(&status, &gnosis::ontology::OntologyStatus::empty());
+        let h2 = gnosis::status::health(&status, &gnosis::ontology::OntologyStatus::empty());
         if h1 != h2 {
             cexes.push("health is non-deterministic".to_string());
         }
         let clone = status.clone();
-        let h3 = gnosis::status::health(&clone);
+        let h3 = gnosis::status::health(&clone, &gnosis::ontology::OntologyStatus::empty());
         if h1 != h3 {
             cexes.push("health(clone) != health(input)".to_string());
         }

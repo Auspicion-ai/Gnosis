@@ -84,6 +84,20 @@ const U4_ROWS: [&str; 3] = [
 /// closure roster above is a `Vec`, so this addition is what keeps it exact.
 const MAINTENANCE_ROWS: [&str; 1] = ["POST /engine/maintenance"];
 
+/// **O1 (`ONTOLOGY-SURFACE`, 2026-12-11)** — the ontology read row, in the
+/// table's own spelling. Appended after the maintenance row; the closure roster
+/// below gains it by construction.
+const ONTOLOGY_ROWS: [&str; 1] = ["GET /ontology"];
+
+/// **O2 (`ONTOLOGY-SURFACE`, 2026-12-11)** — the ontology declaration row.
+const ONTOLOGY_TYPE_ROWS: [&str; 1] = ["POST /ontology/types"];
+
+/// **O3 (`ONTOLOGY-SURFACE`, 2026-12-11)** — the property declaration and the
+/// two instance rows (one shared path).
+const ONTOLOGY_PROPERTY_ROWS: [&str; 1] = ["POST /ontology/properties"];
+const ONTOLOGY_CONSTRAINT_ROWS: [&str; 1] = ["POST /ontology/constraints"];
+const ONTOLOGY_INSTANCE_ROWS: [&str; 2] = ["GET /ontology/instances", "POST /ontology/instances"];
+
 fn a(source: AuthorshipSource, authority: Authority) -> Authorship {
     Authorship { source, authority }
 }
@@ -205,8 +219,9 @@ fn a2g01_route_bijection_carries_the_21_pinned_rows_with_the_four_appended() {
     let table = route_bijection();
     assert_eq!(
         table.len(),
-        22,
-        "§2.3 / `U5-INDEX-AVAILABILITY` §8.3 N9: route_bijection() carries 17 + 4 + 1 = 22 rows"
+        28,
+        "§2.3 / O4: route_bijection() carries 17 + 4 + 1 + 1 + 1 + 1 + 1 + 2 = 28 rows (the pre-unit \
+         27 is the dated record)"
     );
 
     let rows: Vec<&str> = table.iter().map(|(p, _)| *p).collect();
@@ -241,8 +256,8 @@ fn a2g01_route_bijection_carries_the_21_pinned_rows_with_the_four_appended() {
     sorted_rows.dedup();
     assert_eq!(
         sorted_rows.len(),
-        22,
-        "§13.1 P-IM-38 / `U5-INDEX-AVAILABILITY` §8.3 N9: the table's rows stay pairwise distinct"
+        28,
+        "§13.1 P-IM-38 / O4: the table's rows stay pairwise distinct"
     );
 
     let mut sorted_handlers = handlers.clone();
@@ -250,7 +265,7 @@ fn a2g01_route_bijection_carries_the_21_pinned_rows_with_the_four_appended() {
     sorted_handlers.dedup();
     assert_eq!(
         sorted_handlers.len(),
-        22,
+        28,
         "§2.2 note 2: every handler is reachable by exactly one path — the handler bijection \
          (§2.2's four rows may not share one generic handler)"
     );
@@ -271,11 +286,16 @@ fn a2g02_route_surface_is_closed_at_the_pinned_paths() {
     expected.extend(U4_ROWS.iter().map(|p| (*p).to_string()));
     expected.extend(FOUR_ROWS.iter().map(|p| (*p).to_string()));
     expected.extend(MAINTENANCE_ROWS.iter().map(|p| (*p).to_string()));
+    expected.extend(ONTOLOGY_ROWS.iter().map(|p| (*p).to_string()));
+    expected.extend(ONTOLOGY_TYPE_ROWS.iter().map(|p| (*p).to_string()));
+    expected.extend(ONTOLOGY_PROPERTY_ROWS.iter().map(|p| (*p).to_string()));
+    expected.extend(ONTOLOGY_CONSTRAINT_ROWS.iter().map(|p| (*p).to_string()));
+    expected.extend(ONTOLOGY_INSTANCE_ROWS.iter().map(|p| (*p).to_string()));
     expected.sort();
     assert_eq!(
         expected.len(),
-        22,
-        "§2.3 / §8.3 N9: 11 + 3 + 3 + 4 + 1 = 22 pinned paths"
+        28,
+        "§2.3 / O4: 11 + 3 + 3 + 4 + 1 + 1 + 1 + 1 + 1 + 2 = 28 pinned paths"
     );
 
     let mut actual: Vec<String> = route_rows().iter().map(|p| (*p).to_string()).collect();

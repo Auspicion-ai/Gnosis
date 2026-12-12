@@ -307,7 +307,7 @@ const U5IA_MAINTENANCE_ROW: &str = "POST /engine/maintenance";
 
 /// §2.3's arithmetic.
 const LANDED_ROWS: usize = 17;
-const IN_FORCE_ROWS: usize = 22;
+const IN_FORCE_ROWS: usize = 28;
 const ENGINE_ENDPOINT_ROWS: usize = 11;
 
 /// §3.3's token sets, in the §3.2 table's order.
@@ -666,12 +666,17 @@ fn scoped_test_files() -> Vec<PathBuf> {
     // falsifiability — a *second* such site appearing inside a pre-`A2` file still
     // fails it — is untouched. `AUTH` asserts the same two invariants in its own
     // register (`P-IM-44`'s route-table check, `P-TP-10`'s closed-set limb).
-    const EXCLUDED: [&str; 7] = [
+    const EXCLUDED: [&str; 8] = [
         "a2_override_routes_conformance.rs",
         "props_a2.rs",
         "blind_a2_override_routes_greens.rs",
         "auth_transport_conformance.rs",
         "props_auth.rs",
+        // **O1 (`ONTOLOGY-SURFACE`, 2026-12-11):** this unit's new target joins the
+        // exclusion by NAME (the `AUTH`/U5 precedent): its `route_bijection()` count
+        // is the post-growth **23**, not the pre-`A2` corpus's reserved figure, so
+        // registering it keeps this census measuring the file set it documents.
+        "ontology_surface_conformance.rs",
         // **`U5-INDEX-AVAILABILITY` RED STAGE (2026-09-27 — coupled edit (ii)): this
         // unit's two new targets join the exclusion by NAME.** The scope rule is the
         // pre-`A2` file set *as it reads in force*, NOT a count: the new unit's
@@ -2876,10 +2881,22 @@ fn p_im_43_route_surface_closed() {
     // The route-surface closure means the table's path set must EQUAL the pinned set
     // exactly, so a roster left at 21 paths reddens the moment the 22nd row lands.
     pinned.push(U5IA_MAINTENANCE_ROW);
+    // **O1 (`ONTOLOGY-SURFACE`, 2026-12-11):** the ontology read row joins the
+    // pinned roster too — the closure is set equality, so the 23rd row must be
+    // named here as well. **O2** names the 24th row (`POST /ontology/types`).
+    pinned.push("GET /ontology");
+    pinned.push("POST /ontology/types");
+    // **O3 (`ONTOLOGY-SURFACE`, 2026-12-11):** rows 25/27/28.
+    pinned.push("POST /ontology/properties");
+    // **O4 (`ONTOLOGY-SURFACE`, 2026-12-11):** row 26 is inserted at its numeric
+    // path position.
+    pinned.push("POST /ontology/constraints");
+    pinned.push("GET /ontology/instances");
+    pinned.push("POST /ontology/instances");
     if pinned.len() != IN_FORCE_ROWS {
         push_cex!(
             cexes,
-            "§2.3: the pinned set is 22 paths, not {}",
+            "§2.3: the pinned set is 28 paths, not {}",
             pinned.len()
         );
     }
@@ -3298,8 +3315,8 @@ fn p_tp_9_count_census_and_reservation_probe() {
     // **`U5-INDEX-AVAILABILITY` RED STAGE (2026-09-27 — coupled edit (iii)):** the two
     // runtime-built needles move with the in-force literals (`22` / `17 + 5`), and so
     // does the in-force expectation prose below. `expected_class1` is NOT lowered.
-    let row_count = needle(&["2", "2"]); // 22 — the in-force `route_bijection()` row count
-    let arithmetic = needle(&["1", "7", " + ", "5"]); // 17 + 5
+    let row_count = needle(&["2", "8"]); // 28 — the in-force `route_bijection()` row count
+    let arithmetic = needle(&["1", "7", " + ", "1", "1"]); // 17 + 11
     let endpoints = needle(&["1", "1"]); // 11 — the `ENGINE_ENDPOINTS` count
 
     // (i) the sweep.
@@ -3312,11 +3329,11 @@ fn p_tp_9_count_census_and_reservation_probe() {
     // executed count is unchanged.)
     {
         let len_needle = needle(&[".", "len", "()"]);
-        let one_line = ["    assert_eq!(rows.len(), 17 + 5, \"the in-force arithmetic\");"];
+        let one_line = ["    assert_eq!(rows.len(), 17 + 11, \"the in-force arithmetic\");"];
         let multi_line = [
             "    assert_eq!(",
             "        rows.len(),",
-            "        17 + 5,",
+            "        17 + 11,",
             "    );",
         ];
         for (label, lines) in [
@@ -3331,8 +3348,8 @@ fn p_tp_9_count_census_and_reservation_probe() {
             if condense(&read) != condense(&arithmetic) {
                 push_cex!(
                     cexes,
-                    "§13.1 P-TP-9(i)/N-8: {label} (`rows.len(), 17 + 5`) must read the WHOLE count \
-                     expression `17 + 5`, got `{read}` — a reader that stops at the first digit run \
+                    "§13.1 P-TP-9(i)/N-8: {label} (`rows.len(), 17 + 11`) must read the WHOLE count \
+                     expression `17 + 11`, got `{read}` — a reader that stops at the first digit run \
                      reports a conforming site STALE"
                 );
             }
@@ -3372,7 +3389,7 @@ fn p_tp_9_count_census_and_reservation_probe() {
             "fn comment_only_route_list() {",
             "    // the table's own rows, read off the live router",
             "    let probes = [(\"GET\", \"/engine/status\")];",
-            "    assert_eq!(probes.len(), 17 + 5, \"the route rows\");",
+            "    assert_eq!(probes.len(), 17 + 11, \"the route rows\");",
             "}",
         ];
         for (label, lines, want) in [
@@ -3434,7 +3451,7 @@ fn p_tp_9_count_census_and_reservation_probe() {
                     push_cex!(
                         cexes,
                         "§13.1 P-TP-9(i): {}:{} carries a STALE row-count literal ({}) — the \
-                         in-force value is 22 / 17 + 5",
+                         in-force value is 28 / 17 + 11",
                         site.file,
                         site.line,
                         site.text
@@ -3460,15 +3477,21 @@ fn p_tp_9_count_census_and_reservation_probe() {
     // excluded by name, so this assertion cannot count itself.
     // **U8 (2026-12-08, `relate-cutover-spec.md` §20):** the eighteen retired
     // targets carried eleven of the census's sites (nine class-1, two class-2), so
-    // the in-force figure over the surviving pre-A2 file set is `9 = 3 + 6`. The
-    // `22 = 13 + 9` / `20 = 12 + 8` readings stand as the row's dated records.
-    let expected_class1 = 3usize;
-    let expected_class2 = 6usize;
+    // the in-force figure over the surviving pre-A2 file set was `9 = 3 + 6`.
+    // **O6 (`ONTOLOGY-SURFACE`, 2026-12-11):** the closing census pass adds exactly
+    // two sites to `tests/props_gnosis_server.rs` — one class-1
+    // (`table.len() == 28` in `p_im_3_count_census_reconciled`) and one class-2
+    // (`ENGINE_ENDPOINTS.len() == 11`), so the in-force figure over the same
+    // surviving set is `11 = 4 + 7` (`docs/specs/a2-override-routes-spec.md` §4.1's
+    // O6 marker). The `22 = 13 + 9` / `20 = 12 + 8` / `9 = 3 + 6` readings stand as
+    // the row's dated records.
+    let expected_class1 = 4usize;
+    let expected_class2 = 7usize;
     if class1.len() != expected_class1 {
         push_cex!(
             cexes,
             "§4.2/§4.1: the sweep matched {} class-1 (`route_bijection()`-derived) sites over \
-             the pre-A2 file set, expected 3 (U8 §20)",
+             the pre-A2 file set, expected 4 (U8 §20 + O6)",
             class1.len()
         );
     }
@@ -3476,21 +3499,21 @@ fn p_tp_9_count_census_and_reservation_probe() {
         push_cex!(
             cexes,
             "§4.3/§4.1: the sweep matched {} class-2 (`ENGINE_ENDPOINTS`-sourced) sites over \
-             the pre-A2 file set, expected 6 (U8 §20)",
+             the pre-A2 file set, expected 7 (U8 §20 + O6)",
             class2.len()
         );
     }
     if sites.len() != expected_class1 + expected_class2 {
         push_cex!(
             cexes,
-            "§4.1/§15: the census is 9 sites (3 + 6) in force; the sweep matched {} \
-             (a 21st/9th site must FAIL this probe rather than pass silently)",
+            "§4.1/§15: the census is 11 sites (4 + 7) in force; the sweep matched {} \
+             (a 12th site must FAIL this probe rather than pass silently)",
             sites.len()
         );
     }
     println!(
         "[{id}][{strat}] census sweep: {} sites = {} class-1 + {} class-2 over {} files \
-         (in-force expectation 9 = 3 + 6 post-U8)",
+         (in-force expectation 11 = 4 + 7 post-O6)",
         sites.len(),
         class1.len(),
         class2.len(),

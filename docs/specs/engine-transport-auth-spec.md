@@ -363,17 +363,19 @@ no row unclassified and no row double-counted. *(This is why the brief's "five r
 ### 2.6 The exempt route's landed surface (the no-store-content predicate's basis)
 
 `GET /engine/status` is `engine_status_handler` (`src/bin/gnosis_server.rs:494-502`), which is
-`(StatusCode::OK, Json(health(&status)))` — the `HealthReport` shape (`src/wire/status.rs:14-29`), whose **seven**
-top-level wire keys are `schemaVersion`, `idFormat`, `state`, `version`, `subsystems`, `lastError`, `durability`:
+`(StatusCode::OK, Json(health(&status, &store.ontology_status())))` — the `HealthReport` shape (`src/wire/status.rs:14-29`), whose **eight**
+top-level wire keys are `schemaVersion`, `idFormat`, `state`, `version`, `subsystems`, `lastError`, `durability`, `ontology`:
 `schema_version` is `current_schema_version()` (a compile-time constant), `id_format` is the frozen
 `ID_FORMAT_OPAQUE_STRING_V1` literal, `state` is one of the four `EngineState` variants (`src/store/mod.rs:647-652`),
 `version` is `env!("CARGO_PKG_VERSION")` (`:6102`), `subsystems` is the six-`bool` `EngineSubsystems` (`:658-665`),
-`last_error` is `None` or **one of the two fixed literals** — `"the configured embedding provider is unreachable"` (`Unreachable`) or `"the configured embedding provider cannot produce usable embeddings"` (`Unusable`, U13b's V-8.3)
+`last_error` is `None` or **one of the three fixed literals** — `"the configured embedding provider is unreachable"` (`Unreachable`), `"the configured embedding provider cannot produce usable embeddings"` (`Unusable`, U13b's V-8.3), or `"the ontology registry is invalid"` (O5's §6.5 invalid-registry sentence)
 (`:6104-6108`) ***(U11, 2026-12-09 — the literal moved from the old generic sentence
 `"a non-core subsystem (embedding/reranker) is unavailable"`, which blamed a subsystem the
 status can report as wired; the rest of §2.6 is unmoved. See `engine-wire-contract.md`
-§12 V-8.2's dated amendment and `docs/defects.md` `U5-ADV-3`.)***, and `durability` is one of the three literals `"durable"`/`"in-memory"`/`"disabled"`
-(`src/wire/status.rs:21-28`). **No field carries corpus, document, node, edge, fact, community, journal or
+§12 V-8.2's dated amendment and `docs/defects.md` `U5-ADV-3`.)***, `durability` is one of the three literals `"durable"`/`"in-memory"`/`"disabled"`
+(`src/wire/status.rs:21-28`), and `ontology` is O5's additive registry summary `{version, valid, counts:{nodeTypes,
+relationshipTypes, properties, constraints}}` (`docs/specs/ontology-surface-spec.md` §6.5; the counts are custom entries
+only). **No field carries corpus, document, node, edge, fact, community, journal or
 path content** — that is the predicate §4.5 pins.
 
 ### 2.7 The spawn-helper blast radius (measured)
@@ -933,12 +935,13 @@ precedent: `P-TP-6`'s `RT(1)`–`RT(3)`, `P-IM-18`'s composition witness, `P-SM-
 ### 4.5 The exempt route and its **no-store-content** assertion
 
 **The predicate, in terms of the landed surface (§2.6):** for `GET /engine/status` with **no** token, the response is
-`200` with `Content-Type: application/json` and a body whose **top-level key set is exactly seven** —
-`{schemaVersion, idFormat, state, version, subsystems, lastError, durability}` — where `subsystems` has exactly the
+`200` with `Content-Type: application/json` and a body whose **top-level key set is exactly eight** —
+`{schemaVersion, idFormat, state, version, subsystems, lastError, durability, ontology}` — where `subsystems` has exactly the
 **six** `bool` keys `{store, graph, lexical, vector, embedding, reranker}`, and where **no value in the body is
 derived from store content**: `schemaVersion` is a constant, `idFormat` is a frozen literal, `state` is one of four
-variant names, `version` is the crate-version literal, the six flags are booleans, `lastError` is `null` or the one
-fixed diagnostic literal, `durability` is one of three literals. **The assertion is negative and enumerable:** the
+variant names, `version` is the crate-version literal, the six flags are booleans, `lastError` is `null` or one of the
+three fixed diagnostic literals, `durability` is one of three literals, and `ontology` is the registry's
+version/validity/count summary (O5, §6.5 — schema metadata, never corpus content). **The assertion is negative and enumerable:** the
 body contains **no** document id, wiki id, node id, edge, fact key, community id, journal/`seq` value, revision
 number, cursor value, file path, token byte, or any substring of the token.
 

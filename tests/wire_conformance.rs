@@ -23,6 +23,7 @@ use gnosis::envelope::{
     current_schema_version, Envelope, CURRENT_SCHEMA_VERSION, ID_FORMAT_OPAQUE_STRING_V1,
 };
 use gnosis::error::{code_table, from_wire};
+use gnosis::ontology::OntologyStatus;
 use gnosis::sse;
 use gnosis::status;
 use gnosis::{
@@ -804,8 +805,8 @@ fn ready_status() -> EngineStatus {
 #[test]
 fn health_deterministic_and_maps_fields() {
     let s = &ready_status();
-    let h1 = status::health(s);
-    let h2 = status::health(s);
+    let h1 = status::health(s, &OntologyStatus::empty());
+    let h2 = status::health(s, &OntologyStatus::empty());
     assert_eq!(h1, h2, "deterministic");
     assert_eq!(h1.schema_version, CURRENT_SCHEMA_VERSION);
     assert_eq!(h1.id_format, ID_FORMAT_OPAQUE_STRING_V1);
@@ -834,7 +835,7 @@ fn health_degaded_last_error_present_and_mirrors_input() {
         last_error: Some("the configured embedding provider is unreachable".to_string()),
         durability: "in-memory".to_string(),
     };
-    let h = status::health(&s);
+    let h = status::health(&s, &OntologyStatus::empty());
     assert_eq!(h.state, EngineState::Degraded);
     assert!(
         !h.subsystems.embedding,
@@ -869,7 +870,7 @@ fn health_never_invents_last_error() {
             durability: "in-memory".to_string(),
         };
         assert_eq!(
-            status::health(&s).last_error,
+            status::health(&s, &OntologyStatus::empty()).last_error,
             None,
             "no last_error for {state:?} with None input"
         );
@@ -1146,6 +1147,12 @@ fn v7_wire_code_samples_exact() {
 /// **V-8.1's `"durable"`, V-8.2's `"in-memory"`** (derivation-independent: the
 /// codec vector projects whatever value it is handed). The six `subsystems` flags
 /// and every other byte are unmoved, and `EngineSubsystems` gains **no** key.
+///
+/// **O5 §6.5:** all three literals gain the project's **one** additive key,
+/// `ontology`, projected verbatim from the supplied summary. This suite's
+/// fixture is the empty registry, so the value is
+/// `{"version":0,"valid":true,"counts":{…0}}`; `v8_goldens_admit_the_ontology_key`
+/// pins the non-zero projection and the key's exact inner shape.
 #[test]
 fn v8_health_reports_exact() {
     let ready = EngineStatus {
@@ -1155,11 +1162,11 @@ fn v8_health_reports_exact() {
         last_error: None,
         durability: "durable".to_string(),
     };
-    let ready_json =
-        serde_json::to_string(&status::health(&ready)).expect("HealthReport is Serialize");
+    let ready_json = serde_json::to_string(&status::health(&ready, &OntologyStatus::empty()))
+        .expect("HealthReport is Serialize");
     assert_eq!(
         ready_json,
-        r#"{"schemaVersion":1,"idFormat":"opaque-string-v1","state":"Ready","version":"…","subsystems":{"store":true,"graph":true,"lexical":true,"vector":true,"embedding":true,"reranker":false},"lastError":null,"durability":"durable"}"#,
+        r#"{"schemaVersion":1,"idFormat":"opaque-string-v1","state":"Ready","version":"…","subsystems":{"store":true,"graph":true,"lexical":true,"vector":true,"embedding":true,"reranker":false},"lastError":null,"durability":"durable","ontology":{"version":0,"valid":true,"counts":{"nodeTypes":0,"relationshipTypes":0,"properties":0,"constraints":0}}}"#,
         "V-8.1 ready report (U5 mask: a Reachable boot over a snapshot with an index ⇒ \
          vector true, reranker false; D-D1 §2.11: durability is the one added key)"
     );
@@ -1171,11 +1178,11 @@ fn v8_health_reports_exact() {
         last_error: Some("the configured embedding provider is unreachable".to_string()),
         durability: "in-memory".to_string(),
     };
-    let degraded_json =
-        serde_json::to_string(&status::health(&degraded)).expect("HealthReport is Serialize");
+    let degraded_json = serde_json::to_string(&status::health(&degraded, &OntologyStatus::empty()))
+        .expect("HealthReport is Serialize");
     assert_eq!(
         degraded_json,
-        r#"{"schemaVersion":1,"idFormat":"opaque-string-v1","state":"Degraded","version":"…","subsystems":{"store":true,"graph":true,"lexical":true,"vector":false,"embedding":false,"reranker":false},"lastError":"the configured embedding provider is unreachable","durability":"in-memory"}"#,
+        r#"{"schemaVersion":1,"idFormat":"opaque-string-v1","state":"Degraded","version":"…","subsystems":{"store":true,"graph":true,"lexical":true,"vector":false,"embedding":false,"reranker":false},"lastError":"the configured embedding provider is unreachable","durability":"in-memory","ontology":{"version":0,"valid":true,"counts":{"nodeTypes":0,"relationshipTypes":0,"properties":0,"constraints":0}}}"#,
         "V-8.2 degraded report (amended U3 mask: no embedding claim, no index, no reranker; \
          D-D1 §2.11: the same one key, its value moved)"
     );
@@ -1200,13 +1207,90 @@ fn v8_health_reports_exact() {
         ),
         durability: "durable".to_string(),
     };
-    let unusable_json =
-        serde_json::to_string(&status::health(&unusable)).expect("HealthReport is Serialize");
+    let unusable_json = serde_json::to_string(&status::health(&unusable, &OntologyStatus::empty()))
+        .expect("HealthReport is Serialize");
     assert_eq!(
         unusable_json,
-        r#"{"schemaVersion":1,"idFormat":"opaque-string-v1","state":"Degraded","version":"…","subsystems":{"store":true,"graph":true,"lexical":true,"vector":false,"embedding":true,"reranker":false},"lastError":"the configured embedding provider cannot produce usable embeddings","durability":"durable"}"#,
+        r#"{"schemaVersion":1,"idFormat":"opaque-string-v1","state":"Degraded","version":"…","subsystems":{"store":true,"graph":true,"lexical":true,"vector":false,"embedding":true,"reranker":false},"lastError":"the configured embedding provider cannot produce usable embeddings","durability":"durable","ontology":{"version":0,"valid":true,"counts":{"nodeTypes":0,"relationshipTypes":0,"properties":0,"constraints":0}}}"#,
         "V-8.3 capability-degraded report (U13b: wired provider, unusable vectors; \
          the one additive Degraded cause beside V-8.2's unreachable cause)"
+    );
+}
+
+/// §7 O5 `v8_goldens_admit_the_ontology_key` — the one additive `ontology` key is
+/// in every V-8 literal in the same unit (C-6), its value is the summary passed
+/// in (never a default), a **non-zero** registry projects version/counts
+/// verbatim, and the inner key set is exactly `{version, valid, counts}` with
+/// counts `{nodeTypes, relationshipTypes, properties, constraints}`.
+#[test]
+fn v8_goldens_admit_the_ontology_key() {
+    let status_in = ready_status();
+    let empty = OntologyStatus::empty();
+    let report = serde_json::to_value(status::health(&status_in, &empty))
+        .expect("HealthReport is Serialize");
+    let ontology = report
+        .get("ontology")
+        .expect("O5 §6.5: the additive `ontology` key is present");
+    let obj = ontology
+        .as_object()
+        .expect("the ontology value is a JSON object");
+    let mut keys: Vec<&str> = obj.keys().map(|k| k.as_str()).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        vec!["counts", "valid", "version"],
+        "the ontology projection carries exactly its three keys"
+    );
+    assert_eq!(obj["version"], 0, "an empty registry projects version 0");
+    assert_eq!(obj["valid"], true, "an empty registry is valid");
+    let counts = obj["counts"].as_object().expect("counts is a JSON object");
+    let mut count_keys: Vec<&str> = counts.keys().map(|k| k.as_str()).collect();
+    count_keys.sort_unstable();
+    assert_eq!(
+        count_keys,
+        vec![
+            "constraints",
+            "nodeTypes",
+            "properties",
+            "relationshipTypes"
+        ],
+        "counts carries exactly the four camelCase custom-entry counters"
+    );
+    for key in &count_keys {
+        assert_eq!(counts[*key], 0, "an empty registry projects zero {key}");
+    }
+
+    // A non-zero summary is projected verbatim — the projection is an input,
+    // not a default (C-6).
+    let summary = OntologyStatus {
+        version: 3,
+        valid: true,
+        counts: gnosis::ontology::OntologyCounts {
+            node_types: 2,
+            relationship_types: 1,
+            properties: 5,
+            constraints: 2,
+        },
+    };
+    let report = status::health(&status_in, &summary);
+    assert_eq!(
+        report.ontology, summary,
+        "§6.5: `health(status, ontology)` projects the supplied summary verbatim"
+    );
+    let json = serde_json::to_value(&report).expect("HealthReport is Serialize");
+    assert_eq!(
+        json["ontology"],
+        serde_json::json!({
+            "version": 3,
+            "valid": true,
+            "counts": {
+                "nodeTypes": 2,
+                "relationshipTypes": 1,
+                "properties": 5,
+                "constraints": 2
+            }
+        }),
+        "§6.5: the non-zero projection is the documented camelCase shape"
     );
 }
 
@@ -1227,9 +1311,10 @@ fn v8_health_reports_exact() {
 ///   `store`/`graph`/`lexical`/`vector`/`embedding`/`reranker` — none added, none
 ///   lost, each a JSON boolean (a re-typed field serializes as a non-bool);
 /// * the `HealthReport` top level carries **exactly**
-///   `{schemaVersion, idFormat, state, version, subsystems, lastError}` — U3 adds
-///   **no** additive `HealthReport` field (F12: the F2 §9.1 additive permission
-///   stays unused), so the key set is byte-pinned here as well.
+///   `{schemaVersion, idFormat, state, version, subsystems, lastError,
+///   durability, ontology}` — U3 adds **no** additive `HealthReport` field (F12),
+///   D-D1 adds `durability` and O5 §6.5 adds `ontology`, each in its own unit;
+///   the key set is byte-pinned here as well.
 #[test]
 fn health_report_shape_frozen() {
     // (1) the six flags are booleans AT COMPILE TIME (a re-typed field breaks
@@ -1277,8 +1362,8 @@ fn health_report_shape_frozen() {
 
     // (3) the HealthReport top-level key set: the six keys U3 froze **plus D-D1's
     // one pinned additive field** (`durability`, `durable-store-spec.md` §2.11
-    // `:769`; §5.1 items 1/2 move this trip-wire in D-D1's own unit and name the
-    // allowed growth as **one** key). The nested six-flag set below is UNMOVED.
+    // `:769`) **plus O5's one additive field** (`ontology`,
+    // `ontology-surface-spec.md` §6.5). The nested six-flag set below is UNMOVED.
     let status_in = EngineStatus {
         state: EngineState::Degraded,
         version: "0.1.0".to_string(),
@@ -1286,7 +1371,8 @@ fn health_report_shape_frozen() {
         last_error: None,
         durability: "in-memory".to_string(),
     };
-    let report = serde_json::to_value(status::health(&status_in)).expect("HealthReport Serialize");
+    let report = serde_json::to_value(status::health(&status_in, &OntologyStatus::empty()))
+        .expect("HealthReport Serialize");
     let report_obj = report.as_object().expect("HealthReport is a JSON object");
     let mut report_keys: Vec<&str> = report_obj.keys().map(|k| k.as_str()).collect();
     report_keys.sort_unstable();
@@ -1296,13 +1382,15 @@ fn health_report_shape_frozen() {
             "durability",
             "idFormat",
             "lastError",
+            "ontology",
             "schemaVersion",
             "state",
             "subsystems",
             "version"
         ],
         "HealthReport carries exactly its pinned camelCase top-level keys — the six U3 keys \
-         plus D-D1 §2.11's ONE additive field (`durability`), and no other growth"
+         plus D-D1 §2.11's ONE additive field (`durability`) and O5 §6.5's ONE additive field \
+         (`ontology`), and no other growth"
     );
     // The nested flags keep their single-word names (unchanged by the top-level
     // camelCase rename) and the frozen six-key shape.
@@ -1495,7 +1583,7 @@ fn probe_health_faithful_on_contradictory_input() {
         last_error: Some("contradictory: degraded but every subsystem is up".to_string()),
         durability: "in-memory".to_string(),
     };
-    let h = status::health(&degraded_all_true);
+    let h = status::health(&degraded_all_true, &OntologyStatus::empty());
     assert_eq!(h.state, EngineState::Degraded);
     assert_eq!(
         h.subsystems, degraded_all_true.subsystems,
@@ -1513,7 +1601,7 @@ fn probe_health_faithful_on_contradictory_input() {
         last_error: Some("carried across states".to_string()),
         durability: "in-memory".to_string(),
     };
-    let h2 = status::health(&ready_with_error);
+    let h2 = status::health(&ready_with_error, &OntologyStatus::empty());
     assert_eq!(h2.state, EngineState::Ready);
     assert_eq!(
         h2.last_error,

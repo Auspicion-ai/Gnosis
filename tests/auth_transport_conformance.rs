@@ -172,30 +172,46 @@ const TRANSPORT_AUTH_CODE: &str = "unauthenticated";
 const EXEMPT_PATH: &str = "/engine/status";
 
 /// §2.5's partition, read off `route_bijection()` rather than re-spelled: the
-/// table carries **22** rows and the exempt row is **one** of them, so
-/// `22 − 1 = 21` non-exempt rows — the **`11 + 4 + 1 + 2 + 2 + 1 = 21`** of §2.5 with
-/// no row unclassified and no row double-counted.
-const TOTAL_ROWS: usize = 22;
-const NON_EXEMPT_ROWS: usize = 21;
+/// table carries **28** rows and the exempt row is **one** of them, so
+/// `28 − 1 = 27` non-exempt rows — the
+/// **`11 + 4 + 1 + 2 + 2 + 1 + 2 + 4 = 27`** of §2.5 with no row unclassified
+/// and no row double-counted. **O1 (`ONTOLOGY-SURFACE`, 2026-12-11)** appended
+/// `GET /ontology`; **O2** appended `POST /ontology/types`; **O3** appended
+/// `POST /ontology/properties` + the two `/ontology/instances` rows; **O4**
+/// inserted `POST /ontology/constraints` (the pre-unit `24 / 23` reading is the
+/// dated record).
+const TOTAL_ROWS: usize = 28;
+const NON_EXEMPT_ROWS: usize = 27;
 
 /// §2.1/§2.2/§15 — the live `router()`'s `.route(` call count, **unmoved** by this
 /// unit (the layer is not a route). **A needle pinned at the pre-`A2` `14` would
 /// pass on the pre-`A2` tree and is therefore a falsifiable-error, not a
-/// convenience** (AUTH-R1 F-1).
-const ROUTER_ROUTE_CALLS: usize = 19;
+/// convenience** (AUTH-R1 F-1). **O1 (`ONTOLOGY-SURFACE`)** appended the 20th
+/// registration (`GET /ontology`); **O2** appends the 21st (`POST
+/// /ontology/types`); **O3** appends the 22nd–24th (`POST
+/// /ontology/properties`, `GET /ontology/instances`, `POST /ontology/instances`)
+/// so the in-force count is **25**.
+const ROUTER_ROUTE_CALLS: usize = 25;
 
-/// §2.2 — the **path-set** property of the 22-row table, spelled as its own
+/// §2.2 — the **path-set** property of the 28-row table, spelled as its own
 /// constant because `route_bijection()`'s tuple is `("VERB /path", "handler")`:
-/// the table's 22 rows carry **19 distinct paths** (three paths carry two verbs
+/// the table's 28 rows carry **24 distinct paths** (four paths carry two verbs
 /// each), which is the property the route-table limb checks. *(A-2: the earlier
 /// limb bound `(_, path)` — the HANDLER field — so it measured handler
-/// distinctness and printed a false "21 distinct paths" message.)*
-const DISTINCT_PATHS: usize = 19;
+/// distinctness and printed a false "21 distinct paths" message.)* **O1** added
+/// `GET /ontology`; **O2** added `POST /ontology/types`; **O3** adds
+/// `POST /ontology/properties` and the two-verb `/ontology/instances` path.
+const DISTINCT_PATHS: usize = 24;
 
-/// The **three** paths that carry two verbs each — the whole of the
-/// `22 − 19 = 3` difference, pinned so the path-set property is checked rather
+/// The **four** paths that carry two verbs each — the whole of the
+/// `28 − 24 = 4` difference, pinned so the path-set property is checked rather
 /// than described.
-const TWO_VERB_PATHS: [&str; 3] = ["/documents", "/documents/:id", "/wikis"];
+const TWO_VERB_PATHS: [&str; 4] = [
+    "/documents",
+    "/documents/:id",
+    "/ontology/instances",
+    "/wikis",
+];
 
 /// The five **request-encoding** classes of §2.5, over the twenty-one non-exempt
 /// rows. Each class is covered by the matrix; **both** SSE paths and **both**
@@ -210,6 +226,18 @@ const CLASS_PAGED_READ: usize = 2;
 /// **The IDENTITY moves with it:** `11 + 4 + 1 + 2 + 2 + 1 = 21 == NON_EXEMPT_ROWS`,
 /// while the PROSE/message decomposition is re-worded `20 ⇒ 21` separately (N5(a)/(b)).
 const CLASS_MAINTENANCE: usize = 1;
+/// **O1 (`ONTOLOGY-SURFACE`, 2026-12-11):** the ontology read row is a
+/// seventh request-encoding class — a no-body GET whose body is the registry
+/// (plain JSON). **O3** adds `GET /ontology/instances` to the same class, so
+/// **the IDENTITY is:** `11 + 4 + 1 + 2 + 2 + 1 + 2 + 4 = 27 ==
+/// NON_EXEMPT_ROWS`.
+const CLASS_ONTOLOGY_READ: usize = 2;
+/// **O2 (`ONTOLOGY-SURFACE`, 2026-12-11):** the ontology declaration row is an
+/// eighth request-encoding class — a mutating F2-envelope POST of its own family.
+/// **O3** adds `POST /ontology/properties` and `POST /ontology/instances` to
+/// the same class, so **the IDENTITY is:** `11 + 4 + 1 + 2 + 2 + 1 + 2 + 4 = 27
+/// == NON_EXEMPT_ROWS`.
+const CLASS_ONTOLOGY_DECLARE: usize = 4;
 
 /// §3.3/§7.3 — the hand-over frame's fixed prefix. The token is the **only**
 /// variable part.
@@ -506,11 +534,12 @@ fn register_rows(mut router: Router<Arc<Store>>, store: Arc<Store>) -> Router {
 }
 
 /// The lib-visible half of the bin's own `engine_status_handler`
-/// (`(StatusCode::OK, Json(health(&status)))`): the **real** `HealthReport`
-/// render, so the exempt route's shape is the landed shape (§2.6/§4.5).
+/// (`(StatusCode::OK, Json(health(&status, &store.ontology_status())))`): the
+/// **real** `HealthReport` render, so the exempt route's shape is the landed
+/// shape (§2.6/§4.5).
 async fn engine_status_handler(State(store): State<Arc<Store>>) -> Response {
     let status = store.get_engine_status().await;
-    let report = health(&status);
+    let report = health(&status, &store.ontology_status());
     (StatusCode::OK, Json(report)).into_response()
 }
 
@@ -1052,17 +1081,17 @@ async fn layer_covers_every_non_exempt_row_and_the_boot_order_is_five_moves() {
     let token_hex = token_hex(&token);
     let auth = format!("Bearer {token_hex}");
 
-    // ---- limb (a): the 21 × 2 matrix (42 cases) ---------------------------
+    // ---- limb (a): the 27 × 2 matrix (54 cases) ---------------------------
     let rows = non_exempt_rows();
     assert_eq!(
         rows.len(),
         NON_EXEMPT_ROWS,
-        "§2.5: the partition is 11 + 4 + 1 + 2 + 2 + 1 = 21 non-exempt rows over the 22-row table"
+        "§2.5: the partition is 11 + 4 + 1 + 2 + 2 + 1 + 2 + 4 = 27 non-exempt rows over the 28-row table"
     );
     assert_eq!(
         route_bijection().len(),
         TOTAL_ROWS,
-        "§2.2/§15: `route_bijection()` keeps 22 rows — the layer is not a route"
+        "§2.2/§15: `route_bijection()` keeps 28 rows — the layer is not a route"
     );
     let wrapped = must_ok(
         wrap_with_transport_auth(test_router(), token),
@@ -1112,7 +1141,10 @@ async fn layer_covers_every_non_exempt_row_and_the_boot_order_is_five_moves() {
             r.status
         );
     }
-    assert_eq!(cases, 42, "§13.1 note 2: P-IM-44's matrix is 42 cases");
+    assert_eq!(
+        cases, 54,
+        "§13.1 note 2: P-IM-44's matrix is 54 cases (27 non-exempt rows × 2)"
+    );
 
     // ---- the five classes are each covered, both SSE paths and both paged
     // reads named (§2.5) ----------------------------------------------------
@@ -1145,12 +1177,13 @@ async fn layer_covers_every_non_exempt_row_and_the_boot_order_is_five_moves() {
             + CLASS_QUERY_POST
             + CLASS_SSE
             + CLASS_PAGED_READ
-            + CLASS_MAINTENANCE,
+            + CLASS_MAINTENANCE
+            + CLASS_ONTOLOGY_READ
+            + CLASS_ONTOLOGY_DECLARE,
         NON_EXEMPT_ROWS,
-        "§2.5 (N5(a)) (`U5-INDEX-AVAILABILITY`): the six request-encoding classes must sum to \
-         the non-exempt row count — `11 + 4 + 1 + 2 + 2 + 1 = 21` once the maintenance row \
-         lands (the row's own `route_bijection()` growth is the Implementer's step, so the \
-         constant reads 20 until then and this identity follows it)"
+        "§2.5 (N5(a)) (`U5-INDEX-AVAILABILITY` / O1 / O2 / O3 / O4): the eight request-encoding \
+         classes must sum to the non-exempt row count — `11 + 4 + 1 + 2 + 2 + 1 + 2 + 4 = 27` \
+         once the maintenance and all six ontology rows land"
     );
 
     // ---- the near-miss spelling corpus (6 cases) --------------------------
@@ -1193,7 +1226,7 @@ async fn layer_covers_every_non_exempt_row_and_the_boot_order_is_five_moves() {
     assert_eq!(
         table.len(),
         TOTAL_ROWS,
-        "§2.2/§15: `route_bijection()` keeps 22 rows (the ROW count — the layer is not a route)"
+        "§2.2/§15: `route_bijection()` keeps 28 rows (the ROW count — the layer is not a route)"
     );
     let mut verbs_per_path: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for (verb_path, _handler) in table {
@@ -1205,7 +1238,7 @@ async fn layer_covers_every_non_exempt_row_and_the_boot_order_is_five_moves() {
     assert_eq!(
         verbs_per_path.len(),
         DISTINCT_PATHS,
-        "§2.2: the 22 rows carry 19 DISTINCT PATHS (three paths carry two verbs each); the path \
+        "§2.2: the 28 rows carry 24 DISTINCT PATHS (four paths carry two verbs each); the path \
          set is what is checked here, never the handler field"
     );
     let two_verb: Vec<&str> = verbs_per_path
@@ -1216,23 +1249,23 @@ async fn layer_covers_every_non_exempt_row_and_the_boot_order_is_five_moves() {
     assert_eq!(
         two_verb,
         TWO_VERB_PATHS.to_vec(),
-        "§2.2: the `22 − 19 = 3` difference is exactly the three two-verb paths"
+        "§2.2: the `28 − 24 = 4` difference is exactly the four two-verb paths"
     );
     for (path, verbs) in &verbs_per_path {
         assert!(
             verbs.len() == 1 || TWO_VERB_PATHS.contains(path),
-            "§2.2: every path outside the three two-verb rows carries exactly ONE verb; {path:?} \
+            "§2.2: every path outside the four two-verb rows carries exactly ONE verb; {path:?} \
              carries {verbs:?}"
         );
     }
-    // The HANDLER field is a bijection in its own right (21 distinct handlers) —
+    // The HANDLER field is a bijection in its own right (28 distinct handlers) —
     // asserted as its own property, since that is what the earlier limb actually
     // measured.
     let handlers: BTreeSet<&str> = table.iter().map(|(_, handler)| *handler).collect();
     assert_eq!(
         handlers.len(),
         TOTAL_ROWS,
-        "§2.2 note 2: the handler set is a bijection too — 22 distinct handlers over 22 rows"
+        "§2.2 note 2: the handler set is a bijection too — 28 distinct handlers over 28 rows"
     );
     for (verb_path, handler) in route_bijection() {
         let lower = format!("{} {}", verb_path, handler).to_ascii_lowercase();
@@ -1244,7 +1277,7 @@ async fn layer_covers_every_non_exempt_row_and_the_boot_order_is_five_moves() {
         }
     }
     // the layer is NOT registered per route: `route_bijection()` has no row whose
-    // verb is anything but GET/POST/DELETE, and its path set is exactly the 21
+    // verb is anything but GET/POST/DELETE, and its path set is exactly the 28
     // landed rows (§1: the layer adds no row to either table).
     for (verb_path, _) in route_bijection() {
         assert!(
@@ -1282,7 +1315,7 @@ async fn layer_covers_every_non_exempt_row_and_the_boot_order_is_five_moves() {
     assert_eq!(
         count_occurrences(router_region, ".route("),
         ROUTER_ROUTE_CALLS,
-        "§2.1/§2.2 (AUTH-R1 F-1): `fn router` declares 19 `.route(` calls for the 22 rows — a \
+        "§2.1/§2.2 (AUTH-R1 F-1): `fn router` declares 25 `.route(` calls for the 28 rows — a \
          needle pinned at the pre-`A2` 14 would pass on the pre-`A2` tree"
     );
     let router_lower = router_region.to_ascii_lowercase();
@@ -1370,11 +1403,11 @@ async fn layer_covers_every_non_exempt_row_and_the_boot_order_is_five_moves() {
         count_occurrences(&bin, "try_from_declared_bytes")
     );
     assert_eq!(
-        cases, 51,
-        "§13.1 note 2: P-IM-44's terms are 42 matrix cases + 1 route-table check + 1 bin source-text \
+        cases, 63,
+        "§13.1 note 2: P-IM-44's terms are 52 matrix cases + 1 route-table check + 1 bin source-text \
          sweep + 1 five-move textual-order check + 6 near-miss spelling cases (the AUTH PBT audit's \
-         owed generator) = 51 — the declared literal moves `49 ⇒ 51` with the 22-row table \
-         (`U5-INDEX-AVAILABILITY` §8.3 N1: `NON_EXEMPT_ROWS` 20 ⇒ 21, so the matrix is 21 × 2)"
+         owed generator) = 63 — the declared literal moves `55 ⇒ 63` with the 28-row table \
+         (O4: `NON_EXEMPT_ROWS` 26 ⇒ 27, so the matrix is 27 × 2)"
     );
     assert_eq!(
         skipped_counter(),
@@ -2737,11 +2770,11 @@ async fn auth_hermetic_seam_default_off_and_one_wrapper() {
          minus 32), {unusable} of them `UnusableToken`"
     );
     assert_eq!(
-        cases, 46,
-        "§13.1 note 2: P-IM-48's terms are 21 OFF-default rows + 21 ON rows + 1 unusable-token arm + \
-         1 GENERATED length corpus (the AUTH PBT audit's owed generator) + 1 env-read sweep + \
-         1 signature assertion = 46 — the declared literal moves `44 ⇒ 46` with the 22-row table \
-         (`U5-INDEX-AVAILABILITY` §8.3 N1: `NON_EXEMPT_ROWS` 20 ⇒ 21)"
+        cases, 58,
+        "§13.1 note 2: P-IM-48's terms are 27 OFF-default rows + 27 ON rows + 1 unusable-token arm \
+         + 1 GENERATED length corpus (the AUTH PBT audit's owed generator) + 1 env-read sweep + \
+         1 signature assertion = 58 — the declared literal moves `50 ⇒ 58` with the 28-row table \
+         (O4: `NON_EXEMPT_ROWS` 26 ⇒ 27)"
     );
     println!(
         "[P-IM-48] the OFF limb asserts the TEST-OWNED router only (AUTH-R2-5): the lib-level \
@@ -2832,7 +2865,7 @@ async fn auth_exempt_status_has_no_content() {
     let v: serde_json::Value = serde_json::from_str(&body).expect("§4.5: the body is JSON");
     let obj = v.as_object().expect("§4.5: the body is a JSON object");
 
-    // (1) the key set: EXACTLY seven top-level keys (§2.6)
+    // (1) the key set: EXACTLY eight top-level keys (§2.6; O5 adds `ontology`)
     let keys: BTreeSet<String> = obj.keys().cloned().collect();
     let expected: BTreeSet<String> = [
         "schemaVersion",
@@ -2842,14 +2875,15 @@ async fn auth_exempt_status_has_no_content() {
         "subsystems",
         "lastError",
         "durability",
+        "ontology",
     ]
     .iter()
     .map(|k| k.to_string())
     .collect();
     assert_eq!(
         keys, expected,
-        "§4.5: the top-level key set is EXACTLY seven — {{schemaVersion, idFormat, state, version, \
-         subsystems, lastError, durability}}"
+        "§4.5: the top-level key set is EXACTLY eight — {{schemaVersion, idFormat, state, version, \
+         subsystems, lastError, durability, ontology}}"
     );
     cases += 1;
 

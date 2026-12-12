@@ -66,7 +66,7 @@ pub fn request_decode_status(e: &DecodeError) -> Option<u16> {
     Some(status)
 }
 
-/// The 22-row (path, handler) routing table — a bijection (§5.2): the 11 CRUD
+/// The (path, handler) routing table — a bijection (§5.2): the 11 CRUD
 /// paths equal the P1a `ENGINE_ENDPOINTS` paths verbatim, plus the 3 retrieval
 /// trio paths, plus U4's 3 rows (`GET /changes`, `GET /wikis/:id/nodes`,
 /// `GET /wikis/:id/edges` — `docs/specs/u4-cursor-paged-reads.md` §2.2/§2.3/§7:
@@ -81,12 +81,37 @@ pub fn request_decode_status(e: &DecodeError) -> Option<u16> {
 /// dated record). **`U5-INDEX-AVAILABILITY` (2026-09-27) adds a 22nd row —
 /// `POST /engine/maintenance` -> `engine_maintenance_handler`, the operator-only
 /// repair route (`docs/specs/u5-index-availability.md` §4; `engine-wire-contract.md`
-/// §14.6), so in force the table carries **22** rows (`17 + 4 + 1`; the
+/// §14.6), so in force the table carries **23** rows (`17 + 4 + 1 + 1`; the
 /// `21`-row spelling is this unit's dated record), and `ENGINE_ENDPOINTS` stays
 /// **11** — the maintenance row is not a `CrudMethod` and not a CRUD path, so it
 /// joins `A2`'s override family's side of the table as its own operator family
 /// (`A2`'s four rows keep their own `OverrideMethod` discriminator and their own
 /// `OVERRIDE_ENDPOINTS` constant, `src/wire/graph.rs`).
+///
+/// **O1 (`ONTOLOGY-SURFACE`, 2026-12-11)** appends the **23rd** row —
+/// `GET /ontology` -> `ontology_read_handler`, the registry read surface
+/// (`docs/specs/ontology-surface-spec.md` §3.1). Rows 1–22 keep their positions
+/// and bytes; the `22`-row census in the moved suites is this unit's dated
+/// record.
+///
+/// **O2 (`ONTOLOGY-SURFACE`, 2026-12-11)** appends the **24th** row —
+/// `POST /ontology/types` -> `declare_ontology_type_handler`, the custom-type
+/// declaration surface (spec §3.1 row 24). Rows 1–23 keep their positions and
+/// bytes; the `23`-row census in the moved suites is this unit's dated record.
+///
+/// **O3 (`ONTOLOGY-SURFACE`, 2026-12-11)** appends rows **25/27/28** in path
+/// order — `POST /ontology/properties` (property declaration),
+/// `GET /ontology/instances` (paged instance read) and
+/// `POST /ontology/instances` (instance write). Rows 1–24 keep their positions
+/// and bytes.
+///
+/// **O4 (`ONTOLOGY-SURFACE`, 2026-12-11)** inserts row **26** —
+/// `POST /ontology/constraints` -> `declare_ontology_constraint_handler` — at
+/// its numeric path position, between the property row (25) and the instance
+/// rows (27/28), so rows 1–25 keep their positions and the O3 rows keep their
+/// identities. The table carries **28** rows and the live `router()` **25**
+/// registrations (the instances path carries two verbs). No drop route exists
+/// (§5.4).
 pub fn route_bijection() -> &'static [(&'static str, &'static str)] {
     &[
         // 11 CRUD paths (verbatim from P1a `ENGINE_ENDPOINTS`).
@@ -127,5 +152,47 @@ pub fn route_bijection() -> &'static [(&'static str, &'static str)] {
         // with it). The route reads STORE STATE (`embedding_provider()`), never
         // configuration, and it is OPERATOR-ONLY — part of no consumer interface.
         ("POST /engine/maintenance", "engine_maintenance_handler"),
+        // **O1 (`docs/specs/ontology-surface-spec.md` §3.1)** — the ontology read
+        // surface, APPENDED as the **23rd** row so rows 1–22 keep their positions
+        // and bytes. It is GET-only, carries its own distinct handler name
+        // (`ontology_read_handler`) and is registered with a **20th** `.route(`
+        // inside the bin's `fn router`. The body is the registry only (plain
+        // `application/json`, no envelope, no graph scan).
+        ("GET /ontology", "ontology_read_handler"),
+        // **O2 (`docs/specs/ontology-surface-spec.md` §3.1 row 24)** — the custom
+        // type declaration surface, APPENDED as the **24th** row so rows 1–23
+        // keep their positions and bytes. POST-only, its own distinct handler
+        // (`declare_ontology_type_handler`) and registered with a **21st**
+        // `.route(` inside the bin's `fn router`. The body is the F2 envelope with
+        // `payload.method = "declareOntologyType"`; an applied declaration is a
+        // committed mutation with a commit bookmark, an identical redeclaration is
+        // the read-only no-op shape, and **no `/changes` frame is emitted** (§3.4).
+        ("POST /ontology/types", "declare_ontology_type_handler"),
+        // **O3 (`docs/specs/ontology-surface-spec.md` §3.1 rows 25/27/28)** —
+        // the property-declaration and instance rows, APPENDED in path order so
+        // rows 1–24 keep their positions and bytes. The two `/ontology/instances`
+        // rows share one path but carry distinct handlers (GET read / POST
+        // write); the handler bijection stays pairwise distinct.
+        (
+            "POST /ontology/properties",
+            "declare_ontology_property_handler",
+        ),
+        // **O4 (`docs/specs/ontology-surface-spec.md` §3.1 row 26)** — the
+        // constraint declaration surface, INSERTED at its numeric path position
+        // (after the property row, before the instances rows) so the table's
+        // rows 1–25 keep their positions and the O3 rows 27/28 keep their
+        // identities. POST-only, its own distinct handler
+        // (`declare_ontology_constraint_handler`), one more `.route(` in the
+        // bin. It compiles a label-scoped relate constraint; **there is no drop
+        // route** (§5.4).
+        (
+            "POST /ontology/constraints",
+            "declare_ontology_constraint_handler",
+        ),
+        ("GET /ontology/instances", "list_ontology_instances_handler"),
+        (
+            "POST /ontology/instances",
+            "assign_ontology_instance_handler",
+        ),
     ]
 }
