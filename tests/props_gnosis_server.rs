@@ -827,6 +827,127 @@ fn p_im_3_route_bijection() {
     );
 }
 
+/// O6 `p_im_3_count_census_reconciled` — the count-site census literals in the
+/// A2 and AUTH matrices still describe the 28-row table (spec §3.1, §8 R9,
+/// C-7). This is the same-unit reconciliation the route growth owes: every
+/// pinned register literal is re-derived from the table, and a future growth
+/// that moves one without the others reddens here.
+///
+/// The instruments: `route_bijection()` at runtime (28 rows / 24 distinct paths
+/// / 4 two-verb paths / 25 live registrations) compared against the literal
+/// constants in `tests/a2_override_routes_conformance.rs`,
+/// `tests/props_a2.rs`, `tests/auth_transport_conformance.rs` and
+/// `tests/props_auth.rs`, read by content.
+#[test]
+fn p_im_3_count_census_reconciled() {
+    let table = route_bijection();
+    assert_eq!(table.len(), 28, "§3.1: the table carries 22 + 6 rows");
+
+    // Derived from the table (never re-spelled): 24 distinct paths, 4 of them
+    // carrying two verbs, and 25 `.route(` registrations in the live router
+    // (the two `/ontology/instances` rows are registered separately).
+    let mut distinct_paths: Vec<&str> = Vec::new();
+    let mut two_verb_paths: Vec<&str> = Vec::new();
+    for (verb_path, _) in table {
+        let path = verb_path.split_once(' ').expect("a row is `VERB /path`").1;
+        if distinct_paths.contains(&path) {
+            if !two_verb_paths.contains(&path) {
+                two_verb_paths.push(path);
+            }
+        } else {
+            distinct_paths.push(path);
+        }
+    }
+    assert_eq!(distinct_paths.len(), 24, "28 rows carry 24 distinct paths");
+    assert_eq!(
+        two_verb_paths.len(),
+        4,
+        "the 28 − 24 = 4 difference is four two-verb paths"
+    );
+    assert_eq!(two_verb_paths.len() + distinct_paths.len(), 28);
+    let live_registrations = distinct_paths.len() + 1;
+    assert_eq!(
+        live_registrations, 25,
+        "the instances path is registered twice, so the live router has 25 calls"
+    );
+
+    let tests_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let read = |name: &str| {
+        std::fs::read_to_string(tests_dir.join(name))
+            .unwrap_or_else(|e| panic!("{name} is readable: {e}"))
+    };
+    let usize_literal = |src: &str, name: &str| -> usize {
+        let needle = format!("const {name}: usize = ");
+        let at = src
+            .find(&needle)
+            .unwrap_or_else(|| panic!("the census literal `{name}` exists"));
+        let rest = &src[at + needle.len()..];
+        let literal = rest
+            .split(';')
+            .next()
+            .expect("a terminated constant")
+            .trim();
+        literal.parse().unwrap_or_else(|_| {
+            panic!("`{name}` must be a literal usize for the census to reconcile, got {literal:?}")
+        })
+    };
+
+    // A2's conformance matrix: the landed 17 + the four override rows + the
+    // maintenance row + the six ontology rows = 28, and the 11 CRUD endpoints.
+    let a2 = read("a2_override_routes_conformance.rs");
+    assert_eq!(usize_literal(&a2, "LANDED_ROWS"), 17);
+    assert_eq!(usize_literal(&a2, "A2_ROW_GROWTH"), 4);
+    assert_eq!(usize_literal(&a2, "ENGINE_ENDPOINT_ROWS"), 11);
+    for family in [
+        "ONTOLOGY_ROWS",
+        "ONTOLOGY_TYPE_ROWS",
+        "ONTOLOGY_PROPERTY_ROWS",
+        "ONTOLOGY_CONSTRAINT_ROWS",
+        "ONTOLOGY_INSTANCE_ROWS",
+    ] {
+        assert!(
+            a2.contains(family),
+            "the A2 matrix must carry the {family} family"
+        );
+    }
+    assert!(
+        a2.contains("const IN_FORCE_ROWS: usize = LANDED_ROWS"),
+        "the A2 in-force total is derived from the rows, not spelled stale"
+    );
+
+    // props_a2's own literal is the table length.
+    assert_eq!(usize_literal(&read("props_a2.rs"), "IN_FORCE_ROWS"), 28);
+
+    // AUTH's and props_auth's matrices (both carry the same five pinned values).
+    for file in ["auth_transport_conformance.rs", "props_auth.rs"] {
+        let src = read(file);
+        assert_eq!(usize_literal(&src, "TOTAL_ROWS"), 28, "{file}: 28 rows");
+        assert_eq!(
+            usize_literal(&src, "NON_EXEMPT_ROWS"),
+            27,
+            "{file}: /engine/status is the one exempt row"
+        );
+        assert_eq!(
+            usize_literal(&src, "ROUTER_ROUTE_CALLS"),
+            live_registrations,
+            "{file}: the live router's count reconciles with the table"
+        );
+        assert_eq!(
+            usize_literal(&src, "DISTINCT_PATHS"),
+            distinct_paths.len(),
+            "{file}: the path-set count reconciles with the table"
+        );
+        assert_eq!(
+            usize_literal(&src, "NON_EXEMPT_ROWS") + 1,
+            usize_literal(&src, "TOTAL_ROWS"),
+            "{file}: the exempt partition is total"
+        );
+    }
+
+    // ENGINE_ENDPOINTS is 11 (the CRUD family is unmoved by route growth).
+    assert_eq!(ENGINE_ENDPOINTS.len(), 11);
+}
+
 // ---------------------------------------------------------------------------
 // P-SM-1 (SM) — strat:status-determinism — status-mapping determinism +
 // wire-code fidelity.

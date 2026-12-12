@@ -436,6 +436,100 @@ stays **22** rows, `wire_code()` gains no arm
 **400 `validation_error`**, not a 404 with a new code: a new `ontology_not_found`
 row would move the §11 map for a naming error, and the record refuses that trade.
 
+### 3.7 Consumer appendix — the six routes, the read/write shapes and the status key (O6, 2026-12-11)
+
+**Authority and scope.** This subsection is the consumer-facing half of the surface
+§3.1 defines, owed by O6 and additive only: it adds no route, no wire field, no
+error code, no §11 row, no `StoreError` variant and no golden, and it changes no
+clause of §3.1–§3.6. **The engine-side contract remains this record** (§3.1 rows
+23–28, §3.2 conventions, §3.4 idempotency, §6.5 status); the shell consumes it and
+authors its own half. **Spelling authority on this branch:** there is **no §17** of
+the wire-shape work on `ontology/o6` (the spec's §0 notes that the file's §16.1 is
+its last section), so the in-force spellings are **§3.2's** (new ontology bodies
+are **camelCase**) plus the **measured goldens** — `tests/ontology_wire_conformance.rs`
+(the write envelopes and their key sets) and `tests/ontology_live.rs` (the live
+roundtrip). Two neighbouring spellings are deliberately **not** camelCase and are
+called out below so a consumer does not generalize the family rule too far.
+
+**The six routes (spec §3.1 rows 23–28; `route_bijection()` = 28 rows;
+`ENGINE_ENDPOINTS` stays 11; the live `router()` = 25 registrations).** All six
+require the boot's Bearer token (§3.3: policy authorization stays shell-side; the
+`GET /engine/status` exemption does not apply to any of them). Reads are plain
+`application/json`; writes are the F2 envelope with `resultVersion: 2` and a
+present decimal `commitToken` (§3.2/§3.4).
+
+| # | verb + path | request | success body |
+| --- | --- | --- | --- |
+| 23 | `GET /ontology` | none (no body) | the plain-JSON registry (`version`, `registrySchemaVersion`, `valid`, `errors`, `builtins`, the four declaration arrays, `counts`, `versions`) |
+| 24 | `POST /ontology/types` | F2 envelope, `method:"declareOntologyType"`, args `{caller, entity:"node"\|"relationship", name}` | envelope + `resultVersion:2` + `commitToken`; result `{entity, name, version, contentHash, deprecated, …}`; an identical redeclaration is the token-less `{applied:false}` read shape |
+| 25 | `POST /ontology/properties` | envelope, `method:"declareOntologyProperty"`, args `{caller, entity, type, name, valueType, required, default}` | envelope + token; result `{entity, type, name, valueType, required, default, contentHash, …}` |
+| 26 | `POST /ontology/constraints` | envelope, `method:"declareOntologyConstraint"`, args `{caller, entity, type, property, kind:"unique"\|"exists"\|"key"}` | envelope + token; result `{entity, type, property, kind, name, contentHash, …}` (`name` is the compiled `ont_<type>_<property>_<kind>`) |
+| 27 | `GET /ontology/instances?type=…&page=…&pageSize=…` | query params; `type` required, `page`/`pageSize` bounded `1..=100`; optional `documentId`/`nodeId`; unknown params ignored | plain JSON `{items,total,page,pageSize}`; each item `{identity,type,properties}` |
+| 28 | `POST /ontology/instances` | envelope, `method:"assignOntologyInstance"`, args `{caller, entity, type, documentId, nodeId? \| edgeKey?, properties:{…}}` | envelope + token; result `{identity,type,properties}` — every declared property present, `null` when absent |
+
+**The read shape (route 23), camelCase.** `version` (`u64`, 0 for an empty
+registry), `registrySchemaVersion` (`u32`, **1**), `valid` (bool), `errors`
+(array of strings), `builtins: {nodeKinds, edgeKinds, constraints}` (the four node
+kinds, nine edge kinds and the seven init-time constraint names, verbatim), the
+four declaration arrays (`nodeTypes`, `relationshipTypes`, `properties`,
+`constraints`), `counts: {nodeTypes, relationshipTypes, properties, constraints}`
+(**custom entries only** — the seven built-ins are never counted), and `versions`
+(the append-only log, most recent 256): `{version, op:"add"|"tombstone", entity,
+name, at, contentHash}`.
+
+**The write shape (routes 24–26).** The envelope is the landed F2 shape
+(`schemaVersion:1`, `idFormat:"opaque-string-v1"`, `payload:{method,args}`); the
+mutating response's payload key set is exactly `{method, resultVersion, result,
+commitToken}` (measured). `commitToken` is a **decimal `u64` string**. An
+identical redeclaration answers **200** with `{method, applied:false, result}` and
+**no** `resultVersion`/`commitToken`; a changed definition is **409 `conflict`**;
+a reserved name or a malformed identifier is **400 `validation_error`** (§3.4/§3.5).
+No `/changes` frame is emitted — the ontology is global (Q2), and `GET /ontology`
+is the read surface (§3.4).
+
+**The instance shapes (routes 27–28), camelCase.** A node instance's `identity` is
+`{documentId, nodeId}`; a relationship instance's is the six-term `edgeKey`
+(`[srcDoc, srcNode, targetDoc, targetNode, EdgeKind, relationType|null]`) — there is
+no per-edge query param in v1 because the wire exposes no edge id. `properties` is
+an object keyed by declared property name; a read carries every declared key,
+`null` when absent. The page's fields are `items`/`total`/`page`/`pageSize` (the
+ontology family's camelCase — U4's `page_size` is deliberately not copied).
+
+**Two non-camelCase spellings, stated so the family rule is not over-generalized.**
+(1) The **CRUD** result bodies remain the store's **snake_case** (`wiki_id`,
+`document_id`) — measured and byte-frozen by the landed goldens; the ontology
+family never re-keys them, and a consumer that creates the document to annotate
+reads `payload.result.document_id` as it always has. (2) The **instance page**
+uses `pageSize` (camelCase), unlike U4's `page_size`; the ontology family has one
+spelling, and it is not the U4 page's.
+
+**The status key (§6.5), camelCase, additive on `HealthReport`.**
+`GET /engine/status` stays the single status surface and stays 200-always; the one
+new key is:
+
+```json
+"ontology": {
+  "version": 3,
+  "valid": true,
+  "counts": { "nodeTypes": 1, "relationshipTypes": 0, "properties": 1, "constraints": 1 }
+}
+```
+
+The key is **required**; an empty registry projects `{version:0, valid:true,
+counts:{…0}}`. `valid:false` (data inconsistency, §6.4) never reads `Ready`: the
+producer downgrades the state to `Degraded` with the fixed sentence *"the ontology
+registry is invalid"*, while `GET /ontology` carries `valid:false` + `errors`.
+`EngineStatus` and the frozen six `EngineSubsystems` flags are unchanged.
+
+**What the shell must not expect (v1).** No typed read through
+`GET /documents/:id` and no type filter on the existing paged reads (Q6); no
+per-type/per-wiki ontology (one global registry, Q2); no constraint/property drop
+route and no in-place rename (§5.4/§6.3); no custom type written to `kind`
+(§2.3/C-3). **The measured evidence for every shape above** is
+`tests/ontology_wire_conformance.rs` (key sets, tokens, error classes) and
+`tests/ontology_live.rs::live_ontology_roundtrip` (the spawned-binary lifecycle,
+including the status key).
+
 ---
 
 ## 4. Properties
@@ -919,3 +1013,70 @@ The user accepted all six recommendations; they are now the contract:
 The gate-1 verdict stands (`APPROVE-WITH-CONDITIONS`); conditions C-1…C-9 are the
 units' acceptance criteria, and **O1 is the first unit**. No unit's code is yet
 authorized by this record.
+
+---
+
+## 12. O6 close-out — the ontology program's final state (2026-12-11)
+
+**Status: LANDED AND CLOSED.** The six units ran in order on branches cut
+`ontology/o1` … `ontology/o6` (nothing pushed; `main` untouched). Every gate for
+each unit passed in its own pass; O6 is the conformance-and-close-out pass.
+
+| Unit | Commit | What landed |
+| --- | --- | --- |
+| **O1** | `6727473` | the registry (metadata declarations + `registrySchemaVersion`), the reserved-set data table, boot load/validation, `GET /ontology` (§3.1 row 23); tests `reserved_set_matches_the_tree`, `ontology_read_empty_registry_is_version_zero`, `ontology_read_lists_every_reserved_builtin`, `registry_survives_reopen` |
+| **O2** | `a02f31d` | the custom node/relationship types + `POST /ontology/types` (row 24); reserved-name refusal, content-hash idempotency, 409 conflicts, the byte-identical builtin tokens (§3.1/§3.4/§3.5) |
+| **O3** | `a697598` | the §4 value-type set, per-type properties + `POST /ontology/properties` (row 25), the instance read/write rows (27/28), required/default semantics, write-time validation, read projection, rewrite survival, orphan detection |
+| **O4** | `a9bd785` | `unique`/`exists`/`key` constraints + `POST /ontology/constraints` (row 26), label-scoped `ont_<type>_<property>_<kind>` compilation, `IF NOT EXISTS` idempotency, 409 conflicts, the reserved seven untouchable, no drop route (§5) |
+| **O5** | `dc2efda` | `ontologyVersion` + the bounded version log, tombstone vs hard remove, the §6.4 boot validation, the additive `ontology` status key, the Degraded-on-invalid rule, and the V-8/live-key-set golden moves (§6) |
+| **O6** | this commit (`O6:`) | the route bijection/goldens/census close-out, the consumer appendix (§3.7), the C-9 upstream ask, the tracker/DONE rows and this close-out |
+
+**What the program landed, in terms.** A **global, engine-owned registry** (Q2)
+of custom node/relationship types, per-type properties (Q3) and per-type
+`unique`/`exists`/`key` constraints (Q1/Q4/Q5), stored as **annotations keyed by
+graph identity** rather than as `Node`/`Edge` fields — so `NodeKind`/`EdgeKind`
+(the 4/9 `Copy` enums), the `Node`/`Edge` field sets, the document body bytes,
+`ENGINE_ENDPOINTS` (11), the 22 wire codes and the seven init-time constraints
+never moved (C-2/C-3/C-8). Six routes were **appended** to `route_bijection()`
+(**22 → 28**), the live `router()` carries **25** registrations, and one additive
+camelCase `ontology` key joined `HealthReport` (§6.5, C-6). The reserved set is a
+**test**, not prose (`reserved_set_matches_the_tree`), and the six handlers are
+pairwise distinct (C-7).
+
+**Totals at close-out** (7 GiB box: `CARGO_BUILD_JOBS=2`, `--test-threads=1`):
+**full suite 928 passed / 0 failed / 1 ignored** (the O5 total **922** plus O6's
+six named tests; O6 is tests + docs only and changes no `src/` byte), the moved
+targets **302 / 0 / 1**; `cargo build`, `cargo fmt --check` and
+`cargo clippy --all-targets` clean. The six closed sets are asserted unmoved:
+`route_bijection()` 28, `ENGINE_ENDPOINTS` 11, the wire-code table 22,
+`StoreError` 22, the seven init-time constraints, and the six route handlers.
+**One census moved with the close-out, by design:** the `P-TP-9` probe's
+surviving-set count-site census moved **`9 = 3 + 6` → `11 = 4 + 7`** for the two
+new count sites the close-out test adds (`p_im_3_count_census_reconciled`); the
+probe reddened on the addition rather than passing silently, and the move is
+recorded in `a2-override-routes-spec.md` §4.1's O6 call-out.
+
+**Residuals, stated rather than hidden.**
+
+1. **The Q4 hard-remove migration is a separate unit.** `hard_remove_ontology_type`
+   is a **store-level** migration surface (tombstone semantics) with **no v1
+   route**; the dedicated migration unit owns the migration record
+   (`registrySchemaVersion` bump), the constraint DDL drop that would make a hard
+   remove complete at the relate layer, and the data move a rename implies (§6.3).
+   The compiled native constraint is currently left **inert**, never dropped.
+2. **The canonical `gnosis.md` amendment is an upstream ask (C-9).** This repo does
+   not edit the canonical file. The ask — an additive §4.2.10 for the ontology
+   surface — is filed in `docs/HANDOFF.md`; the engine-side contract is **this
+   record**.
+3. **The ontology is global (Q2), so `GET /ontology` is the read surface.** No
+   `/changes` frame is emitted for a declaration (the change feed's `kind`
+   vocabulary is reserved and the ontology is not wiki-scoped); a consumer polls
+   `GET /ontology`, exactly as it polls the status route (§3.4).
+4. **No typed read through `GET /documents/:id`, and no custom token in the
+   `filters` grammar (Q6).** Typed reads use `GET /ontology/instances`.
+5. **`authorship` is optional on declarations (Q5).** `caller` is required; the A1
+   `{source, authority}` provenance and its equality guard are not part of v1.
+
+**Archival.** Nothing moves. This spec, the six unit commits and the named tests
+remain the program's record; `archive/` is gitignored and holds no ontology
+artifact. The branch `ontology/o6` carries the close-out commit.

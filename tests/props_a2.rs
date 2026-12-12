@@ -3477,15 +3477,21 @@ fn p_tp_9_count_census_and_reservation_probe() {
     // excluded by name, so this assertion cannot count itself.
     // **U8 (2026-12-08, `relate-cutover-spec.md` §20):** the eighteen retired
     // targets carried eleven of the census's sites (nine class-1, two class-2), so
-    // the in-force figure over the surviving pre-A2 file set is `9 = 3 + 6`. The
-    // `22 = 13 + 9` / `20 = 12 + 8` readings stand as the row's dated records.
-    let expected_class1 = 3usize;
-    let expected_class2 = 6usize;
+    // the in-force figure over the surviving pre-A2 file set was `9 = 3 + 6`.
+    // **O6 (`ONTOLOGY-SURFACE`, 2026-12-11):** the closing census pass adds exactly
+    // two sites to `tests/props_gnosis_server.rs` — one class-1
+    // (`table.len() == 28` in `p_im_3_count_census_reconciled`) and one class-2
+    // (`ENGINE_ENDPOINTS.len() == 11`), so the in-force figure over the same
+    // surviving set is `11 = 4 + 7` (`docs/specs/a2-override-routes-spec.md` §4.1's
+    // O6 marker). The `22 = 13 + 9` / `20 = 12 + 8` / `9 = 3 + 6` readings stand as
+    // the row's dated records.
+    let expected_class1 = 4usize;
+    let expected_class2 = 7usize;
     if class1.len() != expected_class1 {
         push_cex!(
             cexes,
             "§4.2/§4.1: the sweep matched {} class-1 (`route_bijection()`-derived) sites over \
-             the pre-A2 file set, expected 3 (U8 §20)",
+             the pre-A2 file set, expected 4 (U8 §20 + O6)",
             class1.len()
         );
     }
@@ -3493,21 +3499,21 @@ fn p_tp_9_count_census_and_reservation_probe() {
         push_cex!(
             cexes,
             "§4.3/§4.1: the sweep matched {} class-2 (`ENGINE_ENDPOINTS`-sourced) sites over \
-             the pre-A2 file set, expected 6 (U8 §20)",
+             the pre-A2 file set, expected 7 (U8 §20 + O6)",
             class2.len()
         );
     }
     if sites.len() != expected_class1 + expected_class2 {
         push_cex!(
             cexes,
-            "§4.1/§15: the census is 9 sites (3 + 6) in force; the sweep matched {} \
-             (a 21st/9th site must FAIL this probe rather than pass silently)",
+            "§4.1/§15: the census is 11 sites (4 + 7) in force; the sweep matched {} \
+             (a 12th site must FAIL this probe rather than pass silently)",
             sites.len()
         );
     }
     println!(
         "[{id}][{strat}] census sweep: {} sites = {} class-1 + {} class-2 over {} files \
-         (in-force expectation 9 = 3 + 6 post-U8)",
+         (in-force expectation 11 = 4 + 7 post-O6)",
         sites.len(),
         class1.len(),
         class2.len(),

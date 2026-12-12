@@ -25,7 +25,7 @@ use gnosis::relate::{
     RelateStore,
 };
 use gnosis::wire::crud::{
-    encode_crud_response, encode_crud_response_with_token, CrudMethod, CrudResult,
+    encode_crud_response, encode_crud_response_with_token, CrudMethod, CrudResult, ENGINE_ENDPOINTS,
 };
 use gnosis::wire::error::code_table;
 use gnosis::{
@@ -2419,4 +2419,231 @@ fn status_is_never_ready_on_an_invalid_registry() {
     store
         .declare_ontology_type(OntologyEntity::Node, "Repair")
         .expect("a declaration is still allowed");
+}
+
+// ---------------------------------------------------------------------------
+// O6 — the route bijection, the six appended rows and the unmoved closed sets
+// (spec §3.1, §7 O6, §8 R9, condition C-7)
+// ---------------------------------------------------------------------------
+
+/// The exact 22 landed rows, in order and spelling, before the ontology family.
+/// This table is the reserved record §1.6 freezes: no ontology unit may move,
+/// rename or reorder one of them.
+const PRE_ONTOLOGY_ROWS: [(&str, &str); 22] = [
+    ("POST /documents", "create_document"),
+    ("GET /documents/:id", "get_document"),
+    ("POST /documents/:id/update", "update_document"),
+    ("DELETE /documents/:id", "delete_document"),
+    ("POST /documents/:id/publish", "publish_document"),
+    ("POST /documents/:id/unpublish", "unpublish_document"),
+    ("POST /documents/:id/archive", "archive_document"),
+    ("GET /documents", "list_documents"),
+    ("POST /wikis", "create_wiki"),
+    ("GET /wikis/:id", "get_wiki"),
+    ("GET /wikis", "list_wikis"),
+    ("POST /rag/query", "rag_query"),
+    ("GET /rag/stream", "rag_stream"),
+    ("GET /engine/status", "engine_status"),
+    ("GET /changes", "changes_feed"),
+    ("GET /wikis/:id/nodes", "list_wiki_nodes"),
+    ("GET /wikis/:id/edges", "list_wiki_edges"),
+    ("POST /graph/communities", "declare_community_handler"),
+    (
+        "POST /graph/communities/:id/summary",
+        "update_community_summary_handler",
+    ),
+    ("POST /graph/entities/resolve", "resolve_entities_handler"),
+    ("POST /graph/facts/merge", "merge_facts_handler"),
+    ("POST /engine/maintenance", "engine_maintenance_handler"),
+];
+
+/// The six ontology rows, appended after row 22 in the spec's order (§3.1
+/// rows 23–28). Each handler name is distinct, and the two instances rows share
+/// one path but carry distinct verbs and handlers.
+const ONTOLOGY_ROWS: [(&str, &str); 6] = [
+    ("GET /ontology", "ontology_read_handler"),
+    ("POST /ontology/types", "declare_ontology_type_handler"),
+    (
+        "POST /ontology/properties",
+        "declare_ontology_property_handler",
+    ),
+    (
+        "POST /ontology/constraints",
+        "declare_ontology_constraint_handler",
+    ),
+    ("GET /ontology/instances", "list_ontology_instances_handler"),
+    (
+        "POST /ontology/instances",
+        "assign_ontology_instance_handler",
+    ),
+];
+
+/// §7 O6 `route_bijection_appends_six_rows` — the table is 28 rows: rows 1–22
+/// keep their exact order/spelling, rows 23–28 are the six ontology rows in the
+/// spec's order, and every handler is pairwise distinct (the O4 insertion of the
+/// constraint row does not disturb the identities).
+#[test]
+fn route_bijection_appends_six_rows() {
+    let table = route_bijection();
+    assert_eq!(
+        table.len(),
+        PRE_ONTOLOGY_ROWS.len() + ONTOLOGY_ROWS.len(),
+        "§3.1: 22 + 6 = 28 rows"
+    );
+
+    // Rows 1–22: exact, positional equality (order AND spelling).
+    assert_eq!(
+        &table[..PRE_ONTOLOGY_ROWS.len()],
+        &PRE_ONTOLOGY_ROWS[..],
+        "§1.6/C-2: the 22 reserved rows never move, rename or reorder"
+    );
+
+    // Rows 23–28: the six ontology rows, appended in the spec's order.
+    assert_eq!(
+        &table[PRE_ONTOLOGY_ROWS.len()..],
+        &ONTOLOGY_ROWS[..],
+        "§3.1: the six ontology rows are APPENDED in rows 23–28's order"
+    );
+
+    // The handler bijection holds over the whole 28-row table.
+    let mut handlers: Vec<&str> = Vec::new();
+    for (verb_path, handler) in table {
+        assert!(
+            !handlers.contains(handler),
+            "§2.3: handler {handler} of {verb_path} is duplicated, so the table is not a bijection"
+        );
+        handlers.push(handler);
+    }
+    assert_eq!(handlers.len(), 28);
+
+    // The six ontology handlers are pairwise distinct from each other and from
+    // every landed handler (C-7's "pairwise distinct" clause).
+    for (_, ontology_handler) in ONTOLOGY_ROWS {
+        let count = table
+            .iter()
+            .filter(|(_, handler)| *handler == ontology_handler)
+            .count();
+        assert_eq!(count, 1, "C-7: {ontology_handler} names exactly one row");
+        assert!(
+            !PRE_ONTOLOGY_ROWS
+                .iter()
+                .any(|(_, handler)| *handler == ontology_handler),
+            "C-7: {ontology_handler} is a new, distinct handler"
+        );
+    }
+
+    // The `(verb, path)` keys are pairwise distinct: `/ontology/instances`
+    // carries GET and POST, which are two rows, not one duplicated row.
+    let mut verb_paths: Vec<&str> = Vec::new();
+    for (verb_path, _) in table {
+        assert!(
+            !verb_paths.contains(verb_path),
+            "§3.1: the verb+path key {verb_path} is duplicated"
+        );
+        verb_paths.push(verb_path);
+    }
+
+    // §1.5's reserved count is still 22, and the ontology family is exactly 6.
+    assert_eq!(RESERVED_ROUTE_COUNT, 22);
+    assert_eq!(table.len(), RESERVED_ROUTE_COUNT + 6);
+
+    // §5.4: no drop route, ever.
+    for (verb_path, _) in table {
+        assert!(
+            !verb_path.to_ascii_lowercase().contains("drop"),
+            "§5.4: no ontology drop route may exist, found {verb_path:?}"
+        );
+    }
+}
+
+/// §7 O6 `engine_endpoints_and_wire_codes_unmoved` — `ENGINE_ENDPOINTS` is 11
+/// rows in its landed order (and none is an ontology row), and `code_table()` is
+/// the same 22 codes in the same order. The six ontology routes add no CRUD
+/// method, no wire code, no `StoreError` variant and no §11 row (§3.6, C-8).
+#[test]
+fn engine_endpoints_and_wire_codes_unmoved() {
+    use CrudMethod::*;
+
+    // --- ENGINE_ENDPOINTS: exactly the 11 CRUD paths, verbatim, in order ------
+    assert_eq!(
+        ENGINE_ENDPOINTS.len(),
+        11,
+        "§1.5: ENGINE_ENDPOINTS stays 11"
+    );
+    let expected_endpoints = [
+        ("POST /documents", CreateDocument),
+        ("GET /documents/:id", GetDocument),
+        ("POST /documents/:id/update", UpdateDocument),
+        ("DELETE /documents/:id", DeleteDocument),
+        ("POST /documents/:id/publish", PublishDocument),
+        ("POST /documents/:id/unpublish", UnpublishDocument),
+        ("POST /documents/:id/archive", ArchiveDocument),
+        ("GET /documents", ListDocuments),
+        ("POST /wikis", CreateWiki),
+        ("GET /wikis/:id", GetWiki),
+        ("GET /wikis", ListWikis),
+    ];
+    assert_eq!(
+        ENGINE_ENDPOINTS,
+        &expected_endpoints[..],
+        "§1.5/C-2: the 11 CRUD rows and their method tokens are unmoved"
+    );
+    for (verb_path, _) in ENGINE_ENDPOINTS {
+        assert!(
+            !verb_path.contains("/ontology"),
+            "§3.6: no ontology route is a CRUD endpoint, found {verb_path:?}"
+        );
+    }
+
+    // --- the 22-code table, byte-identical and in order -----------------------
+    let expected_codes = [
+        "not_found",
+        "wiki_not_found",
+        "validation_error",
+        "conflict",
+        "doc_in_use",
+        "invalid_state",
+        "unresolved_reference",
+        "engine_unavailable",
+        "engine_error",
+        "trace_unavailable",
+        "hop_limit_exceeded",
+        "cycle_detected",
+        "embedding_unavailable",
+        "vector_index_unavailable",
+        "lexical_index_unavailable",
+        "reranker_unavailable",
+        "compression_failed",
+        "hyde_generation_failed",
+        "multi_query_expansion_failed",
+        "community_not_found",
+        "sub_task_dag_failed",
+        "persistence_unavailable",
+    ];
+    let codes = code_table();
+    assert_eq!(
+        RESERVED_WIRE_CODE_COUNT, 22,
+        "§1.5: the wire-code count is frozen at 22"
+    );
+    assert_eq!(codes.len(), expected_codes.len(), "§1.5: 22 rows");
+    for (row, expected) in codes.iter().zip(expected_codes) {
+        assert_eq!(
+            row.code, expected,
+            "§1.5/C-2: the 22nd-row fold is in force and no code moved"
+        );
+        assert!(
+            !row.variant_name.is_empty() && !row.display.is_empty(),
+            "§5: every row carries a variant name and a display label"
+        );
+    }
+
+    // --- no ontology wire code and no new §11 row ----------------------------
+    for row in codes {
+        let lower = row.code.to_ascii_lowercase();
+        assert!(
+            !lower.contains("ontolog"),
+            "§3.6: the ontology family adds no wire code, found {:?}",
+            row.code
+        );
+    }
 }

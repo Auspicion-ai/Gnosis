@@ -695,3 +695,490 @@ async fn live_ontology_constraint_round_trip() {
 
     drop(guard);
 }
+
+// ---------------------------------------------------------------------------
+// O6 — the close-out: the router bijection, the transport boundary, and the
+// end-to-end lifecycle (spec §3.1 rows 23–28, §3.3, §6.5, §7 O6)
+// ---------------------------------------------------------------------------
+
+/// Create a wiki with one document whose graph carries `nodes` (each a
+/// `Content` node) and a well-formed head/tail edge pair. Returns the document
+/// id. Shared by the O6 live legs.
+async fn seed_document(client: &reqwest::Client, base: &str, nodes: &[&str]) -> String {
+    let (status, wiki) = crud(
+        client,
+        base,
+        "/wikis",
+        "createWiki",
+        serde_json::json!({ "caller": "c", "name": "W" }),
+    )
+    .await;
+    assert_eq!(status, 200, "createWiki: {wiki}");
+    let wiki_id = wiki["payload"]["result"]["wiki_id"]
+        .as_str()
+        .expect("a wiki id")
+        .to_string();
+    let (status, doc) = crud(
+        client,
+        base,
+        "/documents",
+        "createDocument",
+        serde_json::json!({
+            "caller": "c", "wikiId": wiki_id,
+            "body": { "title": "T", "tags": [], "author": "alice" }
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "createDocument: {doc}");
+    let doc_id = doc["payload"]["result"]["document_id"]
+        .as_str()
+        .expect("a document id")
+        .to_string();
+    let graph_nodes: Vec<Value> = nodes
+        .iter()
+        .map(|node| {
+            serde_json::json!({
+                "document_id": doc_id, "node_id": node, "kind": "Content",
+                "value": "v", "fact_key": null, "target": null
+            })
+        })
+        .collect();
+    let graph = serde_json::json!({
+        "nodes": graph_nodes,
+        "edges": [
+            { "source": [doc_id, "ROOT"], "target": [doc_id, nodes[0]], "kind": "DocHead", "state": null, "cross_wiki": false, "relation_type": null },
+            { "source": [doc_id, nodes[nodes.len() - 1]], "target": [doc_id, "END"], "kind": "DocEnd", "state": null, "cross_wiki": false, "relation_type": null }
+        ]
+    });
+    let (status, updated) = crud(
+        client,
+        base,
+        &format!("/documents/{doc_id}/update"),
+        "updateDocument",
+        serde_json::json!({
+            "caller": "c",
+            "documentId": doc_id,
+            "body": { "base_revision": 0, "graph": graph, "title": null, "tags": null }
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "updateDocument: {updated}");
+    doc_id
+}
+
+/// A client without the boot token (for the 401 halves).
+fn unauthenticated_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .build()
+        .expect("build the unauthenticated client")
+}
+
+/// A client carrying one bearer value (right or deliberately wrong).
+fn bearer_client(token: &str) -> reqwest::Client {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::AUTHORIZATION,
+        reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
+            .expect("a valid bearer header"),
+    );
+    reqwest::Client::builder()
+        .default_headers(headers)
+        .build()
+        .expect("build the transport client")
+}
+
+/// Read the body of a 401 and assert it is the closed transport outcome.
+async fn assert_unauthenticated(resp: reqwest::Response, what: &str) {
+    assert_eq!(
+        resp.status().as_u16(),
+        401,
+        "§3.3: {what} must require the boot's Bearer token"
+    );
+    assert_eq!(
+        resp.headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("application/json"),
+        "§3.3: the transport 401 is plain JSON"
+    );
+    let body: Value = resp.json().await.expect("the 401 body is JSON");
+    assert_eq!(body["code"], "unauthenticated", "the closed transport code");
+}
+
+/// §7 O6 `router_registrations_match_the_bijection` — the live `router()` has the
+/// 25 registrations, every one of the 28 `(verb, path)` rows is routed, and the
+/// A2 discipline's controls hold: a token-less wrong-verb probe is 401 first, a
+/// token-carrying one is the route's own 405 (never 404), and an unpinned path is
+/// 404 with the token.
+#[tokio::test]
+async fn router_registrations_match_the_bijection() {
+    let (guard, base, token) = spawn_server().await;
+    let authed = bearer_client(&token);
+    let anon = unauthenticated_client();
+
+    // --- the bin's own `fn router` region (source text, brace-matched) --------
+    let bin = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/bin/gnosis_server.rs"),
+    )
+    .expect("the bin source is readable");
+    let start = bin.find("fn router(").expect("the bin has `fn router`");
+    let mut depth = 0i32;
+    let mut seen_open = false;
+    let mut end = start;
+    for (offset, ch) in bin[start..].char_indices() {
+        if ch == '{' {
+            depth += 1;
+            seen_open = true;
+        } else if ch == '}' {
+            depth -= 1;
+            if seen_open && depth == 0 {
+                end = start + offset + 1;
+                break;
+            }
+        }
+    }
+    let region = &bin[start..end];
+    assert_eq!(
+        region.matches(".route(").count(),
+        25,
+        "§3.1: the live router declares 25 registrations for the 28 rows"
+    );
+
+    // --- every row: wrong verb with the token is 405 (never 404), and its own
+    // verb is in the `Allow` set; without the token the same probe is 401. ------
+    let mut checked = 0;
+    for (verb_path, _) in gnosis::route_bijection() {
+        let (verb, path) = verb_path.split_once(' ').expect("VERB /path");
+        let concrete = path.replace(":id", "x");
+        assert!(
+            region.contains(&format!("\"{path}\"")),
+            "§3.1: the live router must register {path}"
+        );
+
+        // PATCH is not a verb on any row, so it is the uniform wrong verb.
+        // `GET /engine/status` is the ONE exempt path (by path component), so
+        // its token-less probe is routing's own 405, not 401.
+        let exempt = path == "/engine/status";
+        let resp = anon
+            .request(
+                reqwest::Method::from_bytes(b"PATCH").expect("a valid method"),
+                format!("{base}{concrete}"),
+            )
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("PATCH {concrete}: {e}"));
+        assert_eq!(
+            resp.status().as_u16(),
+            if exempt { 405 } else { 401 },
+            "§3.3: {} PATCH {concrete} without a token",
+            if exempt {
+                "the exempt status path reaches routing"
+            } else {
+                "auth precedes routing"
+            }
+        );
+
+        let resp = authed
+            .request(
+                reqwest::Method::from_bytes(b"PATCH").expect("a valid method"),
+                format!("{base}{concrete}"),
+            )
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("PATCH {concrete}: {e}"));
+        assert_eq!(
+            resp.status().as_u16(),
+            405,
+            "§3.1/A2 P-IM-38: PATCH {concrete} is a known path with an unmatched method \
+             (405, never 404)"
+        );
+        let allow = resp
+            .headers()
+            .get(reqwest::header::ALLOW)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_else(|| panic!("a 405 for {concrete} carries `Allow`"))
+            .to_ascii_uppercase();
+        assert!(
+            allow.contains(verb),
+            "§3.1: {path} must allow its routed verb {verb}; Allow={allow:?}"
+        );
+        checked += 1;
+    }
+    assert_eq!(checked, 28, "§3.1: all 28 rows are routed");
+
+    // --- the closed surface: an unpinned path is 404 with the token ----------
+    for path in ["/ontology/nope", "/graph/nope"] {
+        let resp = anon
+            .post(format!("{base}{path}"))
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .expect("a token-less probe");
+        assert_eq!(resp.status().as_u16(), 401, "§3.3: 401 before 404");
+        let resp = authed
+            .post(format!("{base}{path}"))
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .expect("a token-carrying probe");
+        assert_eq!(
+            resp.status().as_u16(),
+            404,
+            "§3.1: {path} is unpinned — the surface is closed at the 28 rows"
+        );
+    }
+
+    drop(guard);
+}
+
+/// §7 O6 `ontology_routes_require_the_bearer_token` — each of the six ontology
+/// routes answers 401 without a token and with a mis-token, and succeeds (200)
+/// with the boot token; the `GET /engine/status` exemption does not apply.
+#[tokio::test]
+async fn ontology_routes_require_the_bearer_token() {
+    let (guard, base, token) = spawn_server().await;
+    let authed = bearer_client(&token);
+    let anon = unauthenticated_client();
+    let wrong = bearer_client("00".repeat(32).as_str());
+
+    let doc_id = seed_document(&authed, &base, &["n1"]).await;
+
+    // Land the declarations and the instance with the correct token, so each
+    // route has a body that succeeds when replayed.
+    let type_body = envelope(
+        "declareOntologyType",
+        serde_json::json!({ "caller": "c", "entity": "node", "name": "Person" }),
+    );
+    let property_body = envelope(
+        "declareOntologyProperty",
+        serde_json::json!({
+            "caller": "c", "entity": "node", "type": "Person",
+            "name": "email", "valueType": "string", "required": false, "default": null
+        }),
+    );
+    let constraint_body = envelope(
+        "declareOntologyConstraint",
+        serde_json::json!({
+            "caller": "c", "entity": "node", "type": "Person",
+            "property": "email", "kind": "unique"
+        }),
+    );
+    let instance_body = envelope(
+        "assignOntologyInstance",
+        serde_json::json!({
+            "caller": "c", "entity": "node", "type": "Person",
+            "documentId": doc_id, "nodeId": "n1",
+            "properties": { "email": "a@b" }
+        }),
+    );
+
+    let cases = [
+        ("GET", "/ontology", None),
+        ("POST", "/ontology/types", Some(type_body.clone())),
+        ("POST", "/ontology/properties", Some(property_body.clone())),
+        (
+            "POST",
+            "/ontology/constraints",
+            Some(constraint_body.clone()),
+        ),
+        (
+            "GET",
+            "/ontology/instances?type=Person&page=1&pageSize=20",
+            None,
+        ),
+        ("POST", "/ontology/instances", Some(instance_body.clone())),
+    ];
+    for (verb, path, body) in cases {
+        // Land it once with the token (the success half is asserted below).
+        let status = {
+            let req = if verb == "GET" {
+                authed.get(format!("{base}{path}"))
+            } else {
+                authed
+                    .post(format!("{base}{path}"))
+                    .json(body.as_ref().expect("a mutating route carries an envelope"))
+            };
+            req.send()
+                .await
+                .expect("the token-carrying request")
+                .status()
+                .as_u16()
+        };
+        assert_eq!(status, 200, "{verb} {path} with the boot token succeeds");
+
+        // No token, wrong token: both are the closed transport 401.
+        assert_unauthenticated(
+            if verb == "GET" {
+                anon.get(format!("{base}{path}"))
+                    .send()
+                    .await
+                    .expect("a probe")
+            } else {
+                anon.post(format!("{base}{path}"))
+                    .json(body.as_ref().expect("an envelope"))
+                    .send()
+                    .await
+                    .expect("a probe")
+            },
+            &format!("{verb} {path} (no token)"),
+        )
+        .await;
+        assert_unauthenticated(
+            if verb == "GET" {
+                wrong
+                    .get(format!("{base}{path}"))
+                    .send()
+                    .await
+                    .expect("a probe")
+            } else {
+                wrong
+                    .post(format!("{base}{path}"))
+                    .json(body.as_ref().expect("an envelope"))
+                    .send()
+                    .await
+                    .expect("a probe")
+            },
+            &format!("{verb} {path} (mis-token)"),
+        )
+        .await;
+    }
+
+    drop(guard);
+}
+
+/// §7 O6 `live_ontology_roundtrip` — spawn `gnosis-server`, declare a type, a
+/// property and a constraint, assign and read an instance, then read
+/// `/engine/status` with the additive `ontology` key: the full lifecycle over
+/// the real transport.
+#[tokio::test]
+async fn live_ontology_roundtrip() {
+    let (guard, base, token) = spawn_server().await;
+    let authed = bearer_client(&token);
+
+    let doc_id = seed_document(&authed, &base, &["n1"]).await;
+
+    for (path, method, args) in [
+        (
+            "/ontology/types",
+            "declareOntologyType",
+            serde_json::json!({ "caller": "c", "entity": "node", "name": "Person" }),
+        ),
+        (
+            "/ontology/properties",
+            "declareOntologyProperty",
+            serde_json::json!({
+                "caller": "c", "entity": "node", "type": "Person",
+                "name": "email", "valueType": "string", "required": false, "default": null
+            }),
+        ),
+        (
+            "/ontology/constraints",
+            "declareOntologyConstraint",
+            serde_json::json!({
+                "caller": "c", "entity": "node", "type": "Person",
+                "property": "email", "kind": "unique"
+            }),
+        ),
+    ] {
+        let (status, env) = crud(&authed, &base, path, method, args).await;
+        assert_eq!(status, 200, "{method}: {env}");
+        assert_eq!(env["payload"]["resultVersion"], 2, "{method} is a mutation");
+        assert!(
+            env["payload"]["commitToken"].is_string(),
+            "{method} carries a commit token"
+        );
+    }
+
+    // Assign the instance and read it back out of the paged projection.
+    let (status, assigned) = crud(
+        &authed,
+        &base,
+        "/ontology/instances",
+        "assignOntologyInstance",
+        serde_json::json!({
+            "caller": "c", "entity": "node", "type": "Person",
+            "documentId": doc_id, "nodeId": "n1",
+            "properties": { "email": "a@b" }
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "assignOntologyInstance: {assigned}");
+    assert_eq!(assigned["payload"]["result"]["identity"]["nodeId"], "n1");
+    assert_eq!(assigned["payload"]["result"]["properties"]["email"], "a@b");
+
+    let page: Value = authed
+        .get(format!("{base}/ontology/instances"))
+        .query(&[("type", "Person"), ("page", "1"), ("pageSize", "20")])
+        .send()
+        .await
+        .expect("GET /ontology/instances")
+        .json()
+        .await
+        .expect("the instance page");
+    assert_eq!(page["total"], 1, "the declared instance is readable");
+    assert_eq!(page["items"][0]["identity"]["documentId"], doc_id);
+    assert_eq!(page["items"][0]["identity"]["nodeId"], "n1");
+    assert_eq!(page["items"][0]["properties"]["email"], "a@b");
+
+    // The registry read: three declarations, version 3, valid.
+    let registry: Value = authed
+        .get(format!("{base}/ontology"))
+        .send()
+        .await
+        .expect("GET /ontology")
+        .json()
+        .await
+        .expect("the registry body");
+    assert_eq!(registry["version"], 3, "one bump per accepted declaration");
+    assert_eq!(registry["valid"], true);
+    assert_eq!(registry["counts"]["nodeTypes"], 1);
+    assert_eq!(registry["counts"]["relationshipTypes"], 0);
+    assert_eq!(registry["counts"]["properties"], 1);
+    assert_eq!(registry["counts"]["constraints"], 1);
+
+    // §6.5: the additive status key, with the camelCase counts.
+    let resp = authed
+        .get(format!("{base}/engine/status"))
+        .send()
+        .await
+        .expect("GET /engine/status");
+    assert_eq!(resp.status().as_u16(), 200);
+    let status: Value = resp.json().await.expect("the HealthReport body");
+    assert_eq!(
+        status["ontology"],
+        serde_json::json!({
+            "version": 3,
+            "valid": true,
+            "counts": {
+                "nodeTypes": 1,
+                "relationshipTypes": 0,
+                "properties": 1,
+                "constraints": 1
+            }
+        }),
+        "§6.5: the status route carries the ontology key"
+    );
+
+    // The exempt route is the only token-less one: the ontology read is not.
+    assert_unauthenticated(
+        unauthenticated_client()
+            .get(format!("{base}/ontology"))
+            .send()
+            .await
+            .expect("a token-less ontology read"),
+        "GET /ontology",
+    )
+    .await;
+    let token_less_status = unauthenticated_client()
+        .get(format!("{base}/engine/status"))
+        .send()
+        .await
+        .expect("a token-less status read");
+    assert_eq!(
+        token_less_status.status().as_u16(),
+        200,
+        "§3.3: GET /engine/status is the one exempt route"
+    );
+
+    drop(guard);
+}
