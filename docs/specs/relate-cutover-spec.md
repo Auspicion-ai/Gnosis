@@ -1535,8 +1535,10 @@ boundary), `tests/blind_provider_capability_greens.rs` (the live boot),
 1. The in-memory boot's status can still read green over a degenerate provider
    (C-4's stated scope); its writes/uses still refuse through R-1/R-2.
 2. R-3's three stated false negatives (§2) stand.
-3. A mid-session failure does not flip the status latch (`U6-RESID-1`
-   inherited, not claimed closed).
+3. ~~A mid-session failure does not flip the status latch (`U6-RESID-1`
+   inherited, not claimed closed).~~ **CLOSED by U14 (§26, 2026-12-09):** the
+   adapter's provider crossing now sets the `Unreachable` latch on a failed
+   embed and clears it on the next success; the `Unusable` cause stays sticky.
 
 ## 25. The remaining decisions, enacted (2026-12-09)
 
@@ -1556,7 +1558,121 @@ The six open decisions were answered by the user; this is the in-force record.
 1. The in-memory boot does not run the usable-provider probe (C-4 scope: it makes no boot embed call);
    R-1/R-2 still refuse at write/use.
 2. R-3's stated false negatives (document-text truncation, near-collapse just under `1−ε`, the in-memory boot).
-3. A mid-session `EmbeddingUnavailable` does not flip the status latch (`U6-RESID-1`, inherited).
+3. ~~A mid-session `EmbeddingUnavailable` does not flip the status latch (`U6-RESID-1`, inherited).~~
+   **CLOSED by U14 (§26, 2026-12-09)** — the runtime reachability latch
+   (`Unreachable`, set on a failed embed, cleared on the next success). The
+   *other* `U6-RESID-1` instance (provider-identity/model-drift staleness) is a
+   different row and stays open; no tracker row is closed by §26.
 4. The plain mutations above are change-row-less until their routes exist.
 5. The binary coarse pass is a scan, not a signature ANN (a future optimisation, no contract change).
 6. The test-fixture seeding cost (decision 6).
+
+## 26. U14 landed (2026-12-09) — the runtime status latch; §25 residual 3 closed
+
+**The status is honest at runtime, additively.** A mid-session
+`EmbeddingUnavailable` no longer leaves a green status over a failing vector leg:
+the adapter's provider crossing sets the **existing** `Unreachable` latch, and the
+next **successful** embed clears it. No new state, no new sentence, no new
+variant, no wire byte.
+
+### 26.1 The latch and the clear rule
+
+| fact | boundary | effect |
+| --- | --- | --- |
+| a provider `embed` fails with `EmbeddingUnavailable` (FS-13: unreachable / refused / timed out) | `RelateStore::embed_with_latch` — the one wrapper every provider call now uses | `set_status_degraded(true)` (the `Unreachable` cause) |
+| a provider `embed` **succeeds** | the same wrapper | `set_status_degraded(false)` — **only** this latch |
+| the `Unusable` latch (R-3's boot verdict) | untouched | **sticky**: a later success never clears it |
+| R-1/R-2 rejection (the provider answered with a width/norm/finite-invalid vector) | the `check_provider_vector` boundary | does **not** move the reachability latch (the provider *is* reachable); the request still refuses with FS-13 |
+
+**The exact clear rule: a successful provider `embed` clears only
+`status_degraded`; `status_unusable` is never cleared by request traffic.** The
+reason, stated in the commit: `Unusable` is a capability verdict about the
+provider's output (R-3), not a statement about the last request, so a request
+that happens to embed plausibly must not erase the boot's finding. `Unusable`
+still outranks `Unreachable` in `status_last_error`, so with both set the fixed
+`cannot produce usable embeddings` sentence wins.
+
+**The three crossings that now carry the latch.** The task's `embed_text` does
+not exist in the relate adapter; the provider is called at exactly three sites,
+all wrapped:
+
+1. `embed_query` (the `mode=vector` leg and the hybrid dense leg; `hyde`
+   included) — now takes the store so it can latch;
+2. the served CRUD update's embed loop (`src/relate/wire.rs`);
+3. the façade's `PortStore::vector_search` (its own embed site, R-1's fourth
+   boundary).
+
+`set_node_embedding` takes a vector, not text — there is no provider call there,
+so no latch.
+
+### 26.2 Status projection
+
+- `RelateStore::get_engine_status_with` already derives from the two latches
+  (§25.3) — unchanged; with `status_degraded` set it reads `Degraded`,
+  `the configured embedding provider is unreachable`, `vector:false`,
+  `embedding:true`.
+- `PortStore::get_engine_status` now derives its projected state from
+  `status_last_error()` (`Degraded` when any cause is set) instead of only its
+  boot `EngineState`, so the runtime latch reaches the served `/engine/status`
+  (which reads the façade). The C-2 subtraction (`vector: embedding && state !=
+  Degraded`) and the `Unusable` precedence are unchanged.
+- The façade's readiness **gate** is untouched: a mid-session failure still
+  answers the next vector/hybrid request with the named FS-13 error at the
+  embedding boundary (the capability spec's stated split between the
+  boot-`Degraded` refusal and the mid-session FS-13 arm), never a swallowed
+  error and never a 200 over an unembedded query.
+
+**This supersedes one earlier ruling, deliberately and narrowly.**
+`provider-capability-spec.md` §7's "no status flip on a mid-session failure" was
+the U13b scope ruling; U14's instruction reverses it. The latch stays a **derived
+flag** (the `durability`/`status_degraded` shape), never persisted data, and the
+read stays a projection of flags — what changes is that request traffic may now
+set and clear one of those flags.
+
+### 26.3 What does not move
+
+The boot probe (durable-only, two embeds), R-1/R-2/R-3, the two sentences and
+their precedence, V-8.1/V-8.2/V-8.3, the §11 map and `code_table()`, the wire
+bytes, the plain-mutation boundary, and the in-memory boot's zero-embed pin.
+
+### 26.4 Tests (three new witnesses; one red run)
+
+| witness | layer | claim |
+| --- | --- | --- |
+| `mid_session_embed_failure_degrades_then_success_recovers` | `tests/provider_capability.rs` (façade) | fails once then succeeds: the failed request returns `EmbeddingUnavailable`, the status reads `Degraded` / the unreachable literal / `vector:false` / `embedding:true`, and after the success it reads `Ready` again with no cause |
+| `a_later_success_does_not_clear_the_unusable_latch` | `tests/provider_capability.rs` (adapter) | with `Unusable` set, a successful embed clears the reachability latch but leaves `Degraded` + the unusable sentence |
+| `mid_session_failure_flips_the_wire_status_and_a_success_clears_it` | `tests/relate_wire.rs` (wire) | `GET /engine/status` Ready → a served `ragQuery mode=vector` fails 503 `embedding_unavailable` → status `Degraded`/`vector:false`/`embedding:true`/the unreachable literal → the next query 200 and the status `Ready` with `lastError:null` |
+
+**Red proof:** with `embed_with_latch` shimmed to a pass-through (no latch set),
+`mid_session_embed_failure_degrades_then_success_recovers` failed at the
+`Degraded` assertion and
+`mid_session_failure_flips_the_wire_status_and_a_success_clears_it` failed at the
+same assertion (`left: "Ready"`, `right: "Degraded"`), while the control test and
+every prior provider-capability test stayed green; restoring the wrapper
+returned both targets to green (19 + 4). The sticky-`Unusable` witness is a
+control (it is true before and after the change by construction).
+
+### 26.5 Measured totals
+
+- **Full suite: 867 / 0 / 1 → 870 / 0 / 1** — **+3 passed**, 0 failed, 1 ignored
+  unchanged, on **59** result lines. The `+3` = two `provider_capability`
+  witnesses (19 in that target now) + one `relate_wire` witness (4 in that
+  target now).
+- **Moved targets: 302 / 0 / 1 → 303 / 0 / 1** (`scripts/test-relate.sh`, the
+  same 16 targets) — **+1 passed**, 0 failed, 1 ignored unchanged, the
+  `relate_wire` wire witness. (`provider_capability` is a U13b target, not one of
+  the 16 moved targets, so its two witnesses move the full suite only.)
+- `cargo build`, `cargo clippy --all-targets` and `cargo fmt --check` are clean;
+  no leftover processes.
+
+### 26.6 Residuals
+
+1. The in-memory boot's green-over-a-degenerate-provider status (C-4's scope) is
+   unchanged; its writes/uses still refuse through R-1/R-2.
+2. R-3's three stated false negatives stand.
+3. The *provider-identity/model-drift* instance of `U6-RESID-1` is a different
+   row and stays open; no tracker row is closed here (neither `docs/pending.md`
+   nor `docs/decisions.md` names the status-latch residual, so neither moved).
+4. A transient failure between two requests is visible only at the status read
+   (the latch), not in the failing request's response beyond its FS-13 error —
+   the same observable the contract already pins.

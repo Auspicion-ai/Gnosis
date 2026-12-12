@@ -334,13 +334,14 @@ async fn crud_write_async(
                 if let Some(text) = &node.value {
                     // U13b / R-1 + R-2: the served CRUD write's embed loop is a
                     // provider→graph crossing; a width/finite/non-zero failure
-                    // is named before the vector enters the transaction.
-                    match p.embed(text).await {
+                    // is named before the vector enters the transaction. U14:
+                    // the call also carries the runtime reachability latch.
+                    match store.embed_with_latch(p, text).await {
                         Ok(v) => match store.ensure_usable_embedding(&v) {
                             Ok(()) => vectors.push((node.node_id.clone(), v)),
                             Err(e) => return store_error_response(&spike_store_error(e)),
                         },
-                        Err(e) => return store_error_response(&e),
+                        Err(e) => return store_error_response(&spike_store_error(e)),
                     }
                 }
             }

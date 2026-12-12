@@ -732,6 +732,10 @@ pub struct SubTaskDagOptions {
 /// id or MCP caller identity) is captured here so the §4.3.4 audit entry can
 /// record it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+/// **Wire (D-36):** the **request** keys are camelCase (`topK`, `maxHops`,
+/// `maxParentContext`, `multiQuery`, `binaryFirstPass`, `binaryCandidatePool`,
+/// `subTaskDag`, `wikiId`), decoded manually in `src/wire/query.rs`; the
+/// **result** bodies are snake_case. See `engine-wire-contract.md` §17.
 pub struct RagQueryOptions {
     pub wiki_id: Option<WikiId>,
     /// Top-K, validated 1–50 (FS-3). Default 10.
@@ -784,6 +788,10 @@ pub struct RagParent {
 /// §4.5.1 / §4.6.1 — one item of `RagResult.results`:
 /// `{documentId, nodeId, score, snippet, source, parent?, stale?}`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// **Wire (D-36):** result items serialize with **snake_case** keys
+/// (`document_id`, `node_id`, `score`, `snippet`, `source`, `parent`, `stale`).
+/// The *request* options are camelCase (see `RagQueryOptions`); see
+/// `engine-wire-contract.md` §17.
 pub struct RagResultItem {
     pub document_id: DocumentId,
     pub node_id: NodeId,
@@ -807,6 +815,9 @@ pub struct BlockedBy {
 /// §4.3.3 — the **flat**/`vector` probe-trace descriptor
 /// `{mode, engine, topK, source}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// **Wire:** `{mode, engine, top_k, source}` (the inner `mode`/`source` are
+/// PascalCase tokens); carried under the externally tagged `Flat`/`Vector`
+/// variant. See `engine-wire-contract.md` §17.
 pub struct TraceDescriptor {
     pub mode: QueryMode,
     pub engine: String,
@@ -839,6 +850,11 @@ pub struct HybridTrace {
 /// `flat`/`vector` → `TraceDescriptor`, `graph` → `Vec<GraphTraceStep>`,
 /// `hybrid` → `HybridTrace`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// **Wire (D-38):** externally tagged — `{"Flat":{…}}`, `{"Vector":{…}}`,
+/// `{"Hybrid":{…}}`, `{"Graph":[…]}` — with PascalCase variant names and a
+/// snake_case `top_k` inside the descriptor variants. See
+/// `engine-wire-contract.md` §17. A flattened object is a contract amendment,
+/// not a silent change.
 pub enum RagTrace {
     Flat(TraceDescriptor),
     Graph(Vec<GraphTraceStep>),
@@ -850,6 +866,11 @@ pub enum RagTrace {
 /// `{query, results, engine: 'gnosis', citations: [{documentId, nodeId}],
 /// trace, blockedBy?}`. `engine` is `'gnosis'`; `blockedBy` is present only for
 /// a graph-mode empty result that was blocked by `BROKEN`/`STALE` nodes.
+///
+/// **Wire (D-36/D-38):** the body is snake_case (`blocked_by` is present and
+/// `null` when nothing blocked); `trace` is the externally tagged enum below,
+/// so `payload.trace.mode` is not on the wrapper. See
+/// `engine-wire-contract.md` §17.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RagResult {
     pub query: String,

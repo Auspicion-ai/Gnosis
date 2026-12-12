@@ -500,3 +500,101 @@ async fn crud_update_with_an_unusable_provider_vector_is_embedding_unavailable()
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// U14 — the runtime reachability latch on the served surfaces
+// ---------------------------------------------------------------------------
+
+/// Fails the first embed, succeeds afterwards (one instance drives the whole
+/// request/status cycle).
+struct WireFlakyProvider {
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl WireFlakyProvider {
+    fn new() -> Self {
+        Self {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+
+impl gnosis::EmbeddingProvider for WireFlakyProvider {
+    fn embed(
+        &self,
+        _text: &str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Vec<f32>, gnosis::StoreError>> + Send + '_>,
+    > {
+        let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move {
+            if n == 0 {
+                Err(gnosis::StoreError::EmbeddingUnavailable)
+            } else {
+                Ok(vec![1.0, 0.0, 0.0, 0.0])
+            }
+        })
+    }
+    fn is_available(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
+        Box::pin(async { true })
+    }
+}
+
+/// The wire-level probe: `GET /engine/status` reads `Ready`, the served
+/// `ragQuery mode=vector` then fails (503 `embedding_unavailable`, the named
+/// FS-13 body), the status reads `Degraded` with the unreachable sentence and
+/// `vector:false`/`embedding:true`, and the next query recovers both the leg and
+/// the status.
+#[tokio::test]
+async fn mid_session_failure_flips_the_wire_status_and_a_success_clears_it() {
+    use gnosis::relate::wire_handle_async;
+
+    let r = RelateStore::open_memory(4).expect("adapter");
+    let provider = WireFlakyProvider::new();
+    let query_body = serde_json::json!({
+        "schemaVersion": 1,
+        "idFormat": "opaque-string-v1",
+        "payload": {"query": "quartz", "wikiId": "wiki-0", "mode": "vector", "topK": 3}
+    })
+    .to_string();
+
+    let status = wire_handle_async(&r, "GET", "/engine/status", "", Some(&provider)).await;
+    assert_eq!(status.status, 200);
+    let v: serde_json::Value = serde_json::from_str(&status.body).expect("status json");
+    assert_eq!(v["state"], "Ready");
+    assert_eq!(v["subsystems"]["vector"], true);
+
+    let resp = wire_handle_async(&r, "POST", "/rag/query", &query_body, Some(&provider)).await;
+    assert_eq!(
+        resp.status, 503,
+        "the failed embed is the named FS-13 response"
+    );
+    let env = Envelope::from_json(&resp.body).expect("error envelope");
+    assert_eq!(env.payload["code"], "embedding_unavailable");
+
+    let status = wire_handle_async(&r, "GET", "/engine/status", "", Some(&provider)).await;
+    let v: serde_json::Value = serde_json::from_str(&status.body).expect("status json");
+    assert_eq!(
+        v["state"], "Degraded",
+        "the mid-session failure flips the latch"
+    );
+    assert_eq!(v["subsystems"]["vector"], false, "C-2's subtraction");
+    assert_eq!(
+        v["subsystems"]["embedding"], true,
+        "the provider is still wired"
+    );
+    assert_eq!(
+        v["lastError"], "the configured embedding provider is unreachable",
+        "the existing Unreachable literal"
+    );
+
+    let resp = wire_handle_async(&r, "POST", "/rag/query", &query_body, Some(&provider)).await;
+    assert_eq!(resp.status, 200, "the next embed succeeds");
+    let status = wire_handle_async(&r, "GET", "/engine/status", "", Some(&provider)).await;
+    let v: serde_json::Value = serde_json::from_str(&status.body).expect("status json");
+    assert_eq!(v["state"], "Ready", "a successful embed clears the latch");
+    assert_eq!(v["subsystems"]["vector"], true);
+    assert!(v["lastError"].is_null(), "no cause remains");
+}

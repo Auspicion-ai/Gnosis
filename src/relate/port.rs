@@ -702,7 +702,11 @@ impl PortStore {
                 "binaryCandidatePool must be a positive integer".into(),
             ));
         }
-        let q = provider.embed(query).await?;
+        let q = self
+            .inner
+            .embed_with_latch(provider, query)
+            .await
+            .map_err(store_error)?;
         // U13b / R-1 + R-2: the façade's own embed site (it does not route
         // through `embed_query`) is a provider→ANN crossing too, so the same
         // width/usability law runs here before either pass. The binary first
@@ -774,7 +778,20 @@ impl PortStore {
     }
 
     pub async fn get_engine_status(&self) -> EngineStatus {
-        let state = *self.state.lock().unwrap();
+        // U14: the adapter's runtime reachability latch is a status **cause**,
+        // and unlike the boot latches it can be set and cleared by request
+        // traffic (a failed embed, then a later success). Derive the projected
+        // state from `status_last_error` so a mid-session failure reads
+        // `Degraded` (with the existing unreachable sentence) and a recovery
+        // reads `Ready` again; a directly-set `EngineState::Degraded` (a
+        // test-only construction with no cause) keeps its state.
+        let boot_state = *self.state.lock().unwrap();
+        let state =
+            if boot_state == EngineState::Degraded || self.inner.status_last_error().is_some() {
+                EngineState::Degraded
+            } else {
+                boot_state
+            };
         let embedding = self.provider.lock().unwrap().is_some();
         // O5 §6.5: an invalid registry never reads `Ready`; the producer (not
         // `health`) downgrades and names the fixed sentence.

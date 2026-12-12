@@ -2389,3 +2389,55 @@ bools are unchanged; and rule 6 (readiness precedes leg availability) still
 puts FS-8 first on a non-`Ready` engine — the served `Degraded` refusal for
 `flat`/`vector`/`hybrid` is `EngineUnavailable`, and the FS-13 arm is the
 mid-session (post-`Ready`) and lib-level outcome.
+
+## 17. Wire spelling and the `trace` encoding (D-36/D-38 closure, 2026-12-10)
+
+Two consumer reports (Provident-Demo `engine-requests/GNOSIS-WIRE-SHAPE.md`, catalogue
+D-36/D-38) measured the engine's JSON against this contract's prose. Both are
+**shape/naming only**; the capability and the accepted request keys are correct.
+This section states the **actual** wire spelling so a consumer binds the right
+names, and pins the `trace` encoding. **No wire byte changes** — a camelCase or
+flattened-trace wire would break every golden and every consumer, and is available
+only as a contract amendment.
+
+### 17.1 The spelling is per-surface (the rule)
+
+| Surface | Spelling | Examples |
+|---|---|---|
+| `POST /rag/query` **request** options | **camelCase** | `topK`, `maxHops`, `maxParentContext`, `multiQuery`, `binaryFirstPass`, `binaryCandidatePool`, `subTaskDag`, `wikiId` (decoded manually in `src/wire/query.rs`) |
+| CRUD envelope **args** (ids/caller) | **camelCase** | `wikiId`, `documentId`, `caller` |
+| CRUD **body** model fields | **snake_case** | `base_revision`, `graph.nodes[].document_id`, `graph.nodes[].node_id`, `relation_type` |
+| **Result bodies** (the serialized model) | **snake_case** | `document_id`, `node_id`, `top_k`, `blocked_by`, `wiki_id`, `created_at`, `updated_at`, `fact_key` |
+| `/engine/status` (`HealthReport`) | **camelCase** | `schemaVersion`, `idFormat`, `subsystems`, `lastError`, `durability` |
+| `GET /changes` frames | **camelCase** | `wikiId`, `nodeIds`, `edgeIds`, `timestamp`; `kind` is the snake_case op token |
+| SSE chunks | `type` + the body above | `{"type":"result","result":<RagResult>}`, `{"type":"error","code","message"}` |
+
+So a consumer must **not** infer camelCase for result bodies: the reference prose's
+`documentId`/`topK`/`blockedBy` are the API's canonical names, not the wire keys.
+`blocked_by` is present and `null` when nothing blocked (not absent).
+
+### 17.2 `trace` is an externally tagged enum
+
+`RagTrace` has no serde tag: the variant is the object's single key, and the
+variant names are the Rust enum's PascalCase tokens. `payload.trace.mode` is
+**not** present on the enum wrapper.
+
+| Mode | Wire shape |
+|---|---|
+| flat | `{"Flat":{"mode":"Flat","engine":"gnosis","top_k":<n>,"source":"Local"}}` |
+| vector | `{"Vector":{"mode":"Vector","engine":"gnosis","top_k":<n>,"source":"Local"}}` |
+| hybrid | `{"Hybrid":{"mode":"Hybrid","engine":"gnosis","legs":["graph","vector","lexical"],"top_k":<n>,"source":"Local"}}` |
+| graph | `{"Graph":[{"from":[<doc>,<node>],"to":[<doc>,<node>],"edge":"Link","state":"Fresh"}]}` |
+
+The inner `mode`/`source` tokens are PascalCase (`"Flat"`, `"Local"`); the graph
+steps are an array (empty when the walk resolved nothing).
+
+### 17.3 The decision recorded
+
+- **D-36** — the spelling is **stated** (the table above), not renamed. The DTO
+  doc comments point here; the request-side camelCase keys and the result-side
+  snake_case keys are both deliberate.
+- **D-38** — the tagged encoding is **documented**, not flattened, and a
+  conformance test (`tests/wire_shape.rs`) pins it so it cannot drift silently.
+- If a future contract version elects the camelCase/flattened wire, it must move
+  the P1a/A2/U4 goldens, the shell's decoder and this section in one unit.
