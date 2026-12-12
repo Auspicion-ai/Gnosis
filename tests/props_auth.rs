@@ -792,7 +792,7 @@ fn register_rows(mut router: Router<Arc<Store>>, store: Arc<Store>) -> Router {
 
 async fn engine_status_handler(State(store): State<Arc<Store>>) -> Response {
     let status = store.get_engine_status().await;
-    let report = health(&status);
+    let report = health(&status, &store.ontology_status());
     (StatusCode::OK, Json(report)).into_response()
 }
 
@@ -2924,7 +2924,7 @@ async fn p_sm_12_auth_exempt_status_has_no_content() {
     let v: serde_json::Value = serde_json::from_str(&body).expect("§4.5: the body is JSON");
     let obj = v.as_object().expect("§4.5: the body is a JSON object");
 
-    // (1) the key set: EXACTLY seven top-level keys (1 case)
+    // (1) the key set: EXACTLY eight top-level keys (1 case; O5 adds `ontology`)
     let keys: BTreeSet<String> = obj.keys().cloned().collect();
     let expected: BTreeSet<String> = [
         "schemaVersion",
@@ -2934,6 +2934,7 @@ async fn p_sm_12_auth_exempt_status_has_no_content() {
         "subsystems",
         "lastError",
         "durability",
+        "ontology",
     ]
     .iter()
     .map(|k| k.to_string())
@@ -2941,7 +2942,7 @@ async fn p_sm_12_auth_exempt_status_has_no_content() {
     if keys != expected {
         push_cex!(
             cexes,
-            "§4.5: the top-level key set is EXACTLY seven; measured {keys:?}"
+            "§4.5: the top-level key set is EXACTLY eight; measured {keys:?}"
         );
     }
     cases += 1;
@@ -3006,19 +3007,20 @@ async fn p_sm_12_auth_exempt_status_has_no_content() {
     }
     cases += 1;
     let durability = obj["durability"].as_str().unwrap_or_default();
-    // U13b / C-3: the status surface admits **two** fixed diagnostic literals —
-    // the `Unreachable` cause (U11, byte-unchanged) and the `Unusable` cause
-    // (V-8.3). No other value is admitted; a third literal is a move, not a
-    // widening.
+    // U13b / C-3 + O5: the status surface admits **three** fixed diagnostic
+    // literals — the `Unreachable` cause (U11, byte-unchanged), the `Unusable`
+    // cause (V-8.3) and O5's invalid-ontology sentence. No other value is
+    // admitted; a fourth literal would be a move, not a widening.
     let last_err_ok = obj["lastError"].is_null()
         || obj["lastError"].as_str() == Some("the configured embedding provider is unreachable")
         || obj["lastError"].as_str()
-            == Some("the configured embedding provider cannot produce usable embeddings");
+            == Some("the configured embedding provider cannot produce usable embeddings")
+        || obj["lastError"].as_str() == Some("the ontology registry is invalid");
     if !["durable", "in-memory", "disabled"].contains(&durability) || !last_err_ok {
         push_cex!(
             cexes,
             "§4.5: `durability` is one of the three literals and `lastError` is `null` or one of \
-             the two fixed diagnostic literals; measured {durability:?} / {:?}",
+             the three fixed diagnostic literals; measured {durability:?} / {:?}",
             obj["lastError"]
         );
     }

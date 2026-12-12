@@ -133,6 +133,12 @@ pub struct OntologyTypeDeclaration {
     pub content_hash: String,
     pub version: u64,
     pub at: String,
+    /// O5 — the tombstone marker (spec §6.3): `true` refuses **new** instances
+    /// while existing instance reads and the status stay valid. `serde(default)`
+    /// keeps an O1–O4 record (which predates the field) readable: a missing key
+    /// is an un-tombstoned declaration, never a refused open.
+    #[serde(default)]
+    pub deprecated: bool,
 }
 
 /// One append-only version-log entry (spec §6.1):
@@ -291,6 +297,59 @@ pub struct OntologyCounts {
     pub constraints: u64,
 }
 
+impl OntologyCounts {
+    /// The counts of the registry's **custom** entries (the seven built-ins are
+    /// never counted, spec §3.1). O4 computed these inline in
+    /// [`OntologyBody::from_parts`]; O5's status projection shares the one rule.
+    pub fn custom(
+        types: &[OntologyTypeDeclaration],
+        properties: &[OntologyPropertyDeclaration],
+        constraints: &[OntologyConstraintDeclaration],
+    ) -> Self {
+        Self {
+            node_types: types
+                .iter()
+                .filter(|d| d.entity == OntologyEntity::Node)
+                .count() as u64,
+            relationship_types: types
+                .iter()
+                .filter(|d| d.entity == OntologyEntity::Relationship)
+                .count() as u64,
+            properties: properties.len() as u64,
+            constraints: constraints.len() as u64,
+        }
+    }
+}
+
+/// O5 — the **status projection** of the registry (spec §6.5): the one additive
+/// camelCase key `HealthReport` gains. It is an **input** to [`crate::status::health`],
+/// never a default there; the producer hands it the registry's own summary so
+/// the projection invents no version/count. An empty registry projects
+/// `{version:0, valid:true, counts:{…0}}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OntologyStatus {
+    pub version: u64,
+    pub valid: bool,
+    pub counts: OntologyCounts,
+}
+
+impl OntologyStatus {
+    /// The empty registry's status: version 0, valid, zero custom entries.
+    pub fn empty() -> Self {
+        Self {
+            version: INITIAL_ONTOLOGY_VERSION,
+            valid: true,
+            counts: OntologyCounts {
+                node_types: 0,
+                relationship_types: 0,
+                properties: 0,
+                constraints: 0,
+            },
+        }
+    }
+}
+
 /// The exact `GET /ontology` body of spec §3.1 (camelCase, plain JSON).
 ///
 /// O1 served an empty declaration set; O2 fills the arrays from the registry's
@@ -346,6 +405,7 @@ impl OntologyBody {
                 OntologyEntity::Relationship => relationship_types.push(value),
             }
         }
+        let counts = OntologyCounts::custom(types, properties, constraints);
         let properties: Vec<serde_json::Value> = properties
             .iter()
             .map(|p| serde_json::to_value(p).expect("an ontology property declaration serializes"))
@@ -363,12 +423,7 @@ impl OntologyBody {
             valid,
             errors,
             builtins: OntologyBuiltins::reserved(),
-            counts: OntologyCounts {
-                node_types: node_types.len() as u64,
-                relationship_types: relationship_types.len() as u64,
-                properties: properties.len() as u64,
-                constraints: constraints.len() as u64,
-            },
+            counts,
             node_types,
             relationship_types,
             properties,

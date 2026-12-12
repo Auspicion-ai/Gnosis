@@ -1921,12 +1921,14 @@ fn autg28_live_frame_line_and_the_exempt_status() {
             "durability",
             "idFormat",
             "lastError",
+            "ontology",
             "schemaVersion",
             "state",
             "subsystems",
             "version"
         ],
-        "§4.5/§13.1 `P-SM-12`: the body's top-level key set is exactly SEVEN keys"
+        "§4.5/§13.1 `P-SM-12`: the body's top-level key set is exactly EIGHT keys (O5 adds \
+         `ontology`)"
     );
     let subsystems = obj["subsystems"]
         .as_object()

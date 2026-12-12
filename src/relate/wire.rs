@@ -445,7 +445,10 @@ fn status_response(store: &RelateStore) -> WireResponse {
 }
 
 fn status_response_with(store: &RelateStore, embedding: bool) -> WireResponse {
-    let report = crate::status::health(&store.get_engine_status_with(embedding));
+    let report = crate::status::health(
+        &store.get_engine_status_with(embedding),
+        &store.ontology_status(),
+    );
     WireResponse {
         status: 200,
         content_type: JSON,

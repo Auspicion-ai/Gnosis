@@ -1645,7 +1645,7 @@ and every other clause above stand as the record.)***
 `reranker` **false**, `vector` **true** once the index is built):
 
 ```
-{"schemaVersion":1,"idFormat":"opaque-string-v1","state":"Ready","version":"…","subsystems":{"store":true,"graph":true,"lexical":true,"vector":true,"embedding":true,"reranker":false},"lastError":null}
+{"schemaVersion":1,"idFormat":"opaque-string-v1","state":"Ready","version":"…","subsystems":{"store":true,"graph":true,"lexical":true,"vector":true,"embedding":true,"reranker":false},"lastError":null,"durability":"durable","ontology":{"version":0,"valid":true,"counts":{"nodeTypes":0,"relationshipTypes":0,"properties":0,"constraints":0}}}
 ```
 
 - `reranker:false` is **unconditional** in every reachable state (no reranker implementation exists in
@@ -1665,7 +1665,7 @@ and every other clause above stand as the record.)***
 `vector` **false** — the index is not built —, `reranker` **false**):
 
 ```
-{"schemaVersion":1,"idFormat":"opaque-string-v1","state":"Degraded","version":"…","subsystems":{"store":true,"graph":true,"lexical":true,"vector":false,"embedding":false,"reranker":false},"lastError":"the configured embedding provider is unreachable"}
+{"schemaVersion":1,"idFormat":"opaque-string-v1","state":"Degraded","version":"…","subsystems":{"store":true,"graph":true,"lexical":true,"vector":false,"embedding":false,"reranker":false},"lastError":"the configured embedding provider is unreachable","durability":"in-memory","ontology":{"version":0,"valid":true,"counts":{"nodeTypes":0,"relationshipTypes":0,"properties":0,"constraints":0}}}
 ```
 
 > **U11 AMENDMENT (2026-12-09) — THE DEGRADED `lastError` LITERAL MOVED.** The
@@ -1686,6 +1686,23 @@ and every other clause above stand as the record.)***
 > edits are `tests/wire_conformance.rs`'s V-8.2 literal and its faithful
 > projection assertions; the positive `embedding:true`/`vector:false` instance is
 > pinned by `tests/relate_wire.rs::status_projection_distinguishes_degraded_from_unavailable`.
+
+> **O5 AMENDMENT (2026-12-11) — THE `ontology` KEY JOINED EVERY V-8 LITERAL.**
+> `HealthReport` gains **one** additive camelCase key,
+> `"ontology": {version, valid, counts:{nodeTypes, relationshipTypes, properties, constraints}}`
+> (`docs/specs/ontology-surface-spec.md` §6.5; condition C-6). The projection is
+> `health(status, ontology)` — the summary is an **input**, never a default — and
+> an empty registry projects `{version:0, valid:true, counts:{…0}}`. The
+> `HealthReport` top-level key set grows **7 → 8**; `EngineStatus` and the frozen
+> six-`bool` `EngineSubsystems` are **untouched**. The three V-8 literals, the
+> `health_report_shape_frozen` key set and the three live key-set assertions
+> (`tests/auth_transport_conformance.rs`, `tests/props_auth.rs`,
+> `tests/blind_auth_transport_greens.rs`) move in the same unit. The fixed
+> `lastError` literal set grows **two → three**: `"the ontology registry is
+> invalid"` joins the two provider sentences, and the status producer (not
+> `health`) downgrades an invalid registry to `state:"Degraded"`. The V-8.1/V-8.2
+> blocks above also carry the D-D1 `durability` key their landed form had, so
+> they are the live contract again.
 
 - **Reachability (pinned, no invention).** V-8 is a **codec** vector: it is the exact projection of the
   **fixture's** `EngineStatus` mask; before U3 the fixture's mask was producible only by construction/

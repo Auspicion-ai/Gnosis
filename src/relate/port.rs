@@ -776,8 +776,16 @@ impl PortStore {
     pub async fn get_engine_status(&self) -> EngineStatus {
         let state = *self.state.lock().unwrap();
         let embedding = self.provider.lock().unwrap().is_some();
+        // O5 §6.5: an invalid registry never reads `Ready`; the producer (not
+        // `health`) downgrades and names the fixed sentence.
+        let ontology_invalid = !self.inner.ontology_status().valid;
+        let effective_state = if ontology_invalid {
+            EngineState::Degraded
+        } else {
+            state
+        };
         EngineStatus {
-            state,
+            state: effective_state,
             version: env!("CARGO_PKG_VERSION").to_string(),
             subsystems: EngineSubsystems {
                 store: true,
@@ -792,16 +800,16 @@ impl PortStore {
                 // adapter's own read (`RelateStore::get_engine_status_with`).
                 // FS-14 (`VectorIndexUnavailable`) is reserved/unreachable on a
                 // ready store (C-6); no derived index is required.
-                vector: embedding && state != EngineState::Degraded,
+                vector: embedding && effective_state != EngineState::Degraded,
                 embedding,
                 reranker: false,
             },
             // U11 (2026-12-09) + U13b (R-3): the same truthful cause as the
             // adapter's read. The adapter's latch is the one authority for the
-            // fixed sentence (`Unreachable` vs `Unusable`); a `Degraded` state
-            // set directly through `set_engine_state` carries no latch and
-            // therefore no sentence.
-            last_error: if state == EngineState::Degraded {
+            // fixed sentence (`Unreachable` vs `Unusable` vs O5's invalid
+            // registry); a `Degraded` state set directly through
+            // `set_engine_state` carries no latch and therefore no sentence.
+            last_error: if effective_state == EngineState::Degraded {
                 self.inner.status_last_error()
             } else {
                 None
@@ -811,6 +819,12 @@ impl PortStore {
             // a fenced handle reads `disabled`, never a silent `durable`.
             durability: self.inner.durability_axis().to_string(),
         }
+    }
+
+    /// O5 §6.5 — the status projection of the registry (the additive `ontology`
+    /// key's value), read from the adapter's own registry caches.
+    pub fn ontology_status(&self) -> crate::ontology::OntologyStatus {
+        self.inner.ontology_status()
     }
 
     pub async fn get_query_audit_log(&self) -> Result<Vec<QueryAuditEntry>, StoreError> {

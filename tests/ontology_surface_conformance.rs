@@ -16,8 +16,9 @@
 use gnosis::ontology::{
     compile_constraint_cypher, constraint_name, constraint_names, is_reserved_type_name,
     reserved_type_names, type_content_hash, OntologyBody, OntologyBuiltins, OntologyConstraintKind,
-    OntologyCounts, OntologyEntity, OntologyIdentity, OntologyValueType, REGISTRY_SCHEMA_VERSION,
-    RESERVED_EDGE_KINDS, RESERVED_NODE_KINDS, RESERVED_ROUTE_COUNT, RESERVED_WIRE_CODE_COUNT,
+    OntologyCounts, OntologyEntity, OntologyIdentity, OntologyStatus, OntologyValueType,
+    MAX_VERSION_ENTRIES, REGISTRY_SCHEMA_VERSION, RESERVED_EDGE_KINDS, RESERVED_NODE_KINDS,
+    RESERVED_ROUTE_COUNT, RESERVED_WIRE_CODE_COUNT,
 };
 use gnosis::relate::{
     OntologyConstraintDeclareOutcome, OntologyDeclareOutcome, OntologyPropertyDeclareOutcome,
@@ -1887,4 +1888,535 @@ fn constraint_survives_reopen() {
         err,
         gnosis::relate::SpikeError::Store(StoreError::ValidationError(_))
     ));
+}
+
+// ---------------------------------------------------------------------------
+// O5 — versioning, migration, boot validation and the status projection
+// (§6.1–§6.5, §7 O5)
+// ---------------------------------------------------------------------------
+
+/// §7 O5 `version_bumps_once_per_new_declaration` — every accepted new
+/// declaration (type, property, constraint) bumps `ontologyVersion` by exactly
+/// one and appends one `op:"add"` entry; the append-only log is bounded to the
+/// most recent `MAX_VERSION_ENTRIES` entries (§6.1).
+#[test]
+fn version_bumps_once_per_new_declaration() {
+    let store = Store::open_memory(4).expect("the in-memory adapter opens");
+    assert_eq!(store.ontology_registry().version, 0);
+
+    store
+        .declare_ontology_type(OntologyEntity::Node, "Person")
+        .expect("the node type lands");
+    assert_eq!(store.ontology_registry().version, 1, "type add bumps once");
+
+    store
+        .declare_ontology_type(OntologyEntity::Relationship, "Employment")
+        .expect("the relationship type lands");
+    assert_eq!(
+        store.ontology_registry().version,
+        2,
+        "relationship add bumps once"
+    );
+
+    store
+        .declare_ontology_property(
+            OntologyEntity::Node,
+            "Person",
+            "email",
+            OntologyValueType::String,
+            false,
+            None,
+        )
+        .expect("the property lands");
+    assert_eq!(
+        store.ontology_registry().version,
+        3,
+        "property add bumps once"
+    );
+
+    store
+        .declare_ontology_constraint(
+            OntologyEntity::Node,
+            "Person",
+            "email",
+            OntologyConstraintKind::Unique,
+        )
+        .expect("the constraint lands");
+    let body = store.ontology_registry();
+    assert_eq!(body.version, 4, "constraint add bumps once");
+    assert_eq!(body.versions.len(), 4, "one log entry per accepted add");
+    for (index, entry) in body.versions.iter().enumerate() {
+        assert_eq!(entry["version"], index as u64 + 1);
+        assert_eq!(entry["op"], "add");
+        assert_eq!(entry["contentHash"].as_str().map(str::len), Some(16));
+    }
+    assert_eq!(
+        body.counts,
+        OntologyCounts {
+            node_types: 1,
+            relationship_types: 1,
+            properties: 1,
+            constraints: 1,
+        }
+    );
+
+    // §6.1: the log is bounded to the most recent 256 entries. Declare enough
+    // extra types to overflow it; the version keeps advancing and the log's
+    // window keeps only the tail.
+    for index in 0..(MAX_VERSION_ENTRIES + 4) {
+        store
+            .declare_ontology_type(OntologyEntity::Node, &format!("Bulk{index}"))
+            .expect("a bulk type lands");
+    }
+    let body = store.ontology_registry();
+    assert_eq!(
+        body.versions.len(),
+        MAX_VERSION_ENTRIES,
+        "§6.1: the append-only log is bounded to the most recent 256 entries"
+    );
+    assert_eq!(
+        body.version,
+        4 + (MAX_VERSION_ENTRIES as u64 + 4),
+        "the version keeps advancing while the log is windowed"
+    );
+    assert_eq!(
+        body.versions.last().expect("a non-empty log")["version"],
+        body.version,
+        "the tail entry names the current version"
+    );
+}
+
+/// §7 O5 `identical_redeclaration_does_not_bump_version` — a content-identical
+/// repeat of a type or property declaration writes nothing: no version bump
+/// and no second log entry (§3.4/§6.1).
+#[test]
+fn identical_redeclaration_does_not_bump_version() {
+    let store = Store::open_memory(4).expect("the in-memory adapter opens");
+    store
+        .declare_ontology_type(OntologyEntity::Node, "Person")
+        .expect("the first declaration lands");
+    assert!(matches!(
+        store
+            .declare_ontology_type(OntologyEntity::Node, "Person")
+            .expect("the repeat is a no-op"),
+        OntologyDeclareOutcome::Unchanged { .. }
+    ));
+
+    store
+        .declare_ontology_property(
+            OntologyEntity::Node,
+            "Person",
+            "email",
+            OntologyValueType::String,
+            false,
+            None,
+        )
+        .expect("the property lands");
+    assert!(matches!(
+        store
+            .declare_ontology_property(
+                OntologyEntity::Node,
+                "Person",
+                "email",
+                OntologyValueType::String,
+                false,
+                None,
+            )
+            .expect("the repeat is a no-op"),
+        OntologyPropertyDeclareOutcome::Unchanged { .. }
+    ));
+
+    let body = store.ontology_registry();
+    assert_eq!(body.version, 2, "§6.1: no-op repeats do not bump");
+    assert_eq!(body.versions.len(), 2, "§3.4: no-op repeats append nothing");
+    assert!(body.versions.iter().all(|entry| entry["op"] == "add"));
+}
+
+/// §7 O5 `tombstone_blocks_new_instances_keeps_reads` — a tombstone marks the
+/// type `deprecated`, refuses **new** instances, keeps existing instance reads
+/// and leaves the registry valid; the log records `op:"tombstone"` (§6.3).
+#[test]
+fn tombstone_blocks_new_instances_keeps_reads() {
+    let (store, _wiki, doc) = fixture(&["n1", "n2"]);
+    declare_type_property(&store, "email", OntologyValueType::String, false, None);
+    let mut supplied = std::collections::BTreeMap::new();
+    supplied.insert("email".to_string(), serde_json::json!("a@b"));
+    store
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &node_identity(&doc, "n1"),
+            &supplied,
+        )
+        .expect("the annotation lands");
+
+    let version_before = store.ontology_registry().version;
+    store
+        .tombstone_ontology_type(OntologyEntity::Node, "Person")
+        .expect("the tombstone is accepted");
+
+    let body = store.ontology_registry();
+    assert_eq!(
+        body.version,
+        version_before + 1,
+        "§6.3: a tombstone is a versioned registry mutation"
+    );
+    assert_eq!(
+        body.versions.last().expect("a log entry")["op"],
+        "tombstone"
+    );
+    assert!(
+        body.node_types[0]["deprecated"].as_bool().unwrap_or(false),
+        "the declaration carries the tombstone marker"
+    );
+    assert!(body.valid, "§6.3: a tombstone keeps the registry valid");
+    assert_eq!(body.counts.node_types, 1);
+
+    // Existing instance reads still work.
+    let stored = read_one(&store, &doc, "n1");
+    assert_eq!(
+        stored.properties.get("email"),
+        Some(&serde_json::json!("a@b")),
+        "§6.3: existing instances remain readable"
+    );
+
+    // New instances are refused.
+    let err = store
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &node_identity(&doc, "n2"),
+            &supplied,
+        )
+        .expect_err("a tombstoned type refuses new instances");
+    assert!(
+        matches!(
+            err,
+            gnosis::relate::SpikeError::Store(StoreError::ValidationError(_))
+        ),
+        "the tombstone refusal is a 400 validation_error: {err:?}"
+    );
+
+    // A second tombstone is a no-op.
+    store
+        .tombstone_ontology_type(OntologyEntity::Node, "Person")
+        .expect("the repeat tombstone is a no-op");
+    assert_eq!(
+        store.ontology_registry().version,
+        version_before + 1,
+        "§6.3: a repeat tombstone does not bump"
+    );
+}
+
+/// §7 O5 `hard_remove_with_instances_is_refused` — a hard remove is refused
+/// while any instance of the type exists; with zero instances it removes the
+/// declaration and logs the migration; there is no drop route for constraints.
+#[test]
+fn hard_remove_with_instances_is_refused() {
+    let (store, _wiki, doc) = fixture(&["n1"]);
+    store
+        .declare_ontology_type(OntologyEntity::Node, "Person")
+        .expect("the type lands");
+    store
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &node_identity(&doc, "n1"),
+            &std::collections::BTreeMap::new(),
+        )
+        .expect("the annotation lands");
+
+    let version_before = store.ontology_registry().version;
+    let err = store
+        .hard_remove_ontology_type(OntologyEntity::Node, "Person")
+        .expect_err("a type with instances cannot be hard-removed");
+    assert!(
+        matches!(
+            err,
+            gnosis::relate::SpikeError::Store(StoreError::ValidationError(_))
+        ),
+        "the refusal is a 400 validation_error: {err:?}"
+    );
+    let body = store.ontology_registry();
+    assert_eq!(body.version, version_before, "the refusal lands nothing");
+    assert_eq!(body.counts.node_types, 1, "the declaration is unmoved");
+
+    // The zero-instance path removes the declaration and records the event.
+    store
+        .declare_ontology_type(OntologyEntity::Node, "Temporary")
+        .expect("a fresh type lands");
+    store
+        .hard_remove_ontology_type(OntologyEntity::Node, "Temporary")
+        .expect("a type with no instances can be removed");
+    let body = store.ontology_registry();
+    assert_eq!(
+        body.versions.last().expect("a log entry")["op"],
+        "tombstone"
+    );
+    assert!(
+        !body.node_types.iter().any(|t| t["name"] == "Temporary"),
+        "the hard remove drops the declaration"
+    );
+
+    // §5.4: no drop route exists for constraints (or types).
+    for (verb_path, _) in route_bijection() {
+        assert!(
+            !verb_path.to_ascii_lowercase().contains("drop"),
+            "§5.4: no ontology drop route may exist, found {verb_path:?}"
+        );
+    }
+}
+
+/// §7 O5 `boot_detects_orphaned_annotation_and_reads_degraded` — a durable
+/// reopen detects (1)-(4) of §6.4. An orphaned annotation is data
+/// inconsistency: the engine opens `Degraded`, the registry reads `valid:false`
+/// with the orphan in `errors`, instance writes refuse `503
+/// engine_unavailable`, declarations stay allowed (repair), and the orphan is
+/// reported, never silently deleted.
+#[test]
+fn boot_detects_orphaned_annotation_and_reads_degraded() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let path = tmp.path().join("store");
+    let path = path.to_str().expect("utf8 path");
+    let doc_id;
+    {
+        let store = RelateStore::open_path(path, 4).expect("the durable store opens");
+        let wiki = store.create_wiki("W").expect("wiki").wiki_id;
+        let doc = store
+            .create_document(&wiki, "T", &[], None)
+            .expect("document")
+            .document_id;
+        let graph = graph_with(&doc, vec![content_node(&doc, "n1", "v")], Vec::new());
+        let current = store.get_document(&doc).unwrap().unwrap();
+        store
+            .update_document(&doc, &graph, &[], current.revision)
+            .expect("the graph lands");
+        store
+            .declare_ontology_type(OntologyEntity::Node, "Person")
+            .expect("the type lands");
+        store
+            .assign_ontology_instance(
+                OntologyEntity::Node,
+                "Person",
+                &node_identity(&doc, "n1"),
+                &std::collections::BTreeMap::new(),
+            )
+            .expect("the annotation lands");
+        // Rewrite n1 away: the annotation's identity is now gone.
+        let before = store.get_document(&doc).unwrap().unwrap();
+        let rewritten = graph_with(&doc, vec![content_node(&doc, "n2", "v")], Vec::new());
+        store
+            .update_document(&doc, &rewritten, &[], before.revision)
+            .expect("the rewrite lands");
+        doc_id = doc;
+    }
+
+    let reopened = RelateStore::open_path(path, 4).expect("a readable registry reopens");
+    let body = reopened.ontology_registry();
+    assert!(
+        !body.valid,
+        "§6.4: an orphaned annotation is data inconsistency"
+    );
+    assert!(
+        body.errors.iter().any(|e| e.contains("orphaned")),
+        "§6.4: GET /ontology reports the orphan; errors={:?}",
+        body.errors
+    );
+    assert_eq!(body.counts.node_types, 1, "the registry is still served");
+
+    let summary = reopened.ontology_status();
+    assert!(!summary.valid);
+    let status = reopened.get_engine_status_with(true);
+    assert_eq!(
+        status.state,
+        gnosis::EngineState::Degraded,
+        "§6.5: an invalid registry never reads Ready"
+    );
+    assert_eq!(
+        status.last_error.as_deref(),
+        Some("the ontology registry is invalid"),
+        "§6.5: the third fixed lastError sentence"
+    );
+    let report = gnosis::status::health(&status, &summary);
+    assert_eq!(report.state, gnosis::EngineState::Degraded);
+    assert!(!report.ontology.valid);
+
+    // Instance writes refuse 503 engine_unavailable (the identity exists, so
+    // only the invalid registry can cause the refusal).
+    let err = reopened
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &node_identity(&doc_id, "n2"),
+            &std::collections::BTreeMap::new(),
+        )
+        .expect_err("instance writes refuse on an invalid registry");
+    assert!(matches!(
+        err,
+        gnosis::relate::SpikeError::Store(StoreError::EngineUnavailable)
+    ));
+
+    // Declarations remain allowed (the repair path).
+    reopened
+        .declare_ontology_type(OntologyEntity::Node, "Repair")
+        .expect("a declaration is still allowed so an operator can repair");
+    assert_eq!(reopened.ontology_registry().counts.node_types, 2);
+
+    // Reported, never silently deleted: the orphan annotation still reads.
+    let (items, total) = reopened
+        .list_ontology_instances("Person", 1, 20, None, None)
+        .expect("the orphan annotation is still served");
+    assert_eq!(total, 1);
+    assert_eq!(items.len(), 1);
+}
+
+/// §7 O5 `status_reports_ontology_version_and_counts` — the status projection is
+/// `{version, valid, counts}` from the registry; an empty registry projects
+/// zeros and `health(status, ontology)` carries the summary verbatim.
+#[test]
+fn status_reports_ontology_version_and_counts() {
+    let store = RelateStore::open_memory(4).expect("the in-memory adapter opens");
+    assert_eq!(
+        store.ontology_status(),
+        OntologyStatus::empty(),
+        "§6.5: an empty registry projects version 0/valid/zero counts"
+    );
+
+    store
+        .declare_ontology_type(OntologyEntity::Node, "Person")
+        .expect("node type");
+    store
+        .declare_ontology_type(OntologyEntity::Relationship, "Employment")
+        .expect("relationship type");
+    store
+        .declare_ontology_property(
+            OntologyEntity::Node,
+            "Person",
+            "email",
+            OntologyValueType::String,
+            false,
+            None,
+        )
+        .expect("property");
+    store
+        .declare_ontology_constraint(
+            OntologyEntity::Node,
+            "Person",
+            "email",
+            OntologyConstraintKind::Unique,
+        )
+        .expect("constraint");
+
+    let summary = store.ontology_status();
+    assert_eq!(summary.version, 4);
+    assert!(summary.valid);
+    assert_eq!(
+        summary.counts,
+        OntologyCounts {
+            node_types: 1,
+            relationship_types: 1,
+            properties: 1,
+            constraints: 1,
+        }
+    );
+
+    let status = store.get_engine_status_with(true);
+    let report = gnosis::status::health(&status, &summary);
+    assert_eq!(
+        report.ontology, summary,
+        "the summary is projected verbatim"
+    );
+    let json = serde_json::to_value(&report).expect("HealthReport is Serialize");
+    assert_eq!(
+        json["ontology"],
+        serde_json::json!({
+            "version": 4,
+            "valid": true,
+            "counts": {
+                "nodeTypes": 1,
+                "relationshipTypes": 1,
+                "properties": 1,
+                "constraints": 1
+            }
+        }),
+        "§6.5: the additive key's camelCase shape"
+    );
+}
+
+/// §7 O5 `status_is_never_ready_on_an_invalid_registry` — data inconsistency
+/// (§6.4 item 3) downgrades the producer's state to `Degraded` with the fixed
+/// sentence; `health` stays a faithful projection; instance writes refuse 503
+/// and declarations remain allowed.
+#[test]
+fn status_is_never_ready_on_an_invalid_registry() {
+    let (store, _wiki, doc) = fixture(&["n1"]);
+    store
+        .declare_ontology_type(OntologyEntity::Node, "Person")
+        .expect("the type lands");
+    store
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &node_identity(&doc, "n1"),
+            &std::collections::BTreeMap::new(),
+        )
+        .expect("the annotation lands");
+    // Adding a required property with no default leaves the existing annotation
+    // missing a required value: §6.4 item (3), data inconsistency.
+    store
+        .declare_ontology_property(
+            OntologyEntity::Node,
+            "Person",
+            "email",
+            OntologyValueType::String,
+            true,
+            None,
+        )
+        .expect("the declaration itself is accepted");
+
+    let summary = store.ontology_status();
+    assert!(!summary.valid, "§6.4: the registry is invalid");
+    assert!(
+        store
+            .ontology_registry()
+            .errors
+            .iter()
+            .any(|e| e.contains("required")),
+        "the finding names the missing required property"
+    );
+
+    let status = store.get_engine_status_with(true);
+    assert_eq!(
+        status.state,
+        gnosis::EngineState::Degraded,
+        "§6.5: valid:false never reads Ready"
+    );
+    assert_eq!(
+        status.last_error.as_deref(),
+        Some("the ontology registry is invalid")
+    );
+    let report = gnosis::status::health(&status, &summary);
+    assert_eq!(
+        report.state,
+        gnosis::EngineState::Degraded,
+        "the producer performs the downgrade; health stays faithful"
+    );
+
+    let err = store
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &node_identity(&doc, "n1"),
+            &std::collections::BTreeMap::new(),
+        )
+        .expect_err("instance writes refuse on an invalid registry");
+    assert!(matches!(
+        err,
+        gnosis::relate::SpikeError::Store(StoreError::EngineUnavailable)
+    ));
+
+    // Declarations remain allowed (the repair path), even while invalid.
+    store
+        .declare_ontology_type(OntologyEntity::Node, "Repair")
+        .expect("a declaration is still allowed");
 }

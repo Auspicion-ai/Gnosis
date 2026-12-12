@@ -930,7 +930,7 @@ async fn engine_status_handler(State(store): State<AppState>) -> Response {
     // write path + its handle's health, derived here beside the status read (the
     // same read-time manner as the six flags; never a stored mask, never a
     // function of `state`).
-    let report = health(&status);
+    let report = health(&status, &store.ontology_status());
     (StatusCode::OK, Json(report)).into_response()
 }
 

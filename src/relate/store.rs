@@ -15,9 +15,9 @@ use crate::ontology::{
     is_reserved_property_name, normalize_property_value, property_content_hash,
     validate_property_name, OntologyConstraintDeclaration, OntologyConstraintKind, OntologyEntity,
     OntologyIdentity, OntologyInstance, OntologyIntegrityReport, OntologyOrphan,
-    OntologyPropertyDeclaration, OntologyTypeDeclaration, OntologyValueType, OntologyVersionEntry,
-    REGISTRY_CONSTRAINTS_FIELD, REGISTRY_PROPERTIES_FIELD, REGISTRY_SCHEMA_VERSION,
-    REGISTRY_TYPES_FIELD, REGISTRY_VERSIONS_FIELD,
+    OntologyPropertyDeclaration, OntologyStatus, OntologyTypeDeclaration, OntologyValueType,
+    OntologyVersionEntry, REGISTRY_CONSTRAINTS_FIELD, REGISTRY_PROPERTIES_FIELD,
+    REGISTRY_SCHEMA_VERSION, REGISTRY_TYPES_FIELD, REGISTRY_VERSIONS_FIELD,
 };
 use crate::{
     Alias, Authority, Authorship, AuthorshipSource, BlockedBy, CandidateFact, Community,
@@ -111,6 +111,12 @@ pub struct RelateStore {
     /// A readable-but-unsupported record is data inconsistency (`valid:false`);
     /// an unreadable one refuses the open (spec §6.4).
     ontology_errors: std::sync::Mutex<Vec<String>>,
+    /// O5 — the §6.4 data-consistency findings from the durable open (orphans,
+    /// undeclared columns, missing required values, undeclared annotation
+    /// labels). Kept apart from the record-level `ontology_errors` so a
+    /// declaration can re-run validation and clear a repaired finding without
+    /// losing the record's own error. `valid` is both lists empty.
+    ontology_validation_errors: std::sync::Mutex<Vec<String>>,
     /// O2 — the accepted custom-type declarations, loaded from the registry's
     /// `types` JSON-text field at open and refreshed after each committed
     /// declaration. The read surface never scans the graph (spec §2.6/§3.1).
@@ -340,6 +346,19 @@ fn parse_registry_json_array<T: serde::de::DeserializeOwned>(
     }
 }
 
+/// O5 — bound the append-only version log to its most recent
+/// [`crate::ontology::MAX_VERSION_ENTRIES`] entries (spec §6.1). The bound is
+/// enforced on every commit and on load, so neither memory nor the stored
+/// record grows without limit; the read's own truncation remains as the second
+/// belt.
+fn bound_version_log(versions: &mut Vec<OntologyVersionEntry>) {
+    let max = crate::ontology::MAX_VERSION_ENTRIES;
+    if versions.len() > max {
+        let excess = versions.len() - max;
+        versions.drain(0..excess);
+    }
+}
+
 /// Replace the in-memory declaration/version caches atomically-enough for the
 /// read surface (declarations are serialized by `ontology_lock`).
 #[allow(clippy::too_many_arguments)]
@@ -389,6 +408,7 @@ impl RelateStore {
                 crate::ontology::INITIAL_ONTOLOGY_VERSION,
             ),
             ontology_errors: std::sync::Mutex::new(Vec::new()),
+            ontology_validation_errors: std::sync::Mutex::new(Vec::new()),
             ontology_types: std::sync::Mutex::new(Vec::new()),
             ontology_properties: std::sync::Mutex::new(Vec::new()),
             ontology_constraints: std::sync::Mutex::new(Vec::new()),
@@ -420,6 +440,7 @@ impl RelateStore {
                 crate::ontology::INITIAL_ONTOLOGY_VERSION,
             ),
             ontology_errors: std::sync::Mutex::new(Vec::new()),
+            ontology_validation_errors: std::sync::Mutex::new(Vec::new()),
             ontology_types: std::sync::Mutex::new(Vec::new()),
             ontology_properties: std::sync::Mutex::new(Vec::new()),
             ontology_constraints: std::sync::Mutex::new(Vec::new()),
@@ -432,6 +453,11 @@ impl RelateStore {
         // served, so a durable reopen keeps the version and a corrupt registry
         // refuses the open (spec §6.4).
         store.load_ontology_registry()?;
+        // O5 §6.4: validate the loaded registry against the graph. A data
+        // inconsistency opens **Degraded** with `valid:false` (declarations stay
+        // allowed as the repair path; instance writes refuse 503); a registry
+        // that cannot be read at all refused the open above (fail closed).
+        store.validate_ontology_registry()?;
         // Restore the persisted retention floor and the change head, so a
         // reopened durable store refuses a pre-floor cursor and a subscription
         // resumes from the right epoch; the token is initialized from the head.
@@ -501,10 +527,12 @@ impl RelateStore {
                 as_str(&row[4]).as_deref(),
                 REGISTRY_CONSTRAINTS_FIELD,
             )?;
-        let versions: Vec<OntologyVersionEntry> = parse_registry_json_array::<OntologyVersionEntry>(
-            as_str(&row[5]).as_deref(),
-            REGISTRY_VERSIONS_FIELD,
-        )?;
+        let mut versions: Vec<OntologyVersionEntry> =
+            parse_registry_json_array::<OntologyVersionEntry>(
+                as_str(&row[5]).as_deref(),
+                REGISTRY_VERSIONS_FIELD,
+            )?;
+        bound_version_log(&mut versions);
         self.ontology_version
             .store(version, std::sync::atomic::Ordering::Release);
         let mut slot = match self.ontology_errors.lock() {
@@ -530,10 +558,7 @@ impl RelateStore {
     /// declarations. **No graph scan**: the version/errors/declarations were
     /// loaded at open and are refreshed by the declaration write path.
     pub fn ontology_registry(&self) -> crate::ontology::OntologyBody {
-        let errors = match self.ontology_errors.lock() {
-            Ok(guard) => guard.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
-        };
+        let errors = self.ontology_error_messages();
         let types = match self.ontology_types.lock() {
             Ok(guard) => guard.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
@@ -560,6 +585,34 @@ impl RelateStore {
             &constraints,
             &versions,
         )
+    }
+
+    /// O5 §6.5 — the status projection of the registry: the one additive
+    /// `ontology` key's value. Read from the same in-memory caches as
+    /// [`Self::ontology_registry`] (no graph scan), so the status route and the
+    /// read surface can never disagree about version/validity/counts.
+    pub fn ontology_status(&self) -> OntologyStatus {
+        let body = self.ontology_registry();
+        OntologyStatus {
+            version: body.version,
+            valid: body.valid,
+            counts: body.counts,
+        }
+    }
+
+    /// The merged `valid:false` explanation: record-level errors first, then the
+    /// §6.4 data findings. The read surface serves both; `valid` is both empty.
+    fn ontology_error_messages(&self) -> Vec<String> {
+        let mut errors = match self.ontology_errors.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        let validation = match self.ontology_validation_errors.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        errors.extend(validation);
+        errors
     }
 
     /// O2 — declare a custom node/relationship type (spec §3.4/§3.5/§7 O2).
@@ -589,6 +642,9 @@ impl RelateStore {
         name: &str,
         content_hash: &str,
     ) -> SpikeResult<OntologyDeclareOutcome> {
+        // O5: a type declaration is the repair step for a missing-type finding.
+        // Only an already-invalid registry needs the (graph-scanning) re-check.
+        let was_invalid = self.ontology_invalid();
         let _guard = match self.ontology_lock.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
@@ -654,6 +710,7 @@ impl RelateStore {
                 content_hash: content_hash.to_string(),
                 version: next,
                 at: at.clone(),
+                deprecated: false,
             };
             types.push(declaration.clone());
             versions.push(OntologyVersionEntry {
@@ -664,6 +721,7 @@ impl RelateStore {
                 at,
                 content_hash: content_hash.to_string(),
             });
+            bound_version_log(&mut versions);
             let types_json = serde_json::to_string(&types).map_err(|e| {
                 SpikeError::Relate(relate::Error::Semantic(format!(
                     "the ontology declarations do not serialize: {e}"
@@ -737,6 +795,9 @@ impl RelateStore {
                     constraints,
                     versions,
                 );
+                if was_invalid {
+                    self.refresh_ontology_validation();
+                }
                 Ok(OntologyDeclareOutcome::Applied { declaration, token })
             }
             Err(e) => {
@@ -914,6 +975,7 @@ impl RelateStore {
                 at,
                 content_hash: content_hash.to_string(),
             });
+            bound_version_log(&mut versions);
             let properties_json = serde_json::to_string(&properties).map_err(|e| {
                 SpikeError::Relate(relate::Error::Semantic(format!(
                     "the ontology property declarations do not serialize: {e}"
@@ -987,6 +1049,10 @@ impl RelateStore {
                     constraints,
                     versions,
                 );
+                // O5 §6.4 item 3: a newly-required property can invalidate
+                // existing annotations (and re-declaring can repair), so the
+                // property path re-runs validation.
+                self.refresh_ontology_validation();
                 Ok(OntologyPropertyDeclareOutcome::Applied { declaration, token })
             }
             Err(e) => {
@@ -1147,6 +1213,7 @@ impl RelateStore {
                 at,
                 content_hash,
             });
+            bound_version_log(&mut versions);
             let constraints_json = serde_json::to_string(&constraints).map_err(|e| {
                 SpikeError::Relate(relate::Error::Semantic(format!(
                     "the ontology constraint declarations do not serialize: {e}"
@@ -1221,6 +1288,325 @@ impl RelateStore {
                     versions,
                 );
                 Ok(OntologyConstraintDeclareOutcome::Applied { declaration, token })
+            }
+            Err(e) => {
+                let _ = c.rollback();
+                Err(e)
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // O5 — tombstone and hard remove (spec §6.2/§6.3)
+    //
+    // There is **no wire route** for either operation in v1 (spec §7 O5: the
+    // table stays 28). These store methods are the documented migration
+    // surface a test/operator (or a future maintenance unit) drives.
+    // ------------------------------------------------------------------
+
+    /// O5 §6.3 — tombstone a type: set `deprecated:true`, append an
+    /// `op:"tombstone"` version-log entry and bump the version. New instances
+    /// of the type are refused; existing instances remain readable and the
+    /// registry stays `valid:true`. A second tombstone is a no-op (no commit,
+    /// no bump). An unknown `(entity, name)` is `400 validation_error`.
+    pub fn tombstone_ontology_type(&self, entity: OntologyEntity, name: &str) -> SpikeResult<()> {
+        let _guard = match self.ontology_lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let mut c = self.engine.connection()?;
+        c.begin()?;
+        #[allow(clippy::type_complexity)]
+        let outcome = (|| -> SpikeResult<
+            Option<(u64, Vec<OntologyTypeDeclaration>, Vec<OntologyVersionEntry>)>,
+        > {
+            let mut p = BTreeMap::new();
+            p.insert(
+                "name".to_string(),
+                Value::String(crate::ontology::REGISTRY_META_NAME.into()),
+            );
+            let r = self.engine.write(
+                &mut c,
+                "MATCH (m:Meta {name: $name}) \
+                 RETURN m.version AS version, m.types AS types, m.versions AS versions",
+                p,
+            )?;
+            let row = r.rows.first().ok_or_else(|| {
+                SpikeError::Relate(relate::Error::Semantic(
+                    "the ontology registry metadata node is missing".into(),
+                ))
+            })?;
+            let current_version = as_i64(&row[0])
+                .filter(|v| *v >= 0)
+                .map(|v| v as u64)
+                .ok_or_else(|| {
+                    SpikeError::Relate(relate::Error::Semantic(
+                        "the ontology registry version is unreadable".into(),
+                    ))
+                })?;
+            let mut types: Vec<OntologyTypeDeclaration> =
+                parse_registry_json_array(as_str(&row[1]).as_deref(), REGISTRY_TYPES_FIELD)?;
+            let mut versions: Vec<OntologyVersionEntry> =
+                parse_registry_json_array(as_str(&row[2]).as_deref(), REGISTRY_VERSIONS_FIELD)?;
+            let index = types
+                .iter()
+                .position(|d| d.entity == entity && d.name == name)
+                .ok_or_else(|| {
+                    SpikeError::Store(StoreError::ValidationError(format!(
+                        "ontology type {name:?} is not declared for {} entities",
+                        entity.as_str()
+                    )))
+                })?;
+            if types[index].deprecated {
+                return Ok(None);
+            }
+            types[index].deprecated = true;
+            let next = current_version.saturating_add(1);
+            versions.push(OntologyVersionEntry {
+                version: next,
+                op: "tombstone".to_string(),
+                entity,
+                name: name.to_string(),
+                at: now(),
+                content_hash: types[index].content_hash.clone(),
+            });
+            bound_version_log(&mut versions);
+            let types_json = serde_json::to_string(&types).map_err(|e| {
+                SpikeError::Relate(relate::Error::Semantic(format!(
+                    "the ontology declarations do not serialize: {e}"
+                )))
+            })?;
+            let versions_json = serde_json::to_string(&versions).map_err(|e| {
+                SpikeError::Relate(relate::Error::Semantic(format!(
+                    "the ontology version log does not serialize: {e}"
+                )))
+            })?;
+            let mut w = BTreeMap::new();
+            w.insert(
+                "name".to_string(),
+                Value::String(crate::ontology::REGISTRY_META_NAME.into()),
+            );
+            w.insert("version".to_string(), Value::Int(next as i64));
+            w.insert("types".to_string(), Value::String(types_json.into()));
+            w.insert("versions".to_string(), Value::String(versions_json.into()));
+            self.engine.write(
+                &mut c,
+                "MATCH (m:Meta {name: $name}) \
+                 SET m.version = $version, m.types = $types, m.versions = $versions",
+                w,
+            )?;
+            Ok(Some((next, types, versions)))
+        })();
+        match outcome {
+            Ok(None) => {
+                let _ = c.rollback();
+                Ok(())
+            }
+            Ok(Some((next_version, types, versions))) => {
+                let bookmark = self.commit(&mut c)?;
+                self.engine.record_bookmark(bookmark.clone());
+                self.ontology_version
+                    .store(next_version, std::sync::atomic::Ordering::Release);
+                let properties = match self.ontology_properties.lock() {
+                    Ok(guard) => guard.clone(),
+                    Err(poisoned) => poisoned.into_inner().clone(),
+                };
+                let constraints = match self.ontology_constraints.lock() {
+                    Ok(guard) => guard.clone(),
+                    Err(poisoned) => poisoned.into_inner().clone(),
+                };
+                replace_ontology_caches(
+                    &self.ontology_types,
+                    &self.ontology_properties,
+                    &self.ontology_constraints,
+                    &self.ontology_versions,
+                    types,
+                    properties,
+                    constraints,
+                    versions,
+                );
+                Ok(())
+            }
+            Err(e) => {
+                let _ = c.rollback();
+                Err(e)
+            }
+        }
+    }
+
+    /// O5 §6.3 — hard remove a type. **Refused while any instance of the type
+    /// exists** (`400 validation_error`); once none exists the declaration (with
+    /// its per-type properties/constraints) is removed and the version log
+    /// records an `op:"tombstone"` entry. This is a breaking migration surface,
+    /// not an ontology edit: there is no drop route for constraints and no
+    /// in-place rename anywhere. The compiled native constraint is left in the
+    /// schema (v1 has no DDL drop path); with zero instances it is inert, and
+    /// dropping it belongs to the dedicated migration unit.
+    pub fn hard_remove_ontology_type(&self, entity: OntologyEntity, name: &str) -> SpikeResult<()> {
+        let _guard = match self.ontology_lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let mut c = self.engine.connection()?;
+        c.begin()?;
+        #[allow(clippy::type_complexity)]
+        let outcome = (|| -> SpikeResult<
+            Option<(
+                u64,
+                Vec<OntologyTypeDeclaration>,
+                Vec<OntologyPropertyDeclaration>,
+                Vec<OntologyConstraintDeclaration>,
+                Vec<OntologyVersionEntry>,
+            )>,
+        > {
+            let mut p = BTreeMap::new();
+            p.insert(
+                "name".to_string(),
+                Value::String(crate::ontology::REGISTRY_META_NAME.into()),
+            );
+            let r = self.engine.write(
+                &mut c,
+                "MATCH (m:Meta {name: $name}) \
+                 RETURN m.version AS version, m.types AS types, m.properties AS properties, \
+                        m.constraints AS constraints, m.versions AS versions",
+                p,
+            )?;
+            let row = r.rows.first().ok_or_else(|| {
+                SpikeError::Relate(relate::Error::Semantic(
+                    "the ontology registry metadata node is missing".into(),
+                ))
+            })?;
+            let current_version = as_i64(&row[0])
+                .filter(|v| *v >= 0)
+                .map(|v| v as u64)
+                .ok_or_else(|| {
+                    SpikeError::Relate(relate::Error::Semantic(
+                        "the ontology registry version is unreadable".into(),
+                    ))
+                })?;
+            let mut types: Vec<OntologyTypeDeclaration> =
+                parse_registry_json_array(as_str(&row[1]).as_deref(), REGISTRY_TYPES_FIELD)?;
+            let mut properties: Vec<OntologyPropertyDeclaration> =
+                parse_registry_json_array(as_str(&row[2]).as_deref(), REGISTRY_PROPERTIES_FIELD)?;
+            let mut constraints: Vec<OntologyConstraintDeclaration> =
+                parse_registry_json_array(as_str(&row[3]).as_deref(), REGISTRY_CONSTRAINTS_FIELD)?;
+            let mut versions: Vec<OntologyVersionEntry> =
+                parse_registry_json_array(as_str(&row[4]).as_deref(), REGISTRY_VERSIONS_FIELD)?;
+            let index = types
+                .iter()
+                .position(|d| d.entity == entity && d.name == name)
+                .ok_or_else(|| {
+                    SpikeError::Store(StoreError::ValidationError(format!(
+                        "ontology type {name:?} is not declared for {} entities",
+                        entity.as_str()
+                    )))
+                })?;
+            // Refuse while any instance of THIS entity exists: the shared
+            // annotation label may also carry the other entity's instances.
+            let label = annotation_label(name);
+            let mut count_params = BTreeMap::new();
+            count_params.insert(
+                "entity".to_string(),
+                Value::String(entity.as_str().into()),
+            );
+            let counts = self.engine.write(
+                &mut c,
+                &format!("MATCH (v:{label}) WHERE v.entity = $entity RETURN count(v) AS n"),
+                count_params,
+            )?;
+            let instances = counts
+                .rows
+                .first()
+                .and_then(|row| as_i64(&row[0]))
+                .unwrap_or(0);
+            if instances > 0 {
+                return Err(SpikeError::Store(StoreError::ValidationError(format!(
+                    "ontology type {name:?} cannot be hard-removed while {instances} \
+                     {} instance(s) exist",
+                    entity.as_str()
+                ))));
+            }
+            let removed = types.remove(index);
+            properties.retain(|d| !(d.entity == entity && d.type_name == name));
+            constraints.retain(|d| !(d.entity == entity && d.type_name == name));
+            let next = current_version.saturating_add(1);
+            versions.push(OntologyVersionEntry {
+                version: next,
+                op: "tombstone".to_string(),
+                entity,
+                name: name.to_string(),
+                at: now(),
+                content_hash: removed.content_hash,
+            });
+            bound_version_log(&mut versions);
+            let types_json = serde_json::to_string(&types).map_err(|e| {
+                SpikeError::Relate(relate::Error::Semantic(format!(
+                    "the ontology declarations do not serialize: {e}"
+                )))
+            })?;
+            let properties_json = serde_json::to_string(&properties).map_err(|e| {
+                SpikeError::Relate(relate::Error::Semantic(format!(
+                    "the ontology property declarations do not serialize: {e}"
+                )))
+            })?;
+            let constraints_json = serde_json::to_string(&constraints).map_err(|e| {
+                SpikeError::Relate(relate::Error::Semantic(format!(
+                    "the ontology constraint declarations do not serialize: {e}"
+                )))
+            })?;
+            let versions_json = serde_json::to_string(&versions).map_err(|e| {
+                SpikeError::Relate(relate::Error::Semantic(format!(
+                    "the ontology version log does not serialize: {e}"
+                )))
+            })?;
+            let mut w = BTreeMap::new();
+            w.insert(
+                "name".to_string(),
+                Value::String(crate::ontology::REGISTRY_META_NAME.into()),
+            );
+            w.insert("version".to_string(), Value::Int(next as i64));
+            w.insert("types".to_string(), Value::String(types_json.into()));
+            w.insert(
+                "properties".to_string(),
+                Value::String(properties_json.into()),
+            );
+            w.insert(
+                "constraints".to_string(),
+                Value::String(constraints_json.into()),
+            );
+            w.insert("versions".to_string(), Value::String(versions_json.into()));
+            self.engine.write(
+                &mut c,
+                "MATCH (m:Meta {name: $name}) \
+                 SET m.version = $version, m.types = $types, m.properties = $properties, \
+                     m.constraints = $constraints, m.versions = $versions",
+                w,
+            )?;
+            Ok(Some((next, types, properties, constraints, versions)))
+        })();
+        match outcome {
+            Ok(Some((next_version, types, properties, constraints, versions))) => {
+                let bookmark = self.commit(&mut c)?;
+                self.engine.record_bookmark(bookmark.clone());
+                self.ontology_version
+                    .store(next_version, std::sync::atomic::Ordering::Release);
+                replace_ontology_caches(
+                    &self.ontology_types,
+                    &self.ontology_properties,
+                    &self.ontology_constraints,
+                    &self.ontology_versions,
+                    types,
+                    properties,
+                    constraints,
+                    versions,
+                );
+                // A removal can expose an annotation label as undeclared.
+                self.refresh_ontology_validation();
+                Ok(())
+            }
+            Ok(None) => {
+                let _ = c.rollback();
+                Ok(())
             }
             Err(e) => {
                 let _ = c.rollback();
@@ -1339,13 +1725,24 @@ impl RelateStore {
                 "the ontology instance identity does not match the request entity".into(),
             )));
         }
-        let declarations = self.ontology_property_declarations(entity, type_name);
-        if declarations.is_empty() && !self.ontology_type_declared(entity, type_name) {
+        // O5 §6.3: a tombstoned type refuses NEW instances; existing annotations
+        // remain readable through `list_ontology_instances`.
+        let type_declaration = self
+            .ontology_types()
+            .into_iter()
+            .find(|d| d.entity == entity && d.name == type_name)
+            .ok_or_else(|| {
+                SpikeError::Store(StoreError::ValidationError(format!(
+                    "ontology type {type_name:?} is not declared for {} entities",
+                    entity.as_str()
+                )))
+            })?;
+        if type_declaration.deprecated {
             return Err(SpikeError::Store(StoreError::ValidationError(format!(
-                "ontology type {type_name:?} is not declared for {} entities",
-                entity.as_str()
+                "ontology type {type_name:?} is deprecated and refuses new instances"
             ))));
         }
+        let declarations = self.ontology_property_declarations(entity, type_name);
         // 2. identity exists in the graph.
         match identity {
             OntologyIdentity::Node {
@@ -1676,10 +2073,7 @@ impl RelateStore {
     /// exists in the graph (a dropped node / a rewritten-away edge). It is
     /// reported, never silently deleted.
     pub fn ontology_integrity(&self) -> SpikeResult<OntologyIntegrityReport> {
-        let errors = match self.ontology_errors.lock() {
-            Ok(guard) => guard.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
-        };
+        let errors = self.ontology_error_messages();
         let mut orphans = Vec::new();
         let mut seen: Vec<(OntologyEntity, String)> = Vec::new();
         for declaration in self.ontology_types() {
@@ -1901,10 +2295,198 @@ impl RelateStore {
     }
 
     fn ontology_invalid(&self) -> bool {
-        match self.ontology_errors.lock() {
-            Ok(guard) => !guard.is_empty(),
-            Err(poisoned) => !poisoned.into_inner().is_empty(),
+        let record = match self.ontology_errors.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if !record.is_empty() {
+            return true;
         }
+        let validation = match self.ontology_validation_errors.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        !validation.is_empty()
+    }
+
+    /// O5 §6.4 — validate the registry against the stored data. The four
+    /// requirements are checked over every `Ont_` annotation label:
+    ///
+    /// 1. the annotation's type is declared (a label with no declaration is a
+    ///    hard-removed/never-declared type);
+    /// 2. every stored column is declared for the type;
+    /// 3. every required property is present (a materialized default counts);
+    /// 4. the annotation's graph identity still exists (no orphan).
+    ///
+    /// Findings are **data inconsistency**, not corruption: they mark the
+    /// registry `valid:false` (the producer then opens the engine `Degraded` and
+    /// instance writes refuse 503) and are reported by `GET /ontology`'s
+    /// `errors`. Nothing is deleted.
+    fn validate_ontology_registry(&self) -> SpikeResult<()> {
+        let errors = self.collect_ontology_validation_errors()?;
+        let mut slot = match self.ontology_validation_errors.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *slot = errors;
+        Ok(())
+    }
+
+    /// Re-run validation after a declaration (the repair path): a re-declared
+    /// type clears its finding, an unrelated finding stays. A validation query
+    /// failure is recorded as a finding rather than returned — the declaration
+    /// itself already committed and must not be reported as failed.
+    fn refresh_ontology_validation(&self) {
+        let errors = match self.collect_ontology_validation_errors() {
+            Ok(errors) => errors,
+            Err(error) => vec![format!(
+                "the ontology registry validation could not run: {error}"
+            )],
+        };
+        let mut slot = match self.ontology_validation_errors.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *slot = errors;
+    }
+
+    fn collect_ontology_validation_errors(&self) -> SpikeResult<Vec<String>> {
+        const IDENTITY_COLUMNS: [&str; 10] = [
+            "entity",
+            "doc_id",
+            "node_id",
+            "edge_key",
+            "src_doc",
+            "src_node",
+            "tgt_doc",
+            "tgt_node",
+            "kind",
+            "relation_type",
+        ];
+        let types = self.ontology_types();
+        let properties = self.ontology_properties();
+        let mut errors: Vec<String> = Vec::new();
+        let mut c = self.engine.connection()?;
+        let labels = self.engine.write(
+            &mut c,
+            "CALL db.labels() YIELD label RETURN label",
+            BTreeMap::new(),
+        )?;
+        let mut labels: Vec<String> = labels.rows.iter().filter_map(|r| as_str(&r[0])).collect();
+        labels.sort();
+        labels.dedup();
+        for label in labels {
+            let Some(type_name) = label.strip_prefix("Ont_").map(str::to_string) else {
+                continue;
+            };
+            let type_declarations: Vec<&OntologyTypeDeclaration> =
+                types.iter().filter(|d| d.name == type_name).collect();
+            if type_declarations.is_empty() {
+                errors.push(format!(
+                    "annotation label {label:?} has no declared ontology type"
+                ));
+                continue;
+            }
+            let mut property_names: Vec<String> = properties
+                .iter()
+                .filter(|p| {
+                    p.type_name == type_name
+                        && type_declarations.iter().any(|t| t.entity == p.entity)
+                })
+                .map(|p| p.name.clone())
+                .collect();
+            property_names.sort();
+            property_names.dedup();
+            let mut projection: Vec<String> = vec![
+                "v.entity AS entity".to_string(),
+                "v.doc_id AS doc_id".to_string(),
+                "v.node_id AS node_id".to_string(),
+                "v.src_doc AS src_doc".to_string(),
+                "v.src_node AS src_node".to_string(),
+                "v.tgt_doc AS tgt_doc".to_string(),
+                "v.tgt_node AS tgt_node".to_string(),
+                "v.kind AS kind".to_string(),
+                "v.relation_type AS relation_type".to_string(),
+                "keys(v) AS annotation_keys".to_string(),
+            ];
+            for (index, name) in property_names.iter().enumerate() {
+                projection.push(format!("v.{name} AS p{index}"));
+            }
+            let rows = self.engine.write(
+                &mut c,
+                &format!("MATCH (v:{label}) RETURN {}", projection.join(", ")),
+                BTreeMap::new(),
+            )?;
+            for row in &rows.rows {
+                let entity_token = as_str(&row[0]).unwrap_or_default();
+                let Some(entity) = OntologyEntity::from_wire(&entity_token) else {
+                    errors.push(format!(
+                        "annotation in {label:?} has an unknown entity {entity_token:?}"
+                    ));
+                    continue;
+                };
+                if !type_declarations.iter().any(|t| t.entity == entity) {
+                    errors.push(format!(
+                        "annotation label {label:?} is not declared for {entity_token} entities"
+                    ));
+                }
+                for key in as_str_list(&row[9]) {
+                    if !IDENTITY_COLUMNS.contains(&key.as_str())
+                        && !property_names.iter().any(|name| name == &key)
+                    {
+                        errors.push(format!(
+                            "annotation in {label:?} carries undeclared column {key:?}"
+                        ));
+                    }
+                }
+                for (index, name) in property_names.iter().enumerate() {
+                    let Some(declaration) = properties.iter().find(|d| {
+                        d.entity == entity && d.type_name == type_name && &d.name == name
+                    }) else {
+                        continue;
+                    };
+                    if declaration.required
+                        && declaration.default.is_none()
+                        && matches!(row.get(10 + index), None | Some(Value::Null))
+                    {
+                        errors.push(format!(
+                            "annotation in {label:?} is missing required property {name:?}"
+                        ));
+                    }
+                }
+                match entity {
+                    OntologyEntity::Node => {
+                        let document_id = DocumentId(as_str(&row[1]).unwrap_or_default());
+                        let node_id = NodeId(as_str(&row[2]).unwrap_or_default());
+                        if !self.node_exists(&document_id, &node_id)? {
+                            errors.push(format!(
+                                "annotation {label:?} at node {}/{} is orphaned: the node no \
+                                 longer exists",
+                                document_id.0, node_id.0
+                            ));
+                        }
+                    }
+                    OntologyEntity::Relationship => {
+                        let edge = EdgeIdRef {
+                            source_document_id: DocumentId(as_str(&row[3]).unwrap_or_default()),
+                            source_node_id: NodeId(as_str(&row[4]).unwrap_or_default()),
+                            target_document_id: DocumentId(as_str(&row[5]).unwrap_or_default()),
+                            target_node_id: NodeId(as_str(&row[6]).unwrap_or_default()),
+                            kind: parse_edge_kind(&as_str(&row[7]).unwrap_or_default()),
+                            relation_type: as_str(&row[8]),
+                        };
+                        if !self.edge_identity_exists(&edge)? {
+                            errors.push(format!(
+                                "annotation {label:?} at relationship {} is orphaned: the edge no \
+                                 longer exists",
+                                edge.encode()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(errors)
     }
 
     fn ontology_types(&self) -> Vec<OntologyTypeDeclaration> {
@@ -1926,12 +2508,6 @@ impl RelateStore {
             Ok(guard) => guard.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
         }
-    }
-
-    fn ontology_type_declared(&self, entity: OntologyEntity, type_name: &str) -> bool {
-        self.ontology_types()
-            .iter()
-            .any(|d| d.entity == entity && d.name == type_name)
     }
 
     fn ontology_property_declarations(
@@ -6764,11 +7340,16 @@ impl RelateStore {
             .store(unusable, std::sync::atomic::Ordering::Release);
     }
 
-    /// The one authority for the `Degraded` sentence. Cause precedence:
-    /// `Unusable` (a wired provider that cannot embed) over `Unreachable` (a
-    /// configured provider that does not answer); `None` on a non-degraded
-    /// store. The two literals are fixed and byte-stable (`V-8.2`/`V-8.3`).
+    /// The one authority for the `Degraded` sentence. Cause precedence: the
+    /// invalid ontology registry (O5 §6.5, an inconsistent registry blocks every
+    /// instance write and needs a repair) over `Unusable` (a wired provider that
+    /// cannot embed) over `Unreachable` (a configured provider that does not
+    /// answer); `None` on a non-degraded store. The three literals are fixed and
+    /// byte-stable (`V-8.2`/`V-8.3` + O5's third sentence).
     pub fn status_last_error(&self) -> Option<String> {
+        if self.ontology_invalid() {
+            return Some("the ontology registry is invalid".to_string());
+        }
         let unusable = self
             .status_unusable
             .load(std::sync::atomic::Ordering::Acquire);
@@ -6791,7 +7372,10 @@ impl RelateStore {
         let unusable = self
             .status_unusable
             .load(std::sync::atomic::Ordering::Acquire);
-        let not_usable = degraded || unusable;
+        // O5 §6.5: `valid:false` never reads `Ready`; the producer (not the
+        // faithful `health` projection) performs the downgrade.
+        let ontology_invalid = self.ontology_invalid();
+        let not_usable = degraded || unusable || ontology_invalid;
         EngineStatus {
             state: if not_usable {
                 EngineState::Degraded

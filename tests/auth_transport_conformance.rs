@@ -534,11 +534,12 @@ fn register_rows(mut router: Router<Arc<Store>>, store: Arc<Store>) -> Router {
 }
 
 /// The lib-visible half of the bin's own `engine_status_handler`
-/// (`(StatusCode::OK, Json(health(&status)))`): the **real** `HealthReport`
-/// render, so the exempt route's shape is the landed shape (§2.6/§4.5).
+/// (`(StatusCode::OK, Json(health(&status, &store.ontology_status())))`): the
+/// **real** `HealthReport` render, so the exempt route's shape is the landed
+/// shape (§2.6/§4.5).
 async fn engine_status_handler(State(store): State<Arc<Store>>) -> Response {
     let status = store.get_engine_status().await;
-    let report = health(&status);
+    let report = health(&status, &store.ontology_status());
     (StatusCode::OK, Json(report)).into_response()
 }
 
@@ -2864,7 +2865,7 @@ async fn auth_exempt_status_has_no_content() {
     let v: serde_json::Value = serde_json::from_str(&body).expect("§4.5: the body is JSON");
     let obj = v.as_object().expect("§4.5: the body is a JSON object");
 
-    // (1) the key set: EXACTLY seven top-level keys (§2.6)
+    // (1) the key set: EXACTLY eight top-level keys (§2.6; O5 adds `ontology`)
     let keys: BTreeSet<String> = obj.keys().cloned().collect();
     let expected: BTreeSet<String> = [
         "schemaVersion",
@@ -2874,14 +2875,15 @@ async fn auth_exempt_status_has_no_content() {
         "subsystems",
         "lastError",
         "durability",
+        "ontology",
     ]
     .iter()
     .map(|k| k.to_string())
     .collect();
     assert_eq!(
         keys, expected,
-        "§4.5: the top-level key set is EXACTLY seven — {{schemaVersion, idFormat, state, version, \
-         subsystems, lastError, durability}}"
+        "§4.5: the top-level key set is EXACTLY eight — {{schemaVersion, idFormat, state, version, \
+         subsystems, lastError, durability, ontology}}"
     );
     cases += 1;
 
