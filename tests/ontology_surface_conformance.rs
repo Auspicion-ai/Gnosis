@@ -15,10 +15,11 @@
 
 use gnosis::ontology::{
     compile_constraint_cypher, constraint_name, constraint_names, is_reserved_type_name,
-    reserved_type_names, type_content_hash, OntologyBody, OntologyBuiltins, OntologyConstraintKind,
-    OntologyCounts, OntologyEntity, OntologyIdentity, OntologyStatus, OntologyValueType,
-    MAX_VERSION_ENTRIES, REGISTRY_SCHEMA_VERSION, RESERVED_EDGE_KINDS, RESERVED_NODE_KINDS,
-    RESERVED_ROUTE_COUNT, RESERVED_WIRE_CODE_COUNT,
+    reserved_type_names, type_content_hash, OntologyBody, OntologyBuiltins, OntologyConstraintDrop,
+    OntologyConstraintDropOutcome, OntologyConstraintKind, OntologyCounts, OntologyEntity,
+    OntologyIdentity, OntologyMigrationKind, OntologyStatus, OntologyValueType,
+    MAX_VERSION_ENTRIES, REGISTRY_SCHEMA_VERSION, REGISTRY_SCHEMA_VERSION_MIGRATED,
+    RESERVED_EDGE_KINDS, RESERVED_NODE_KINDS, RESERVED_ROUTE_COUNT, RESERVED_WIRE_CODE_COUNT,
 };
 use gnosis::relate::{
     OntologyConstraintDeclareOutcome, OntologyDeclareOutcome, OntologyPropertyDeclareOutcome,
@@ -1736,9 +1737,15 @@ fn reserved_seven_are_never_droppable() {
         );
     }
 
-    // The measured sweep (§5.4): no drop/graph-type DDL anywhere in `src/`.
+    // The measured sweep (§5.4, amended by M1 §6.3): **one** `DROP CONSTRAINT`
+    // statement literal exists in `src/` — the hard-remove migration's measured
+    // native drop (`src/relate/store.rs`, `drop_compiled_constraint`) — and no
+    // `DROP INDEX` or `ALTER CURRENT GRAPH TYPE` anywhere. The sweep matches the
+    // **quoted statement** (a leading `"`), so prose may name the verb while any
+    // executable DDL string reddens the sweep: a second drop site, or any
+    // index/graph-type DDL, fails it.
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    fn walk(dir: &std::path::Path, hits: &mut Vec<String>) {
+    fn walk(dir: &std::path::Path, hits: &mut Vec<(String, String)>) {
         for entry in std::fs::read_dir(dir).expect("src is readable") {
             let path = entry.expect("a dir entry").path();
             if path.is_dir() {
@@ -1746,8 +1753,8 @@ fn reserved_seven_are_never_droppable() {
             } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
                 let text = std::fs::read_to_string(&path).expect("a source file is readable");
                 for needle in ["DROP CONSTRAINT", "DROP INDEX", "ALTER CURRENT GRAPH TYPE"] {
-                    if text.contains(needle) {
-                        hits.push(format!("{}: {needle}", path.display()));
+                    if text.contains(&format!("\"{needle}")) {
+                        hits.push((path.display().to_string(), needle.to_string()));
                     }
                 }
             }
@@ -1755,9 +1762,22 @@ fn reserved_seven_are_never_droppable() {
     }
     let mut hits = Vec::new();
     walk(&src, &mut hits);
+    let (drops, forbidden): (Vec<_>, Vec<_>) = hits
+        .into_iter()
+        .partition(|(_, needle)| needle == "DROP CONSTRAINT");
     assert!(
-        hits.is_empty(),
-        "§5.4: no drop/graph-type DDL may occur in src/, found {hits:?}"
+        forbidden.is_empty(),
+        "§5.4: no DROP INDEX / ALTER CURRENT GRAPH TYPE may occur in src/, found {forbidden:?}"
+    );
+    assert_eq!(
+        drops.len(),
+        1,
+        "§6.3: exactly one DDL drop site — the hard-remove migration, found {drops:?}"
+    );
+    assert!(
+        drops[0].0.ends_with("src/relate/store.rs"),
+        "§6.3: the one drop site is the migration, found {:?}",
+        drops[0].0
     );
 }
 
@@ -2165,6 +2185,329 @@ fn hard_remove_with_instances_is_refused() {
             "§5.4: no ontology drop route may exist, found {verb_path:?}"
         );
     }
+}
+
+/// M1 — the **measured** native constraint set: `SHOW CONSTRAINTS`'s `name`
+/// column over the store's own engine. The migration's drop is only claimed if
+/// this set loses the compiled name, so no test can pass on the record alone.
+fn native_constraint_names(store: &RelateStore) -> Vec<String> {
+    let mut c = store.engine().connection().expect("a connection");
+    let result = c.query("SHOW CONSTRAINTS").expect("SHOW CONSTRAINTS runs");
+    let index = result
+        .header
+        .columns
+        .iter()
+        .position(|column| column == "name")
+        .expect("SHOW CONSTRAINTS carries a name column");
+    result
+        .rows
+        .iter()
+        .filter_map(|row| row[index].as_string().map(str::to_string))
+        .collect()
+}
+
+/// §7 O5/M1 `hard_remove_with_zero_instances_drops_the_constraint_and_bumps_schema`
+/// — the breaking migration, measured at the native layer: the compiled
+/// `ont_*` constraint is **gone from `SHOW CONSTRAINTS`**, the reserved seven
+/// survive, `GET /ontology` serves the bumped `registrySchemaVersion` and the
+/// zeroed counts, the dated migration record states old/new and each drop, and
+/// a fresh duplicate write is accepted afterwards — the drop is real, not
+/// `inert`.
+#[test]
+fn hard_remove_with_zero_instances_drops_the_constraint_and_bumps_schema() {
+    let (store, _wiki, doc) = fixture(&["n1", "n2"]);
+    declare_person_email(&store);
+    store
+        .declare_ontology_constraint(
+            OntologyEntity::Node,
+            "Person",
+            "email",
+            OntologyConstraintKind::Unique,
+        )
+        .expect("the unique constraint lands");
+    let compiled = constraint_name("Person", "email", OntologyConstraintKind::Unique);
+    assert!(
+        native_constraint_names(&store).contains(&compiled),
+        "§5.3: the declaration compiled the native constraint {compiled:?}"
+    );
+    assert_eq!(
+        store.registry_schema_version(),
+        REGISTRY_SCHEMA_VERSION,
+        "§6.1: an un-migrated store carries the base record format"
+    );
+
+    store
+        .hard_remove_ontology_type(OntologyEntity::Node, "Person")
+        .expect("a zero-instance type can be hard-removed");
+
+    // (b) the native constraint is dropped, and only it: the reserved seven
+    // are all still there.
+    let remaining = native_constraint_names(&store);
+    assert!(
+        !remaining.contains(&compiled),
+        "§6.3: the compiled constraint must be dropped first, found {remaining:?}"
+    );
+    let mut reserved_sorted = remaining.clone();
+    reserved_sorted.sort();
+    let mut expected: Vec<String> = constraint_names();
+    expected.sort();
+    assert_eq!(
+        reserved_sorted, expected,
+        "§5.5: the reserved seven are never dropped by a migration"
+    );
+
+    // (c)/(f) the served body reflects the bump, the counts and the log.
+    let body = store.ontology_registry();
+    assert_eq!(
+        body.registry_schema_version, REGISTRY_SCHEMA_VERSION_MIGRATED,
+        "§6.3: the migration bumps registrySchemaVersion by 1"
+    );
+    assert_eq!(body.counts.node_types, 0);
+    assert_eq!(body.counts.properties, 0);
+    assert_eq!(body.counts.constraints, 0);
+    assert_eq!(
+        body.versions.last().expect("a log entry")["op"],
+        "tombstone",
+        "§6.1: the version log keeps its closed add/tombstone vocabulary"
+    );
+    assert!(
+        body.valid,
+        "§6.4: a completed migration leaves a valid registry"
+    );
+
+    // (d) the durable migration record, in full.
+    let migrations = store.ontology_migrations();
+    assert_eq!(
+        migrations.len(),
+        1,
+        "§6.3: one breaking migration, one record"
+    );
+    let record = &migrations[0];
+    assert_eq!(record.kind, OntologyMigrationKind::HardRemove);
+    assert_eq!(record.schema_version_from, REGISTRY_SCHEMA_VERSION);
+    assert_eq!(record.schema_version_to, REGISTRY_SCHEMA_VERSION_MIGRATED);
+    assert_eq!(
+        record.version, body.version,
+        "§6.3: the record names the ontologyVersion it landed at"
+    );
+    assert!(!record.at.is_empty(), "§6.3: the record is dated");
+    assert_eq!(record.removed.removed_type.name, "Person");
+    assert_eq!(record.removed.properties.len(), 1);
+    assert_eq!(record.removed.properties[0].name, "email");
+    assert_eq!(record.removed.constraints.len(), 1);
+    assert_eq!(record.removed.constraints[0].name, compiled);
+    assert_eq!(
+        record.removed.native_constraints,
+        vec![OntologyConstraintDrop {
+            name: compiled.clone(),
+            outcome: OntologyConstraintDropOutcome::Dropped,
+            detail: None,
+        }],
+        "§6.3: the measured drop is recorded as Dropped, never a faked claim"
+    );
+
+    // Real, not recorded-only: with the type and property re-declared but the
+    // constraint *not*, the same value twice is accepted — the native
+    // constraint that used to reject it is gone.
+    store
+        .declare_ontology_type(OntologyEntity::Node, "Person")
+        .expect("the type re-declares");
+    store
+        .declare_ontology_property(
+            OntologyEntity::Node,
+            "Person",
+            "email",
+            OntologyValueType::String,
+            false,
+            None,
+        )
+        .expect("the property re-declares");
+    store
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &node_identity(&doc, "n1"),
+            &with_email("dup"),
+        )
+        .expect("the first write lands");
+    store
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &node_identity(&doc, "n2"),
+            &with_email("dup"),
+        )
+        .expect("§6.3: the dropped constraint no longer rejects a fresh duplicate write");
+}
+
+/// §7 O5/M1 `hard_remove_migration_record_is_durable` — the bumped
+/// `registrySchemaVersion`, the dated migration record and the **native** drop
+/// all survive a durable close/reopen (a format-2 store is readable by this
+/// build), and a second migration on the already-migrated store records
+/// `2 → 2` rather than minting a format the reader would refuse.
+#[test]
+fn hard_remove_migration_record_is_durable() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let path = tmp.path().join("store");
+    let path = path.to_str().expect("utf8 path");
+    let compiled = constraint_name("Person", "email", OntologyConstraintKind::Unique);
+    let record;
+    let body_version;
+    {
+        let store = RelateStore::open_path(path, 4).expect("the durable store opens");
+        declare_person_email(&store);
+        store
+            .declare_ontology_constraint(
+                OntologyEntity::Node,
+                "Person",
+                "email",
+                OntologyConstraintKind::Unique,
+            )
+            .expect("the unique constraint lands");
+        assert!(native_constraint_names(&store).contains(&compiled));
+        store
+            .hard_remove_ontology_type(OntologyEntity::Node, "Person")
+            .expect("the migration commits");
+        assert!(!native_constraint_names(&store).contains(&compiled));
+        record = store
+            .ontology_migrations()
+            .last()
+            .expect("the migration record")
+            .clone();
+        body_version = store.ontology_registry().version;
+    }
+
+    let reopened = RelateStore::open_path(path, 4).expect("a format-2 store reopens");
+    let body = reopened.ontology_registry();
+    assert!(
+        body.valid,
+        "§6.4: a migrated registry is readable, not degraded: {:?}",
+        body.errors
+    );
+    assert_eq!(
+        body.registry_schema_version, REGISTRY_SCHEMA_VERSION_MIGRATED,
+        "§6.3: the durable reopen keeps the bumped record format"
+    );
+    assert_eq!(
+        reopened.registry_schema_version(),
+        REGISTRY_SCHEMA_VERSION_MIGRATED
+    );
+    assert_eq!(body.version, body_version, "§6.1: the version is durable");
+    assert_eq!(body.counts.node_types, 0);
+    assert_eq!(body.counts.constraints, 0);
+    let migrations = reopened.ontology_migrations();
+    assert_eq!(migrations.len(), 1);
+    assert_eq!(
+        migrations[0], record,
+        "§6.3: the migration record survives the reopen byte-identically"
+    );
+    let names = native_constraint_names(&reopened);
+    assert!(
+        !names.contains(&compiled),
+        "§6.3: the DDL drop is durable, found {names:?}"
+    );
+    for name in constraint_names() {
+        assert!(names.contains(&name), "§5.5: {name:?} survives a reopen");
+    }
+
+    // A second breaking migration on the already-migrated store: the format
+    // cannot move past what this build reads, so it records `2 → 2` and the
+    // store stays readable — the trap this rule exists to prevent.
+    reopened
+        .declare_ontology_type(OntologyEntity::Relationship, "Temporary")
+        .expect("a fresh relationship type lands");
+    reopened
+        .declare_ontology_property(
+            OntologyEntity::Relationship,
+            "Temporary",
+            "label",
+            OntologyValueType::String,
+            false,
+            None,
+        )
+        .expect("its property lands");
+    reopened
+        .declare_ontology_constraint(
+            OntologyEntity::Relationship,
+            "Temporary",
+            "label",
+            OntologyConstraintKind::Unique,
+        )
+        .expect("its unique constraint lands");
+    reopened
+        .hard_remove_ontology_type(OntologyEntity::Relationship, "Temporary")
+        .expect("the second migration commits");
+    let second = reopened
+        .ontology_migrations()
+        .last()
+        .expect("the second record")
+        .clone();
+    assert_eq!(second.schema_version_from, REGISTRY_SCHEMA_VERSION_MIGRATED);
+    assert_eq!(
+        second.schema_version_to, REGISTRY_SCHEMA_VERSION_MIGRATED,
+        "§6.1: no format is minted beyond what this build reads"
+    );
+    drop(reopened);
+
+    let again = RelateStore::open_path(path, 4).expect("the twice-migrated store reopens");
+    let body = again.ontology_registry();
+    assert!(
+        body.valid,
+        "§6.4: the second migration never makes the store unreadable: {:?}",
+        body.errors
+    );
+    assert_eq!(
+        body.registry_schema_version,
+        REGISTRY_SCHEMA_VERSION_MIGRATED
+    );
+    assert_eq!(again.ontology_migrations().len(), 2);
+}
+
+/// M1 control — a migration is **not** a licence to touch the reserved seven:
+/// the native constraint set is exactly the seven before and after, and a hard
+/// remove aimed at a reserved name refuses (there is no declaration to remove).
+#[test]
+fn a_migration_never_touches_the_reserved_seven() {
+    let (store, _wiki, _doc) = fixture(&["n1"]);
+    let mut before: Vec<String> = constraint_names();
+    before.sort();
+    let mut measured: Vec<String> = native_constraint_names(&store);
+    measured.sort();
+    assert_eq!(measured, before, "§1.4: exactly the seven at open");
+
+    declare_person_email(&store);
+    store
+        .declare_ontology_constraint(
+            OntologyEntity::Node,
+            "Person",
+            "email",
+            OntologyConstraintKind::Unique,
+        )
+        .expect("the unique constraint lands");
+    store
+        .hard_remove_ontology_type(OntologyEntity::Node, "Person")
+        .expect("the migration commits");
+
+    let mut after: Vec<String> = native_constraint_names(&store);
+    after.sort();
+    assert_eq!(
+        after, before,
+        "§5.5: the reserved seven are byte-identical before and after a migration"
+    );
+
+    let err = store
+        .hard_remove_ontology_type(OntologyEntity::Node, "Wiki")
+        .expect_err("a reserved name is never a declared type");
+    assert!(
+        matches!(
+            err,
+            gnosis::relate::SpikeError::Store(StoreError::ValidationError(_))
+        ),
+        "§5.5: the refusal is a 400 validation_error: {err:?}"
+    );
+    let mut still: Vec<String> = native_constraint_names(&store);
+    still.sort();
+    assert_eq!(still, before, "§1.4: the seven are unmoved by the refusal");
 }
 
 /// §7 O5 `boot_detects_orphaned_annotation_and_reads_degraded` — a durable
@@ -2646,4 +2989,41 @@ fn engine_endpoints_and_wire_codes_unmoved() {
             row.code
         );
     }
+}
+
+/// M1 — the readable-range guard: a store whose recorded format is **beyond**
+/// what this build reads is the §6.4 data inconsistency (`valid:false` with the
+/// range named), never a silent accept. The migration's range acceptance must
+/// not become an "any integer is fine" path.
+#[test]
+fn a_format_beyond_this_build_is_data_inconsistency() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let path = tmp.path().join("store");
+    let path = path.to_str().expect("utf8 path");
+    {
+        let store = RelateStore::open_path(path, 4).expect("the durable store opens");
+        let mut c = store.engine().connection().expect("a connection");
+        c.query(&format!(
+            "MATCH (m:Meta {{name: '{}'}}) SET m.registry_schema_version = {}",
+            "ontology_registry",
+            REGISTRY_SCHEMA_VERSION_MIGRATED + 1
+        ))
+        .expect("the handed-in format lands");
+    }
+
+    let reopened = RelateStore::open_path(path, 4).expect("an unreadable format still opens");
+    let body = reopened.ontology_registry();
+    assert!(
+        !body.valid,
+        "§6.4: an unreadable record format is data inconsistency, not a silent accept"
+    );
+    assert_eq!(body.registry_schema_version, REGISTRY_SCHEMA_VERSION);
+    assert!(
+        body.errors
+            .iter()
+            .any(|error| error
+                .contains("unsupported ontology registry schema version: expected 1..=2")),
+        "§6.1: the error names the readable range, found {:?}",
+        body.errors
+    );
 }

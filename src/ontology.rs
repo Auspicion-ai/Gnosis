@@ -42,8 +42,24 @@ pub const REGISTRY_VERSIONS_FIELD: &str = "versions";
 /// §6.1: the change-retention default, `src/relate/store.rs:117`).
 pub const MAX_VERSION_ENTRIES: usize = 256;
 
-/// The record format this build writes and validates (spec §6.1).
+/// The record format a **fresh** store is created with, and the format every
+/// O1–O6 store carries (spec §6.1). Unmoved by M1: the §3.1 body literal and
+/// the fresh-registry golden keep reading `registrySchemaVersion: 1`.
 pub const REGISTRY_SCHEMA_VERSION: u32 = 1;
+
+/// M1 — the record format **after** the one breaking migration this build can
+/// perform and read (§6.3): the hard remove of a zero-instance custom type.
+/// The delta from format 1 is additive — the registry gains the
+/// [`REGISTRY_MIGRATIONS_FIELD`] array, absent in a format-1 record and
+/// `serde(default)`-readable, the `deprecated` precedent — so the reader
+/// accepts `REGISTRY_SCHEMA_VERSION..=REGISTRY_SCHEMA_VERSION_MIGRATED` and a
+/// store's recorded version is the highest format that has **written** it: 1
+/// until its first hard-remove migration, 2 after. A later hard remove on a
+/// store already at 2 records `2 → 2`: the format carries the migration record
+/// already, so no new record shape exists to version. A value above this
+/// constant is a format this build cannot read and stays the §6.4 data
+/// inconsistency (`valid:false`), never a silent accept.
+pub const REGISTRY_SCHEMA_VERSION_MIGRATED: u32 = 2;
 
 /// A fresh registry's `ontologyVersion` (spec §6.1: no custom entries yet; the
 /// built-ins are always present and are not versioned).
@@ -375,16 +391,31 @@ impl OntologyBody {
     /// The empty registry's body: version 0, `registrySchemaVersion` 1, the
     /// reserved built-ins, and zero custom entries in every array/count.
     pub fn empty(version: u64, valid: bool, errors: Vec<String>) -> Self {
-        Self::from_parts(version, valid, errors, &[], &[], &[], &[])
+        Self::from_parts(
+            version,
+            REGISTRY_SCHEMA_VERSION,
+            valid,
+            errors,
+            &[],
+            &[],
+            &[],
+            &[],
+        )
     }
 
     /// The served body from the registry's accepted declarations and version
     /// log. `nodeTypes` / `relationshipTypes` are the declaration records split
     /// by entity; `counts` are custom entries only and `versions` is bounded to
     /// the most recent [`MAX_VERSION_ENTRIES`] entries (spec §3.1/§6.1).
+    ///
+    /// M1 — `registry_schema_version` is the **store's own** recorded format,
+    /// not this build's constant: a store migrated by a hard remove reads 2
+    /// (§6.3), a store that never migrated reads 1. The projection invents no
+    /// version, the §6.5 `health` rule.
     #[allow(clippy::too_many_arguments)]
     pub fn from_parts(
         version: u64,
+        registry_schema_version: u32,
         valid: bool,
         errors: Vec<String>,
         types: &[OntologyTypeDeclaration],
@@ -419,7 +450,7 @@ impl OntologyBody {
         let skip = versions.len().saturating_sub(MAX_VERSION_ENTRIES);
         Self {
             version,
-            registry_schema_version: REGISTRY_SCHEMA_VERSION,
+            registry_schema_version,
             valid,
             errors,
             builtins: OntologyBuiltins::reserved(),
@@ -592,6 +623,87 @@ pub struct OntologyPropertyDeclaration {
 /// The `properties` registry field (spec §6.1; a JSON-text field because relate
 /// rejects nested lists — a format field, never a second source of truth).
 pub const REGISTRY_PROPERTIES_FIELD: &str = "properties";
+
+/// M1 — the registry's **migration log** field (§6.3): the append-only,
+/// durable record of every breaking migration a store has had. A JSON-text
+/// field beside the version log, bounded by the same
+/// [`MAX_VERSION_ENTRIES`] retention; absent in a format-1 record, so a store
+/// that never migrated reads an empty log. It is the **operator** record (a
+/// store-level accessor, no wire key and no route): the wire `versions` log's
+/// `op` vocabulary stays the closed `add`/`tombstone` pair.
+pub const REGISTRY_MIGRATIONS_FIELD: &str = "migrations";
+
+/// The one migration kind v1 knows (§6.3): a hard remove of a custom type.
+/// Typed, never a stringly tag; the wire spelling is `hardRemove`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum OntologyMigrationKind {
+    HardRemove,
+}
+
+impl OntologyMigrationKind {
+    /// The stored/wire token (`"hardRemove"`).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::HardRemove => "hardRemove",
+        }
+    }
+}
+
+/// What became of one compiled native `ont_*` constraint during a migration.
+/// [`Self::Dropped`] is the measured `DROP CONSTRAINT` success;
+/// [`Self::Inert`] is the documented fallback (§5.4/§6.3) — relate refused the
+/// drop, so the constraint is left in the schema, recorded as inert, never
+/// claimed as dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum OntologyConstraintDropOutcome {
+    Dropped,
+    Inert,
+}
+
+/// One compiled constraint's fate inside a migration record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OntologyConstraintDrop {
+    /// The compiled relate constraint name (`ont_<type>_<property>_<kind>`).
+    pub name: String,
+    pub outcome: OntologyConstraintDropOutcome,
+    /// The relate refusal's own text when `outcome` is `inert`; `None` on a
+    /// clean drop.
+    pub detail: Option<String>,
+}
+
+/// Everything a hard-remove migration removed (§6.3): the declaration, its
+/// per-type properties, its per-type constraint declarations, and the fates of
+/// the compiled native constraints.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OntologyMigrationRemovals {
+    #[serde(rename = "type")]
+    pub removed_type: OntologyTypeDeclaration,
+    pub properties: Vec<OntologyPropertyDeclaration>,
+    pub constraints: Vec<OntologyConstraintDeclaration>,
+    pub native_constraints: Vec<OntologyConstraintDrop>,
+}
+
+/// M1 — one durable, dated breaking-migration record (§6.3). Stored in the
+/// registry's [`REGISTRY_MIGRATIONS_FIELD`] array, read back by
+/// [`crate::relate::RelateStore::ontology_migrations`]; the shape states the
+/// old/new record format so a migration can never be inferred, only read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OntologyMigrationRecord {
+    pub kind: OntologyMigrationKind,
+    /// The ISO-8601 timestamp the migration committed (the `now()` shape).
+    pub at: String,
+    /// The `ontologyVersion` this migration landed at (the version log entry it
+    /// carries).
+    pub version: u64,
+    pub schema_version_from: u32,
+    pub schema_version_to: u32,
+    pub removed: OntologyMigrationRemovals,
+}
 
 /// The §4.2 property-name grammar (Q1, in force): a lower-case letter followed
 /// by up to 62 lower-case ASCII letters, digits or underscores.

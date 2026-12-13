@@ -13,11 +13,13 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use crate::ontology::{
     annotation_label, compile_constraint_cypher, constraint_content_hash, constraint_name,
     is_reserved_property_name, normalize_property_value, property_content_hash,
-    validate_property_name, OntologyConstraintDeclaration, OntologyConstraintKind, OntologyEntity,
-    OntologyIdentity, OntologyInstance, OntologyIntegrityReport, OntologyOrphan,
-    OntologyPropertyDeclaration, OntologyStatus, OntologyTypeDeclaration, OntologyValueType,
-    OntologyVersionEntry, REGISTRY_CONSTRAINTS_FIELD, REGISTRY_PROPERTIES_FIELD,
-    REGISTRY_SCHEMA_VERSION, REGISTRY_TYPES_FIELD, REGISTRY_VERSIONS_FIELD,
+    validate_property_name, OntologyConstraintDeclaration, OntologyConstraintDrop,
+    OntologyConstraintDropOutcome, OntologyConstraintKind, OntologyEntity, OntologyIdentity,
+    OntologyInstance, OntologyIntegrityReport, OntologyMigrationKind, OntologyMigrationRecord,
+    OntologyMigrationRemovals, OntologyOrphan, OntologyPropertyDeclaration, OntologyStatus,
+    OntologyTypeDeclaration, OntologyValueType, OntologyVersionEntry, REGISTRY_CONSTRAINTS_FIELD,
+    REGISTRY_MIGRATIONS_FIELD, REGISTRY_PROPERTIES_FIELD, REGISTRY_SCHEMA_VERSION,
+    REGISTRY_SCHEMA_VERSION_MIGRATED, REGISTRY_TYPES_FIELD, REGISTRY_VERSIONS_FIELD,
 };
 use crate::{
     Alias, Authority, Authorship, AuthorshipSource, BlockedBy, CandidateFact, Community,
@@ -134,6 +136,15 @@ pub struct RelateStore {
     /// O2 — the append-only version log, loaded/refreshed with the declarations
     /// (spec §6.1).
     ontology_versions: std::sync::Mutex<Vec<OntologyVersionEntry>>,
+    /// M1 — the store's own recorded record format (§6.1/§6.3): 1 until a
+    /// breaking migration writes it, `REGISTRY_SCHEMA_VERSION_MIGRATED` after.
+    /// Loaded from the registry node and served as `GET /ontology`'s
+    /// `registrySchemaVersion`, so the read reflects the store, not the build.
+    ontology_schema_version: std::sync::atomic::AtomicU32,
+    /// M1 — the append-only migration log (§6.3), loaded at open and appended by
+    /// a committed hard remove. A store-level operator record: no wire key and
+    /// no route, read through [`Self::ontology_migrations`].
+    ontology_migrations: std::sync::Mutex<Vec<OntologyMigrationRecord>>,
     /// O2 — serializes declaration writers in this process so the cache update
     /// after a commit is ordered; the read-modify-write itself is one relate
     /// transaction, which is what maps a cross-thread race to `409 conflict`.
@@ -262,6 +273,36 @@ enum DeclarePlan {
     },
 }
 
+/// M1 — the hard-remove (breaking-migration) transaction's payload: everything
+/// the commit path publishes after the transaction lands. The migration log
+/// carries the record, so the committed record is the log's last entry — one
+/// source, never a second copy beside it.
+struct HardRemovePlan {
+    next_version: u64,
+    schema_version: u32,
+    types: Vec<OntologyTypeDeclaration>,
+    properties: Vec<OntologyPropertyDeclaration>,
+    constraints: Vec<OntologyConstraintDeclaration>,
+    versions: Vec<OntologyVersionEntry>,
+    migrations: Vec<OntologyMigrationRecord>,
+}
+
+/// M1 §6.3 — the relate refusals that mean "leave the constraint **inert**
+/// rather than drop it": a graph-type-dependent constraint is managed by its
+/// graph type and cannot be dropped individually, and a build without the DDL
+/// answers with a syntax refusal. Those record the inert fallback; anything
+/// else is a fault and the migration rolls back rather than claiming a drop or
+/// an inert constraint it did not measure.
+fn is_inert_drop_refusal(error: &SpikeError) -> bool {
+    match error {
+        SpikeError::Relate(relate::Error::Semantic(message)) => {
+            message.contains("DependentConstraintManagedIndividually")
+        }
+        SpikeError::Relate(relate::Error::Syntax(_)) => true,
+        _ => false,
+    }
+}
+
 /// Map a relate error from `CREATE CONSTRAINT` to the ontology family's typed
 /// failure (§5.4): duplicate name/schema and same-schema conflicts are the
 /// landed `409 conflict`; `IncompatibleGraphTypeDependence` and every
@@ -346,16 +387,17 @@ fn parse_registry_json_array<T: serde::de::DeserializeOwned>(
     }
 }
 
-/// O5 — bound the append-only version log to its most recent
-/// [`crate::ontology::MAX_VERSION_ENTRIES`] entries (spec §6.1). The bound is
-/// enforced on every commit and on load, so neither memory nor the stored
-/// record grows without limit; the read's own truncation remains as the second
-/// belt.
-fn bound_version_log(versions: &mut Vec<OntologyVersionEntry>) {
+/// O5/M1 — bound an append-only registry log (the version log, §6.1, and the
+/// migration log, §6.3) to its most recent
+/// [`crate::ontology::MAX_VERSION_ENTRIES`] entries. The bound is enforced on
+/// every commit and on load, so neither memory nor the stored record grows
+/// without limit; the read's own truncation remains as the second belt. One
+/// rule for both logs, never two copies.
+fn bound_log<T>(entries: &mut Vec<T>) {
     let max = crate::ontology::MAX_VERSION_ENTRIES;
-    if versions.len() > max {
-        let excess = versions.len() - max;
-        versions.drain(0..excess);
+    if entries.len() > max {
+        let excess = entries.len() - max;
+        entries.drain(0..excess);
     }
 }
 
@@ -413,6 +455,8 @@ impl RelateStore {
             ontology_properties: std::sync::Mutex::new(Vec::new()),
             ontology_constraints: std::sync::Mutex::new(Vec::new()),
             ontology_versions: std::sync::Mutex::new(Vec::new()),
+            ontology_schema_version: std::sync::atomic::AtomicU32::new(REGISTRY_SCHEMA_VERSION),
+            ontology_migrations: std::sync::Mutex::new(Vec::new()),
             ontology_lock: std::sync::Mutex::new(()),
         };
         // Learn the live write epoch (schema-init commits have already consumed
@@ -445,6 +489,8 @@ impl RelateStore {
             ontology_properties: std::sync::Mutex::new(Vec::new()),
             ontology_constraints: std::sync::Mutex::new(Vec::new()),
             ontology_versions: std::sync::Mutex::new(Vec::new()),
+            ontology_schema_version: std::sync::atomic::AtomicU32::new(REGISTRY_SCHEMA_VERSION),
+            ontology_migrations: std::sync::Mutex::new(Vec::new()),
             ontology_lock: std::sync::Mutex::new(()),
         };
         // Learn the live write epoch before predicting the first change seq.
@@ -469,8 +515,11 @@ impl RelateStore {
     /// (created idempotently by `init_schema` at every open, memory and
     /// durable). A missing or unreadable node is **corruption**: the open
     /// refuses, the durable-store precedent (spec §6.4). A readable node whose
-    /// `registry_schema_version` is not this build's is **data inconsistency**:
-    /// recorded in `errors` so the read surface answers `valid:false`.
+    /// `registry_schema_version` is outside this build's readable range
+    /// (`REGISTRY_SCHEMA_VERSION..=REGISTRY_SCHEMA_VERSION_MIGRATED`) is **data
+    /// inconsistency**: recorded in `errors` so the read surface answers
+    /// `valid:false`. A format-1 store (no `migrations` field) and a migrated
+    /// format-2 store are both readable — M1's delta is additive.
     ///
     /// O2 adds the `types`/`versions` JSON-text fields; a malformed array is a
     /// registry that cannot be read at all, so it refuses the open (fail closed,
@@ -487,7 +536,8 @@ impl RelateStore {
             "MATCH (m:Meta {name: $name}) \
              RETURN m.version AS version, m.registry_schema_version AS rsv, \
                     m.types AS types, m.properties AS properties, \
-                    m.constraints AS constraints, m.versions AS versions",
+                    m.constraints AS constraints, m.versions AS versions, \
+                    m.migrations AS migrations",
             p,
         )?;
         let row = r.rows.first().ok_or_else(|| {
@@ -504,14 +554,29 @@ impl RelateStore {
                 ))
             })?;
         let mut errors: Vec<String> = Vec::new();
-        match as_i64(&row[1]) {
-            Some(rsv) if rsv == REGISTRY_SCHEMA_VERSION as i64 => {}
-            Some(rsv) => errors.push(format!(
-                "unsupported ontology registry schema version: expected {}, found {rsv}",
+        // M1: the readable range is `REGISTRY_SCHEMA_VERSION..=MIGRATED` — the
+        // pre-migration format and the one breaking migration this build
+        // performs are both readable. The store's own value is what the read
+        // surface serves, so a migrated store reports 2 and an O1–O6 store 1.
+        let recorded_schema_version = match as_i64(&row[1]) {
+            Some(rsv)
+                if rsv >= i64::from(REGISTRY_SCHEMA_VERSION)
+                    && rsv <= i64::from(REGISTRY_SCHEMA_VERSION_MIGRATED) =>
+            {
+                rsv as u32
+            }
+            Some(rsv) => {
+                errors.push(format!(
+                    "unsupported ontology registry schema version: expected {}..={}, found {rsv}",
+                    REGISTRY_SCHEMA_VERSION, REGISTRY_SCHEMA_VERSION_MIGRATED
+                ));
                 REGISTRY_SCHEMA_VERSION
-            )),
-            None => errors.push("the ontology registry schema version is unreadable".to_string()),
-        }
+            }
+            None => {
+                errors.push("the ontology registry schema version is unreadable".to_string());
+                REGISTRY_SCHEMA_VERSION
+            }
+        };
         let types: Vec<OntologyTypeDeclaration> =
             parse_registry_json_array::<OntologyTypeDeclaration>(
                 as_str(&row[2]).as_deref(),
@@ -532,9 +597,23 @@ impl RelateStore {
                 as_str(&row[5]).as_deref(),
                 REGISTRY_VERSIONS_FIELD,
             )?;
-        bound_version_log(&mut versions);
+        bound_log(&mut versions);
+        let mut migrations: Vec<OntologyMigrationRecord> =
+            parse_registry_json_array::<OntologyMigrationRecord>(
+                as_str(&row[6]).as_deref(),
+                REGISTRY_MIGRATIONS_FIELD,
+            )?;
+        bound_log(&mut migrations);
         self.ontology_version
             .store(version, std::sync::atomic::Ordering::Release);
+        self.ontology_schema_version.store(
+            recorded_schema_version,
+            std::sync::atomic::Ordering::Release,
+        );
+        match self.ontology_migrations.lock() {
+            Ok(mut slot) => *slot = migrations,
+            Err(poisoned) => *poisoned.into_inner() = migrations,
+        }
         let mut slot = match self.ontology_errors.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
@@ -578,6 +657,8 @@ impl RelateStore {
         crate::ontology::OntologyBody::from_parts(
             self.ontology_version
                 .load(std::sync::atomic::Ordering::Acquire),
+            self.ontology_schema_version
+                .load(std::sync::atomic::Ordering::Acquire),
             errors.is_empty(),
             errors,
             &types,
@@ -585,6 +666,28 @@ impl RelateStore {
             &constraints,
             &versions,
         )
+    }
+
+    /// M1 §6.3 — the store's **migration log**: every breaking migration this
+    /// store has had, oldest first (bounded to the most recent
+    /// `MAX_VERSION_ENTRIES`). The durable operator record behind a hard remove;
+    /// there is **no wire route and no `GET /ontology` key** for it (the unit
+    /// adds no route and no wire field), so this store-level accessor is the
+    /// documented read.
+    pub fn ontology_migrations(&self) -> Vec<OntologyMigrationRecord> {
+        match self.ontology_migrations.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// M1 §6.1 — the record format **this store** carries: `1` until a breaking
+    /// migration writes it, `REGISTRY_SCHEMA_VERSION_MIGRATED` after. The same
+    /// value `GET /ontology` serves, so the accessor and the wire cannot
+    /// disagree.
+    pub fn registry_schema_version(&self) -> u32 {
+        self.ontology_schema_version
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// O5 §6.5 — the status projection of the registry: the one additive
@@ -721,7 +824,7 @@ impl RelateStore {
                 at,
                 content_hash: content_hash.to_string(),
             });
-            bound_version_log(&mut versions);
+            bound_log(&mut versions);
             let types_json = serde_json::to_string(&types).map_err(|e| {
                 SpikeError::Relate(relate::Error::Semantic(format!(
                     "the ontology declarations do not serialize: {e}"
@@ -975,7 +1078,7 @@ impl RelateStore {
                 at,
                 content_hash: content_hash.to_string(),
             });
-            bound_version_log(&mut versions);
+            bound_log(&mut versions);
             let properties_json = serde_json::to_string(&properties).map_err(|e| {
                 SpikeError::Relate(relate::Error::Semantic(format!(
                     "the ontology property declarations do not serialize: {e}"
@@ -1213,7 +1316,7 @@ impl RelateStore {
                 at,
                 content_hash,
             });
-            bound_version_log(&mut versions);
+            bound_log(&mut versions);
             let constraints_json = serde_json::to_string(&constraints).map_err(|e| {
                 SpikeError::Relate(relate::Error::Semantic(format!(
                     "the ontology constraint declarations do not serialize: {e}"
@@ -1370,7 +1473,7 @@ impl RelateStore {
                 at: now(),
                 content_hash: types[index].content_hash.clone(),
             });
-            bound_version_log(&mut versions);
+            bound_log(&mut versions);
             let types_json = serde_json::to_string(&types).map_err(|e| {
                 SpikeError::Relate(relate::Error::Semantic(format!(
                     "the ontology declarations do not serialize: {e}"
@@ -1434,14 +1537,36 @@ impl RelateStore {
         }
     }
 
-    /// O5 §6.3 — hard remove a type. **Refused while any instance of the type
-    /// exists** (`400 validation_error`); once none exists the declaration (with
-    /// its per-type properties/constraints) is removed and the version log
-    /// records an `op:"tombstone"` entry. This is a breaking migration surface,
-    /// not an ontology edit: there is no drop route for constraints and no
-    /// in-place rename anywhere. The compiled native constraint is left in the
-    /// schema (v1 has no DDL drop path); with zero instances it is inert, and
-    /// dropping it belongs to the dedicated migration unit.
+    /// O5/M1 §6.3 — hard remove a type. This **is** the breaking-migration
+    /// path (§12 residual 1, closed by M1), never an ontology "edit".
+    ///
+    /// Refused while any instance of the type exists (`400 validation_error`,
+    /// unchanged). With zero instances it performs the §6.3 sequence in **one
+    /// relate transaction**:
+    ///
+    /// 1. the type's compiled `ont_*` constraints are **dropped first** —
+    ///    `DROP CONSTRAINT <name> IF EXISTS`, measured on this vendored relate:
+    ///    the statement exists, is name-addressed, needs no empty label, and
+    ///    drops the constraint's backing index with it. A relate *policy*
+    ///    refusal (a graph-type-dependent constraint,
+    ///    `DependentConstraintManagedIndividually`) falls back to the
+    ///    documented **inert** constraint, is recorded as inert, and is never
+    ///    claimed as dropped;
+    /// 2. `registrySchemaVersion` moves to the migration format (`1 → 2`); a
+    ///    store already at 2 records `2 → 2` because no new record shape exists
+    ///    to version (§6.1's readable range);
+    /// 3. a dated migration record — the removed declaration, its properties,
+    ///    its constraint declarations and each native constraint's fate — is
+    ///    appended to the registry's durable migration log (§6.3);
+    /// 4. the declaration and its per-type properties/constraints leave the
+    ///    registry, and the version log records its `op:"tombstone"` entry
+    ///    (§6.1's closed `add`/`tombstone` vocabulary is unmoved).
+    ///
+    /// It deletes **no graph data** — the zero-instance gate is what makes that
+    /// true — and there is **no wire route** for it in v1 (§5.4): this
+    /// store-level method is the documented operator path. The schema DDL and
+    /// the registry write share the transaction, so a rollback restores the
+    /// dropped constraint (measured).
     pub fn hard_remove_ontology_type(&self, entity: OntologyEntity, name: &str) -> SpikeResult<()> {
         let _guard = match self.ontology_lock.lock() {
             Ok(guard) => guard,
@@ -1449,16 +1574,7 @@ impl RelateStore {
         };
         let mut c = self.engine.connection()?;
         c.begin()?;
-        #[allow(clippy::type_complexity)]
-        let outcome = (|| -> SpikeResult<
-            Option<(
-                u64,
-                Vec<OntologyTypeDeclaration>,
-                Vec<OntologyPropertyDeclaration>,
-                Vec<OntologyConstraintDeclaration>,
-                Vec<OntologyVersionEntry>,
-            )>,
-        > {
+        let outcome = (|| -> SpikeResult<Option<HardRemovePlan>> {
             let mut p = BTreeMap::new();
             p.insert(
                 "name".to_string(),
@@ -1467,8 +1583,10 @@ impl RelateStore {
             let r = self.engine.write(
                 &mut c,
                 "MATCH (m:Meta {name: $name}) \
-                 RETURN m.version AS version, m.types AS types, m.properties AS properties, \
-                        m.constraints AS constraints, m.versions AS versions",
+                 RETURN m.version AS version, m.registry_schema_version AS rsv, \
+                        m.types AS types, m.properties AS properties, \
+                        m.constraints AS constraints, m.versions AS versions, \
+                        m.migrations AS migrations",
                 p,
             )?;
             let row = r.rows.first().ok_or_else(|| {
@@ -1484,14 +1602,23 @@ impl RelateStore {
                         "the ontology registry version is unreadable".into(),
                     ))
                 })?;
+            let schema_from = as_i64(&row[1])
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(|| {
+                    SpikeError::Relate(relate::Error::Semantic(
+                        "the ontology registry schema version is unreadable".into(),
+                    ))
+                })?;
             let mut types: Vec<OntologyTypeDeclaration> =
-                parse_registry_json_array(as_str(&row[1]).as_deref(), REGISTRY_TYPES_FIELD)?;
+                parse_registry_json_array(as_str(&row[2]).as_deref(), REGISTRY_TYPES_FIELD)?;
             let mut properties: Vec<OntologyPropertyDeclaration> =
-                parse_registry_json_array(as_str(&row[2]).as_deref(), REGISTRY_PROPERTIES_FIELD)?;
+                parse_registry_json_array(as_str(&row[3]).as_deref(), REGISTRY_PROPERTIES_FIELD)?;
             let mut constraints: Vec<OntologyConstraintDeclaration> =
-                parse_registry_json_array(as_str(&row[3]).as_deref(), REGISTRY_CONSTRAINTS_FIELD)?;
+                parse_registry_json_array(as_str(&row[4]).as_deref(), REGISTRY_CONSTRAINTS_FIELD)?;
             let mut versions: Vec<OntologyVersionEntry> =
-                parse_registry_json_array(as_str(&row[4]).as_deref(), REGISTRY_VERSIONS_FIELD)?;
+                parse_registry_json_array(as_str(&row[5]).as_deref(), REGISTRY_VERSIONS_FIELD)?;
+            let mut migrations: Vec<OntologyMigrationRecord> =
+                parse_registry_json_array(as_str(&row[6]).as_deref(), REGISTRY_MIGRATIONS_FIELD)?;
             let index = types
                 .iter()
                 .position(|d| d.entity == entity && d.name == name)
@@ -1505,10 +1632,7 @@ impl RelateStore {
             // annotation label may also carry the other entity's instances.
             let label = annotation_label(name);
             let mut count_params = BTreeMap::new();
-            count_params.insert(
-                "entity".to_string(),
-                Value::String(entity.as_str().into()),
-            );
+            count_params.insert("entity".to_string(), Value::String(entity.as_str().into()));
             let counts = self.engine.write(
                 &mut c,
                 &format!("MATCH (v:{label}) WHERE v.entity = $entity RETURN count(v) AS n"),
@@ -1526,19 +1650,63 @@ impl RelateStore {
                     entity.as_str()
                 ))));
             }
-            let removed = types.remove(index);
+            let removed_type = types.remove(index);
+            let removed_properties: Vec<OntologyPropertyDeclaration> = properties
+                .iter()
+                .filter(|d| d.entity == entity && d.type_name == name)
+                .cloned()
+                .collect();
+            let removed_constraints: Vec<OntologyConstraintDeclaration> = constraints
+                .iter()
+                .filter(|d| d.entity == entity && d.type_name == name)
+                .cloned()
+                .collect();
+            // (b) §6.3: the native constraint DDL goes **first**, before the
+            // registry forgets the declaration. The names are the validated
+            // compiled `ont_*` identifiers, never raw input; the statement is
+            // name-addressed and `IF EXISTS` makes a repeated migration a
+            // no-op. The drop shares the transaction with the registry write.
+            let mut native_constraints: Vec<OntologyConstraintDrop> =
+                Vec::with_capacity(removed_constraints.len());
+            for declaration in &removed_constraints {
+                native_constraints.push(self.drop_compiled_constraint(&mut c, &declaration.name)?);
+            }
             properties.retain(|d| !(d.entity == entity && d.type_name == name));
             constraints.retain(|d| !(d.entity == entity && d.type_name == name));
             let next = current_version.saturating_add(1);
+            let at = now();
             versions.push(OntologyVersionEntry {
                 version: next,
                 op: "tombstone".to_string(),
                 entity,
                 name: name.to_string(),
-                at: now(),
-                content_hash: removed.content_hash,
+                at: at.clone(),
+                content_hash: removed_type.content_hash.clone(),
             });
-            bound_version_log(&mut versions);
+            bound_log(&mut versions);
+            // (c) the format moves to the migration generation, capped at what
+            // this build reads (§6.1): a store already at the cap records
+            // `2 → 2`, because the record shape it already carries is the one
+            // this migration writes.
+            let schema_to = if schema_from < REGISTRY_SCHEMA_VERSION_MIGRATED {
+                schema_from.saturating_add(1)
+            } else {
+                schema_from
+            };
+            migrations.push(OntologyMigrationRecord {
+                kind: OntologyMigrationKind::HardRemove,
+                at,
+                version: next,
+                schema_version_from: schema_from,
+                schema_version_to: schema_to,
+                removed: OntologyMigrationRemovals {
+                    removed_type,
+                    properties: removed_properties,
+                    constraints: removed_constraints,
+                    native_constraints,
+                },
+            });
+            bound_log(&mut migrations);
             let types_json = serde_json::to_string(&types).map_err(|e| {
                 SpikeError::Relate(relate::Error::Semantic(format!(
                     "the ontology declarations do not serialize: {e}"
@@ -1559,12 +1727,21 @@ impl RelateStore {
                     "the ontology version log does not serialize: {e}"
                 )))
             })?;
+            let migrations_json = serde_json::to_string(&migrations).map_err(|e| {
+                SpikeError::Relate(relate::Error::Semantic(format!(
+                    "the ontology migration log does not serialize: {e}"
+                )))
+            })?;
             let mut w = BTreeMap::new();
             w.insert(
                 "name".to_string(),
                 Value::String(crate::ontology::REGISTRY_META_NAME.into()),
             );
             w.insert("version".to_string(), Value::Int(next as i64));
+            w.insert(
+                "registry_schema_version".to_string(),
+                Value::Int(i64::from(schema_to)),
+            );
             w.insert("types".to_string(), Value::String(types_json.into()));
             w.insert(
                 "properties".to_string(),
@@ -1575,30 +1752,50 @@ impl RelateStore {
                 Value::String(constraints_json.into()),
             );
             w.insert("versions".to_string(), Value::String(versions_json.into()));
+            w.insert(
+                "migrations".to_string(),
+                Value::String(migrations_json.into()),
+            );
             self.engine.write(
                 &mut c,
                 "MATCH (m:Meta {name: $name}) \
-                 SET m.version = $version, m.types = $types, m.properties = $properties, \
-                     m.constraints = $constraints, m.versions = $versions",
+                 SET m.version = $version, m.registry_schema_version = $registry_schema_version, \
+                     m.types = $types, m.properties = $properties, \
+                     m.constraints = $constraints, m.versions = $versions, \
+                     m.migrations = $migrations",
                 w,
             )?;
-            Ok(Some((next, types, properties, constraints, versions)))
+            Ok(Some(HardRemovePlan {
+                next_version: next,
+                schema_version: schema_to,
+                types,
+                properties,
+                constraints,
+                versions,
+                migrations,
+            }))
         })();
         match outcome {
-            Ok(Some((next_version, types, properties, constraints, versions))) => {
+            Ok(Some(plan)) => {
                 let bookmark = self.commit(&mut c)?;
                 self.engine.record_bookmark(bookmark.clone());
                 self.ontology_version
-                    .store(next_version, std::sync::atomic::Ordering::Release);
+                    .store(plan.next_version, std::sync::atomic::Ordering::Release);
+                self.ontology_schema_version
+                    .store(plan.schema_version, std::sync::atomic::Ordering::Release);
+                match self.ontology_migrations.lock() {
+                    Ok(mut slot) => *slot = plan.migrations,
+                    Err(poisoned) => *poisoned.into_inner() = plan.migrations,
+                }
                 replace_ontology_caches(
                     &self.ontology_types,
                     &self.ontology_properties,
                     &self.ontology_constraints,
                     &self.ontology_versions,
-                    types,
-                    properties,
-                    constraints,
-                    versions,
+                    plan.types,
+                    plan.properties,
+                    plan.constraints,
+                    plan.versions,
                 );
                 // A removal can expose an annotation label as undeclared.
                 self.refresh_ontology_validation();
@@ -1612,6 +1809,36 @@ impl RelateStore {
                 let _ = c.rollback();
                 Err(e)
             }
+        }
+    }
+
+    /// §6.3 step (b) — drop one compiled `ont_*` constraint on the caller's
+    /// connection (the migration's transaction). The name is a validated
+    /// compiled identifier, never raw input. A measured drop records
+    /// `Dropped`; a **documented** relate refusal records `Inert` (the
+    /// constraint stays in the schema, inert, and the record says so — never a
+    /// faked drop); any other fault propagates so the migration rolls back.
+    fn drop_compiled_constraint(
+        &self,
+        c: &mut relate::Connection,
+        name: &str,
+    ) -> SpikeResult<OntologyConstraintDrop> {
+        let ddl = format!("DROP CONSTRAINT {name} IF EXISTS");
+        match self.engine.write(c, &ddl, BTreeMap::new()) {
+            Ok(_) => Ok(OntologyConstraintDrop {
+                name: name.to_string(),
+                outcome: OntologyConstraintDropOutcome::Dropped,
+                detail: None,
+            }),
+            Err(error) if is_inert_drop_refusal(&error) => Ok(OntologyConstraintDrop {
+                name: name.to_string(),
+                outcome: OntologyConstraintDropOutcome::Inert,
+                detail: Some(error.to_string()),
+            }),
+            Err(error) => Err(SpikeError::Store(StoreError::ValidationError(format!(
+                "the compiled ontology constraint {name:?} could not be dropped and the \
+                 refusal is not a documented inert fallback: {error}"
+            )))),
         }
     }
 

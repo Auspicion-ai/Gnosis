@@ -176,10 +176,13 @@ impl RelateEngine {
         // O1 (spec §2.3/§7): the ontology registry's metadata node, following the
         // adapter's `:Meta` auxiliary-label pattern. Created idempotently at every
         // open (memory and durable), so a durable reopen keeps the stored version.
+        // M1 (§6.3): a fresh record is created at the base format with an empty
+        // migration log; `ON CREATE` never touches an existing node, so a
+        // migrated store keeps its bumped format and its log.
         c.query(&format!(
             "MERGE (m:Meta {{name: '{}'}}) ON CREATE SET m.version = {}, \
              m.registry_schema_version = {}, m.types = '[]', m.properties = '[]', \
-             m.constraints = '[]', m.versions = '[]'",
+             m.constraints = '[]', m.versions = '[]', m.migrations = '[]'",
             crate::ontology::REGISTRY_META_NAME,
             crate::ontology::INITIAL_ONTOLOGY_VERSION,
             crate::ontology::REGISTRY_SCHEMA_VERSION

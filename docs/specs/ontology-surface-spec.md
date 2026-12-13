@@ -328,7 +328,10 @@ amendment rule (`docs/specs/p2-gnosis-server.md:936-960`;
 ```
 
 The `counts` are **custom entries only**; the seven built-ins are always in
-`builtins.constraints` and are never counted as custom.
+`builtins.constraints` and are never counted as custom. `registrySchemaVersion`
+above is the **store's** recorded format (M1, §6.1): **1** on a fresh or
+never-migrated store, **2** after a hard-remove migration — the literal block is
+the fresh store's body.
 
 `GET /ontology/instances` page shape: `{items,total,page,pageSize}` — the
 `DocumentList` four fields (`src/store/mod.rs:965-970`) in the ontology family's
@@ -468,7 +471,9 @@ present decimal `commitToken` (§3.2/§3.4).
 | 28 | `POST /ontology/instances` | envelope, `method:"assignOntologyInstance"`, args `{caller, entity, type, documentId, nodeId? \| edgeKey?, properties:{…}}` | envelope + token; result `{identity,type,properties}` — every declared property present, `null` when absent |
 
 **The read shape (route 23), camelCase.** `version` (`u64`, 0 for an empty
-registry), `registrySchemaVersion` (`u32`, **1**), `valid` (bool), `errors`
+registry), `registrySchemaVersion` (`u32`, **1** on a fresh store, **2** after a
+breaking migration — the store's own recorded format, §6.1: the range is
+`1..=2`), `valid` (bool), `errors`
 (array of strings), `builtins: {nodeKinds, edgeKinds, constraints}` (the four node
 kinds, nine edge kinds and the seven init-time constraint names, verbatim), the
 four declaration arrays (`nodeTypes`, `relationshipTypes`, `properties`,
@@ -669,9 +674,13 @@ hard reason existence cannot be compiled onto `:N` (measured shape:
   `conflict`**; `IncompatibleGraphTypeDependence` and a syntax/shape error are
   **400 `validation_error`**. Never a 502.
 - **Drop**: **there is no drop route in v1.** A custom constraint may only be
-  tombstoned in a breaking migration (§6.3); the reserved seven are never
-  droppable by any ontology path. Measured: no `DROP CONSTRAINT`, `DROP INDEX` or
-  `ALTER CURRENT GRAPH TYPE` occurs anywhere in `src/` (sweep, this pass).
+  dropped by the store-level hard-remove migration (§6.3, closed by **M1**); the
+  reserved seven are never droppable by any ontology path. Measured: exactly
+  **one** `DROP CONSTRAINT` statement exists in `src/` (`src/relate/store.rs`,
+  `RelateStore::drop_compiled_constraint`, the migration's step (b)) and no
+  `DROP INDEX` or `ALTER CURRENT GRAPH TYPE` occurs anywhere — the §5.4 sweep in
+  `reserved_seven_are_never_droppable` matches the quoted statement literal, so a
+  second DDL site reddens it.
 
 ### 5.5 The reserved seven
 
@@ -699,12 +708,26 @@ rather than surfacing a raw relate error.
 - `ontologyVersion: u64`, starting at **0** (no custom entries; the built-ins are
   always present and are not versioned).
 - `registrySchemaVersion: u32` — the record format; migrations are additive.
+  A fresh store is created at **1**; the **readable range** is `1..=2`, where 2
+  is the record format after the one breaking migration this build performs
+  (M1, §6.3: the hard remove). A store's served `registrySchemaVersion` is the
+  highest format that has **written** it — 1 until its first hard remove, 2
+  after — so `GET /ontology` reflects the store, not the build. A value above
+  the range is the §6.4 data inconsistency (`valid:false`, the error naming the
+  range), never a silent accept. The `schemaVersion` constants are one pair
+  (`REGISTRY_SCHEMA_VERSION = 1`, `REGISTRY_SCHEMA_VERSION_MIGRATED = 2`), and a
+  later breaking migration on a store already at 2 records `2 → 2`: the record
+  shape it already carries is the one that migration writes, so there is no
+  format to mint. Minting a format above what the build reads would make the
+  store unreadable on the next open — the trap the range rule exists to prevent.
 - Each **accepted new declaration** (type/property/constraint) bumps
   `ontologyVersion` by 1. A content-identical repeat does **not** (§3.4).
 - The `versions` array of the `GET /ontology` body (§3.1) is the append-only log:
   `{version, op:"add"|"tombstone", entity, name, at, contentHash}`. The read
   returns at most the **most recent 256** entries (the change-retention default,
-  `src/relate/store.rs:117`), so the read is bounded.
+  `src/relate/store.rs:117`), so the read is bounded. The `op` vocabulary is
+  **closed** at `add`/`tombstone`: a breaking migration's own record is the
+  separate, durable **migration log** (§6.3), not a third `op`.
 
 ### 6.2 Additive evolution
 
@@ -718,9 +741,61 @@ means for custom entries too: no in-place redefine.
 - **Tombstone** (`deprecated:true`): allowed; new instances refused, existing
   instances still read, status still valid.
 - **Hard remove**: refused while any instance exists. Once none exists, it is a
-  **breaking migration**: bump `registrySchemaVersion`, write a migration record,
-  and remove the annotation label's constraint first. A rename is add-new +
-  tombstone-old + migrate instances; there is no in-place rename.
+  **breaking migration** — the store-level operator path
+  `RelateStore::hard_remove_ontology_type` (**no wire route**, §5.4), which in one
+  relate transaction: **(a)** refuses if any instance of the type exists
+  (unchanged); **(b)** drops each compiled `ont_*` constraint for the type
+  **first**; **(c)** moves `registrySchemaVersion` to the migration format
+  (§6.1); **(d)** appends a dated migration record to the registry's durable
+  migration log; **(e)** removes the declaration plus its per-type
+  properties/constraints (and deletes **no** graph data — the zero-instance gate
+  is what makes that true); **(f)** leaves `GET /ontology` serving the new
+  `registrySchemaVersion`, the reduced counts and the `op:"tombstone"` log entry.
+  The schema DDL and the registry write share the transaction, so a rollback
+  restores a dropped constraint.
+- **The migration record** (`REGISTRY_MIGRATIONS_FIELD`, `m.migrations`, a
+  JSON-text field beside `m.versions`, bounded by the same 256-entry retention):
+  `{kind:"hardRemove", at, version, schemaVersionFrom, schemaVersionTo,
+  removed:{type, properties[], constraints[], nativeConstraints[]}}`, where each
+  `nativeConstraints` entry is `{name, outcome:"dropped"|"inert", detail}`. It is
+  the **operator** record — read by `RelateStore::ontology_migrations()`; it adds
+  **no** `GET /ontology` key and **no** route.
+- **What relate's `DROP CONSTRAINT` actually does (M1, measured on the vendored
+  relate).** The statement exists — `DROP CONSTRAINT <name> [IF EXISTS]`,
+  parsed at `relate/relate/relate-parser/src/parser/clauses.rs:394-412`,
+  executed by `catalog_drop_constraint` →
+  `exec_drop_constraint` (`relate/relate/relate-executor/src/exec/catalog_schema.rs:299-330`,
+  `:exec/ddl.rs:500-517`). Measured shape, executed, not inferred:
+  1. **Name-addressed, not label-addressed** — the constraint name is the whole
+     selector. It needs no empty label and no zero-instance precondition:
+     dropping an `ont_*` unique constraint over a label with live rows succeeds
+     and the next duplicate write is accepted. The zero-instance gate in (a) is
+     **our** policy (§9.1 Q4), not a relate restriction.
+  2. **Not graph-type-gated for our constraints** — a constraint the current
+     graph type derives is refused
+     (`DependentConstraintManagedIndividually`); the `ont_*` constraints are
+     plain `CREATE CONSTRAINT` ones, never derived, so they drop directly.
+  3. **Transactional** — inside an explicit transaction the drop is applied with
+     the transaction (`constraints_removed: 1`), and a `rollback()` leaves the
+     constraint in place. The migration therefore drops inside its own
+     transaction, before the registry write.
+  4. **Backing index goes with it** — `exec_drop_constraint` drops an
+     index-backed constraint's index too, so no orphan index is left.
+  5. `IF EXISTS` makes a repeated migration a no-op; without it a missing name is
+     `semantic error: ConstraintNotFound`. We always use `IF EXISTS`.
+  6. `SHOW CONSTRAINTS` is the observable surface (9 columns; `name`,
+     `labelsOrTypes`, `properties` are the ones the tests read), so a drop is
+     asserted against the schema, never against our own record alone.
+- **Fallback, if relate cannot drop** (stated, never faked): a relate **policy**
+  refusal — a graph-type-dependent constraint, or a syntax refusal from a build
+  without the DDL — records the constraint as `outcome:"inert"` with relate's own
+  text in `detail` and leaves it in the schema. That is the documented
+  inert-constraint behaviour of §5.4, and the record says so. Any **other**
+  fault aborts the migration (rollback): nothing is claimed that was not
+  measured. On this vendored relate the drop succeeds, so the inert branch is
+  the fallback and not the observed path.
+- A rename is add-new + tombstone-old + migrate instances; there is no in-place
+  rename.
 - The cost is stated plainly: a rename touches data, not just metadata, and is
   never an ontology "edit".
 
@@ -785,6 +860,8 @@ It gains **one additive camelCase key** on `HealthReport`, the D-D1 precedent
 Six units. Each is delegable only after its contract exists and the reviewer loop
 returns empty. **O3 is the largest and is split-ready into O3a (property
 declarations + validation) and O3b (instance writes) if its budget exceeds 50%.**
+A seventh, **M1**, is the Q4 migration the six units left as a named residual
+(§12); it adds no route and changes no O-unit contract.
 
 ### O1 — registry + read surface
 
@@ -881,6 +958,27 @@ declarations + validation) and O3b (instance writes) if its budget exceeds 50%.*
 before O1's reservation test is green; O4 must not compile a constraint before O1's
 reserved-name test is green.
 
+### M1 — the hard-remove migration (store-level, **no route**; landed 2026-12-13)
+
+- **Contract:** §6.3's full sequence in `RelateStore::hard_remove_ontology_type` —
+  the zero-instance refusal (unchanged), the compiled `ont_*` drop first (the
+  measured `DROP CONSTRAINT`, its shape and its inert fallback, §6.3), the
+  `registrySchemaVersion` bump with its readable range (§6.1), the dated durable
+  migration record (§6.3), the declaration + per-type property/constraint
+  removal, and `GET /ontology` serving the moved schema version/counts/log.
+- **Named tests:** `::hard_remove_with_instances_is_refused` (kept);
+  `::hard_remove_with_zero_instances_drops_the_constraint_and_bumps_schema` (the
+  native drop measured through `SHOW CONSTRAINTS` + a fresh duplicate write
+  accepted afterwards); `::hard_remove_migration_record_is_durable` (the bumped
+  format, the record and the drop survive a reopen; a second migration records
+  `2 → 2` and stays readable); `::a_migration_never_touches_the_reserved_seven`;
+  `::a_format_beyond_this_build_is_data_inconsistency` (the range guard).
+- **Does not change:** `route_bijection()` (28), the router, `ENGINE_ENDPOINTS`
+  (11), the wire codes (22), `StoreError` (22), the reserved seven, the
+  `GET /ontology` key set (no new key), the document CRUD path, the `versions`
+  `op` vocabulary, or any existing golden. The one `src/` DDL statement literal
+  is the migration's drop site (§5.4's sweep pins it to `src/relate/store.rs`).
+
 ---
 
 ## 8. Risks and the tests that catch them
@@ -891,7 +989,7 @@ reserved-name test is green.
 | R2 | **Wire/golden breakage** — a built-in token or Document body moves | `builtin_kind_tokens_are_byte_identical` (O2) re-asserts V11/V16 (`tests/crud_wire_conformance.rs:487`, `:492`) and the node/edge tokens (`tests/relate_wire_paged.rs:254-260`) |
 | R3 | **Unknown-kind silent coercion** — a hand-edited `n.kind="Person"` reads as `Content` | `custom_type_is_never_written_to_kind` (O3) and `boot_detects_orphaned_annotation_and_reads_degraded` (O5); the ontology path never uses `n.kind` |
 | R4 | **Constraint conflict** — duplicate name, same-schema conflict, reserved name | `constraint_conflict_is_409`, `reserved_constraint_name_is_refused`, `reserved_seven_are_never_droppable` (O4) |
-| R5 | **Migration/data loss** — a tombstone or hard remove strands instances | `tombstone_blocks_new_instances_keeps_reads`, `hard_remove_with_instances_is_refused`, `annotation_survives_document_rewrite` (O3/O5) |
+| R5 | **Migration/data loss** — a tombstone or hard remove strands instances | `tombstone_blocks_new_instances_keeps_reads`, `hard_remove_with_instances_is_refused`, `hard_remove_with_zero_instances_drops_the_constraint_and_bumps_schema`, `hard_remove_migration_record_is_durable`, `a_migration_never_touches_the_reserved_seven`, `a_format_beyond_this_build_is_data_inconsistency`, `annotation_survives_document_rewrite` (O3/O5/M1) |
 | R6 | **Performance** — an added query on the document write path, or an N+1 typed read | `document_write_adds_no_registry_query` (O3, instrumented at the store seam: the rewrite path is unchanged) and `typed_read_is_page_bounded` (O3); wall-clock is **UNVERIFIED** (no cargo) |
 | R7 | **Second-source drift** — an annotation's identity no longer exists | `every_annotation_identity_exists` + orphan listing in `GET /ontology` (O5) |
 | R8 | **Concurrent declaration race** — two writers mint the same name | `concurrent_declarations_one_wins_one_409` (O2/O4), driven against a durable store |
@@ -1058,25 +1156,55 @@ recorded in `a2-override-routes-spec.md` §4.1's O6 call-out.
 
 **Residuals, stated rather than hidden.**
 
-1. **The Q4 hard-remove migration is a separate unit.** `hard_remove_ontology_type`
-   is a **store-level** migration surface (tombstone semantics) with **no v1
-   route**; the dedicated migration unit owns the migration record
-   (`registrySchemaVersion` bump), the constraint DDL drop that would make a hard
-   remove complete at the relate layer, and the data move a rename implies (§6.3).
-   The compiled native constraint is currently left **inert**, never dropped.
+1. ~~**The Q4 hard-remove migration is a separate unit.**~~ **CLOSED by M1
+   (2026-12-13, branch `ontology/migration`).** `hard_remove_ontology_type` now
+   performs the full §6.3 sequence with **zero instances**: it refuses with
+   instances (unchanged), drops each compiled `ont_*` constraint **first**
+   (`DROP CONSTRAINT <name> IF EXISTS`, measured: name-addressed, no empty-label
+   requirement, transactional, backing index dropped with it, and *not*
+   graph-type-dependent for our constraints), bumps `registrySchemaVersion`
+   1 → 2 (the readable range becomes `1..=2`; a store already at 2 records
+   `2 → 2`), appends the dated durable migration record (removed declaration,
+   properties, constraint declarations, per-constraint `dropped`/`inert` fate),
+   and removes the declaration + its per-type entries. `GET /ontology` serves the
+   new `registrySchemaVersion`, counts and `op:"tombstone"` log entry; there is
+   still **no drop route** — the store-level method is the documented operator
+   path. **The fallback is stated, not hidden:** a relate *policy* refusal (a
+   graph-type-dependent constraint, or a build without the DDL) records the
+   constraint as `inert` and leaves it in the schema — never a claimed drop; any
+   other fault rolls the migration back. On this vendored relate the drop
+   succeeds (`Dropped` is the observed outcome). The **data move a rename
+   implies** remains out of scope (a rename is still add + tombstone + migrate).
 2. **The canonical `gnosis.md` amendment is an upstream ask (C-9).** This repo does
    not edit the canonical file. The ask — an additive §4.2.10 for the ontology
    surface — is filed in `docs/HANDOFF.md`; the engine-side contract is **this
-   record**.
+   record**. M1 adds no canonical obligation beyond §4.2.10's existing
+   "hard remove only after zero instances and as a separate breaking migration",
+   which the §6.3 amendment now describes concretely (a store-level operator path,
+   no route).
 3. **The ontology is global (Q2), so `GET /ontology` is the read surface.** No
    `/changes` frame is emitted for a declaration (the change feed's `kind`
    vocabulary is reserved and the ontology is not wiki-scoped); a consumer polls
-   `GET /ontology`, exactly as it polls the status route (§3.4).
+   `GET /ontology`, exactly as it polls the status route (§3.4). The migration
+   log is likewise polled nowhere — it is an operator record, not a wire surface.
 4. **No typed read through `GET /documents/:id`, and no custom token in the
    `filters` grammar (Q6).** Typed reads use `GET /ontology/instances`.
 5. **`authorship` is optional on declarations (Q5).** `caller` is required; the A1
    `{source, authority}` provenance and its equality guard are not part of v1.
 
-**Archival.** Nothing moves. This spec, the six unit commits and the named tests
+### 12.1 M1 — the hard-remove migration surface (2026-12-13)
+
+| Gate | Result |
+| --- | --- |
+| **Contract** | §6.1 (the format range), §6.3 (the sequence, the record shape, the measured DDL), §5.4 (no route; one drop site), this §12.1 |
+| **Named tests** | `hard_remove_with_instances_is_refused` (kept) · `hard_remove_with_zero_instances_drops_the_constraint_and_bumps_schema` · `hard_remove_migration_record_is_durable` · `a_migration_never_touches_the_reserved_seven` · `a_format_beyond_this_build_is_data_inconsistency` |
+| **Measured DDL** | `DROP CONSTRAINT <name> [IF EXISTS]` exists and works on the vendored relate: name-addressed, no empty-label gate, transactional (a rollback restores it), backing index dropped with it, `if_exists` no-op, `ConstraintNotFound` without it; refused only for a graph-type-**derived** constraint (`DependentConstraintManagedIndividually`), which ours never are. `SHOW CONSTRAINTS` (9 columns) is the assertion surface. |
+| **Fallback** | relate policy refusal → the constraint stays **inert**, recorded `outcome:"inert"` + relate's text in `detail`; any other fault rolls back. Not the observed path on this relate. |
+| **Wire** | no route, no `GET /ontology` key, no wire code, no `StoreError` variant; `route_bijection()` 28, `ENGINE_ENDPOINTS` 11, wire codes 22, `StoreError` 22 all unmoved |
+| **Totals** | full suite **933 → 937 / 0 / 1** (+4 M1 tests); moved targets **303 / 0 / 1** (unchanged by M1; the 302 in the O6 row is the pre-U14 figure — U14's witness moved it 302 → 303, `docs/specs/relate-cutover-spec.md` §25); `cargo build`, `cargo fmt --check`, `cargo clippy --all-targets` clean |
+
+**Archival.** Nothing moves. This spec, the six O-unit commits and the M1 commit
 remain the program's record; `archive/` is gitignored and holds no ontology
-artifact. The branch `ontology/o6` carries the close-out commit.
+artifact. The branch `ontology/o6` carries the close-out commit and
+`ontology/migration` carries M1.
+
