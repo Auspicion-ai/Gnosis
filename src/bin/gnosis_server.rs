@@ -1520,9 +1520,86 @@ fn legacy_artifact_at(path: &str) -> bool {
     dir.is_dir() && dir.join("gnosis-store.json").exists()
 }
 
+/// §2.5/§2.9's **open-the-store** step, extracted so its refusals are one
+/// stderr line on the fixed marker plus `exit(1)` **before the loopback bind**
+/// (the `open_store` precedent §8.2 cites). Under D-43 this step runs **after**
+/// the transport hand-over: a refusal here still prints its diagnostic and exits
+/// non-zero, and the already-emitted token line is the documented consequence.
+fn open_store_or_exit(store_path: Option<String>, dim: usize) -> Store {
+    match store_path {
+        Some(path) => {
+            if legacy_artifact_at(&path) {
+                eprintln!(
+                    "gnosis-server: refusing {path}: it holds the legacy \
+                     `gnosis-store.json` artifact and no relate store; the legacy artifact is \
+                     not imported (C-2/Q-1)"
+                );
+                std::process::exit(1);
+            }
+            match Store::open_path(&path, dim) {
+                Ok(store) => store,
+                Err(e) => {
+                    eprintln!("gnosis-server: the durable store could not be opened: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        None => match Store::open_memory(dim) {
+            Ok(store) => store,
+            Err(e) => {
+                eprintln!("gnosis-server: the store could not be opened: {e}");
+                std::process::exit(1);
+            }
+        },
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let port = parse_port();
+    // §AUTH §8.3 — **step 14b, D-43 (2026-12-14): the hand-over comes FIRST.**
+    // The spawn-channel handshake is liveness-critical: a consumer that cannot
+    // read the token cannot serve at all, while a boot that later refuses can
+    // still print its one-line stderr diagnostic and exit non-zero (the consumer
+    // discards the already-emitted token). So the order is:
+    //
+    //   generate → construct/validate → hand-over (write + flush)
+    //     → provider probe / width measurement / R-3 usability probe
+    //     → store open (refuse-or-open) → boot wiring + D-41 comparison
+    //     → layer install (wrap) → loopback bind
+    //
+    // The token's single generation site (`src/auth.rs`) and the layer's single
+    // installation site (below) are unchanged. `AuthToken` is not `Clone` (§7.4),
+    // so the wrap's value is re-derived from the SAME declared bytes once the
+    // router's store exists — one secret, one encoding site, one frame.
+    //
+    // A refusal at the auth stage (trigger 1/3 at the seam, trigger 2 at the
+    // write) or a later store-open refusal still emits exactly one
+    // `gnosis-server: ` stderr line and exits `1` before the bind; the
+    // already-emitted token line is the documented consequence of putting the
+    // liveness-critical handshake first (§8.3's D-43 marker). A provider that is
+    // unreachable or unusable still settles `Degraded` and serves, as before —
+    // provider observations are not boot refusals.
+    let declared: [u8; 32] = match gnosis::generate_declared_secret() {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            eprintln!("gnosis-server: the transport secret could not be generated");
+            std::process::exit(1);
+        }
+    };
+    let hand_over: gnosis::AuthToken = match gnosis::try_from_declared_bytes(&declared) {
+        Ok(token) => token,
+        Err(_) => {
+            eprintln!("gnosis-server: the declared transport secret is unusable");
+            std::process::exit(1);
+        }
+    };
+    // The hand-over: one labelled line on stdout, once per boot, flushed by the
+    // helper — before any provider or store work can delay it.
+    if let Err(e) = gnosis::write_secret_line(&mut std::io::stdout(), &hand_over) {
+        eprintln!("gnosis-server: the transport secret could not be handed over: {e}");
+        std::process::exit(1);
+    }
     // Q-5: a durable store's vector index is created at schema init with a
     // caller-supplied width, so a **durable** boot measures the configured
     // provider's embedding width once and opens at that width. The served routes
@@ -1576,32 +1653,9 @@ async fn main() {
     // is a stderr diagnostic + a non-zero exit BEFORE the loopback bind: no port
     // is listening, so no HTTP status is produced at all (F-7). **U1c:** the
     // adapter is the only served store; the legacy engine is gone (U8).
-    let store = match store_path {
-        Some(path) => {
-            if legacy_artifact_at(&path) {
-                eprintln!(
-                    "gnosis-server: refusing {path}: it holds the legacy \
-                     `gnosis-store.json` artifact and no relate store; the legacy artifact is \
-                     not imported (C-2/Q-1)"
-                );
-                std::process::exit(1);
-            }
-            match Store::open_path(&path, dim) {
-                Ok(store) => store,
-                Err(e) => {
-                    eprintln!("gnosis-server: the durable store could not be opened: {e}");
-                    std::process::exit(1);
-                }
-            }
-        }
-        None => match Store::open_memory(dim) {
-            Ok(store) => store,
-            Err(e) => {
-                eprintln!("gnosis-server: the store could not be opened: {e}");
-                std::process::exit(1);
-            }
-        },
-    };
+    // **D-43:** this open now follows the hand-over; its refusals are unchanged
+    // (one line + exit 1) and the token has already reached the consumer.
+    let store = open_store_or_exit(store_path, dim);
     // Q-5: the retention bound is the landed format constant, not a knob.
     store.set_change_retention(256);
     let store = Arc::new(store);
@@ -1650,21 +1704,19 @@ async fn main() {
     if let Some(provider) = wired {
         store.set_embedding_provider(provider);
     }
-    // §AUTH §8.3 — **step 14b**: the transport-authentication hand-over and the
-    // layer's ONE installation site, between the last state mutation above and the
-    // loopback bind below. The five moves are ordered so that no secret byte can
-    // reach stdout on a boot that then refuses: generate → validate → wrap →
-    // hand-over → bind. Every refusal is ONE stderr line on the fixed marker plus
-    // `exit(1)` BEFORE the bind (the `open_store` precedent above), so the process
-    // never listens with a secret no consumer holds, no arm writes a second line,
-    // and nothing here reads configuration (the bin's closed read set stays five).
-    let declared: [u8; 32] = match gnosis::generate_declared_secret() {
-        Ok(bytes) => bytes,
-        Err(_) => {
-            eprintln!("gnosis-server: the transport secret could not be generated");
-            std::process::exit(1);
-        }
-    };
+    // §AUTH §8.3 — **step 14b's layer installation**: the ONE wrap call site,
+    // between the last state mutation above and the loopback bind below. With the
+    // D-43 order the hand-over has already completed (top of `main`), so the
+    // router — which needs the store — is wrapped here and the layer is still
+    // outermost and installed exactly once. The layer took the token BY VALUE and
+    // the token type is deliberately not `Clone` (§7.4 forbids minting a second
+    // live copy), so the wrap's value is re-derived from the SAME declared bytes
+    // through the SAME fallible constructor — one secret, one encoding site, one
+    // frame, no second source. Every refusal is ONE stderr line on the fixed
+    // marker plus `exit(1)` BEFORE the bind (the `open_store` precedent above), so
+    // the process never listens with a secret no consumer holds, no arm writes a
+    // second line, and nothing here reads configuration (the bin's closed read
+    // set stays five).
     let token: gnosis::AuthToken = match gnosis::try_from_declared_bytes(&declared) {
         Ok(token) => token,
         Err(_) => {
@@ -1677,29 +1729,12 @@ async fn main() {
         // A retained DEFENSIVE GUARD, unreachable by construction on every landed
         // path (the value above was built by the seam's own constructor): it is kept
         // so the type system forbids installing the layer over an unusable
-        // declaration, and it refuses before the write and the bind all the same.
+        // declaration, and it refuses before the bind all the same.
         Err(_) => {
             eprintln!("gnosis-server: the declared transport secret is unusable");
             std::process::exit(1);
         }
     };
-    // The hand-over lands AFTER the wrap succeeded, and still BEFORE the bind: the
-    // frame is one labelled line on stdout, once per boot, flushed by the helper.
-    // The layer took the token BY VALUE and the token type is deliberately not
-    // `Clone` (§7.4 forbids minting a second live copy), so the frame's value is
-    // re-derived from the SAME declared bytes through the SAME fallible
-    // constructor — one secret, one encoding site, one frame, no second source.
-    let hand_over: gnosis::AuthToken = match gnosis::try_from_declared_bytes(&declared) {
-        Ok(token) => token,
-        Err(_) => {
-            eprintln!("gnosis-server: the declared transport secret is unusable");
-            std::process::exit(1);
-        }
-    };
-    if let Err(e) = gnosis::write_secret_line(&mut std::io::stdout(), &hand_over) {
-        eprintln!("gnosis-server: the transport secret could not be handed over: {e}");
-        std::process::exit(1);
-    }
     let addr = format!("127.0.0.1:{port}");
     let listener = tokio::net::TcpListener::bind(&addr)
         .await

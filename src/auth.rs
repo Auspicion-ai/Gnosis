@@ -15,6 +15,13 @@
 //! oracle). None of it is a §11 row, a `StoreError` variant or a `DecodeError`
 //! variant, and it adds **no** configuration read.
 //!
+//! **D-43 (2026-12-14): the hand-over is emitted FIRST** — before the boot's
+//! provider probe/measurement and before the store open — because the
+//! spawn-channel handshake is liveness-critical. The bin's order is `generate →
+//! construct/validate → hand-over → provider/store work → wrap → bind`; a boot
+//! that later refuses still prints its one-line diagnostic and exits non-zero,
+//! and the consumer discards the already-emitted token (§8.3).
+//!
 //! The lib's default is **auth-OFF**: the seam is a **wrapper** over an
 //! already-built `axum::Router`, so a router assembled without calling it is not
 //! wrapped (there is no OFF entry point and no OFF switch). The bin is the one

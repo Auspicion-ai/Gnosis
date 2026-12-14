@@ -1376,56 +1376,61 @@ async fn p_im_44_layer_covers_every_row() {
     }
     cases += 1;
 
-    // ---- the five-move textual order (1 case) -----------------------------
+    // ---- the boot's textual order (1 case) --------------------------------
+    // **D-43 (2026-12-14):** the hand-over is emitted FIRST, before the provider
+    // probe/measurement and the store open, because the spawn-channel handshake is
+    // liveness-critical. The router needs the store, so the layer's single
+    // installation site (`wrap`) now follows the store work; the wrap's token is
+    // re-derived from the same declared bytes. Final order:
+    // `generate → construct/validate → hand-over → (provider/store) → wrap → bind`.
     let generate = nth_index(&bin, "generate_declared_secret", 0);
     let construct = nth_index(&bin, "try_from_declared_bytes", 0);
     let wrap = nth_index(&bin, "wrap_with_transport_auth", 0);
     let hand_over = nth_index(&bin, "write_secret_line", 0);
     let bind = nth_index(&bin, "TcpListener::bind", 0);
-    if !(generate < construct && construct < wrap && wrap < hand_over && hand_over < bind) {
+    if !(generate < construct && construct < hand_over && hand_over < wrap && wrap < bind) {
         push_cex!(
             cexes,
-            "§8.3 (AUTH-R4-3): the FIVE-move order must hold textually — generate/{generate} < \
-             construct/{construct} < wrap/{wrap} < hand-over/{hand_over} < bind/{bind}"
+            "§8.3 (D-43): the boot order must hold textually — generate/{generate} < \
+             construct/{construct} < hand-over/{hand_over} < wrap/{wrap} < bind/{bind}"
         );
     }
-    // ---- THE CONSTRUCTOR'S OWN COUNT AND POSITION (A-3) -------------------
-    // §4.4's block / §8.3 (AUTH GREEN-STAGE FIX, 2026-09-22): `AuthToken` is not
-    // `Clone`, so the bin re-derives the hand-over's own value from the SAME
-    // declared bytes. The constructor therefore occurs **TWICE**, and the in-force
-    // reading is **exactly one occurrence BEFORE the wrap**; the second sits
-    // **after** the wrap and **before** `write_secret_line`. The pre-fix limb
-    // positioned by the first occurrence only and never counted, so the "exactly
-    // one before the wrap" clause was unimplemented.
+    // ---- THE CONSTRUCTOR'S OWN COUNT AND POSITION (A-3, D-43) -------------
+    // §4.4's block / §8.3: `AuthToken` is not `Clone`, so the bin re-derives the
+    // wrap's own value from the SAME declared bytes after the hand-over. The
+    // constructor therefore occurs **TWICE**: move 2's validation is the first,
+    // consumed by the hand-over; the second re-derivation sits **after** the
+    // hand-over and **before** the wrap. (Under D-43 the hand-over precedes the
+    // wrap, so the pre-D-43 "wrap < second < hand-over" positions are superseded.)
     let construct_count = count_occurrences(&bin, "try_from_declared_bytes");
     if construct_count != 2 {
         push_cex!(
             cexes,
-            "§4.4/§13.1 P-IM-44 (AUTH GREEN-STAGE FIX): the bin must call the constructor TWICE — \
-             move 2's validation before the wrap and move 4's re-derivation of the hand-over's own \
-             value; measured {construct_count}"
+            "§4.4/§13.1 P-IM-44 (D-43): the bin must call the constructor TWICE — move 2's \
+             validation before the hand-over and the wrap's re-derivation after it; measured \
+             {construct_count}"
         );
     }
     let construct_second = nth_index(&bin, "try_from_declared_bytes", 1);
-    if !(construct < wrap) {
+    if !(construct < hand_over) {
         push_cex!(
             cexes,
-            "§8.3 move 2 before move 3: the constructor's validation must precede the wrap \
-             ({construct} < {wrap})"
+            "§8.3 move 2 before the hand-over: the constructor's validation must precede the \
+             frame's write ({construct} < {hand_over})"
         );
     }
-    if !(wrap < construct_second) {
+    if !(hand_over < construct_second) {
         push_cex!(
             cexes,
-            "§4.4/§13.1 P-IM-44's *exactly once before the wrap* clause: the SECOND constructor \
-             occurrence must sit AFTER the wrap ({wrap} < {construct_second})"
+            "§4.4/§13.1 P-IM-44 (D-43): the SECOND constructor occurrence must sit AFTER the \
+             hand-over ({hand_over} < {construct_second})"
         );
     }
-    if !(construct_second < hand_over) {
+    if !(construct_second < wrap) {
         push_cex!(
             cexes,
-            "§4.4: the hand-over's re-derivation must precede the frame's write \
-             ({construct_second} < {hand_over})"
+            "§4.4 (D-43): the wrap's re-derivation must precede the wrap \
+             ({construct_second} < {wrap})"
         );
     }
     if count_occurrences(&bin, "generate_declared_secret") != 1 {
@@ -2337,6 +2342,11 @@ async fn p_im_47_auth_secret_lifecycle() {
     // `exit(1)`, before the bind), and the class is identified by the SEAM rather
     // than by the message's wording — §8.2 pins the marker and the class, never a
     // wording, so a re-wording must not fail this limb.
+    // **D-43 (2026-12-14):** "stdout gets NOTHING further" is asserted over the
+    // AUTH arms only. A refusal that now occurs AFTER a successful hand-over (a
+    // provider failure or a store-open refusal) keeps the already-emitted token
+    // line by design (§8.3's D-43 marker); `tests/d43_handshake_order.rs::d43g03`
+    // is that consequence's witness.
     let bin = read_rel("src/bin/gnosis_server.rs");
     let lines: Vec<&str> = bin.lines().collect();
     let bind_line = lines
