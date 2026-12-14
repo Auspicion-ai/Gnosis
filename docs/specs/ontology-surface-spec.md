@@ -709,16 +709,17 @@ rather than surfacing a raw relate error.
   always present and are not versioned).
 - `registrySchemaVersion: u32` — the record format; migrations are additive.
   A fresh store is created at **1**; the **readable range** is `1..=2`, where 2
-  is the record format after the one breaking migration this build performs
-  (M1, §6.3: the hard remove). A store's served `registrySchemaVersion` is the
-  highest format that has **written** it — 1 until its first hard remove, 2
-  after — so `GET /ontology` reflects the store, not the build. A value above
-  the range is the §6.4 data inconsistency (`valid:false`, the error naming the
-  range), never a silent accept. The `schemaVersion` constants are one pair
-  (`REGISTRY_SCHEMA_VERSION = 1`, `REGISTRY_SCHEMA_VERSION_MIGRATED = 2`), and a
-  later breaking migration on a store already at 2 records `2 → 2`: the record
-  shape it already carries is the one that migration writes, so there is no
-  format to mint. Minting a format above what the build reads would make the
+  is the record format after the breaking migrations this build performs
+  (M1's hard remove, M2's rename; §6.3: the migration log and its typed
+  `hardRemove`/`rename` payloads). A store's served `registrySchemaVersion` is
+  the highest format that has **written** it — 1 until its first breaking
+  migration, 2 after — so `GET /ontology` reflects the store, not the build. A
+  value above the range is the §6.4 data inconsistency (`valid:false`, the error
+  naming the range), never a silent accept. The `schemaVersion` constants are one
+  pair (`REGISTRY_SCHEMA_VERSION = 1`, `REGISTRY_SCHEMA_VERSION_MIGRATED = 2`),
+  and a later breaking migration on a store already at 2 records `2 → 2`: the
+  record format it already carries is the one that migration writes, so there is
+  no format to mint. Minting a format above what the build reads would make the
   store unreadable on the next open — the trap the range rule exists to prevent.
 - Each **accepted new declaration** (type/property/constraint) bumps
   `ontologyVersion` by 1. A content-identical repeat does **not** (§3.4).
@@ -728,7 +729,6 @@ rather than surfacing a raw relate error.
   `src/relate/store.rs:117`), so the read is bounded. The `op` vocabulary is
   **closed** at `add`/`tombstone`: a breaking migration's own record is the
   separate, durable **migration log** (§6.3), not a third `op`.
-
 ### 6.2 Additive evolution
 
 New types, properties and constraints may be added at any time. A **changed
@@ -794,10 +794,65 @@ means for custom entries too: no in-place redefine.
   fault aborts the migration (rollback): nothing is claimed that was not
   measured. On this vendored relate the drop succeeds, so the inert branch is
   the fallback and not the observed path.
-- A rename is add-new + tombstone-old + migrate instances; there is no in-place
-  rename.
-- The cost is stated plainly: a rename touches data, not just metadata, and is
-  never an ontology "edit".
+- **Rename** (M2, landed 2026-12-14): add-new + tombstone-old + migrate the
+  instances; there is **no in-place rename**. The store-level operator path
+  `RelateStore::migrate_rename_ontology_type(entity, from, to)` (**no wire
+  route**, §5.4) assumes the caller has already declared `to` and its
+  properties/constraints (the add-new half) and performs the rest in **one
+  relate transaction**:
+  1. **Refusals first — a refusal writes nothing** (`400 validation_error` unless
+     named otherwise): `from == to`; `to` one of the reserved names (the seven
+     never are, and no rename may mint one); either declaration absent; `from`
+     already tombstoned (except the exact recorded repeat below); `to`
+     tombstoned; a stored column of `:Ont_<from>` that `to` does not declare, one
+     that `from` itself never declares (so its value type cannot be proven), or
+     a shared column whose **value type differs** (the offender is named); a
+     required `to` property that is neither present on the moved rows nor
+     defaulted; a moved value set that would violate one of `to`'s
+     already-declared `unique`/`exists`/`key` constraints (the constraint is
+     named); and **a target annotation identity that already exists under `to`**
+     — that last one is the `409 conflict`, because the model never holds two
+     annotation records for one graph identity and a rename never merges them.
+  2. **Drop `from`'s compiled `ont_*` constraints first**, through M1's measured
+     `DROP CONSTRAINT <name> IF EXISTS` (below), each recorded `dropped` with a
+     measured drop or `inert` with relate's own refusal text. `to`'s constraints
+     are the ones the caller already declared in the add-new half: they are
+     **not** dropped and **not** re-created (`IF NOT EXISTS` would be a no-op),
+     so a rename never duplicates a constraint.
+  3. **Move** — one statement re-labels the type's annotation rows
+     (`SET v:Ont_<to>, … REMOVE v:Ont_<from>`), preserving the graph identity,
+     the node/edge ids and every stored value: this is a **re-label, not a copy
+     and not a delete/re-create**, and a required `to` property's default is
+     materialized in the same `SET` so the new label is validated against
+     complete rows. The statement's own `count(v)` is the record's `moved`.
+     **What moves is the annotation record and nothing else**: `:Doc`/`:N`/`:E`
+     rows, document bodies, edges and the `/changes` feed are untouched, and
+     `GET /ontology/instances` for `from` reads **0** afterwards because those
+     rows now sit under `to` — there is no second copy left behind.
+  4. **Tombstone `from`** (`deprecated:true`, one `op:"tombstone"` version-log
+     entry, one `ontologyVersion` bump): new `from` instances are refused, and
+     `from`'s **constraint declarations leave the registry** with their DDL (the
+     migration record keeps them — serving a constraint whose native form was
+     dropped would claim enforcement that no longer exists), while its property
+     declarations stay (the type still exists, deprecated; §6.3's tombstone keeps
+     the declaration).
+  5. **Format + record** — `registrySchemaVersion` moves to the migration format
+     (§6.1: `1 → 2` on an un-migrated store, `2 → 2` on one already there; no new
+     format is minted) and a dated record joins the durable migration log:
+     `{kind:"rename", at, version, schemaVersionFrom, schemaVersionTo,
+     renamed:{from, to, moved, nativeConstraints:[{name, outcome, detail}]}}`.
+     The rename payload is additive beside M1's `removed` payload; a record
+     carries exactly the one its `kind` names.
+  6. **Idempotency and refusals**: a **repeated identical** migration is a
+     no-op — the `from` type is already tombstoned by a record naming the same
+     `to`, so no row moves, no version bumps and no second record is appended —
+     while a rename of an absent type, or of one tombstoned by anything else, is
+     `400 validation_error`. `GET /ontology` then serves the tombstoned `from`,
+     the untouched `to`, the reduced constraint list and the record's version.
+- **The cost** is stated plainly: a rename touches data, not just metadata, and
+  is never an ontology "edit". The data it touches is exactly the type's
+  annotation rows (plus the materialized defaults) — the migration never rewrites
+  a document, a node, an edge or a stored value it was not given a default for.
 
 ### 6.4 Existing-data validation
 
@@ -979,6 +1034,35 @@ reserved-name test is green.
   `op` vocabulary, or any existing golden. The one `src/` DDL statement literal
   is the migration's drop site (§5.4's sweep pins it to `src/relate/store.rs`).
 
+### M2 — the rename migration (store-level, **no route**; landed 2026-12-14)
+
+- **Contract:** §6.2/§6.3's rename path in
+  `RelateStore::migrate_rename_ontology_type(entity, from, to)` — the caller
+  supplies the add-new half (`to` + its properties/constraints), then one relate
+  transaction: the refusal set (writes nothing), the old type's compiled `ont_*`
+  drop first (M1's measured DDL), the in-place re-label of the annotation rows
+  with materialized required defaults, the tombstone of `from`, the
+  `registrySchemaVersion` bump (§6.1), the dated durable record (§6.3), and
+  `GET /ontology` serving the tombstoned `from`, the untouched `to` and the
+  record's version. The `moved` count is the move statement's own `count(v)`.
+- **Named tests** (`tests/ontology_surface_conformance.rs`):
+  `::rename_with_instances_moves_the_values`;
+  `::rename_moves_the_compiled_constraint_to_the_new_type` (the old name leaves
+  `SHOW CONSTRAINTS`, the new one rejects a duplicate, a raw write to the old
+  label is accepted); `::rename_materializes_a_required_default`;
+  `::rename_record_is_durable` (the bumped format, the record and the moved rows
+  survive a reopen; a second rename records `2 → 2`);
+  `::rename_refuses_a_target_that_cannot_hold_the_instances`;
+  `::rename_refuses_values_that_violate_the_new_constraint`;
+  `::rename_refuses_a_target_identity_conflict` (the `409`);
+  `::repeated_rename_is_a_no_op`; `::a_rename_never_touches_the_reserved_seven`.
+- **Does not change:** `route_bijection()` (28), the live router (25),
+  `ENGINE_ENDPOINTS` (11), the wire codes (22 on a branch without D-41),
+  `StoreError` (22), the reserved seven, the `GET /ontology` key set, the
+  document CRUD path, the `versions` `op` vocabulary, or any existing golden.
+  The one `src/` DDL statement literal stays M1's drop site — M2 adds **no**
+  second DDL site.
+
 ---
 
 ## 8. Risks and the tests that catch them
@@ -989,7 +1073,7 @@ reserved-name test is green.
 | R2 | **Wire/golden breakage** — a built-in token or Document body moves | `builtin_kind_tokens_are_byte_identical` (O2) re-asserts V11/V16 (`tests/crud_wire_conformance.rs:487`, `:492`) and the node/edge tokens (`tests/relate_wire_paged.rs:254-260`) |
 | R3 | **Unknown-kind silent coercion** — a hand-edited `n.kind="Person"` reads as `Content` | `custom_type_is_never_written_to_kind` (O3) and `boot_detects_orphaned_annotation_and_reads_degraded` (O5); the ontology path never uses `n.kind` |
 | R4 | **Constraint conflict** — duplicate name, same-schema conflict, reserved name | `constraint_conflict_is_409`, `reserved_constraint_name_is_refused`, `reserved_seven_are_never_droppable` (O4) |
-| R5 | **Migration/data loss** — a tombstone or hard remove strands instances | `tombstone_blocks_new_instances_keeps_reads`, `hard_remove_with_instances_is_refused`, `hard_remove_with_zero_instances_drops_the_constraint_and_bumps_schema`, `hard_remove_migration_record_is_durable`, `a_migration_never_touches_the_reserved_seven`, `a_format_beyond_this_build_is_data_inconsistency`, `annotation_survives_document_rewrite` (O3/O5/M1) |
+| R5 | **Migration/data loss** — a tombstone, hard remove or rename strands or loses instances | `tombstone_blocks_new_instances_keeps_reads`, `hard_remove_with_instances_is_refused`, `hard_remove_with_zero_instances_drops_the_constraint_and_bumps_schema`, `hard_remove_migration_record_is_durable`, `a_migration_never_touches_the_reserved_seven`, `a_format_beyond_this_build_is_data_inconsistency`, `annotation_survives_document_rewrite` (O3/O5/M1); `rename_with_instances_moves_the_values`, `rename_moves_the_compiled_constraint_to_the_new_type`, `rename_materializes_a_required_default`, `rename_record_is_durable`, `rename_refuses_a_target_that_cannot_hold_the_instances`, `rename_refuses_values_that_violate_the_new_constraint`, `rename_refuses_a_target_identity_conflict`, `repeated_rename_is_a_no_op`, `a_rename_never_touches_the_reserved_seven` (M2) |
 | R6 | **Performance** — an added query on the document write path, or an N+1 typed read | `document_write_adds_no_registry_query` (O3, instrumented at the store seam: the rewrite path is unchanged) and `typed_read_is_page_bounded` (O3); wall-clock is **UNVERIFIED** (no cargo) |
 | R7 | **Second-source drift** — an annotation's identity no longer exists | `every_annotation_identity_exists` + orphan listing in `GET /ontology` (O5) |
 | R8 | **Concurrent declaration race** — two writers mint the same name | `concurrent_declarations_one_wins_one_409` (O2/O4), driven against a durable store |
@@ -1207,4 +1291,18 @@ recorded in `a2-override-routes-spec.md` §4.1's O6 call-out.
 remain the program's record; `archive/` is gitignored and holds no ontology
 artifact. The branch `ontology/o6` carries the close-out commit and
 `ontology/migration` carries M1.
+
+### 12.2 M2 — the rename migration (2026-12-14)
+
+| Gate | Result |
+| --- | --- |
+| **Contract** | §6.1 (one format, two typed record kinds), §6.3 (the rename path, its refusal set, the drop→move→tombstone→bump→record order, the record shape), §5.4 (no route), this §12.2 |
+| **Surface** | `RelateStore::migrate_rename_ontology_type(entity, from, to)` — store-level, **no wire route**, the caller supplies the add-new half (`to` + its properties/constraints) |
+| **Named tests** (9, `tests/ontology_surface_conformance.rs`) | `rename_with_instances_moves_the_values` (values + identity read under `to`, `from` reads 0, a document rewrite leaves the moved annotation intact) · `rename_moves_the_compiled_constraint_to_the_new_type` (measured: the old name leaves `SHOW CONSTRAINTS`, the new one rejects a duplicate, a raw write to the old label is accepted) · `rename_materializes_a_required_default` · `rename_record_is_durable` (bumped format, record and rows survive a reopen; a second rename records `2 → 2`) · `rename_refuses_a_target_that_cannot_hold_the_instances` (absent type, undeclared column, incompatible value type, unsatisfiable required property, self-rename, reserved target — each names the offender and writes nothing) · `rename_refuses_values_that_violate_the_new_constraint` · `rename_refuses_a_target_identity_conflict` (the `409`) · `repeated_rename_is_a_no_op` (no double move, no bump, no second record; a foreign tombstone is a `400`) · `a_rename_never_touches_the_reserved_seven` (seven byte-identical; every reserved name refused as a target; no rename route) |
+| **Measured, not recorded-only** | the relabel is real (a read under `to` shows the moved values/identities and `from` reads 0; a document rewrite does not disturb it); the old type's compiled constraint is **gone from `SHOW CONSTRAINTS`** and the new type's rejects a duplicate; the `moved` count is the statement's own `count(v)`; the record survives a close/reopen byte-identically |
+| **Order** | refusals (writes nothing) → **drop `from`'s compiled `ont_*` constraints** → **move** (one `SET`/`REMOVE` statement, required defaults materialized in it) → **tombstone `from`** (one version bump, its constraint declarations leave the registry) → **format bump** (`1→2`/`2→2`) → **dated record**; all inside one relate transaction, so a fault rolls back the drop and the data move together |
+| **Record** | `{kind:"rename", at, version, schemaVersionFrom, schemaVersionTo, renamed:{from, to, moved, nativeConstraints:[{name, outcome:"dropped"\|"inert", detail}]}}` in `m.migrations`, read by `ontology_migrations()`; the `removed` payload is absent on a rename and `renamed` is absent on a hard remove, so a record claims exactly the change it made |
+| **Wire** | no route, no `GET /ontology` key, no wire code, no `StoreError` variant: `route_bijection()` **28**, live router **25**, `ENGINE_ENDPOINTS` **11**, wire codes **22** (this branch does not carry D-41's 23rd), `StoreError` **22**, the reserved seven and the `versions` `op` vocabulary all unmoved |
+| **Totals** | full suite **937 → 946 / 0 / 1** (+9 M2 tests); moved targets **303 / 0 / 1** (unchanged); `cargo build`, `cargo fmt --check`, `cargo clippy --all-targets` clean |
+| **Residuals** | a conflicting target identity is a `409`, never a merge (the model holds one annotation per identity); `from`'s property declarations stay as tombstoned metadata (its constraint declarations do not — the record keeps those); there is still **no wire route** for a rename (§5.4), so the operator path is the store method, and no `/changes` frame is emitted (the ontology is global, Q2) |
 

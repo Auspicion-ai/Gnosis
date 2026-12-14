@@ -633,19 +633,22 @@ pub const REGISTRY_PROPERTIES_FIELD: &str = "properties";
 /// `op` vocabulary stays the closed `add`/`tombstone` pair.
 pub const REGISTRY_MIGRATIONS_FIELD: &str = "migrations";
 
-/// The one migration kind v1 knows (§6.3): a hard remove of a custom type.
-/// Typed, never a stringly tag; the wire spelling is `hardRemove`.
+/// The migration kinds v1 knows (§6.3): a hard remove of a custom type and,
+/// from M2, a **rename** (add-new + tombstone-old + move the instances).
+/// Typed, never a stringly tag; the wire spellings are `hardRemove`/`rename`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum OntologyMigrationKind {
     HardRemove,
+    Rename,
 }
 
 impl OntologyMigrationKind {
-    /// The stored/wire token (`"hardRemove"`).
+    /// The stored/wire token (`"hardRemove"` / `"rename"`).
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::HardRemove => "hardRemove",
+            Self::Rename => "rename",
         }
     }
 }
@@ -687,10 +690,33 @@ pub struct OntologyMigrationRemovals {
     pub native_constraints: Vec<OntologyConstraintDrop>,
 }
 
-/// M1 — one durable, dated breaking-migration record (§6.3). Stored in the
+/// M2 — everything a **rename** migration moved and dropped (§6.3): the old and
+/// new type names, the number of annotation records re-labelled, and the fate of
+/// each compiled native constraint of the **old** type. The new type's
+/// constraints were declared by the caller in the add-new half, so they are
+/// neither recreated nor recorded here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OntologyMigrationRename {
+    pub from: String,
+    pub to: String,
+    /// The measured number of `:Ont_<from>` records re-labelled `:Ont_<to>`.
+    pub moved: u64,
+    /// The old type's compiled `ont_*` constraints: dropped first (measured),
+    /// or left inert with relate's own refusal text (§6.3's fallback).
+    pub native_constraints: Vec<OntologyConstraintDrop>,
+}
+
+/// M1/M2 — one durable, dated breaking-migration record (§6.3). Stored in the
 /// registry's [`REGISTRY_MIGRATIONS_FIELD`] array, read back by
 /// [`crate::relate::RelateStore::ontology_migrations`]; the shape states the
 /// old/new record format so a migration can never be inferred, only read.
+///
+/// The payload is the one that matches [`Self::kind`]: `removed` on a hard
+/// remove, `renamed` on a rename. The other is **absent** (`None`) and is not
+/// serialized, so a record never claims a change it did not make — and a
+/// hard-remove record's payload stays byte-identical to M1's, so a store whose
+/// only migrations are hard removes reads the same as before M2.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OntologyMigrationRecord {
@@ -702,7 +728,10 @@ pub struct OntologyMigrationRecord {
     pub version: u64,
     pub schema_version_from: u32,
     pub schema_version_to: u32,
-    pub removed: OntologyMigrationRemovals,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed: Option<OntologyMigrationRemovals>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renamed: Option<OntologyMigrationRename>,
 }
 
 /// The §4.2 property-name grammar (Q1, in force): a lower-case letter followed

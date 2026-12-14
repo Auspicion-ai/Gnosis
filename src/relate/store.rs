@@ -12,14 +12,15 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::ontology::{
     annotation_label, compile_constraint_cypher, constraint_content_hash, constraint_name,
-    is_reserved_property_name, normalize_property_value, property_content_hash,
-    validate_property_name, OntologyConstraintDeclaration, OntologyConstraintDrop,
-    OntologyConstraintDropOutcome, OntologyConstraintKind, OntologyEntity, OntologyIdentity,
-    OntologyInstance, OntologyIntegrityReport, OntologyMigrationKind, OntologyMigrationRecord,
-    OntologyMigrationRemovals, OntologyOrphan, OntologyPropertyDeclaration, OntologyStatus,
-    OntologyTypeDeclaration, OntologyValueType, OntologyVersionEntry, REGISTRY_CONSTRAINTS_FIELD,
-    REGISTRY_MIGRATIONS_FIELD, REGISTRY_PROPERTIES_FIELD, REGISTRY_SCHEMA_VERSION,
-    REGISTRY_SCHEMA_VERSION_MIGRATED, REGISTRY_TYPES_FIELD, REGISTRY_VERSIONS_FIELD,
+    is_reserved_property_name, is_reserved_type_name, normalize_property_value,
+    property_content_hash, validate_property_name, OntologyConstraintDeclaration,
+    OntologyConstraintDrop, OntologyConstraintDropOutcome, OntologyConstraintKind, OntologyEntity,
+    OntologyIdentity, OntologyInstance, OntologyIntegrityReport, OntologyMigrationKind,
+    OntologyMigrationRecord, OntologyMigrationRemovals, OntologyMigrationRename, OntologyOrphan,
+    OntologyPropertyDeclaration, OntologyStatus, OntologyTypeDeclaration, OntologyValueType,
+    OntologyVersionEntry, REGISTRY_CONSTRAINTS_FIELD, REGISTRY_MIGRATIONS_FIELD,
+    REGISTRY_PROPERTIES_FIELD, REGISTRY_SCHEMA_VERSION, REGISTRY_SCHEMA_VERSION_MIGRATED,
+    REGISTRY_TYPES_FIELD, REGISTRY_VERSIONS_FIELD,
 };
 use crate::{
     Alias, Authority, Authorship, AuthorshipSource, BlockedBy, CandidateFact, Community,
@@ -273,11 +274,12 @@ enum DeclarePlan {
     },
 }
 
-/// M1 — the hard-remove (breaking-migration) transaction's payload: everything
-/// the commit path publishes after the transaction lands. The migration log
-/// carries the record, so the committed record is the log's last entry — one
-/// source, never a second copy beside it.
-struct HardRemovePlan {
+/// M1/M2 — the breaking-migration transaction's payload: everything the commit
+/// path publishes after the transaction lands. The migration log carries the
+/// record, so the committed record is the log's last entry — one source, never
+/// a second copy beside it. Both a hard remove and a rename land the same six
+/// pieces (declarations, version log, record), so they share the one plan.
+struct OntologyMigrationPlan {
     next_version: u64,
     schema_version: u32,
     types: Vec<OntologyTypeDeclaration>,
@@ -386,6 +388,23 @@ fn parse_registry_json_array<T: serde::de::DeserializeOwned>(
         }),
     }
 }
+
+/// The annotation record's identity columns (spec §2.3/§6.4): present on every
+/// `:Ont_*` row, never a declared property. One table for the §6.4 validator and
+/// the M2 rename's stored-column check, so a new identity column cannot be added
+/// to one sweep and forgotten by the other.
+const ANNOTATION_IDENTITY_COLUMNS: [&str; 10] = [
+    "entity",
+    "doc_id",
+    "node_id",
+    "edge_key",
+    "src_doc",
+    "src_node",
+    "tgt_doc",
+    "tgt_node",
+    "kind",
+    "relation_type",
+];
 
 /// O5/M1 — bound an append-only registry log (the version log, §6.1, and the
 /// migration log, §6.3) to its most recent
@@ -1574,7 +1593,7 @@ impl RelateStore {
         };
         let mut c = self.engine.connection()?;
         c.begin()?;
-        let outcome = (|| -> SpikeResult<Option<HardRemovePlan>> {
+        let outcome = (|| -> SpikeResult<Option<OntologyMigrationPlan>> {
             let mut p = BTreeMap::new();
             p.insert(
                 "name".to_string(),
@@ -1699,12 +1718,13 @@ impl RelateStore {
                 version: next,
                 schema_version_from: schema_from,
                 schema_version_to: schema_to,
-                removed: OntologyMigrationRemovals {
+                removed: Some(OntologyMigrationRemovals {
                     removed_type,
                     properties: removed_properties,
                     constraints: removed_constraints,
                     native_constraints,
-                },
+                }),
+                renamed: None,
             });
             bound_log(&mut migrations);
             let types_json = serde_json::to_string(&types).map_err(|e| {
@@ -1765,7 +1785,7 @@ impl RelateStore {
                      m.migrations = $migrations",
                 w,
             )?;
-            Ok(Some(HardRemovePlan {
+            Ok(Some(OntologyMigrationPlan {
                 next_version: next,
                 schema_version: schema_to,
                 types,
@@ -1810,6 +1830,619 @@ impl RelateStore {
                 Err(e)
             }
         }
+    }
+
+    /// M2 §6.2/§6.3 — **rename** a custom type: the caller has already declared
+    /// the new type (`to`) and its properties/constraints (the add-new half);
+    /// this migration does the rest — tombstone the old type and move its
+    /// instances — in **one relate transaction**, because a rename touches data,
+    /// not just metadata (§6.3's closing rule).
+    ///
+    /// Sequence (every refusal happens before the first write; a refusal writes
+    /// nothing):
+    ///
+    /// 1. **Validate** — both declarations exist for `entity`, `from != to`, `to`
+    ///    is not one of the reserved names, neither type is tombstoned (except
+    ///    the exact recorded repeat, below), every stored column of `:Ont_<from>`
+    ///    is declared on `to` with the **same** value type, every required `to`
+    ///    property is present or defaultable, the moved values satisfy `to`'s
+    ///    declared `unique`/`exists`/`key` constraints, and no existing
+    ///    `:Ont_<to>` record already carries one of the moved identities (that
+    ///    one is the `409 conflict`).
+    /// 2. **Drop first** — each of `from`'s compiled `ont_*` constraints through
+    ///    M1's measured `DROP CONSTRAINT <name> IF EXISTS` (§6.3), recorded
+    ///    `dropped`/`inert`. `to`'s constraints were declared in the add-new half
+    ///    and are neither dropped nor recreated: the rename only ever drops the
+    ///    **old** type's, and `CREATE CONSTRAINT … IF NOT EXISTS` would be a
+    ///    no-op anyway.
+    /// 3. **Move** — `SET v:Ont_<to>` + `REMOVE v:Ont_<from>` on every annotation
+    ///    row of the type, in one statement, so the identity, the node/edge ids
+    ///    and every stored value are **preserved** (a re-label, not a copy and
+    ///    not a delete/re-create); a required `to` default is materialized in the
+    ///    same `SET` so the new label is validated against complete rows. The
+    ///    statement's own `count(v)` is the record's `moved`.
+    /// 4. **Tombstone** — `from.deprecated = true` plus one `op:"tombstone"`
+    ///    version-log entry and one version bump; `from`'s constraint
+    ///    declarations leave the registry (their native DDL is gone, so serving
+    ///    them would claim enforcement that no longer exists — the record keeps
+    ///    them) while its property declarations stay (the type still exists,
+    ///    deprecated; §6.3's tombstone keeps the declaration).
+    /// 5. **Format + record** — `registrySchemaVersion` moves to the migration
+    ///    format (§6.1; `2 → 2` on a store already there) and a dated
+    ///    `{kind:"rename", renamed:{from, to, moved, nativeConstraints[]}}`
+    ///    record joins the durable migration log.
+    ///
+    /// A **repeated identical** migration is a no-op: the `from` type is already
+    /// tombstoned by the record naming the same `to`, so no row moves, no version
+    /// bumps and no second record is appended. Renaming an absent type, or one
+    /// tombstoned by anything else, is `400 validation_error`; the reserved seven
+    /// are never targets. There is **no wire route** for this (§5.4): it is the
+    /// documented store-level operator path.
+    pub fn migrate_rename_ontology_type(
+        &self,
+        entity: OntologyEntity,
+        from: &str,
+        to: &str,
+    ) -> SpikeResult<()> {
+        let _guard = match self.ontology_lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let mut c = self.engine.connection()?;
+        c.begin()?;
+        let outcome = (|| -> SpikeResult<Option<OntologyMigrationPlan>> {
+            let mut p = BTreeMap::new();
+            p.insert(
+                "name".to_string(),
+                Value::String(crate::ontology::REGISTRY_META_NAME.into()),
+            );
+            let r = self.engine.write(
+                &mut c,
+                "MATCH (m:Meta {name: $name}) \
+                 RETURN m.version AS version, m.registry_schema_version AS rsv, \
+                        m.types AS types, m.properties AS properties, \
+                        m.constraints AS constraints, m.versions AS versions, \
+                        m.migrations AS migrations",
+                p,
+            )?;
+            let row = r.rows.first().ok_or_else(|| {
+                SpikeError::Relate(relate::Error::Semantic(
+                    "the ontology registry metadata node is missing".into(),
+                ))
+            })?;
+            let current_version = as_i64(&row[0])
+                .filter(|v| *v >= 0)
+                .map(|v| v as u64)
+                .ok_or_else(|| {
+                    SpikeError::Relate(relate::Error::Semantic(
+                        "the ontology registry version is unreadable".into(),
+                    ))
+                })?;
+            let schema_from = as_i64(&row[1])
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(|| {
+                    SpikeError::Relate(relate::Error::Semantic(
+                        "the ontology registry schema version is unreadable".into(),
+                    ))
+                })?;
+            let mut types: Vec<OntologyTypeDeclaration> =
+                parse_registry_json_array(as_str(&row[2]).as_deref(), REGISTRY_TYPES_FIELD)?;
+            let properties: Vec<OntologyPropertyDeclaration> =
+                parse_registry_json_array(as_str(&row[3]).as_deref(), REGISTRY_PROPERTIES_FIELD)?;
+            let mut constraints: Vec<OntologyConstraintDeclaration> =
+                parse_registry_json_array(as_str(&row[4]).as_deref(), REGISTRY_CONSTRAINTS_FIELD)?;
+            let mut versions: Vec<OntologyVersionEntry> =
+                parse_registry_json_array(as_str(&row[5]).as_deref(), REGISTRY_VERSIONS_FIELD)?;
+            let mut migrations: Vec<OntologyMigrationRecord> =
+                parse_registry_json_array(as_str(&row[6]).as_deref(), REGISTRY_MIGRATIONS_FIELD)?;
+            let declaration_error =
+                |message: String| SpikeError::Store(StoreError::ValidationError(message));
+            // (1) the self/target rules first, so a reserved target is named as
+            // reserved rather than as "not declared".
+            if from == to {
+                return Err(declaration_error(format!(
+                    "ontology type {from:?} cannot be renamed onto itself"
+                )));
+            }
+            if is_reserved_type_name(to) {
+                return Err(declaration_error(format!(
+                    "ontology type {to:?} is reserved and is never a rename target"
+                )));
+            }
+            // (1) both declarations exist for this entity.
+            let from_index = types
+                .iter()
+                .position(|d| d.entity == entity && d.name == from)
+                .ok_or_else(|| {
+                    declaration_error(format!(
+                        "ontology type {from:?} is not declared for {} entities",
+                        entity.as_str()
+                    ))
+                })?;
+            let to_index = types
+                .iter()
+                .position(|d| d.entity == entity && d.name == to)
+                .ok_or_else(|| {
+                    declaration_error(format!(
+                        "ontology type {to:?} is not declared for {} entities; the new type and \
+                         its properties/constraints are the caller's add-new half and must be \
+                         declared before the rename",
+                        entity.as_str()
+                    ))
+                })?;
+            if types[from_index].deprecated {
+                // The one idempotent case: the recorded rename already names
+                // this exact (from, to) pair. Nothing moves, nothing bumps.
+                let repeated = migrations.iter().rev().any(|record| {
+                    record.kind == OntologyMigrationKind::Rename
+                        && record
+                            .renamed
+                            .as_ref()
+                            .is_some_and(|renamed| renamed.from == from && renamed.to == to)
+                });
+                if repeated {
+                    return Ok(None);
+                }
+                return Err(declaration_error(format!(
+                    "ontology type {from:?} is deprecated; a tombstoned type is not an active \
+                     rename source"
+                )));
+            }
+            if types[to_index].deprecated {
+                return Err(declaration_error(format!(
+                    "ontology type {to:?} is deprecated and refuses renamed instances"
+                )));
+            }
+            let from_properties: Vec<OntologyPropertyDeclaration> = properties
+                .iter()
+                .filter(|d| d.entity == entity && d.type_name == from)
+                .cloned()
+                .collect();
+            let to_properties: Vec<OntologyPropertyDeclaration> = properties
+                .iter()
+                .filter(|d| d.entity == entity && d.type_name == to)
+                .cloned()
+                .collect();
+            let from_constraints: Vec<OntologyConstraintDeclaration> = constraints
+                .iter()
+                .filter(|d| d.entity == entity && d.type_name == from)
+                .cloned()
+                .collect();
+            let to_constraints: Vec<OntologyConstraintDeclaration> = constraints
+                .iter()
+                .filter(|d| d.entity == entity && d.type_name == to)
+                .cloned()
+                .collect();
+            let label_from = annotation_label(from);
+            let label_to = annotation_label(to);
+
+            // (1a) every stored column of `:Ont_<from>` must be declared on `to`
+            // with the same value type — measured from the rows themselves, not
+            // from the declarations alone, so a hand-edited store is refused
+            // rather than silently carrying an undeclared column across.
+            let mut key_params = BTreeMap::new();
+            key_params.insert("entity".to_string(), Value::String(entity.as_str().into()));
+            let key_rows = self.engine.write(
+                &mut c,
+                &format!(
+                    "MATCH (v:{label_from}) WHERE v.entity = $entity \
+                     RETURN DISTINCT keys(v) AS annotation_keys"
+                ),
+                key_params,
+            )?;
+            let mut stored_columns: Vec<String> = Vec::new();
+            for key_row in &key_rows.rows {
+                for key in as_str_list(&key_row[0]) {
+                    if !ANNOTATION_IDENTITY_COLUMNS.contains(&key.as_str())
+                        && !stored_columns.contains(&key)
+                    {
+                        stored_columns.push(key);
+                    }
+                }
+            }
+            stored_columns.sort();
+            for column in &stored_columns {
+                let Some(target) = to_properties.iter().find(|d| &d.name == column) else {
+                    return Err(declaration_error(format!(
+                        "ontology type rename {from:?} -> {to:?} cannot carry the stored column \
+                         {column:?}: it is not declared on {to:?}"
+                    )));
+                };
+                let Some(source) = from_properties.iter().find(|d| &d.name == column) else {
+                    return Err(declaration_error(format!(
+                        "ontology type rename {from:?} -> {to:?} cannot carry the stored column \
+                         {column:?}: it is not declared on {from:?}, so its value type cannot be \
+                         proven compatible"
+                    )));
+                };
+                if source.value_type != target.value_type {
+                    return Err(declaration_error(format!(
+                        "ontology type rename {from:?} -> {to:?} cannot carry the column \
+                         {column:?}: {from:?} declares {} but {to:?} declares {}",
+                        source.value_type.as_str(),
+                        target.value_type.as_str()
+                    )));
+                }
+            }
+            // (1b) every required `to` property is present or defaultable. A
+            // default is materialized on the moved rows, which is also what the
+            // §6.4 validator accepts (a materialized default counts as present).
+            let mut defaults: Vec<(String, Value)> = Vec::new();
+            for declaration in &to_properties {
+                if !declaration.required {
+                    continue;
+                }
+                match &declaration.default {
+                    Some(default) => defaults.push((
+                        declaration.name.clone(),
+                        json_to_stored_value(declaration.value_type, default),
+                    )),
+                    None => {
+                        if !from_properties.iter().any(|d| d.name == declaration.name) {
+                            return Err(declaration_error(format!(
+                                "ontology type rename {from:?} -> {to:?} cannot satisfy the \
+                                 required property {:?}: {to:?} declares it required with no \
+                                 default and {from:?} never declares it",
+                                declaration.name
+                            )));
+                        }
+                        let missing = self.count_annotations_missing_property(
+                            &mut c,
+                            &label_from,
+                            entity,
+                            &declaration.name,
+                            None,
+                        )?;
+                        if missing > 0 {
+                            return Err(declaration_error(format!(
+                                "ontology type rename {from:?} -> {to:?} cannot satisfy the \
+                                 required property {:?}: {missing} {} instance(s) lack it and it \
+                                 has no default",
+                                declaration.name,
+                                entity.as_str()
+                            )));
+                        }
+                    }
+                }
+            }
+            // (1c) `to`'s already-declared constraints must hold over the moved
+            // values. This is the deterministic 400 in front of the native
+            // constraint that would otherwise abort the relabel with relate's own
+            // text; the native constraint stays the atomic backstop.
+            for constraint in &to_constraints {
+                let property = constraint.property.as_str();
+                let default = defaults
+                    .iter()
+                    .find(|(name, _)| name == property)
+                    .map(|(_, value)| value.clone());
+                if constraint.kind.requires_presence() {
+                    let missing = self.count_annotations_missing_property(
+                        &mut c,
+                        &label_from,
+                        entity,
+                        property,
+                        default.as_ref(),
+                    )?;
+                    if missing > 0 {
+                        return Err(declaration_error(format!(
+                            "ontology {} constraint {:?} on {to}.{property} would be violated by \
+                             {missing} renamed instance(s) without the property",
+                            constraint.kind.as_str(),
+                            constraint.name
+                        )));
+                    }
+                }
+                if constraint.kind.requires_uniqueness() {
+                    let mut uniqueness_params = BTreeMap::new();
+                    uniqueness_params
+                        .insert("entity".to_string(), Value::String(entity.as_str().into()));
+                    let value_expr = match &default {
+                        Some(value) => {
+                            uniqueness_params.insert("default".to_string(), value.clone());
+                            format!("coalesce(v.{property}, $default)")
+                        }
+                        None => format!("v.{property}"),
+                    };
+                    let counts = self.engine.write(
+                        &mut c,
+                        &format!(
+                            "MATCH (v:{label_from}) WHERE v.entity = $entity AND \
+                             {value_expr} IS NOT NULL \
+                             RETURN count(v) AS total, count(DISTINCT {value_expr}) AS distinct_values"
+                        ),
+                        uniqueness_params,
+                    )?;
+                    let total = counts
+                        .rows
+                        .first()
+                        .and_then(|row| as_i64(&row[0]))
+                        .unwrap_or(0);
+                    let distinct = counts
+                        .rows
+                        .first()
+                        .and_then(|row| as_i64(&row[1]))
+                        .unwrap_or(0);
+                    let clash_expr = match &default {
+                        Some(_) => format!("coalesce(a.{property}, $default)"),
+                        None => format!("a.{property}"),
+                    };
+                    let mut cross_params = BTreeMap::new();
+                    cross_params
+                        .insert("entity".to_string(), Value::String(entity.as_str().into()));
+                    if let Some(value) = &default {
+                        cross_params.insert("default".to_string(), value.clone());
+                    }
+                    let cross = self.engine.write(
+                        &mut c,
+                        &format!(
+                            "MATCH (a:{label_from}) WHERE a.entity = $entity AND \
+                             {clash_expr} IS NOT NULL \
+                             MATCH (b:{label_to}) WHERE b.entity = $entity AND \
+                             b.{property} = {clash_expr} \
+                             RETURN count(a) AS n"
+                        ),
+                        cross_params,
+                    )?;
+                    let clashing = cross
+                        .rows
+                        .first()
+                        .and_then(|row| as_i64(&row[0]))
+                        .unwrap_or(0);
+                    if total != distinct || clashing > 0 {
+                        return Err(declaration_error(format!(
+                            "ontology {} constraint {:?} on {to}.{property} would be violated by \
+                             the renamed values ({total} instance(s), {distinct} distinct)",
+                            constraint.kind.as_str(),
+                            constraint.name
+                        )));
+                    }
+                }
+            }
+            // (1d) a target annotation identity already exists: the rename would
+            // have to merge two records for one graph identity, which the
+            // content-addressed annotation model never allows.
+            let mut conflict_params = BTreeMap::new();
+            conflict_params.insert("entity".to_string(), Value::String(entity.as_str().into()));
+            let identity_predicate = match entity {
+                OntologyEntity::Node => "b.doc_id = a.doc_id AND b.node_id = a.node_id",
+                OntologyEntity::Relationship => "b.edge_key = a.edge_key",
+            };
+            let conflicts = self.engine.write(
+                &mut c,
+                &format!(
+                    "MATCH (a:{label_from}) WHERE a.entity = $entity \
+                     MATCH (b:{label_to}) WHERE b.entity = $entity AND {identity_predicate} \
+                     RETURN count(a) AS n"
+                ),
+                conflict_params,
+            )?;
+            let clashing_identities = conflicts
+                .rows
+                .first()
+                .and_then(|row| as_i64(&row[0]))
+                .unwrap_or(0);
+            if clashing_identities > 0 {
+                return Err(SpikeError::Store(StoreError::ConflictError));
+            }
+
+            // (2) the old type's native constraints go **first**, before the
+            // registry forgets (or the data leaves) the declaration.
+            let removed_type = types[from_index].clone();
+            let mut native_constraints: Vec<OntologyConstraintDrop> =
+                Vec::with_capacity(from_constraints.len());
+            for declaration in &from_constraints {
+                native_constraints.push(self.drop_compiled_constraint(&mut c, &declaration.name)?);
+            }
+
+            // (3) the move: re-label in place, materializing required defaults
+            // before the new label is present so the label-add validation sees
+            // complete rows. Identity and values are preserved by construction.
+            let mut move_params = BTreeMap::new();
+            move_params.insert("entity".to_string(), Value::String(entity.as_str().into()));
+            let mut set_items: Vec<String> = Vec::new();
+            for (index, (property, value)) in defaults.iter().enumerate() {
+                let param = format!("default{index}");
+                set_items.push(format!("v.{property} = coalesce(v.{property}, ${param})"));
+                move_params.insert(param, value.clone());
+            }
+            set_items.push(format!("v:{label_to}"));
+            let moved_rows = self
+                .engine
+                .write(
+                    &mut c,
+                    &format!(
+                        "MATCH (v:{label_from}) WHERE v.entity = $entity SET {} \
+                         REMOVE v:{label_from} RETURN count(v) AS moved",
+                        set_items.join(", ")
+                    ),
+                    move_params,
+                )
+                .map_err(map_constraint_write_error)?;
+            let moved = moved_rows
+                .rows
+                .first()
+                .and_then(|row| as_i64(&row[0]))
+                .unwrap_or(0)
+                .max(0) as u64;
+
+            // (4) tombstone the old declaration. Its constraint declarations are
+            // dropped from the registry with the DDL (the record keeps them); its
+            // property declarations stay with the (still existing) type.
+            types[from_index].deprecated = true;
+            constraints.retain(|d| !(d.entity == entity && d.type_name == from));
+            let next = current_version.saturating_add(1);
+            let at = now();
+            versions.push(OntologyVersionEntry {
+                version: next,
+                op: "tombstone".to_string(),
+                entity,
+                name: from.to_string(),
+                at: at.clone(),
+                content_hash: removed_type.content_hash.clone(),
+            });
+            bound_log(&mut versions);
+
+            // (5) the format and the durable record.
+            let schema_to = if schema_from < REGISTRY_SCHEMA_VERSION_MIGRATED {
+                schema_from.saturating_add(1)
+            } else {
+                schema_from
+            };
+            migrations.push(OntologyMigrationRecord {
+                kind: OntologyMigrationKind::Rename,
+                at,
+                version: next,
+                schema_version_from: schema_from,
+                schema_version_to: schema_to,
+                removed: None,
+                renamed: Some(OntologyMigrationRename {
+                    from: from.to_string(),
+                    to: to.to_string(),
+                    moved,
+                    native_constraints,
+                }),
+            });
+            bound_log(&mut migrations);
+            let types_json = serde_json::to_string(&types).map_err(|e| {
+                SpikeError::Relate(relate::Error::Semantic(format!(
+                    "the ontology declarations do not serialize: {e}"
+                )))
+            })?;
+            let properties_json = serde_json::to_string(&properties).map_err(|e| {
+                SpikeError::Relate(relate::Error::Semantic(format!(
+                    "the ontology property declarations do not serialize: {e}"
+                )))
+            })?;
+            let constraints_json = serde_json::to_string(&constraints).map_err(|e| {
+                SpikeError::Relate(relate::Error::Semantic(format!(
+                    "the ontology constraint declarations do not serialize: {e}"
+                )))
+            })?;
+            let versions_json = serde_json::to_string(&versions).map_err(|e| {
+                SpikeError::Relate(relate::Error::Semantic(format!(
+                    "the ontology version log does not serialize: {e}"
+                )))
+            })?;
+            let migrations_json = serde_json::to_string(&migrations).map_err(|e| {
+                SpikeError::Relate(relate::Error::Semantic(format!(
+                    "the ontology migration log does not serialize: {e}"
+                )))
+            })?;
+            let mut w = BTreeMap::new();
+            w.insert(
+                "name".to_string(),
+                Value::String(crate::ontology::REGISTRY_META_NAME.into()),
+            );
+            w.insert("version".to_string(), Value::Int(next as i64));
+            w.insert(
+                "registry_schema_version".to_string(),
+                Value::Int(i64::from(schema_to)),
+            );
+            w.insert("types".to_string(), Value::String(types_json.into()));
+            w.insert(
+                "properties".to_string(),
+                Value::String(properties_json.into()),
+            );
+            w.insert(
+                "constraints".to_string(),
+                Value::String(constraints_json.into()),
+            );
+            w.insert("versions".to_string(), Value::String(versions_json.into()));
+            w.insert(
+                "migrations".to_string(),
+                Value::String(migrations_json.into()),
+            );
+            self.engine.write(
+                &mut c,
+                "MATCH (m:Meta {name: $name}) \
+                 SET m.version = $version, m.registry_schema_version = $registry_schema_version, \
+                     m.types = $types, m.properties = $properties, \
+                     m.constraints = $constraints, m.versions = $versions, \
+                     m.migrations = $migrations",
+                w,
+            )?;
+            Ok(Some(OntologyMigrationPlan {
+                next_version: next,
+                schema_version: schema_to,
+                types,
+                properties,
+                constraints,
+                versions,
+                migrations,
+            }))
+        })();
+        match outcome {
+            Ok(Some(plan)) => {
+                let bookmark = self.commit(&mut c)?;
+                self.engine.record_bookmark(bookmark.clone());
+                self.ontology_version
+                    .store(plan.next_version, std::sync::atomic::Ordering::Release);
+                self.ontology_schema_version
+                    .store(plan.schema_version, std::sync::atomic::Ordering::Release);
+                match self.ontology_migrations.lock() {
+                    Ok(mut slot) => *slot = plan.migrations,
+                    Err(poisoned) => *poisoned.into_inner() = plan.migrations,
+                }
+                replace_ontology_caches(
+                    &self.ontology_types,
+                    &self.ontology_properties,
+                    &self.ontology_constraints,
+                    &self.ontology_versions,
+                    plan.types,
+                    plan.properties,
+                    plan.constraints,
+                    plan.versions,
+                );
+                // The moved rows now sit under `to`'s declarations; re-run the
+                // §6.4 check so a rename can never leave a silent `valid:true`.
+                self.refresh_ontology_validation();
+                Ok(())
+            }
+            Ok(None) => {
+                let _ = c.rollback();
+                Ok(())
+            }
+            Err(e) => {
+                let _ = c.rollback();
+                Err(e)
+            }
+        }
+    }
+
+    /// M2 — count the annotations on a label whose `property` is absent, after
+    /// the one default a rename materializes (a required `to` property with a
+    /// default). One query shape for the required-property gate and the
+    /// `exists`/`key` pre-check, so the two cannot disagree.
+    fn count_annotations_missing_property(
+        &self,
+        c: &mut relate::Connection,
+        label: &str,
+        entity: OntologyEntity,
+        property: &str,
+        default: Option<&Value>,
+    ) -> SpikeResult<u64> {
+        let mut params = BTreeMap::new();
+        params.insert("entity".to_string(), Value::String(entity.as_str().into()));
+        let predicate = match default {
+            Some(value) => {
+                params.insert("default".to_string(), value.clone());
+                format!("coalesce(v.{property}, $default) IS NULL")
+            }
+            None => format!("v.{property} IS NULL"),
+        };
+        let r = self.engine.write(
+            c,
+            &format!(
+                "MATCH (v:{label}) WHERE v.entity = $entity AND {predicate} \
+                 RETURN count(v) AS n"
+            ),
+            params,
+        )?;
+        Ok(r.rows
+            .first()
+            .and_then(|row| as_i64(&row[0]))
+            .unwrap_or(0)
+            .max(0) as u64)
     }
 
     /// §6.3 step (b) — drop one compiled `ont_*` constraint on the caller's
@@ -2578,18 +3211,6 @@ impl RelateStore {
     }
 
     fn collect_ontology_validation_errors(&self) -> SpikeResult<Vec<String>> {
-        const IDENTITY_COLUMNS: [&str; 10] = [
-            "entity",
-            "doc_id",
-            "node_id",
-            "edge_key",
-            "src_doc",
-            "src_node",
-            "tgt_doc",
-            "tgt_node",
-            "kind",
-            "relation_type",
-        ];
         let types = self.ontology_types();
         let properties = self.ontology_properties();
         let mut errors: Vec<String> = Vec::new();
@@ -2658,7 +3279,7 @@ impl RelateStore {
                     ));
                 }
                 for key in as_str_list(&row[9]) {
-                    if !IDENTITY_COLUMNS.contains(&key.as_str())
+                    if !ANNOTATION_IDENTITY_COLUMNS.contains(&key.as_str())
                         && !property_names.iter().any(|name| name == &key)
                     {
                         errors.push(format!(

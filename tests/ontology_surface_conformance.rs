@@ -2291,19 +2291,27 @@ fn hard_remove_with_zero_instances_drops_the_constraint_and_bumps_schema() {
         "§6.3: the record names the ontologyVersion it landed at"
     );
     assert!(!record.at.is_empty(), "§6.3: the record is dated");
-    assert_eq!(record.removed.removed_type.name, "Person");
-    assert_eq!(record.removed.properties.len(), 1);
-    assert_eq!(record.removed.properties[0].name, "email");
-    assert_eq!(record.removed.constraints.len(), 1);
-    assert_eq!(record.removed.constraints[0].name, compiled);
+    let removed = record
+        .removed
+        .as_ref()
+        .expect("a hard-remove record carries the removed payload");
+    assert_eq!(removed.removed_type.name, "Person");
+    assert_eq!(removed.properties.len(), 1);
+    assert_eq!(removed.properties[0].name, "email");
+    assert_eq!(removed.constraints.len(), 1);
+    assert_eq!(removed.constraints[0].name, compiled);
     assert_eq!(
-        record.removed.native_constraints,
+        removed.native_constraints,
         vec![OntologyConstraintDrop {
             name: compiled.clone(),
             outcome: OntologyConstraintDropOutcome::Dropped,
             detail: None,
         }],
         "§6.3: the measured drop is recorded as Dropped, never a faked claim"
+    );
+    assert!(
+        record.renamed.is_none(),
+        "§6.3: a hard-remove record claims no rename"
     );
 
     // Real, not recorded-only: with the type and property re-declared but the
@@ -3025,5 +3033,926 @@ fn a_format_beyond_this_build_is_data_inconsistency() {
                 .contains("unsupported ontology registry schema version: expected 1..=2")),
         "§6.1: the error names the readable range, found {:?}",
         body.errors
+    );
+}
+
+// ---------------------------------------------------------------------------
+// M2 — the rename migration (§6.2/§6.3: add-new + tombstone-old + move)
+// ---------------------------------------------------------------------------
+
+/// Declare a node type and one optional string property on it.
+fn declare_node_type_with(store: &RelateStore, type_name: &str, property: &str) {
+    store
+        .declare_ontology_type(OntologyEntity::Node, type_name)
+        .expect("the type lands");
+    store
+        .declare_ontology_property(
+            OntologyEntity::Node,
+            type_name,
+            property,
+            OntologyValueType::String,
+            false,
+            None,
+        )
+        .expect("the property lands");
+}
+
+fn supplied(
+    pairs: &[(&str, serde_json::Value)],
+) -> std::collections::BTreeMap<String, serde_json::Value> {
+    let mut map = std::collections::BTreeMap::new();
+    for (key, value) in pairs {
+        map.insert((*key).to_string(), value.clone());
+    }
+    map
+}
+
+/// §7 M2 `rename_with_instances_moves_the_values` — the migration re-labels the
+/// stored annotations in place: the values (and the graph identity) read back
+/// under `to`, `from`'s label holds no rows, `GET /ontology` serves the
+/// tombstoned `from` and the untouched `to`, the version log records the
+/// tombstone and the durable record states `moved`.
+#[test]
+fn rename_with_instances_moves_the_values() {
+    let (store, _wiki, doc) = fixture(&["n1", "n2"]);
+    declare_node_type_with(&store, "Person", "email");
+    declare_node_type_with(&store, "Human", "email");
+    store
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &node_identity(&doc, "n1"),
+            &supplied(&[("email", serde_json::json!("a@example.test"))]),
+        )
+        .expect("n1's annotation lands");
+    store
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &node_identity(&doc, "n2"),
+            &supplied(&[("email", serde_json::json!("b@example.test"))]),
+        )
+        .expect("n2's annotation lands");
+    let version_before = store.ontology_registry().version;
+
+    store
+        .migrate_rename_ontology_type(OntologyEntity::Node, "Person", "Human")
+        .expect("the rename commits");
+
+    // The read reflects `to`, values and identities preserved.
+    let (moved, total) = store
+        .list_ontology_instances("Human", 1, 100, None, None)
+        .expect("the renamed read succeeds");
+    assert_eq!(total, 2, "§6.3: both instances moved to the new type");
+    let n1 = moved
+        .iter()
+        .find(|instance| match &instance.identity {
+            OntologyIdentity::Node { node_id, .. } => node_id == "n1",
+            OntologyIdentity::Relationship(_) => false,
+        })
+        .expect("n1's identity is preserved by the re-label");
+    assert_eq!(
+        n1.properties.get("email"),
+        Some(&serde_json::json!("a@example.test")),
+        "§6.3: the stored value moved with the annotation"
+    );
+    let (gone, gone_total) = store
+        .list_ontology_instances("Person", 1, 100, None, None)
+        .expect("the old type still reads (it is tombstoned, not hard-removed)");
+    assert_eq!(
+        (gone.len(), gone_total),
+        (0, 0),
+        "§6.3: the old label's rows are gone, not copied: {gone:?}"
+    );
+
+    // `GET /ontology` reflects both declarations and the tombstone.
+    let body = store.ontology_registry();
+    let person = body
+        .node_types
+        .iter()
+        .find(|t| t["name"] == "Person")
+        .expect("the old declaration is still served");
+    assert_eq!(
+        person["deprecated"],
+        serde_json::json!(true),
+        "§6.3: the rename tombstones `from`"
+    );
+    let human = body
+        .node_types
+        .iter()
+        .find(|t| t["name"] == "Human")
+        .expect("the new declaration is served");
+    assert_eq!(human["deprecated"], serde_json::json!(false));
+    assert_eq!(
+        body.version,
+        version_before + 1,
+        "§6.1: one accepted migration, one version bump"
+    );
+    assert_eq!(
+        body.versions.last().expect("a log entry")["op"],
+        "tombstone",
+        "§6.1: the closed add/tombstone vocabulary is unmoved"
+    );
+    assert_eq!(body.versions.last().expect("a log entry")["name"], "Person");
+    assert!(
+        body.valid,
+        "§6.4: a completed rename leaves a valid registry: {:?}",
+        body.errors
+    );
+
+    // The durable record.
+    let record = store
+        .ontology_migrations()
+        .last()
+        .expect("a record")
+        .clone();
+    assert_eq!(record.kind, OntologyMigrationKind::Rename);
+    assert_eq!(
+        record.version, body.version,
+        "§6.3: the record names the version it landed at"
+    );
+    assert!(!record.at.is_empty(), "§6.3: the record is dated");
+    assert!(
+        record.removed.is_none(),
+        "§6.3: a rename record claims no removal"
+    );
+    let renamed = record.renamed.as_ref().expect("the rename payload");
+    assert_eq!(renamed.from, "Person");
+    assert_eq!(renamed.to, "Human");
+    assert_eq!(renamed.moved, 2, "§6.3: the measured count moved");
+
+    // No graph data was touched, and the moved annotation is not a transient
+    // copy: the document really rewrites underneath it and the instance is still
+    // there, under `to`, with its value and identity.
+    let before = store
+        .get_document(&doc)
+        .expect("read")
+        .expect("the document");
+    let rewritten = graph_with(
+        &doc,
+        vec![
+            content_node(&doc, "n1", "rewritten-value"),
+            content_node(&doc, "n2", "v"),
+        ],
+        Vec::new(),
+    );
+    let after = store
+        .update_document(&doc, &rewritten, &[], before.revision)
+        .expect("the document really rewrites");
+    assert_eq!(after.revision, 2);
+    assert_eq!(
+        after.graph.nodes.len(),
+        2,
+        "§6.3: only annotations moved; the document's nodes are the caller's"
+    );
+    let (still, still_total) = store
+        .list_ontology_instances("Human", 1, 100, Some(&doc.0), Some("n1"))
+        .expect("the moved annotation reads after a rewrite");
+    assert_eq!(still_total, 1);
+    assert_eq!(
+        still[0].properties.get("email"),
+        Some(&serde_json::json!("a@example.test")),
+        "§6.3: the moved annotation survives a document rewrite"
+    );
+}
+
+/// §7 M2 `rename_moves_the_compiled_constraint_to_the_new_type` — the measured
+/// native set loses the old type's constraint and keeps the new type's; the old
+/// one no longer rejects (a raw duplicate write to its old label is accepted)
+/// and the new one does (a typed duplicate write is refused).
+#[test]
+fn rename_moves_the_compiled_constraint_to_the_new_type() {
+    let (store, _wiki, doc) = fixture(&["n1", "n2"]);
+    declare_node_type_with(&store, "Person", "email");
+    declare_node_type_with(&store, "Human", "email");
+    store
+        .declare_ontology_constraint(
+            OntologyEntity::Node,
+            "Person",
+            "email",
+            OntologyConstraintKind::Unique,
+        )
+        .expect("the old constraint lands");
+    store
+        .declare_ontology_constraint(
+            OntologyEntity::Node,
+            "Human",
+            "email",
+            OntologyConstraintKind::Unique,
+        )
+        .expect("the new constraint lands");
+    let old = constraint_name("Person", "email", OntologyConstraintKind::Unique);
+    let new = constraint_name("Human", "email", OntologyConstraintKind::Unique);
+    assert!(native_constraint_names(&store).contains(&old));
+    assert!(native_constraint_names(&store).contains(&new));
+    store
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &node_identity(&doc, "n1"),
+            &supplied(&[("email", serde_json::json!("dup"))]),
+        )
+        .expect("the annotated instance lands");
+
+    store
+        .migrate_rename_ontology_type(OntologyEntity::Node, "Person", "Human")
+        .expect("the rename commits");
+
+    // Measured, not recorded-only: the old compiled constraint is gone.
+    let measured = native_constraint_names(&store);
+    assert!(
+        !measured.contains(&old),
+        "§6.3: the old type's compiled constraint is dropped, found {measured:?}"
+    );
+    assert!(
+        measured.contains(&new),
+        "§6.3: the new type's declared constraint is the one in force, found {measured:?}"
+    );
+    let record = store
+        .ontology_migrations()
+        .last()
+        .expect("a record")
+        .clone();
+    let renamed = record.renamed.expect("the rename payload");
+    assert_eq!(
+        renamed.native_constraints,
+        vec![OntologyConstraintDrop {
+            name: old.clone(),
+            outcome: OntologyConstraintDropOutcome::Dropped,
+            detail: None,
+        }],
+        "§6.3: the measured drop is recorded, never faked"
+    );
+
+    // The new constraint applies to the moved values: a duplicate under `Human`
+    // is refused...
+    let err = store
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Human",
+            &node_identity(&doc, "n2"),
+            &supplied(&[("email", serde_json::json!("dup"))]),
+        )
+        .expect_err("the new unique constraint rejects the moved duplicate value");
+    assert!(
+        matches!(
+            err,
+            gnosis::relate::SpikeError::Store(StoreError::ValidationError(_))
+        ),
+        "§5.3: the duplicate is a 400 validation_error: {err:?}"
+    );
+    // ...and the old label no longer does: a raw write under `:Ont_Person` with
+    // the same value is accepted, because its constraint is not there any more.
+    let mut c = store.engine().connection().expect("a connection");
+    c.query("CREATE (:Ont_Person {entity: 'node', doc_id: 'raw', node_id: 'raw1', email: 'dup'})")
+        .expect("§6.3: the old compiled constraint no longer rejects its label");
+}
+
+/// §7 M2 `rename_record_is_durable` — the bumped format, the tombstoned/added
+/// declarations, the moved rows and the dated record survive a close/reopen; a
+/// second rename on the already-migrated store records `2 → 2` and stays
+/// readable (§6.1's range rule).
+#[test]
+fn rename_record_is_durable() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let path = tmp.path().join("store");
+    let path = path.to_str().expect("utf8 path");
+    let record;
+    let body_version;
+    {
+        let store = RelateStore::open_path(path, 4).expect("the durable store opens");
+        let wiki = store.create_wiki("W").expect("wiki").wiki_id;
+        let doc = store
+            .create_document(&wiki, "T", &[], None)
+            .expect("document")
+            .document_id;
+        let graph = graph_with(&doc, vec![content_node(&doc, "n1", "v")], Vec::new());
+        let current = store.get_document(&doc).unwrap().unwrap();
+        store
+            .update_document(&doc, &graph, &[], current.revision)
+            .expect("the graph lands");
+        declare_node_type_with(&store, "Person", "email");
+        declare_node_type_with(&store, "Human", "email");
+        store
+            .assign_ontology_instance(
+                OntologyEntity::Node,
+                "Person",
+                &node_identity(&doc, "n1"),
+                &supplied(&[("email", serde_json::json!("a@example.test"))]),
+            )
+            .expect("the annotation lands");
+        assert_eq!(
+            store.registry_schema_version(),
+            REGISTRY_SCHEMA_VERSION,
+            "§6.1: an un-migrated store carries the base format"
+        );
+        store
+            .migrate_rename_ontology_type(OntologyEntity::Node, "Person", "Human")
+            .expect("the rename commits");
+        assert_eq!(
+            store.registry_schema_version(),
+            REGISTRY_SCHEMA_VERSION_MIGRATED,
+            "§6.3: the rename bumps the record format (1 → 2)"
+        );
+        record = store
+            .ontology_migrations()
+            .last()
+            .expect("a record")
+            .clone();
+        body_version = store.ontology_registry().version;
+    }
+
+    let reopened = RelateStore::open_path(path, 4).expect("a format-2 store reopens");
+    let body = reopened.ontology_registry();
+    assert!(
+        body.valid,
+        "§6.4: the renamed registry is readable, not degraded: {:?}",
+        body.errors
+    );
+    assert_eq!(
+        body.registry_schema_version, REGISTRY_SCHEMA_VERSION_MIGRATED,
+        "§6.3: the durable reopen keeps the bumped format"
+    );
+    assert_eq!(body.version, body_version, "§6.1: the version is durable");
+    assert_eq!(
+        body.versions.last().expect("the log")["op"],
+        "tombstone",
+        "§6.1: the version-log entry is durable"
+    );
+    let migrations = reopened.ontology_migrations();
+    assert_eq!(migrations.len(), 1);
+    assert_eq!(
+        migrations[0], record,
+        "§6.3: the rename record survives the reopen byte-identically"
+    );
+    assert_eq!(
+        migrations[0]
+            .renamed
+            .as_ref()
+            .expect("a rename payload")
+            .moved,
+        1,
+        "§6.3: the persisted move count is the measured one"
+    );
+    let (moved, total) = reopened
+        .list_ontology_instances("Human", 1, 100, None, None)
+        .expect("the moved read succeeds after a reopen");
+    assert_eq!(total, 1);
+    assert_eq!(
+        moved[0].properties.get("email"),
+        Some(&serde_json::json!("a@example.test")),
+        "§6.3: the value survived the reopen under the new type"
+    );
+    let (_, old_total) = reopened
+        .list_ontology_instances("Person", 1, 100, None, None)
+        .expect("the tombstoned type still reads");
+    assert_eq!(old_total, 0, "§6.3: no rows left under the old label");
+    drop(reopened);
+
+    // A second rename on the already-migrated store records `2 → 2`.
+    let again = RelateStore::open_path(path, 4).expect("the migrated store reopens");
+    again
+        .declare_ontology_type(OntologyEntity::Node, "Human2")
+        .expect("a second target lands");
+    again
+        .declare_ontology_property(
+            OntologyEntity::Node,
+            "Human2",
+            "email",
+            OntologyValueType::String,
+            false,
+            None,
+        )
+        .expect("its property lands");
+    again
+        .migrate_rename_ontology_type(OntologyEntity::Node, "Human", "Human2")
+        .expect("the second rename commits");
+    let second = again
+        .ontology_migrations()
+        .last()
+        .expect("a record")
+        .clone();
+    assert_eq!(second.schema_version_from, REGISTRY_SCHEMA_VERSION_MIGRATED);
+    assert_eq!(
+        second.schema_version_to, REGISTRY_SCHEMA_VERSION_MIGRATED,
+        "§6.1: no format is minted beyond what this build reads"
+    );
+    assert_eq!(
+        second.renamed.as_ref().expect("a rename payload").moved,
+        1,
+        "§6.3: the second rename moves the rows the first one moved"
+    );
+    drop(again);
+
+    let body = RelateStore::open_path(path, 4)
+        .expect("the twice-renamed store reopens")
+        .ontology_registry();
+    assert!(body.valid, "§6.4: still readable: {:?}", body.errors);
+    assert_eq!(
+        body.registry_schema_version,
+        REGISTRY_SCHEMA_VERSION_MIGRATED
+    );
+}
+
+/// §7 M2 `rename_refuses_a_target_that_cannot_hold_the_instances` — each refusal
+/// is a `400 validation_error` naming the offender, and **nothing** is written:
+/// the version, the declarations, the rows and the schema format stay put.
+#[test]
+fn rename_refuses_a_target_that_cannot_hold_the_instances() {
+    // (a) an absent target type: the add-new half was never done.
+    {
+        let (store, _wiki, doc) = fixture(&["n1"]);
+        declare_node_type_with(&store, "Person", "email");
+        store
+            .assign_ontology_instance(
+                OntologyEntity::Node,
+                "Person",
+                &node_identity(&doc, "n1"),
+                &supplied(&[("email", serde_json::json!("a"))]),
+            )
+            .expect("the annotation lands");
+        let before = store.ontology_registry();
+        let err = store
+            .migrate_rename_ontology_type(OntologyEntity::Node, "Person", "Human")
+            .expect_err("the target type is not declared");
+        assert!(
+            format!("{err:?}").contains("Human"),
+            "§6.3: the refusal names the offender: {err:?}"
+        );
+        assert!(
+            matches!(
+                err,
+                gnosis::relate::SpikeError::Store(StoreError::ValidationError(_))
+            ),
+            "§3.6: a 400 validation_error: {err:?}"
+        );
+        assert_eq!(
+            store.ontology_registry(),
+            before,
+            "§6.3: a refused rename writes nothing, not even a version"
+        );
+    }
+
+    // (b) the target does not declare a stored column.
+    {
+        let (store, _wiki, doc) = fixture(&["n1"]);
+        declare_node_type_with(&store, "Person", "email");
+        store
+            .declare_ontology_type(OntologyEntity::Node, "Human")
+            .expect("the target type lands");
+        store
+            .assign_ontology_instance(
+                OntologyEntity::Node,
+                "Person",
+                &node_identity(&doc, "n1"),
+                &supplied(&[("email", serde_json::json!("a"))]),
+            )
+            .expect("the annotation lands");
+        let before = store.ontology_registry();
+        let err = store
+            .migrate_rename_ontology_type(OntologyEntity::Node, "Person", "Human")
+            .expect_err("the target does not declare the stored column");
+        assert!(
+            format!("{err:?}").contains("email"),
+            "§6.3: the refusal names the column: {err:?}"
+        );
+        assert_eq!(store.ontology_registry(), before);
+        assert_eq!(
+            store
+                .list_ontology_instances("Person", 1, 100, None, None)
+                .expect("the read")
+                .1,
+            1,
+            "§6.3: the rows did not move"
+        );
+    }
+
+    // (c) the target declares the column with an incompatible value type.
+    {
+        let (store, _wiki, doc) = fixture(&["n1"]);
+        declare_node_type_with(&store, "Person", "email");
+        store
+            .declare_ontology_type(OntologyEntity::Node, "Human")
+            .expect("the target type lands");
+        store
+            .declare_ontology_property(
+                OntologyEntity::Node,
+                "Human",
+                "email",
+                OntologyValueType::Int,
+                false,
+                None,
+            )
+            .expect("the target property lands");
+        store
+            .assign_ontology_instance(
+                OntologyEntity::Node,
+                "Person",
+                &node_identity(&doc, "n1"),
+                &supplied(&[("email", serde_json::json!("a"))]),
+            )
+            .expect("the annotation lands");
+        let before = store.ontology_registry();
+        let err = store
+            .migrate_rename_ontology_type(OntologyEntity::Node, "Person", "Human")
+            .expect_err("the value types are incompatible");
+        assert!(
+            format!("{err:?}").contains("email"),
+            "§6.3: the refusal names the column: {err:?}"
+        );
+        assert_eq!(store.ontology_registry(), before);
+    }
+
+    // (d) the target requires a property the source rows cannot provide.
+    {
+        let (store, _wiki, doc) = fixture(&["n1"]);
+        declare_node_type_with(&store, "Person", "email");
+        store
+            .declare_ontology_type(OntologyEntity::Node, "Human")
+            .expect("the target type lands");
+        store
+            .declare_ontology_property(
+                OntologyEntity::Node,
+                "Human",
+                "email",
+                OntologyValueType::String,
+                false,
+                None,
+            )
+            .expect("the shared property lands");
+        store
+            .declare_ontology_property(
+                OntologyEntity::Node,
+                "Human",
+                "name",
+                OntologyValueType::String,
+                true,
+                None,
+            )
+            .expect("the required property lands");
+        store
+            .assign_ontology_instance(
+                OntologyEntity::Node,
+                "Person",
+                &node_identity(&doc, "n1"),
+                &supplied(&[("email", serde_json::json!("a"))]),
+            )
+            .expect("the annotation lands");
+        let before = store.ontology_registry();
+        let err = store
+            .migrate_rename_ontology_type(OntologyEntity::Node, "Person", "Human")
+            .expect_err("the target's required property is unsatisfiable");
+        assert!(
+            format!("{err:?}").contains("name"),
+            "§6.3: the refusal names the required property: {err:?}"
+        );
+        assert_eq!(store.ontology_registry(), before);
+        assert_eq!(
+            store
+                .list_ontology_instances("Person", 1, 100, None, None)
+                .expect("the read")
+                .1,
+            1,
+            "§6.3: the rows did not move"
+        );
+    }
+
+    // (e) a self-rename is refused, and a reserved target names itself.
+    {
+        let (store, _wiki, _doc) = fixture(&["n1"]);
+        declare_node_type_with(&store, "Person", "email");
+        let err = store
+            .migrate_rename_ontology_type(OntologyEntity::Node, "Person", "Person")
+            .expect_err("a type cannot be renamed onto itself");
+        assert!(
+            matches!(
+                err,
+                gnosis::relate::SpikeError::Store(StoreError::ValidationError(_))
+            ),
+            "§6.3: the self-rename is a 400: {err:?}"
+        );
+        let err = store
+            .migrate_rename_ontology_type(OntologyEntity::Node, "Person", "Wiki")
+            .expect_err("a reserved name is never a rename target");
+        assert!(
+            format!("{err:?}").contains("reserved"),
+            "§5.5: the refusal names the reserved target: {err:?}"
+        );
+    }
+}
+
+/// §7 M2 `rename_refuses_a_target_identity_conflict` — an annotation identity
+/// that already exists under `to` is a `409 conflict` (the model never holds two
+/// records for one identity), and neither side moves.
+#[test]
+fn rename_refuses_a_target_identity_conflict() {
+    let (store, _wiki, doc) = fixture(&["n1"]);
+    declare_node_type_with(&store, "Person", "email");
+    declare_node_type_with(&store, "Human", "email");
+    store
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &node_identity(&doc, "n1"),
+            &supplied(&[("email", serde_json::json!("source"))]),
+        )
+        .expect("the source annotation lands");
+    store
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Human",
+            &node_identity(&doc, "n1"),
+            &supplied(&[("email", serde_json::json!("target"))]),
+        )
+        .expect("the conflicting target annotation lands");
+    let before = store.ontology_registry();
+
+    let err = store
+        .migrate_rename_ontology_type(OntologyEntity::Node, "Person", "Human")
+        .expect_err("the target identity already exists");
+    assert!(
+        matches!(
+            err,
+            gnosis::relate::SpikeError::Store(StoreError::ConflictError)
+        ),
+        "§6.3: a target identity conflict is the 409: {err:?}"
+    );
+    assert_eq!(
+        store.ontology_registry(),
+        before,
+        "§6.3: a conflict writes nothing"
+    );
+    let (source, source_total) = store
+        .list_ontology_instances("Person", 1, 100, None, None)
+        .expect("the source read");
+    assert_eq!(source_total, 1);
+    assert_eq!(
+        source[0].properties.get("email"),
+        Some(&serde_json::json!("source")),
+        "the source row is untouched"
+    );
+    let (target, target_total) = store
+        .list_ontology_instances("Human", 1, 100, None, None)
+        .expect("the target read");
+    assert_eq!(target_total, 1);
+    assert_eq!(
+        target[0].properties.get("email"),
+        Some(&serde_json::json!("target")),
+        "the target row is untouched"
+    );
+}
+
+/// §7 M2 `repeated_rename_is_a_no_op` — the identical migration run twice moves
+/// nothing the second time, adds no version bump and no second record; a rename
+/// *out of* an already-tombstoned type onto a different target is a 400
+/// validation_error.
+#[test]
+fn repeated_rename_is_a_no_op() {
+    let (store, _wiki, doc) = fixture(&["n1"]);
+    declare_node_type_with(&store, "Person", "email");
+    declare_node_type_with(&store, "Human", "email");
+    store
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &node_identity(&doc, "n1"),
+            &supplied(&[("email", serde_json::json!("a"))]),
+        )
+        .expect("the annotation lands");
+    store
+        .migrate_rename_ontology_type(OntologyEntity::Node, "Person", "Human")
+        .expect("the first rename commits");
+    let after_first = store.ontology_registry();
+    let records = store.ontology_migrations();
+
+    store
+        .migrate_rename_ontology_type(OntologyEntity::Node, "Person", "Human")
+        .expect("the identical repeat is a no-op, not an error");
+    assert_eq!(
+        store.ontology_registry(),
+        after_first,
+        "§6.3: the repeat bumps nothing and writes no log entry"
+    );
+    assert_eq!(
+        store.ontology_migrations(),
+        records,
+        "§6.3: the repeat appends no second record"
+    );
+    assert_eq!(
+        store
+            .list_ontology_instances("Human", 1, 100, None, None)
+            .expect("the read")
+            .1,
+        1,
+        "§6.3: no double move"
+    );
+
+    // A rename out of the tombstoned type onto a *different* target refuses.
+    store
+        .declare_ontology_type(OntologyEntity::Node, "Human2")
+        .expect("another target lands");
+    store
+        .declare_ontology_property(
+            OntologyEntity::Node,
+            "Human2",
+            "email",
+            OntologyValueType::String,
+            false,
+            None,
+        )
+        .expect("its property lands");
+    let err = store
+        .migrate_rename_ontology_type(OntologyEntity::Node, "Person", "Human2")
+        .expect_err("a tombstoned type is not an active rename source");
+    assert!(
+        matches!(
+            err,
+            gnosis::relate::SpikeError::Store(StoreError::ValidationError(_))
+        ),
+        "§6.3: renaming an already-tombstoned type is a 400: {err:?}"
+    );
+}
+
+/// §7 M2 `a_rename_never_touches_the_reserved_seven` — the native constraint set
+/// is exactly the seven before and after a rename, and the reserved names are
+/// never targets of a rename.
+#[test]
+fn a_rename_never_touches_the_reserved_seven() {
+    let (store, _wiki, doc) = fixture(&["n1"]);
+    let mut before: Vec<String> = constraint_names();
+    before.sort();
+    let mut measured: Vec<String> = native_constraint_names(&store);
+    measured.sort();
+    assert_eq!(measured, before, "§1.4: exactly the seven at open");
+
+    declare_node_type_with(&store, "Person", "email");
+    declare_node_type_with(&store, "Human", "email");
+    store
+        .declare_ontology_constraint(
+            OntologyEntity::Node,
+            "Person",
+            "email",
+            OntologyConstraintKind::Unique,
+        )
+        .expect("the old type's constraint lands");
+    store
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &node_identity(&doc, "n1"),
+            &supplied(&[("email", serde_json::json!("a"))]),
+        )
+        .expect("the annotation lands");
+    store
+        .migrate_rename_ontology_type(OntologyEntity::Node, "Person", "Human")
+        .expect("the rename commits");
+
+    let mut after: Vec<String> = native_constraint_names(&store);
+    after.sort();
+    assert_eq!(
+        after, before,
+        "§5.5: the reserved seven are byte-identical before and after a rename"
+    );
+
+    for reserved in reserved_type_names() {
+        let err = store
+            .migrate_rename_ontology_type(OntologyEntity::Node, "Human", &reserved)
+            .expect_err("a reserved name is never a rename target");
+        assert!(
+            matches!(
+                err,
+                gnosis::relate::SpikeError::Store(StoreError::ValidationError(_))
+            ),
+            "§5.5: {reserved:?} is refused as a 400 validation_error: {err:?}"
+        );
+    }
+    let mut still: Vec<String> = native_constraint_names(&store);
+    still.sort();
+    assert_eq!(still, before, "§1.4: the seven are unmoved by the refusals");
+
+    // §5.4: no route was added for the migration.
+    for (verb_path, _) in route_bijection() {
+        assert!(
+            !verb_path.to_ascii_lowercase().contains("rename"),
+            "§5.4: no ontology rename route may exist, found {verb_path:?}"
+        );
+    }
+}
+
+/// §7 M2 — a required `to` property **with a default** is materialized on the
+/// moved rows in the same statement as the re-label, so the new label is
+/// validated against complete rows and the read projects the default.
+#[test]
+fn rename_materializes_a_required_default() {
+    let (store, _wiki, doc) = fixture(&["n1"]);
+    declare_node_type_with(&store, "Person", "email");
+    store
+        .declare_ontology_type(OntologyEntity::Node, "Human")
+        .expect("the target type lands");
+    store
+        .declare_ontology_property(
+            OntologyEntity::Node,
+            "Human",
+            "email",
+            OntologyValueType::String,
+            false,
+            None,
+        )
+        .expect("the shared property lands");
+    store
+        .declare_ontology_property(
+            OntologyEntity::Node,
+            "Human",
+            "status",
+            OntologyValueType::String,
+            true,
+            Some(serde_json::json!("active")),
+        )
+        .expect("the required defaulted property lands");
+    store
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &node_identity(&doc, "n1"),
+            &supplied(&[("email", serde_json::json!("a"))]),
+        )
+        .expect("the annotation lands");
+
+    store
+        .migrate_rename_ontology_type(OntologyEntity::Node, "Person", "Human")
+        .expect("the default makes the required property satisfiable");
+
+    let (moved, total) = store
+        .list_ontology_instances("Human", 1, 100, Some(&doc.0), Some("n1"))
+        .expect("the moved read succeeds");
+    assert_eq!(total, 1);
+    assert_eq!(
+        moved[0].properties.get("status"),
+        Some(&serde_json::json!("active")),
+        "§4.3/§6.3: the required default is materialized on the moved row"
+    );
+    let body = store.ontology_registry();
+    assert!(
+        body.valid,
+        "§6.4: the materialized default satisfies the required-property check: {:?}",
+        body.errors
+    );
+}
+
+/// §7 M2 — the new type's declared constraint is checked **before** the move: a
+/// value set that would violate it refuses with a `400` naming the constraint,
+/// and nothing moves. The old type had no such constraint, so this is the
+/// add-new half's constraint doing the refusing.
+#[test]
+fn rename_refuses_values_that_violate_the_new_constraint() {
+    let (store, _wiki, doc) = fixture(&["n1", "n2"]);
+    declare_node_type_with(&store, "Person", "email");
+    declare_node_type_with(&store, "Human", "email");
+    store
+        .declare_ontology_constraint(
+            OntologyEntity::Node,
+            "Human",
+            "email",
+            OntologyConstraintKind::Unique,
+        )
+        .expect("the new constraint lands");
+    for id in ["n1", "n2"] {
+        store
+            .assign_ontology_instance(
+                OntologyEntity::Node,
+                "Person",
+                &node_identity(&doc, id),
+                &supplied(&[("email", serde_json::json!("same"))]),
+            )
+            .expect("the duplicate-free source writes land");
+    }
+    let before = store.ontology_registry();
+
+    let err = store
+        .migrate_rename_ontology_type(OntologyEntity::Node, "Person", "Human")
+        .expect_err("the moved values would violate the new unique constraint");
+    assert!(
+        matches!(
+            err,
+            gnosis::relate::SpikeError::Store(StoreError::ValidationError(_))
+        ),
+        "§5.3: the pre-check is a 400 validation_error: {err:?}"
+    );
+    assert!(
+        format!("{err:?}").contains("Human"),
+        "§6.3: the refusal names the target type/constraint: {err:?}"
+    );
+    assert_eq!(
+        store.ontology_registry(),
+        before,
+        "§6.3: the refusal writes nothing"
+    );
+    assert_eq!(
+        store
+            .list_ontology_instances("Person", 1, 100, None, None)
+            .expect("the source read")
+            .1,
+        2,
+        "§6.3: the rows did not move"
     );
 }
