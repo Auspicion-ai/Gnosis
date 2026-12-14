@@ -1475,42 +1475,47 @@ fn autg18_the_layer_is_not_a_route() {
     }
 }
 
-/// `autg19` — §8.3 / §13.1 `P-IM-44` limb (c)/(d): the bin's FIVE-move textual order, with the
-/// constructor's FIRST occurrence before the wrap, its second after it and before the hand-over, and
-/// the bind last.
+/// `autg19` — §8.3 / §13.1 `P-IM-44` limb (c)/(d): the bin's textual boot order.
+///
+/// **D-43 (2026-12-14):** the hand-over is emitted FIRST (before the provider
+/// probe/measurement and the store open) because the spawn-channel handshake is
+/// liveness-critical; the layer's ONE installation site follows the store work,
+/// and the wrap's token is re-derived from the same declared bytes. Final order:
+/// `generate → construct/validate → hand-over → (provider/store) → wrap → bind`.
 #[test]
 fn autg19_the_five_move_boot_order() {
     let bin = bin_code();
     let generate = position(&bin, "generate_declared_secret", "move 1");
     let construct_first = position(&bin, "try_from_declared_bytes", "move 2");
-    let wrap = position(&bin, "wrap_with_transport_auth", "move 3");
-    let handover = position(&bin, "write_secret_line", "move 4");
+    let handover = position(&bin, "write_secret_line", "move 3");
+    let wrap = position(&bin, "wrap_with_transport_auth", "move 4");
     let bind = position(&bin, "TcpListener::bind", "move 5");
     assert!(
         generate < construct_first,
         "§8.3: `generate` precedes `construct/validate`"
     );
     assert!(
-        construct_first < wrap,
-        "§8.3: `construct/validate` precedes `wrap` (trigger 1's refusal precedes the wrap)"
+        construct_first < handover,
+        "§8.3: `construct/validate` precedes the hand-over (trigger 1's refusal precedes the \
+         frame's write)"
     );
     assert!(
-        wrap < handover,
-        "§8.3: `wrap` precedes `hand-over` (NO token byte is written before the wrap succeeds)"
+        handover < wrap,
+        "§8.3 (D-43): `hand-over` precedes the layer's installation — the token is emitted first"
     );
-    assert!(handover < bind, "§8.3: `hand-over` precedes `bind`");
+    assert!(wrap < bind, "§8.3: the layer is installed before `bind`");
     assert_eq!(
         count_of(&bin, "try_from_declared_bytes("),
         2,
         "§4.4's in-force reading: the constructor occurs TWICE in the bin (move 2's validation and \
-         move 4's re-derivation of the hand-over's own value)"
+         the wrap's re-derivation)"
     );
     let second = bin
         .rfind("try_from_declared_bytes(")
         .expect("two occurrences");
     assert!(
-        second > wrap && second < handover,
-        "§8.3: the SECOND constructor occurrence sits after the wrap and before `write_secret_line`"
+        second > handover && second < wrap,
+        "§8.3 (D-43): the SECOND constructor occurrence sits after the hand-over and before the wrap"
     );
     assert_eq!(
         count_of(&bin, "write_secret_line("),

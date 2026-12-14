@@ -439,3 +439,41 @@ fixed `lastError` sentence, `the store's vector width does not match the provide
    the existing availability class.
 
 The engine does not patch the consumer's source; this is the adoption record.
+
+## Consumer adoption note — the transport token now arrives BEFORE the provider probe (D-43, filed 2026-12-14)
+
+**Owner: the Astrographer shell (the consumer repo).** Engine-side D-43 is
+**landed** (`src/bin/gnosis_server.rs`; `docs/specs/engine-transport-auth-spec.md`
+§8.3's D-43 marker; `docs/defects.md` §FIXED's `D-43` row). The engine's boot order
+is now:
+
+`generate → construct/validate → hand-over (write + flush) → provider probe /
+width measurement / R-3 probe → store open → boot wiring + D-41 comparison →
+layer installation (wrap) → loopback bind`.
+
+What the shell should rely on (and what it must not assume):
+
+1. **Read the token line first, without waiting for readiness.** The frame
+   (`gnosis-server: transport token: <64 hex>` + `\n`, flushed) is emitted before
+   any provider or store work. A configured, reachable but slow provider no longer
+   blocks it. Measured after the fix: ~35 ms against a stub whose `/api/tags` is
+   delayed 4 s (was: no token in 25 s).
+2. **Keep `/engine/status` as the readiness gate.** The token is not a readiness
+   signal. The engine's *status* still settles only when the boot's provider work
+   completes (`Ready`/`Degraded`, or the boot exits). The provider calls keep
+   their per-request timeout (default 30 s; `GNOSIS_SERVER_OLLAMA_TIMEOUT_MS`,
+   band `1..=600 000 ms`), so the status latency is bounded but may be seconds.
+   Polling the exempt route unchanged is still the correct gate.
+3. **Treat a post-token exit as a refusal, not a hung handshake.** If the process
+   exits non-zero after the token line, the boot refused (a store-open refusal);
+   its one-line `gnosis-server: …` stderr diagnostic says why. **Discard the
+   token** — the engine never bound. This is the amendment to §8.3's old "no token
+   on a refused boot" rule; the token's presence is no longer evidence that the
+   boot served. (An unreachable or unusable provider is **not** an exit: the boot
+   settles `Degraded` and serves, as before.)
+4. **No wire, route, frame or configuration change.** `ENGINE_ENDPOINTS`, the
+   routes, the `401` bytes, the `HealthReport` shape and the D-41 status cause and
+   503 are untouched. The only observable change is *when* the hand-over line is
+   written relative to the boot's provider/store work.
+
+The engine does not patch the consumer's source; this is the adoption record.

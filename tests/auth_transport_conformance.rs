@@ -1068,12 +1068,14 @@ fn skipped_counter() -> u32 {
 ///   call, **fallible** (`match`/`?` shape), whose `Ok` result is what the one
 ///   `axum::serve` receives; `fn router`'s `.route(` count is **18** with no auth
 ///   name anywhere in it.
-/// * **(d)** the FIVE-move textual order — §8.3's `generate` →
-///   `construct/validate` → `wrap` → `hand-over` → `bind`, with the bind last and
-///   the token-line write after the wrap (AUTH-R4-3) — **plus the constructor's
-///   own count** (A-3: `try_from_declared_bytes` occurs **twice**, exactly one of
-///   them before the wrap, the second after the wrap and before
-///   `write_secret_line`, per §4.4's block / §8.3).
+/// * **(d)** the boot's textual order — §8.3's in-force order (**D-43, 2026-12-14)
+///   is `generate` → `construct/validate` → `hand-over` → `(provider/store)` →
+///   `wrap` → `bind`, with the bind last and the token-line write before the wrap;
+///   the pre-D-43 five-move spelling (`generate` → `construct/validate` → `wrap` →
+///   `hand-over` → `bind`) is the dated record — **plus the constructor's own
+///   count** (A-3: `try_from_declared_bytes` occurs **twice**, the first before
+///   the hand-over and the second after it and before `wrap`, per §4.4's block /
+///   §8.3).
 #[tokio::test]
 async fn layer_covers_every_non_exempt_row_and_the_boot_order_is_five_moves() {
     let mut cases: u32 = 0;
@@ -1332,7 +1334,13 @@ async fn layer_covers_every_non_exempt_row_and_the_boot_order_is_five_moves() {
     );
     cases += 1;
 
-    // ---- limb (d): the FIVE-move textual order (1 case) -------------------
+    // ---- limb (d): the boot's textual order (1 case) ----------------------
+    // **D-43 (2026-12-14):** the hand-over is emitted FIRST, before the provider
+    // probe/measurement and the store open, because the spawn-channel handshake is
+    // liveness-critical. The router needs the store, so the layer's single
+    // installation site (`wrap`) follows the store work; the wrap's token is
+    // re-derived from the same declared bytes. Final order:
+    // `generate → construct/validate → hand-over → (provider/store) → wrap → bind`.
     let generate = nth_index(&bin, "generate_declared_secret", 0);
     let construct = nth_index(&bin, "try_from_declared_bytes", 0);
     let wrap = nth_index(&bin, "wrap_with_transport_auth", 0);
@@ -1343,48 +1351,53 @@ async fn layer_covers_every_non_exempt_row_and_the_boot_order_is_five_moves() {
         1,
         "§7.1: exactly ONE generation site — the bin calls the LIB's generator, never `getrandom`"
     );
-    // ---- THE CONSTRUCTOR'S OWN COUNT AND POSITION (A-3) -------------------
-    // §4.4's block / §8.3 (AUTH GREEN-STAGE FIX, 2026-09-22): the type is not
-    // `Clone`, so the bin re-derives the hand-over's value from the SAME declared
-    // bytes — the constructor occurs TWICE, **exactly one of them before the
-    // wrap**, and the second sits **after** the wrap and **before**
-    // `write_secret_line`. Positioning by the first occurrence alone (the pre-fix
-    // limb) asserted only the first half of that sentence.
+    // ---- THE CONSTRUCTOR'S OWN COUNT AND POSITION (A-3, D-43) -------------
+    // §4.4's block / §8.3: the type is not `Clone`, so the bin re-derives the
+    // wrap's value from the SAME declared bytes. The constructor occurs TWICE:
+    // move 2's validation (consumed by the hand-over) and the wrap's
+    // re-derivation, which sits **after** the hand-over and **before** the wrap.
+    // The pre-D-43 "wrap < second < hand-over" positions are superseded by D-43's
+    // hand-over-first order.
     assert_eq!(
         count_occurrences(&bin, "try_from_declared_bytes"),
         2,
-        "§4.4/§13.1 P-IM-44 (AUTH GREEN-STAGE FIX): the bin calls the constructor TWICE — move 2's \
-         validation before the wrap and move 4's re-derivation of the hand-over's own value"
+        "§4.4/§13.1 P-IM-44 (D-43): the bin calls the constructor TWICE — move 2's validation \
+         before the hand-over and the wrap's re-derivation after it"
     );
     let construct_second = nth_index(&bin, "try_from_declared_bytes", 1);
     assert!(
-        construct < wrap,
-        "§8.3 move 2 before move 3: the constructor's validation ({construct}) must precede the \
-         wrap ({wrap}) — trigger 1's drivable refusal is the CONSTRUCTOR's `Err` and it precedes \
-         the wrap"
+        construct < hand_over,
+        "§8.3 move 2 before the hand-over: the constructor's validation ({construct}) must \
+         precede the frame's write ({hand_over}) — trigger 1's drivable refusal is the \
+         CONSTRUCTOR's `Err` and it precedes the hand-over"
     );
     assert!(
-        wrap < construct_second,
-        "§4.4/§13.1 P-IM-44's *exactly once before the wrap* clause: the SECOND constructor \
-         occurrence ({construct_second}) must sit AFTER the wrap ({wrap})"
+        hand_over < construct_second,
+        "§4.4/§13.1 P-IM-44 (D-43): the SECOND constructor occurrence ({construct_second}) must \
+         sit AFTER the hand-over ({hand_over})"
     );
     assert!(
-        construct_second < hand_over,
-        "§4.4: the hand-over's re-derivation ({construct_second}) must precede the frame's write \
-         ({hand_over})"
+        construct_second < wrap,
+        "§4.4 (D-43): the wrap's re-derivation ({construct_second}) must precede the wrap \
+         ({wrap})"
     );
     assert!(
         generate < construct,
         "§8.3 move 1 before move 2: generate ({generate}) must precede construct/validate ({construct})"
     );
     assert!(
-        wrap < hand_over,
-        "§8.3 move 3 before move 4: NO token byte reaches stdout unless the wrap succeeded \
-         (wrap {wrap}, hand-over {hand_over})"
+        hand_over < wrap,
+        "§8.3 (D-43): the hand-over ({hand_over}) precedes the layer's installation ({wrap}) — the \
+         token is emitted before the router's store work completes, and the wrap is still the ONE \
+         installation site"
+    );
+    assert!(
+        wrap < bind,
+        "§3.3/§8.3: the layer must be installed BEFORE the bind (wrap {wrap} < bind {bind})"
     );
     assert!(
         hand_over < bind,
-        "§3.3/§8.3 move 4 before move 5: the hand-over must land BEFORE the bind ({hand_over} < {bind})"
+        "§3.3/§8.3: the hand-over must land BEFORE the bind ({hand_over} < {bind})"
     );
     assert_eq!(
         count_occurrences(&bin, "getrandom"),
@@ -2279,6 +2292,11 @@ async fn auth_secret_lifecycle_frame_encoding_and_triggers() {
     // `what must NOT happen` cell). The class is identified by the SEAM the arm
     // guards rather than by the message's wording — §8.2 pins the marker and the
     // class, never a wording, so a re-wording must not fail this limb.
+    // **D-43 (2026-12-14):** "stdout gets NOTHING further" is asserted over the
+    // AUTH arms only. A refusal that now occurs AFTER a successful hand-over (a
+    // provider failure or a store-open refusal) keeps the already-emitted token
+    // line by design (§8.3's D-43 marker); `tests/d43_handshake_order.rs::d43g03`
+    // is that consequence's witness.
     let bin = bin_src();
     let lines: Vec<&str> = bin.lines().collect();
     let bind_line = lines
