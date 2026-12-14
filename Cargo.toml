@@ -252,3 +252,12 @@ path = "src/lib.rs"
 # closed set stays FIVE; `P-TP-6`'s witness needs no edit) and its one dependency
 # line resolves to the already-locked `0.2.17` (§2.8/§7.1), so no new source and
 # no version move joins the graph.
+
+# --- Build-budget profile ---------------------------------------------------
+# Full dev debuginfo makes every linked binary ~0.5-0.7 GB (the suite has 60+
+# test binaries over the relate/arrow/parquet/tantivy/openssl stack), and
+# Cargo's build dir keeps one such binary per build generation. `debug = 1`
+# (line tables) keeps file:line backtraces while cutting the target size
+# several-fold. A periodic `scripts/sweep-target.sh` prunes the rest.
+[profile.dev]
+debug = 1
