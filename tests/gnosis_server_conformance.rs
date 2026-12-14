@@ -81,6 +81,10 @@ fn retrieval_trio_errors() -> Vec<StoreError> {
         StoreError::EngineError,
         StoreError::TraceUnavailable,
         StoreError::EmbeddingUnavailable,
+        StoreError::EmbeddingDimensionMismatch {
+            stored: 16,
+            provider: 768,
+        },
         StoreError::VectorIndexUnavailable,
         StoreError::LexicalIndexUnavailable,
         StoreError::RerankerUnavailable,
@@ -233,6 +237,13 @@ fn server_status_maps_retrieval_trio_variants() {
         (StoreError::EngineError, 502),
         (StoreError::TraceUnavailable, 502),
         (StoreError::EmbeddingUnavailable, 503),
+        (
+            StoreError::EmbeddingDimensionMismatch {
+                stored: 16,
+                provider: 768,
+            },
+            503,
+        ),
         (StoreError::VectorIndexUnavailable, 503),
         (StoreError::LexicalIndexUnavailable, 503),
         (StoreError::RerankerUnavailable, 503),

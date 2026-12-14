@@ -936,6 +936,7 @@ enum only — never invented:
 | `HopLimitExceeded` | FS-11 | `"hop_limit_exceeded"` |
 | `CycleDetected` | FS-12 | `"cycle_detected"` |
 | `EmbeddingUnavailable` | FS-13 | `"embedding_unavailable"` |
+| `EmbeddingDimensionMismatch { stored, provider }` | (R-1; no `FS-n` yet) | `"embedding_dimension_mismatch"` |
 | `VectorIndexUnavailable` | FS-14 | `"vector_index_unavailable"` |
 | `LexicalIndexUnavailable` | FS-15 | `"lexical_index_unavailable"` |
 | `RerankerUnavailable` | FS-16 | `"reranker_unavailable"` |
@@ -990,6 +991,16 @@ regardless of the carried message.
 pub fn from_wire(code: &str, message: Option<&str>) -> Option<StoreError>
 ```
 
+***(D-41 IN-FORCE COUNT, 2026-12-14 — the map is **23 rows** and the enum is **23
+variants** = **22 unit + `ValidationError(String)`**: `EmbeddingDimensionMismatch {
+stored, provider }` is the 23rd, added by D-41. `wire_code()` has 23 arms;
+`code_table()` has 23 rows; `from_wire` is bijective over the **22** unit variants
+— the width-carrying `"embedding_dimension_mismatch"` is reconstructed from its
+**canonical message** (`StoreError::dimension_mismatch_message`/`parse_…`, the
+exact inverse of its `Display`), so an absent or non-canonical message is `None`
+— plus `validation_error`-with-a-message. Every `21`/`22`-family sentence below is
+the D-D1-era dated record; none is a live count after this marker.)***
+
 Maps the canonical code → the unit variant; for `"validation_error"` uses
 `message` (required) → `ValidationError(msg.into())`; returns `None` for any
 non-canonical / unknown / foreign code. Bijective for the **21** unit variants, plus `validation_error` paired with a message — i.e. over the enum's **22** variants (**21 unit + `ValidationError(String)`**) ***(DOC-REVIEW gate (D-D1), gate 8, 2026-09-22 — THE HEADLINE COUNT IS CORRECTED HERE BECAUSE THE MARKER THAT FOLLOWS CONTRADICTS ITS OWN ARITHMETIC: this cell said *"Bijective for the **22** unit variants"*, and the marker beside it headlines *"The in-force count is **22 unit**"*, while quoting — correctly — the landed reverse lookup's own words *"Bijective for the 21 unit variants and for `validation_error` paired with a message"* (`src/wire/error.rs:53`, re-read by this pass). The landed enum is **22 variants total = 21 UNIT variants + `ValidationError(String)`** (`src/store/mod.rs:1198-1269`; the proofreader's measurement, re-read by this pass), so there is **no reading under which the unit set is 22**. **What moves:** the headline only — *"22 unit"* ⇒ *"21 unit + the message-carrying variant"*; **the code's own doc-comment drift** (`src/wire/error.rs:53` still says *"21 unit variants"* while the enum has 21 unit variants after the fold — that text is the LANDED spelling and is **not** stale; the stale figure was this cell's gloss) is outside this role's wall and needs no edit. **Everything else in this cell stands:** the `None`-for-unknown-code rule, the `validation_error`-with-a-message pairing, the totality, and every status/code; `code_table()`'s **22** rows and the `wire_code()` arm set (`src/wire/error.rs:20-48`) agree with the corrected count, and §11's catalogue is **22 rows**. **No register row, §11 row, count elsewhere, route or code moves by this correction.**)*** ***(D-D1 INSTALL-SITE AMENDMENT (BLIND-GREENS COUNT FIX), 2026-09-22 — THE LIVE COUNT WAS STALE AND IS CORRECTED: this read *"Bijective for the **21** unit variants"* (kept verbatim as this cell's dated record, and it is the wording the blind-greens pass filed). The in-force count is **22 unit**, because the fold's `PersistenceUnavailable` is a unit variant and the enum is 22 variants total = **22 unit + `ValidationError(String)`**; the LANDED reverse lookup is the authority and states the same count in its own text (`src/wire/error.rs:53`, `from_wire`'s doc: *"Bijective for the 21 unit variants and for `validation_error` paired with a message"* — **21 + the one message-carrying variant = the enum's 22**), and the `wire_code()` arm set is `src/wire/error.rs:20-48` = **22 arms**, the 21 unit variants plus the message-carrying one; `code_table()`'s **22** rows agree. Nothing else in this cell moves: the `validation_error`-with-a-message pairing, the `None`-for-unknown-code rule, the totality, and every status/code stay element-wise unchanged, and no wire code is renamed or remapped by this correction.***)*** ***(PROOFREADER gate (D-D1), 2026-09-22 — THE MARKER IMMEDIATELY ABOVE CORRECTS THE **LIVE COUNT** BUT MIS-STATES WHICH COUNT: its own arithmetic contradicts its headline, and the landed enum settles it. **Measured this pass:** `src/store/mod.rs:1198-1269`'s landed `StoreError` is **22 variants total = 21 UNIT variants + `ValidationError(String)`** (the 20 pre-fold unit variants plus the fold's `PersistenceUnavailable`), so there is **no reading under which the unit set is 22**. The marker's own quotation of the landed reverse lookup states the correct split verbatim — *"Bijective for the 21 unit variants and for `validation_error` paired with a message"* (`src/wire/error.rs:53`) — while its headline reads *"The in-force count is **22 unit**"* and then glosses *"22 variants total = **22 unit + `ValidationError(String)`**"*, i.e. 23. **In force, stated once: the enum is `22` variants total = `21` unit + `1` message-carrying; `from_wire` is bijective over the **21** unit variants plus `validation_error`-with-a-message; `code_table()` is `22` rows; `wire_code()` is `22` arms.** The superseded *"22 unit"* headline is kept verbatim above as its dated record. **What this correction does NOT change:** the §11 map's `21 ⇒ 22` row-count reading, the 22nd row's code/status/meaning, the pairwise-disjointness assertion, and every cap, id, tag and row; it re-opens no adjudication — it settles arithmetic only.***)***
@@ -1013,7 +1024,7 @@ other occurrence**: the surviving pre-fold counts here are `21`-family (`:857`,
 
 ```rust
 pub struct WireCodeRow { pub code: &'static str, pub variant_name: &'static str, pub display: &'static str }
-pub fn code_table() -> &'static [WireCodeRow]; // the 22 rows above, for docs/tests (21 pre-fold rows ⇒ 22 after the fold; the 21 is the dated record, the 22 is in force)
+pub fn code_table() -> &'static [WireCodeRow]; // the 23 rows above, for docs/tests (D-D1's 22nd + D-41's 23rd; the 21/22 are the dated records)
 ```
 
 **Fail-state / throw patterns for `wire_code`:** no internal failure; it is a
@@ -1522,6 +1533,7 @@ agree on. The **which-variant-fires** ruling for the retrieval surface is §16.*
 | `"community_not_found"` | `CommunityNotFound` | 404 | FS-25 |
 | `"sub_task_dag_failed"` | `SubTaskDagFailed` | 500 | FS-26 |
 | `"persistence_unavailable"` | `PersistenceUnavailable` | **503** | **the durable write failed: the commit did NOT land, the previous revision is intact, and the outcome is SAFE-TO-RETRY** (the fold's 22nd row — rationalization from `docs/specs/durable-store-spec.md` §2.14, **not** an `FS-n`: the canonical taxonomy read this pass **ends at FS-26**, and the upstream ask to add a matching fail-state entry is that spec's §5.5 item 5) |
+| `"embedding_dimension_mismatch"` | `EmbeddingDimensionMismatch { stored, provider }` | **503** | **D-41 (2026-12-14): the persisted store's vector width does not match the provider's** — the provider answered a well-formed vector of another width (the store's ANN index was created at `stored`; the provider returns `provider`). Both widths ride the error frame's `message` ("embedding dimension mismatch: stored vector width 16, provider width 768"); distinct from FS-13's unreachable/refusing provider, which keeps `embedding_unavailable`. Rationalization: the width law (R-1) of `docs/specs/provider-capability-spec.md`; the status side is the fourth fixed `lastError` literal (below) |
 
 **The 22nd row's meaning, pinned so the table is not read as a bare code (from the source contract, §2.14 clause 5):**
 **(i) a 503 `persistence_unavailable` on a mutating request means NOTHING LANDED** — the previous revision is intact,
@@ -1539,6 +1551,21 @@ availability class (FS-8, FS-13…FS-16), 502 is the *"upstream produced a malfo
 is preserved:** `"persistence_unavailable"` is pairwise distinct from all 21 pre-existing codes and from the five
 transport decode codes (`docs/specs/p2-gnosis-server.md` §5.5), so §5.5's disjointness row is **re-read at 22** and
 stays true.
+
+**⚠️ DECISION FOLD, SECOND GROWTH (2026-12-14) — D-41 appends the map's 23rd row.** The consumer's engine-side report
+**D-41** measured a false cause: a persisted-vector **dimension mismatch** (a durable store created at width 16,
+reopened against a provider measuring 768) rendered as *"the configured embedding provider is unreachable"* because
+`check_provider_vector` returned `EmbeddingUnavailable` and U14's runtime latch turns that variant into the
+unreachable sentence — so an operator re-provisions providers/stores blindly. The fix names the outcome and keeps the
+two causes apart: **`EmbeddingDimensionMismatch { stored, provider }` ⇒ 503
+`"embedding_dimension_mismatch"`**, both widths in the `message`, while `EmbeddingUnavailable` stays the
+genuinely-unreachable/refusing (and R-2-unusable) class. The map is therefore **23 rows**, `code_table()` is **23**
+and the enum is **23 variants** (22 unit + `ValidationError(String)`); the reverse lookup reconstructs the new
+variant from its canonical message (the frame shape is unchanged). The `22`-row sentence above is the dated record of
+the fold's own state. **Status side:** the fourth fixed `lastError` literal
+`"the store's vector width does not match the provider's"` (precedence: invalid ontology > width mismatch >
+unusable > unreachable), `vector:false`, `embedding:true`, `state:"Degraded"`; a matching-width store/provider still
+reads `Ready`. **V-8's body keys do not move** (§12).
 
 ---
 
@@ -1703,6 +1730,19 @@ and every other clause above stand as the record.)***
 > `health`) downgrades an invalid registry to `state:"Degraded"`. The V-8.1/V-8.2
 > blocks above also carry the D-D1 `durability` key their landed form had, so
 > they are the live contract again.
+
+> **D-41 AMENDMENT (2026-12-14) — THE FOURTH `lastError` LITERAL; NO BODY KEY MOVES.**
+> A persisted-store/provider vector-width mismatch adds the fixed sentence
+> `"the store's vector width does not match the provider's"` (cause precedence:
+> invalid ontology > width mismatch > unusable > unreachable), with
+> `state:"Degraded"`, `vector:false`, `embedding:true`. The fixed-literal set grows
+> **three → four** (`props_auth`'s admission list, `engine-transport-auth-spec.md`
+> §2.6 and the live key/value assertions move in the same unit). **V-8's structure
+> and every body key are unchanged** — no V-8.x JSON block is added or edited,
+> because the mismatch instance is the existing `Degraded` shape with a different
+> `lastError` value; the only literal assertion that moves is the set membership
+> above (and the new live cell
+> `tests/blind_provider_capability_greens.rs::l_d41_persisted_width_mismatch_is_named_not_unreachable`).
 
 - **Reachability (pinned, no invention).** V-8 is a **codec** vector: it is the exact projection of the
   **fixture's** `EngineStatus` mask; before U3 the fixture's mask was producible only by construction/
@@ -2441,3 +2481,45 @@ steps are an array (empty when the walk resolved nothing).
   conformance test (`tests/wire_shape.rs`) pins it so it cannot drift silently.
 - If a future contract version elects the camelCase/flattened wire, it must move
   the P1a/A2/U4 goldens, the shell's decoder and this section in one unit.
+
+---
+
+## 18. The dimension-mismatch outcome and its status cause (D-41 closure, 2026-12-14)
+
+The consumer's engine-side report **D-41** measured that a persisted-vector
+**dimension mismatch** rendered as *"the configured embedding provider is
+unreachable"*. Two causes were collapsed: `check_provider_vector` returned
+`EmbeddingUnavailable` for a width mismatch, and U14's runtime latch turns that
+variant into the unreachable sentence — an operator re-provisions providers and
+stores blindly. The closure, element by element:
+
+- **The outcome.** `StoreError::EmbeddingDimensionMismatch { stored, provider }`
+  ⇒ §11 **503** `"embedding_dimension_mismatch"`; `Display` is
+  `embedding dimension mismatch: stored vector width <stored>, provider width
+  <provider>`. `check_provider_vector` returns it on a **width** mismatch;
+  non-finite/zero-norm vectors keep `EmbeddingUnavailable` (R-2's unusable
+  class). `EmbeddingUnavailable` therefore stays the genuinely
+  unreachable/refusing (and unusable) provider only.
+- **The status.** A **fourth** additive `Degraded` cause
+  (`set_status_incompatible(bool)`) projects `state:"Degraded"`, `vector:false`,
+  `embedding:true`, `lastError:"the store's vector width does not match the
+  provider's"`. Precedence: invalid ontology > width mismatch > unusable >
+  unreachable. `embed_with_latch` never flips the unreachable latch on the new
+  variant (a width mismatch cannot even reach it: the guard runs after a
+  successful provider call); a later successful embed never clears the
+  incompatible cause (it is structural).
+- **The boot detection.** At the durable open the adapter reads the **persisted**
+  vector index's width from relate's own catalog (`SHOW INDEXES … RETURN
+  options`, `indexConfig.vector.dimensions` — the authority the ANN scan
+  enforces) and adopts it as the store width; the boot compares it with the
+  provider width the probe measured. On a mismatch the boot is **served** as the
+  `Degraded` status above (not refused: the store's non-vector surface is intact
+  and the status/error is the diagnosable surface the consumer asked for), and
+  the vector leg refuses with the named 503. A store without the index (fresh)
+  or without a recorded dimension uses the caller's width; a provider whose
+  width probe failed is not compared (no fabricated mismatch).
+- **What did not move.** The frame shape (`{code, message}`), every V-8 body key
+  and JSON block, the transport decode codes, the routes, `ENGINE_ENDPOINTS`, the
+  document CRUD path and the ontology surface. The map grew **22 → 23 rows**,
+  `code_table()` **22 → 23**, the enum **22 → 23 variants** (22 unit +
+  `ValidationError`), and the fixed status-literal set **3 → 4**.

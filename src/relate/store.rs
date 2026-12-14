@@ -103,6 +103,13 @@ pub struct RelateStore {
     /// two causes carry their own fixed `lastError` literal; a derived flag,
     /// never data (the `durability` shape, `P-SM-16`).
     status_unusable: std::sync::atomic::AtomicBool,
+    /// **D-41 — the fourth, additive `Degraded` cause:** the store's persisted
+    /// vector width differs from the provider's measured width (the wire
+    /// `embedding_dimension_mismatch`, 503). One-way for the process: a width
+    /// mismatch is a structural fact (the index is created once), so a later
+    /// successful embed never clears it — only re-provisioning the store or the
+    /// provider at the other width can. A derived flag, never data.
+    status_incompatible: std::sync::atomic::AtomicBool,
     /// O1 — the ontology registry's `ontologyVersion` (0 until a declaration
     /// lands in O2). Loaded from the `:Meta` registry node at open, so the read
     /// surface never scans the graph.
@@ -404,6 +411,7 @@ impl RelateStore {
             fail_next_commit: std::sync::atomic::AtomicBool::new(false),
             status_degraded: std::sync::atomic::AtomicBool::new(false),
             status_unusable: std::sync::atomic::AtomicBool::new(false),
+            status_incompatible: std::sync::atomic::AtomicBool::new(false),
             ontology_version: std::sync::atomic::AtomicU64::new(
                 crate::ontology::INITIAL_ONTOLOGY_VERSION,
             ),
@@ -436,6 +444,7 @@ impl RelateStore {
             fail_next_commit: std::sync::atomic::AtomicBool::new(false),
             status_degraded: std::sync::atomic::AtomicBool::new(false),
             status_unusable: std::sync::atomic::AtomicBool::new(false),
+            status_incompatible: std::sync::atomic::AtomicBool::new(false),
             ontology_version: std::sync::atomic::AtomicU64::new(
                 crate::ontology::INITIAL_ONTOLOGY_VERSION,
             ),
@@ -4558,13 +4567,25 @@ impl RelateStore {
     /// U13b / R-1 + R-2 — **the usability law** at this store's configured
     /// width (`RelateEngine::dim`). A provider-produced vector enters the graph
     /// or the ANN only if its length equals the width and every coordinate is
-    /// finite with a non-zero norm; anything else is the named
-    /// `StoreError::EmbeddingUnavailable` (FS-13, 503) — never a silent empty
-    /// `Ok`, never a panic. This is the one predicate every boundary calls
-    /// (`set_node_embedding`, the served CRUD embed loop, `embed_query`, and
-    /// the façade's `vector_search`), so the rule cannot drift per site.
+    /// finite with a non-zero norm; anything else is a named `StoreError` — never
+    /// a silent empty `Ok`, never a panic. **D-41:** a length mismatch is
+    /// `EmbeddingDimensionMismatch { stored, provider }` (both widths named);
+    /// non-finite/zero-norm stays `EmbeddingUnavailable` (the unusable class).
+    /// This is the one predicate every boundary calls (`set_node_embedding`, the
+    /// served CRUD embed loop, `embed_query`, and the façade's `vector_search`),
+    /// so the rule cannot drift per site.
     pub fn ensure_usable_embedding(&self, vector: &[f32]) -> SpikeResult<()> {
-        check_provider_vector(vector, self.engine.dim()).map_err(SpikeError::Store)
+        match check_provider_vector(vector, self.engine.dim()) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                // D-41: a width mismatch is the store/provider incompatibility
+                // cause — never the reachability latch (the provider answered).
+                if matches!(e, StoreError::EmbeddingDimensionMismatch { .. }) {
+                    self.set_status_incompatible(true);
+                }
+                Err(SpikeError::Store(e))
+            }
+        }
     }
 
     /// Set one node's embedding (the phase-4 facade's `swap_snapshot` path).
@@ -4576,8 +4597,9 @@ impl RelateStore {
     ) -> SpikeResult<()> {
         // U13b / R-1 + R-2: the width/finite/non-zero law runs **before** any
         // write, so a provider-produced vector that fails it names the outcome
-        // (`EmbeddingUnavailable`) instead of being stored verbatim or reaching
-        // relate's coercion as an anonymous 502.
+        // (`EmbeddingDimensionMismatch` for a width, `EmbeddingUnavailable` for
+        // R-2) instead of being stored verbatim or reaching relate's coercion as
+        // an anonymous 502.
         self.ensure_usable_embedding(vector)?;
         let mut c = self.engine.connection()?;
         let mut p = BTreeMap::new();
@@ -6922,7 +6944,7 @@ impl RelateStore {
             QueryMode::Vector => {
                 let provider =
                     provider.ok_or(SpikeError::Store(StoreError::EmbeddingUnavailable))?;
-                let qvec = embed_query(self, query, options, provider, self.engine.dim()).await?;
+                let qvec = embed_query(self, query, options, provider).await?;
                 // §4.5.3a.3: `binaryFirstPass` takes the coarse-to-fine path —
                 // Hamming over the `binary` field narrows the pool, then the full
                 // cosine re-ranks it. The default path is unchanged.
@@ -6972,7 +6994,7 @@ impl RelateStore {
                 // The landed hybrid degrades the vector leg to empty when the
                 // provider is absent; it is not a query failure.
                 if let Some(p) = provider {
-                    let qvec = embed_query(self, query, options, p, self.engine.dim()).await?;
+                    let qvec = embed_query(self, query, options, p).await?;
                     let dense = if options.binary_first_pass == Some(true) {
                         self.engine.vector_binary_first_pass(
                             wiki_str,
@@ -7340,6 +7362,26 @@ impl RelateStore {
             .store(unusable, std::sync::atomic::Ordering::Release);
     }
 
+    /// **D-41 — the fourth, additive `Degraded` cause:** the store's persisted
+    /// vector width differs from the provider's. Set at the durable boot (the
+    /// persisted index width vs the measured provider width) and at the
+    /// embedding boundary when a provider vector's length differs from the
+    /// store's width. It is **never** set by, or cleared by, a provider
+    /// reachability outcome: a width mismatch is structural, so it outranks
+    /// `Unusable`/`Unreachable` in `status_last_error` and a successful embed
+    /// does not clear it.
+    pub fn set_status_incompatible(&self, incompatible: bool) {
+        self.status_incompatible
+            .store(incompatible, std::sync::atomic::Ordering::Release);
+    }
+
+    /// **D-41 — the store's vector width** (the persisted index's width on a
+    /// durable store; the configured width in memory). The boot compares it with
+    /// the provider's measured width.
+    pub fn vector_dim(&self) -> usize {
+        self.engine.dim()
+    }
+
     /// U14 — the **runtime reachability** latch at the adapter's provider
     /// crossing. A provider embed that fails with `EmbeddingUnavailable`
     /// (FS-13: unreachable/refused/timed-out) marks the configured provider
@@ -7353,7 +7395,10 @@ impl RelateStore {
     /// statement about the last request), so a later success must not erase it.
     /// R-1/R-2 rejections (a provider that answered with an unusable vector) do
     /// not move this latch either — the provider is reachable; the request still
-    /// refuses with FS-13 at the boundary.
+    /// refuses at the boundary. **D-41:** a width mismatch is
+    /// `EmbeddingDimensionMismatch`, not `EmbeddingUnavailable`, so it cannot
+    /// flip the unreachable latch even by accident; the boundary raises the
+    /// distinct `Incompatible` cause instead (`set_status_incompatible`).
     pub(crate) async fn embed_with_latch(
         &self,
         provider: &dyn EmbeddingProvider,
@@ -7373,15 +7418,23 @@ impl RelateStore {
         }
     }
 
-    /// The one authority for the `Degraded` sentence. Cause precedence: the
-    /// invalid ontology registry (O5 §6.5, an inconsistent registry blocks every
-    /// instance write and needs a repair) over `Unusable` (a wired provider that
-    /// cannot embed) over `Unreachable` (a configured provider that does not
-    /// answer); `None` on a non-degraded store. The three literals are fixed and
-    /// byte-stable (`V-8.2`/`V-8.3` + O5's third sentence).
+    /// The one authority for the `Degraded` sentence. Cause precedence (D-41):
+    /// the invalid ontology registry (O5 §6.5, an inconsistent registry blocks
+    /// every instance write and needs a repair) over **`Incompatible`** (the
+    /// store's persisted vector width differs from the provider's — structural,
+    /// so it never clears) over `Unusable` (a wired provider that cannot embed)
+    /// over `Unreachable` (a configured provider that does not answer); `None` on
+    /// a non-degraded store. The four literals are fixed and byte-stable
+    /// (`V-8.2`/`V-8.3`, O5's third sentence and D-41's fourth).
     pub fn status_last_error(&self) -> Option<String> {
         if self.ontology_invalid() {
             return Some("the ontology registry is invalid".to_string());
+        }
+        let incompatible = self
+            .status_incompatible
+            .load(std::sync::atomic::Ordering::Acquire);
+        if incompatible {
+            return Some("the store's vector width does not match the provider's".to_string());
         }
         let unusable = self
             .status_unusable
@@ -7405,10 +7458,13 @@ impl RelateStore {
         let unusable = self
             .status_unusable
             .load(std::sync::atomic::Ordering::Acquire);
+        let incompatible = self
+            .status_incompatible
+            .load(std::sync::atomic::Ordering::Acquire);
         // O5 §6.5: `valid:false` never reads `Ready`; the producer (not the
         // faithful `health` projection) performs the downgrade.
         let ontology_invalid = self.ontology_invalid();
-        let not_usable = degraded || unusable || ontology_invalid;
+        let not_usable = degraded || unusable || incompatible || ontology_invalid;
         EngineStatus {
             state: if not_usable {
                 EngineState::Degraded
@@ -7880,13 +7936,26 @@ fn validate_rag_options(query: &str, options: &RagQueryOptions) -> SpikeResult<(
     Ok(())
 }
 
-/// R-1 + R-2 (U13b) — the one width/usability predicate. `width == 0` with an
-/// empty vector is rejected by the norm term, so the zero-length provider is R-1
-/// with `len == 0` on every non-zero store and R-2 on a (never-configured) zero
-/// store. Non-finite and all-zero are the same named outcome as a width
-/// mismatch: the provider produced something the vector leg cannot use.
+/// R-1 + R-2 (U13b, D-41) — the one width/usability predicate. `width == 0` with
+/// an empty vector is rejected by the norm term, so the zero-length provider is
+/// R-1 with `len == 0` on every non-zero store and R-2 on a (never-configured)
+/// zero store.
+///
+/// **D-41:** a **width** mismatch is the distinct
+/// `StoreError::EmbeddingDimensionMismatch { stored, provider }` (both widths
+/// named), because "the provider is unreachable" is a false cause for a
+/// reachable provider whose width disagrees with the store's persisted vector
+/// index. Non-finite and all-zero vectors keep the **existing** R-2 mapping —
+/// `EmbeddingUnavailable` (the unusable class) — so the two causes stay
+/// distinguishable on the wire.
 pub(crate) fn check_provider_vector(vector: &[f32], width: usize) -> Result<(), StoreError> {
-    if vector.len() != width || vector.iter().any(|v| !v.is_finite()) {
+    if vector.len() != width {
+        return Err(StoreError::EmbeddingDimensionMismatch {
+            stored: width,
+            provider: vector.len(),
+        });
+    }
+    if vector.iter().any(|v| !v.is_finite()) {
         return Err(StoreError::EmbeddingUnavailable);
     }
     let norm2: f64 = vector.iter().map(|v| (*v as f64) * (*v as f64)).sum();
@@ -7901,7 +7970,6 @@ async fn embed_query(
     query: &str,
     options: &RagQueryOptions,
     provider: &dyn EmbeddingProvider,
-    width: usize,
 ) -> SpikeResult<Vec<f32>> {
     let text = if options.hyde == Some(true) {
         format!("{query} relevant passage")
@@ -7914,7 +7982,9 @@ async fn embed_query(
     let vector = store.embed_with_latch(provider, &text).await?;
     // R-1/R-2 at the query planner's one ingest point (vector mode, the hybrid
     // dense leg, and `hyde` alike): a bad provider vector never reaches the ANN.
-    check_provider_vector(&vector, width)?;
+    // D-41: the boundary also raises the additive `Incompatible` status cause on
+    // a width mismatch.
+    store.ensure_usable_embedding(&vector)?;
     Ok(vector)
 }
 

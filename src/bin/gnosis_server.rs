@@ -1535,6 +1535,10 @@ async fn main() {
     let mut wired: Option<Arc<dyn EmbeddingProvider>> = None;
     let mut unreachable = false;
     let mut unusable = false;
+    // D-41: the provider width is only known when the boot's probe actually
+    // measured it (a reachable-but-unwilling provider keeps the fallback width,
+    // and comparing against a fallback would fabricate a mismatch).
+    let mut measured_provider_dim: Option<usize> = None;
     let mut dim = BOOT_FALLBACK_DIM;
     if let Some(probe) = OllamaProvider::from_env() {
         if probe.is_available().await {
@@ -1546,9 +1550,8 @@ async fn main() {
             // until a later boot measures it. No vector is written from a failed
             // boot-time probe, so this cannot poison the ANN.
             if store_path.is_some() {
-                dim = provider_dimension(provider.as_ref())
-                    .await
-                    .unwrap_or(BOOT_FALLBACK_DIM);
+                measured_provider_dim = provider_dimension(provider.as_ref()).await;
+                dim = measured_provider_dim.unwrap_or(BOOT_FALLBACK_DIM);
                 // U13b / R-3 + C-4: the usability probe runs **only** where the
                 // width was provider-measured (the durable boot) and costs
                 // **exactly two** embeds (the boot's provider-call budget goes
@@ -1613,7 +1616,29 @@ async fn main() {
         None if unreachable => boot_wiring(BootProvider::Unreachable),
         None => boot_wiring(BootProvider::Absent),
     };
-    if unusable {
+    // **D-41 — the boot's persisted-width detection.** A durable store keeps the
+    // vector index it was created with (`IF NOT EXISTS` never re-dimensions it),
+    // so the store's real width was read from relate's catalog at open; compare it
+    // with the provider width the probe measured. A mismatch is served
+    // **`Degraded`** with the fourth fixed sentence (`the store's vector width
+    // does not match the provider's`), `embedding:true`/`vector:false`, and the
+    // vector leg refuses at the embedding boundary with 503
+    // `embedding_dimension_mismatch` naming both widths — deliberately served
+    // rather than refused at boot, because the store's non-vector surface is
+    // intact and the operator needs the status/error to see *why* (the
+    // consumer's diagnosability ask); a boot refusal would hide it behind a dead
+    // process. The provider was NOT unreachable, so the unreachable latch stays
+    // unset.
+    let incompatible =
+        measured_provider_dim.is_some_and(|provider_width| store.vector_dim() != provider_width);
+    if incompatible {
+        // The store serves its non-vector surface, and the readiness gate is set
+        // as the boot resolved it (Ready) so a vector/hybrid request reaches the
+        // embedding boundary and gets the **named** mismatch; the latch alone
+        // makes the status projection Degraded.
+        store.set_engine_state(state);
+        store.set_status_incompatible(true);
+    } else if unusable {
         // R-3's cause: the provider IS wired (so `embedding:true`) but its
         // vectors are unusable (so `vector:false` and the distinct sentence).
         store.set_status_unusable(true);

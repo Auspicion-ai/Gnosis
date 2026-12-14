@@ -489,6 +489,13 @@ fn s6_retrieval_trio_status_mapping() {
         (StoreError::EngineError, 502),
         (StoreError::TraceUnavailable, 502),
         (StoreError::EmbeddingUnavailable, 503),
+        (
+            StoreError::EmbeddingDimensionMismatch {
+                stored: 16,
+                provider: 768,
+            },
+            503,
+        ),
         (StoreError::VectorIndexUnavailable, 503),
         (StoreError::LexicalIndexUnavailable, 503),
         (StoreError::RerankerUnavailable, 503),

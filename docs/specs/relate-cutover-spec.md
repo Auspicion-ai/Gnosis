@@ -1676,3 +1676,53 @@ control (it is true before and after the change by construction).
 4. A transient failure between two requests is visible only at the status read
    (the latch), not in the failing request's response beyond its FS-13 error —
    the same observable the contract already pins.
+
+## 27. D-41 landed (2026-12-14) — the width mismatch is named; §25/§26 amended
+
+**A persisted-width mismatch no longer reads as "provider unreachable".** D-41 names
+the store/provider width disagreement and keeps it apart from FS-13's reachability
+cause. This section amends §25's R-1 outcome row and §26's latch table; the rest of
+both sections stands.
+
+### 27.1 The outcome (supersedes §25.1's R-1 cell and §25.2's option-A wording)
+
+| Rule | Boundary | Outcome |
+| --- | --- | --- |
+| **R-1 width law** | `set_node_embedding`; the served CRUD update's embed loop; `embed_query`; `PortStore::vector_search` | **`StoreError::EmbeddingDimensionMismatch { stored, provider }`** (503 `embedding_dimension_mismatch`, both widths in the `message`) — no write, no ANN scan, no silent empty `Ok` |
+| **R-2 finite/non-zero** | the same four sites | unchanged: `EmbeddingUnavailable` (the unusable class) |
+| **FS-13 unreachable/refused** | the provider call (`embed_with_latch`) | unchanged: `EmbeddingUnavailable`, the unreachable sentence |
+
+### 27.2 The latch (§26 amended)
+
+`embed_with_latch` flips the **unreachable** latch only on `EmbeddingUnavailable`
+(unchanged). The `check_provider_vector` guard raises a **fourth, additive** cause,
+`set_status_incompatible(true)`, on a width mismatch: `state:"Degraded"`,
+`vector:false`, `embedding:true`, `lastError:"the store's vector width does not
+match the provider's"`. Precedence: invalid ontology > width mismatch > unusable >
+unreachable. The incompatible cause is **sticky** (the index width is structural; a
+later successful embed never clears it), and `embed_with_latch` never sets it (a
+mismatch is detected after a successful provider call).
+
+### 27.3 The boot detection
+
+The durable open reads the **persisted** vector index's width from relate's own
+catalog — `SHOW INDEXES … RETURN options`, `indexConfig.vector.dimensions`, the
+authority the ANN scan enforces — and adopts it as the store's width
+(`RelateEngine::dim`). The boot compares it with the provider width measured by
+`provider_dimension`; on a mismatch the boot is **served** `Degraded` (the
+incompatible latch) rather than refused — the non-vector surface is intact and the
+status/error is the diagnosable surface D-41 asks for — and the vector leg refuses
+with the named 503. No second width record is written to the graph, so there is no
+artifact to drift from the index. A fresh store (no index) or an index without a
+recorded dimension uses the caller's width; a failed width probe is not compared
+(no fabricated mismatch). The served-path wiring is
+`src/bin/gnosis_server.rs` (the `incompatible` branch: set the boot state, then the
+latch).
+
+### 27.4 What did not move
+
+The provider probe (durable-only, two embeds), R-2, FS-13's cause and sentence, the
+routes, §11's status bytes other than the new row, `ENGINE_ENDPOINTS`, the CRUD and
+ontology surfaces, and V-8's body keys. The map/codes/enum counts and the fixed
+status-literal set move (22 → 23 and 3 → 4); witnesses are §25.5's list plus the
+four `d41_*` cells, `relate_wire`'s named-503 cell and the live durable-reopen cell.

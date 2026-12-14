@@ -53,6 +53,10 @@ fn all_store_errors() -> Vec<StoreError> {
         StoreError::EngineError,
         StoreError::TraceUnavailable,
         StoreError::EmbeddingUnavailable,
+        StoreError::EmbeddingDimensionMismatch {
+            stored: 16,
+            provider: 768,
+        },
         StoreError::VectorIndexUnavailable,
         StoreError::LexicalIndexUnavailable,
         StoreError::RerankerUnavailable,
@@ -90,6 +94,7 @@ const WIRE_CODES: &[(&str, &str)] = &[
     ("HopLimitExceeded", "hop_limit_exceeded"),
     ("CycleDetected", "cycle_detected"),
     ("EmbeddingUnavailable", "embedding_unavailable"),
+    ("EmbeddingDimensionMismatch", "embedding_dimension_mismatch"),
     ("VectorIndexUnavailable", "vector_index_unavailable"),
     ("LexicalIndexUnavailable", "lexical_index_unavailable"),
     ("RerankerUnavailable", "reranker_unavailable"),
@@ -256,6 +261,7 @@ fn store_error_variant_name(e: &StoreError) -> &'static str {
         StoreError::EngineError => "EngineError",
         StoreError::TraceUnavailable => "TraceUnavailable",
         StoreError::EmbeddingUnavailable => "EmbeddingUnavailable",
+        StoreError::EmbeddingDimensionMismatch { .. } => "EmbeddingDimensionMismatch",
         StoreError::VectorIndexUnavailable => "VectorIndexUnavailable",
         StoreError::LexicalIndexUnavailable => "LexicalIndexUnavailable",
         StoreError::RerankerUnavailable => "RerankerUnavailable",
@@ -268,7 +274,7 @@ fn store_error_variant_name(e: &StoreError) -> &'static str {
     }
 }
 
-/// Every one of the 22 variants maps to the exact §5 wire-code string (looked up
+/// Every one of the 23 variants maps to the exact §5 wire-code string (looked up
 /// by variant name, so §5-table order vs enum declaration order cannot mismatch).
 ///
 /// **D-D1 SAME-UNIT SET** (`docs/specs/durable-store-spec.md` §2.14 item (h), `:1097`):
@@ -293,11 +299,11 @@ fn wire_code_matches_contract_table_exhaustive() {
     }
 }
 
-/// All 22 codes are non-empty, pairwise-unique, and ASCII.
+/// All 23 codes are non-empty, pairwise-unique, and ASCII.
 #[test]
 fn wire_code_all_nonempty_unique_ascii() {
     let codes: Vec<&str> = all_store_errors().iter().map(|e| e.wire_code()).collect();
-    assert_eq!(codes.len(), 22, "exactly 22 variants (the Q2 fold)");
+    assert_eq!(codes.len(), 23, "exactly 23 variants (the Q2 fold + D-41)");
     let mut seen = std::collections::HashSet::new();
     for c in &codes {
         assert!(!c.is_empty(), "code must be non-empty");
@@ -326,24 +332,30 @@ fn wire_code_is_stable_and_validation_error_fixed() {
     );
 }
 
-/// `code_table()` returns all 22 rows matching the §5 (code, display) mapping,
+/// `code_table()` returns all 23 rows matching the §5 (code, display) mapping,
 /// with the codes unique / non-empty.
 ///
 /// **D-D1 SAME-UNIT SET** (`docs/specs/durable-store-spec.md` §2.14 item (h), `:1097`):
 /// the §11 catalogue golden moved **21 ⇒ 22** rows with the Q2 fold's one outcome
-/// (`persistence_unavailable` ⇒ 503); the green stage removed the red-stage gate, so
-/// the 22-row assertion is unconditional.
+/// (`persistence_unavailable` ⇒ 503); **D-41** appends the **23rd** row
+/// (`embedding_dimension_mismatch` ⇒ 503). The assertion is unconditional.
 #[test]
 fn code_table_exhaustive_and_matches_contract_codes() {
     let table = code_table();
     assert_eq!(
         table.len(),
-        22,
-        "exactly 22 rows (the Q2 fold's 22nd outcome)"
+        23,
+        "exactly 23 rows (the Q2 fold's 22nd + D-41's 23rd)"
     );
     assert!(
         table.iter().any(|r| r.code == "persistence_unavailable"),
         "the folded row appears in the catalogue"
+    );
+    assert!(
+        table
+            .iter()
+            .any(|r| r.code == "embedding_dimension_mismatch"),
+        "D-41's width-mismatch row appears in the catalogue"
     );
     let mut seen = std::collections::HashSet::new();
     for row in table {
@@ -364,17 +376,40 @@ fn code_table_exhaustive_and_matches_contract_codes() {
 // §5 — StoreError::from_wire reverse lookup
 // ---------------------------------------------------------------------------
 
-/// Round-trips every unit variant via `from_wire(wire_code, None)`.
+/// Round-trips every unit variant via `from_wire(wire_code, message)`. D-41's
+/// width-carrying variant carries its widths in the canonical message (the frame
+/// shape is unchanged), so it needs the message; every other unit variant is
+/// reconstructed from the code alone.
 #[test]
 fn from_wire_roundtrips_all_unit_variants() {
     for e in unit_store_errors() {
         let code = e.wire_code();
+        let message = match &e {
+            StoreError::EmbeddingDimensionMismatch { stored, provider } => {
+                Some(StoreError::dimension_mismatch_message(*stored, *provider))
+            }
+            _ => None,
+        };
         assert_eq!(
-            from_wire(code, None),
+            from_wire(code, message.as_deref()),
             Some(e.clone()),
             "from_wire({code}) must reconstruct {e:?}"
         );
+        if message.is_none() {
+            assert_eq!(
+                from_wire(code, None),
+                Some(e.clone()),
+                "the code alone reconstructs {e:?}"
+            );
+        }
     }
+    // The width-carrying code needs its canonical message: an absent or foreign
+    // message is unknown rather than a fabricated width pair.
+    assert_eq!(from_wire("embedding_dimension_mismatch", None), None);
+    assert_eq!(
+        from_wire("embedding_dimension_mismatch", Some("16 vs 768")),
+        None
+    );
 }
 
 /// `from_wire("validation_error", Some(m)) == Some(ValidationError(m))`.
@@ -415,7 +450,7 @@ fn decode_chunk_roundtrips_done() {
 
 /// `decode_error(&encode_error(&e)) == Ok(e)` for every `StoreError` variant.
 #[test]
-fn decode_error_roundtrips_all_22_variants() {
+fn decode_error_roundtrips_all_23_variants() {
     for e in all_store_errors() {
         assert_eq!(
             codecs::decode_error(&codecs::encode_error(&e)),
@@ -425,7 +460,7 @@ fn decode_error_roundtrips_all_22_variants() {
     }
 }
 
-/// `decode_chunk(&encode_chunk(&RagChunk::Error(e))) == Ok(Error(e))` for all 22.
+/// `decode_chunk(&encode_chunk(&RagChunk::Error(e))) == Ok(Error(e))` for all 23.
 #[test]
 fn decode_chunk_roundtrips_error_all_variants() {
     for e in all_store_errors() {

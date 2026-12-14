@@ -44,6 +44,16 @@ struct Stub {
 
 impl Stub {
     fn start(constant: Option<[f64; 4]>) -> Self {
+        Self::start_with(constant.map(|c| c.to_vec()), 4)
+    }
+
+    /// D-41 — a text-derived provider at an arbitrary width (the persisted-width
+    /// mismatch witness: a 768-wide provider against a 16-wide store).
+    fn start_wide(width: usize) -> Self {
+        Self::start_with(None, width)
+    }
+
+    fn start_with(constant: Option<Vec<f64>>, width: usize) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("stub bind");
         let port = listener.local_addr().expect("addr").port();
         listener.set_nonblocking(true).expect("nonblocking");
@@ -56,8 +66,9 @@ impl Stub {
                 match listener.accept() {
                     Ok((stream, _)) => {
                         let embeds = Arc::clone(&embeds_t);
+                        let constant = constant.clone();
                         std::thread::spawn(move || {
-                            let _ = serve(stream, constant, embeds);
+                            let _ = serve(stream, constant, width, embeds);
                         });
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -88,7 +99,8 @@ impl Drop for Stub {
 
 fn serve(
     mut stream: TcpStream,
-    constant: Option<[f64; 4]>,
+    constant: Option<Vec<f64>>,
+    width: usize,
     embeds: Arc<AtomicUsize>,
 ) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
@@ -148,15 +160,17 @@ fn serve(
                 } else {
                     0
                 };
-                let mut v = [0.0f64; 4];
+                let mut v = vec![0.0f64; width];
                 v[axis] = 1.0;
                 v
             }
         };
-        format!(
-            r#"{{"embedding":[{},{},{},{}],"embeddings":[[{},{},{},{}]]}}"#,
-            v[0], v[1], v[2], v[3], v[0], v[1], v[2], v[3]
-        )
+        let coords = v
+            .iter()
+            .map(|c| c.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(r#"{{"embedding":[{coords}],"embeddings":[[{coords}]]}}"#)
     } else {
         "{}".to_string()
     };
@@ -359,8 +373,8 @@ async fn l_cap02_the_degenerate_boot_refuses_the_vector_leg() {
 
 /// Seed a durable store in-process (the battery's standing shape), close it,
 /// then let the server reopen it at the same provider-measured width.
-async fn seed_store(path: &str) -> String {
-    let store = Store::open_path(path, 4).expect("open the durable store");
+async fn seed_store(path: &str, width: usize) -> String {
+    let store = Store::open_path(path, width).expect("open the durable store");
     let wiki = store.create_wiki("cap").await.expect("wiki").wiki_id;
     let doc = store
         .create_document(
@@ -410,11 +424,15 @@ async fn seed_store(path: &str) -> String {
         )
         .await
         .expect("update");
+    let mut a = vec![0.0f32; width];
+    a[0] = 1.0;
+    let mut b = vec![0.0f32; width];
+    b[1] = 1.0;
     store
-        .set_node_embedding(&doc, &NodeId("a".into()), &[1.0, 0.0, 0.0, 0.0])
+        .set_node_embedding(&doc, &NodeId("a".into()), &a)
         .expect("a");
     store
-        .set_node_embedding(&doc, &NodeId("b".into()), &[0.0, 1.0, 0.0, 0.0])
+        .set_node_embedding(&doc, &NodeId("b".into()), &b)
         .expect("b");
     wiki.0
 }
@@ -422,7 +440,7 @@ async fn seed_store(path: &str) -> String {
 #[tokio::test]
 async fn l_cap03_discriminating_provider_boot_is_ready_and_hits_follow_the_query() {
     let path = temp_store("cap03");
-    let wiki = seed_store(&path).await;
+    let wiki = seed_store(&path, 4).await;
     let stub = Stub::start(None);
     let live = spawn(&path, &stub).await;
 
@@ -452,6 +470,68 @@ async fn l_cap03_discriminating_provider_boot_is_ready_and_hits_follow_the_query
     assert_ne!(
         a["payload"]["results"], b["payload"]["results"],
         "the hit set follows the query text when the provider discriminates"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// D-41 — the persisted-width mismatch: named, not "unreachable"
+// ---------------------------------------------------------------------------
+
+/// **D-41's live cell.** A durable store seeded at width **16** is reopened by a
+/// server whose provider measures **768**; the boot must serve `Degraded` with
+/// the **fourth** fixed sentence (never the unreachable one), the vector leg must
+/// refuse with 503 `embedding_dimension_mismatch` naming both widths, and a
+/// **second** boot on the same directory must keep detecting it (the persisted
+/// index width is durable).
+#[tokio::test]
+async fn l_d41_persisted_width_mismatch_is_named_not_unreachable() {
+    let path = temp_store("d41");
+    let wiki = seed_store(&path, 16).await;
+    let stub = Stub::start_wide(768);
+    let live = spawn(&path, &stub).await;
+
+    let s = status(&live.base).await;
+    assert_eq!(s["state"], "Degraded", "a width mismatch never reads Ready");
+    assert_eq!(s["subsystems"]["vector"], false);
+    assert_eq!(
+        s["subsystems"]["embedding"], true,
+        "the provider IS wired — it answered, at the wrong width"
+    );
+    assert_eq!(
+        s["lastError"], "the store's vector width does not match the provider's",
+        "D-41's fourth fixed literal"
+    );
+    assert_ne!(
+        s["lastError"], "the configured embedding provider is unreachable",
+        "the mismatch must never be reported as an unreachable provider"
+    );
+    assert_eq!(s["durability"], "durable");
+
+    let (code, body) = post(&live.base, "/rag/query", query_body(&wiki, "vector")).await;
+    assert_eq!(code, 503, "the vector leg refuses: {body}");
+    let v: serde_json::Value = serde_json::from_str(&body).expect("error body");
+    assert_eq!(
+        v["payload"]["code"], "embedding_dimension_mismatch",
+        "the named outcome, distinct from `embedding_unavailable`: {body}"
+    );
+    let message = v["payload"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("stored vector width 16"),
+        "the store's width is named: {message}"
+    );
+    assert!(
+        message.contains("provider width 768"),
+        "the provider's width is named: {message}"
+    );
+
+    // The detection survives a durable reopen: the index width is the store's.
+    drop(live);
+    let live2 = spawn(&path, &stub).await;
+    let s2 = status(&live2.base).await;
+    assert_eq!(s2["state"], "Degraded");
+    assert_eq!(
+        s2["lastError"], "the store's vector width does not match the provider's",
+        "the persisted 16-wide index is still detected on the next boot"
     );
 }
 

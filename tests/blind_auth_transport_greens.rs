@@ -1591,20 +1591,23 @@ fn autg21_the_code_has_exactly_one_producing_site() {
 }
 
 /// `autg22` — §5.3 / §15 / §13.1 `P-TP-10`: the seven tree-wide transport spellings are disjoint from
-/// the 22-row §11 map, the new code resolves to no `StoreError`, and the closed sets did NOT move (22
-/// `code_table()` rows, 22 `StoreError` variants, no §11 status of `401`, the request-decode domain
-/// still 5).
+/// the 23-row §11 map (D-41; the AUTH-era 22 is the dated record), the new code resolves to no
+/// `StoreError`, no §11 status is `401`, and the request-decode domain is still 5.
 #[test]
 fn autg22_the_transport_spellings_are_disjoint_from_the_eleven_map() {
     let wire_map = gnosis::wire::error::code_table();
-    assert_eq!(wire_map.len(), 22, "§15: `code_table()` stays 22 rows");
+    assert_eq!(
+        wire_map.len(),
+        23,
+        "D-41: `code_table()` carries 23 rows (AUTH added none)"
+    );
     let mut codes: Vec<&str> = wire_map.iter().map(|r| r.code).collect();
     codes.sort_unstable();
     codes.dedup();
     assert_eq!(
         codes.len(),
-        22,
-        "§15: the 22 rows' codes are pairwise distinct"
+        23,
+        "D-41: the 23 rows' codes are pairwise distinct"
     );
     for spelling in TRANSPORT_SPELLINGS {
         assert!(
@@ -1636,6 +1639,10 @@ fn autg22_the_transport_spellings_are_disjoint_from_the_eleven_map() {
         E::EngineError,
         E::TraceUnavailable,
         E::EmbeddingUnavailable,
+        E::EmbeddingDimensionMismatch {
+            stored: 16,
+            provider: 768,
+        },
         E::VectorIndexUnavailable,
         E::LexicalIndexUnavailable,
         E::RerankerUnavailable,
@@ -1645,7 +1652,11 @@ fn autg22_the_transport_spellings_are_disjoint_from_the_eleven_map() {
         E::SubTaskDagFailed,
         E::PersistenceUnavailable,
     ];
-    assert_eq!(variants.len(), 22, "§15: `StoreError` stays at 22 variants");
+    assert_eq!(
+        variants.len(),
+        23,
+        "D-41: `StoreError` carries 23 variants (AUTH adds none)"
+    );
     for v in &variants {
         let status = gnosis::server::server_status(v).map(|(s, _)| s);
         assert_ne!(

@@ -122,9 +122,10 @@
 //!   sub-check count) and its **`C(8,2) = 28` frame-injectivity legs as sub-checks
 //!   inside that ONE corpus case**;
 //! * `P-TP-10` = **`1 + 1 + 2 + 5 + 1 + 1 + 1 = 12`** plus this pass's **`1`**
-//!   instrument self-test = **13**, of which the two sweep cases cover **`154`**
-//!   (tree-wide `7 × 22`) and **`132`** (family `6 × 22`) sub-checks respectively
-//!   (and this unit's own `1 × 22 = 22` pairs ride inside them);
+//!   instrument self-test = **13**, of which the two sweep cases cover **`161`**
+//!   (tree-wide `7 × 23`) and **`138`** (family `6 × 23`) sub-checks respectively
+//!   (and this unit's own `1 × 23 = 23` pairs ride inside them; the `22`-wide
+//!   forms are the AUTH-era record — D-41 grew the map to 23);
 //! * the **generated** corpora of `P-IM-47`/`P-IM-48`/`P-SM-12` are each **ONE
 //!   case** (a `∀`-over-a-pair-set/length-set/needle-set on ONE subject), while
 //!   the corpora of `P-IM-44`/`P-IM-45` are priced **per drawn instance** (each
@@ -3007,20 +3008,23 @@ async fn p_sm_12_auth_exempt_status_has_no_content() {
     }
     cases += 1;
     let durability = obj["durability"].as_str().unwrap_or_default();
-    // U13b / C-3 + O5: the status surface admits **three** fixed diagnostic
+    // U13b / C-3 + O5 + D-41: the status surface admits **four** fixed diagnostic
     // literals — the `Unreachable` cause (U11, byte-unchanged), the `Unusable`
-    // cause (V-8.3) and O5's invalid-ontology sentence. No other value is
-    // admitted; a fourth literal would be a move, not a widening.
+    // cause (V-8.3), O5's invalid-ontology sentence and D-41's width-mismatch
+    // sentence. No other value is admitted; a fifth literal would be a move, not
+    // a widening.
     let last_err_ok = obj["lastError"].is_null()
         || obj["lastError"].as_str() == Some("the configured embedding provider is unreachable")
         || obj["lastError"].as_str()
             == Some("the configured embedding provider cannot produce usable embeddings")
-        || obj["lastError"].as_str() == Some("the ontology registry is invalid");
+        || obj["lastError"].as_str() == Some("the ontology registry is invalid")
+        || obj["lastError"].as_str()
+            == Some("the store's vector width does not match the provider's");
     if !["durable", "in-memory", "disabled"].contains(&durability) || !last_err_ok {
         push_cex!(
             cexes,
             "§4.5: `durability` is one of the three literals and `lastError` is `null` or one of \
-             the three fixed diagnostic literals; measured {durability:?} / {:?}",
+             the four fixed diagnostic literals; measured {durability:?} / {:?}",
             obj["lastError"]
         );
     }
@@ -3186,7 +3190,7 @@ async fn p_sm_12_auth_exempt_status_has_no_content() {
 // §13.1 `P-TP-10` — the code's one home, its bytes, its disjointness, and the
 // unmoved closed sets. Terms: 1 one-site count + 1 one-site INSTRUMENT SELF-TEST
 // (the A-1 positive control) + 1 + 2 + 5 + 1 + 1 + 1 = 13 ≤ 55, of which the two
-// sweep cases cover 154 and 132 SUB-CHECKS.
+// sweep cases cover 161 and 138 SUB-CHECKS.
 // ===========================================================================
 
 /// [`AUTHPTP10`] — **`P-TP-10`** (§5.3/§5.5/§15). The two sweeps are **ONE case
@@ -3340,7 +3344,7 @@ async fn p_tp_10_auth_transport_code_disjoint() {
     }
     cases += 1;
 
-    // ---- SWEEP 1: the tree-wide `7 × 22 = 154`, ONE case ------------------
+    // ---- SWEEP 1: the tree-wide `7 × 23 = 161`, ONE case ------------------
     let family: [&str; 6] = [
         "invalid_json",
         "invalid_envelope",
@@ -3359,17 +3363,25 @@ async fn p_tp_10_auth_transport_code_disjoint() {
         TRANSPORT_AUTH_CODE,
     ];
     let map: Vec<&'static str> = code_table().iter().map(|row| row.code).collect();
-    if map.len() != 22 {
+    if map.len() != 23 {
         push_cex!(
             cexes,
-            "§15: the §11 map stays 22 rows; measured {}",
+            "D-41: the §11 map carries 23 rows; measured {}",
             map.len()
         );
     }
     let mut tree_checks: u32 = 0;
     for code in tree {
         for row in &map {
-            if from_wire(row, Some("m")).is_none() {
+            // D-41's row carries its widths in the canonical message; every other
+            // row resolves from the code alone (the AUTH-era `Some(\"m\")` is the
+            // generic message for those rows).
+            let message = if row == &"embedding_dimension_mismatch" {
+                gnosis::StoreError::dimension_mismatch_message(16, 768)
+            } else {
+                "m".to_string()
+            };
+            if from_wire(row, Some(&message)).is_none() {
                 push_cex!(cexes, "§11: the map's own row {row} must keep resolving");
             }
             if row == &code || from_wire(code, Some("m")).is_some() {
@@ -3381,15 +3393,15 @@ async fn p_tp_10_auth_transport_code_disjoint() {
             tree_checks += 1;
         }
     }
-    if tree_checks != 154 {
+    if tree_checks != 161 {
         push_cex!(
             cexes,
-            "§15: 7 × 22 = 154 tree-wide pairs; measured {tree_checks}"
+            "§15: 7 × 23 = 161 tree-wide pairs at D-41's date; measured {tree_checks}"
         );
     }
     cases += 1;
 
-    // ---- SWEEP 2: the family sub-sweep `6 × 22 = 132` + this unit's `1 × 22 = 22` --
+    // ---- SWEEP 2: the family sub-sweep `6 × 23 = 138` + this unit's `1 × 23 = 23` --
     let mut family_checks: u32 = 0;
     for code in family {
         for row in &map {
@@ -3399,10 +3411,10 @@ async fn p_tp_10_auth_transport_code_disjoint() {
             family_checks += 1;
         }
     }
-    if family_checks != 132 {
+    if family_checks != 138 {
         push_cex!(
             cexes,
-            "§6.2 row 14: 6 × 22 = 132 family pairs; measured {family_checks}"
+            "§6.2 row 14: 6 × 23 = 138 family pairs at D-41's date; measured {family_checks}"
         );
     }
     // NOTE (A-11 — RE-STATED to §13.1 note 2's PRINTED terms) — SWEEP 2 carries NO
@@ -3414,8 +3426,9 @@ async fn p_tp_10_auth_transport_code_disjoint() {
     // it separately would make the row's terms 13"* rationale: 13 is this row's
     // IN-FORCE terms, made of the printed `12` plus the one-site instrument's
     // self-test (A-1), and no term is broken by either sweep's pricing.
-    // this unit's OWN new pairs, walked element-wise: `1 × 22 = 22` sub-checks
-    // inside the family sweep's case (§15: "this unit's own new pairs: 1 × 22 = 22").
+    // this unit's OWN new pairs, walked element-wise: `1 × 23 = 23` sub-checks
+    // inside the family sweep's case (§15: "this unit's own new pairs"; the `22`-wide
+    // form is the AUTH-era record).
     let mut own_checks: u32 = 0;
     for row in &map {
         if row == &TRANSPORT_AUTH_CODE {
@@ -3432,10 +3445,10 @@ async fn p_tp_10_auth_transport_code_disjoint() {
         }
         own_checks += 1;
     }
-    if own_checks != 22 {
+    if own_checks != 23 {
         push_cex!(
             cexes,
-            "§15: this unit's own 1 × 22 = 22 pairs; measured {own_checks}"
+            "§15: this unit's own 1 × 23 = 23 pairs at D-41's date; measured {own_checks}"
         );
     }
     // NOTE (A-11) — this sub-sweep is priced INSIDE the tree-wide sweep's case, not
@@ -3513,10 +3526,11 @@ async fn p_tp_10_auth_transport_code_disjoint() {
     }
 
     // ---- the `code_table()` count (1 case) -------------------------------
-    if code_table().len() != 22 {
+    if code_table().len() != 23 {
         push_cex!(
             cexes,
-            "§15: `code_table()` keeps 22 rows (the §11 23rd row is REJECTED); measured {}",
+            "D-41: `code_table()` carries 23 rows (the §11 map grew 22 → 23 with \
+             `embedding_dimension_mismatch`); measured {}",
             code_table().len()
         );
     }
@@ -3534,10 +3548,10 @@ async fn p_tp_10_auth_transport_code_disjoint() {
 
     // ---- the variant count (1 case) --------------------------------------
     let variants: BTreeSet<&str> = code_table().iter().map(|row| row.variant_name).collect();
-    if variants.len() != 22 {
+    if variants.len() != 23 {
         push_cex!(
             cexes,
-            "§15: the `StoreError` enum stays 22 variants — `AUTH` adds NO variant; measured {}",
+            "D-41: the `StoreError` enum carries 23 variants (22 unit + ValidationError); measured {}",
             variants.len()
         );
     }
@@ -3566,7 +3580,12 @@ async fn p_tp_10_auth_transport_code_disjoint() {
     // verdict (the second binding won). One walk, one binding.
     let mut non_401_statuses: Vec<u16> = Vec::new();
     for row in code_table() {
-        match from_wire(row.code, Some("m")) {
+        let message = if row.code == "embedding_dimension_mismatch" {
+            gnosis::StoreError::dimension_mismatch_message(16, 768)
+        } else {
+            "m".to_string()
+        };
+        match from_wire(row.code, Some(&message)) {
             Some(variant) => match server_status(&variant) {
                 Some((status, code)) => {
                     assert_eq!(code, row.code, "§11: the server never invents a code");
@@ -3579,8 +3598,8 @@ async fn p_tp_10_auth_transport_code_disjoint() {
     }
     assert_eq!(
         non_401_statuses.len(),
-        22,
-        "§5.3: `server_status`'s 22 arms"
+        23,
+        "D-41: `server_status`'s 23 arms"
     );
     assert!(
         !non_401_statuses.contains(&401),

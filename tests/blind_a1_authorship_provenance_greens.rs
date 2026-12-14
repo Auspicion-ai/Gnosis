@@ -1306,18 +1306,18 @@ async fn a1g14_insufficient_authority_is_absent() {
         "A1 §2.4 item 6: the reserved token must occur ZERO times in `Cargo.toml`"
     );
 
-    // (ii) the public surface: no variant, and the table is unmoved at 22 rows.
+    // (ii) the public surface: no variant, and the table is at D-41's 23 rows.
     let table = gnosis::wire::error::code_table();
     assert_eq!(
         table.len(),
-        22,
-        "A1 §2.4 items 2/3 / §13: `code_table()` stays 22 rows (the §11 map is 22 rows; A1 adds no \
-         row)"
+        23,
+        "A1 §2.4 items 2/3 / §13: `code_table()` carries 23 rows at D-41's date (the §11 map \
+         grew 22 → 23 with D-41's dimension-mismatch row; A1 adds none)"
     );
     let codes: BTreeSet<&str> = table.iter().map(|row| row.code).collect();
     assert_eq!(
         codes.len(),
-        22,
+        23,
         "A1 §2.4 item 3 / §5.5: the transport-code set's rows are pairwise-distinct"
     );
     let names: Vec<&str> = table.iter().map(|row| row.variant_name).collect();

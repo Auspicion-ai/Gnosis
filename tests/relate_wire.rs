@@ -357,8 +357,10 @@ fn status_projection_distinguishes_degraded_from_unavailable() {
 
 // ---------------------------------------------------------------------------
 // U13b / R-1 + R-2 — the served CRUD update's embed loop is a provider→graph
-// boundary. A width/finite/non-zero failure is the named FS-13 outcome (503)
-// and no vector is written.
+// boundary. A width/finite/non-zero failure is a named outcome (503) and no
+// vector is written. D-41: a **width** mismatch is
+// `embedding_dimension_mismatch` (both widths named); R-2's unusable class stays
+// `embedding_unavailable`.
 // ---------------------------------------------------------------------------
 
 struct WireFixedProvider(Vec<f32>);
@@ -381,7 +383,7 @@ impl gnosis::EmbeddingProvider for WireFixedProvider {
 }
 
 #[tokio::test]
-async fn crud_update_with_an_unusable_provider_vector_is_embedding_unavailable() {
+async fn crud_update_with_a_bad_provider_vector_names_its_outcome() {
     use gnosis::relate::wire_handle_async;
 
     let r = RelateStore::open_memory(4).expect("adapter");
@@ -473,8 +475,41 @@ async fn crud_update_with_an_unusable_provider_vector_is_embedding_unavailable()
         .expect("sig read")
         .expect("sig present");
 
+    // D-41: a width mismatch names the store's and the provider's widths.
     for bad in [
         vec![1.0, 0.0, 0.0],           // W − 1
+        vec![1.0, 0.0, 0.0, 0.0, 0.0], // W + 1
+        Vec::new(),                    // zero-length (R-1 with len == 0)
+    ] {
+        let resp = wire_handle_async(
+            &r,
+            "POST",
+            "/documents/:id/update",
+            &body,
+            Some(&WireFixedProvider(bad.clone())),
+        )
+        .await;
+        assert_eq!(
+            resp.status, 503,
+            "the served CRUD embed loop names the width mismatch for {bad:?}: {}",
+            resp.body
+        );
+        let env = Envelope::from_json(&resp.body).expect("error envelope");
+        assert_eq!(env.payload["code"], "embedding_dimension_mismatch");
+        assert_eq!(
+            env.payload["message"],
+            gnosis::StoreError::dimension_mismatch_message(4, bad.len()),
+            "both widths are in the message"
+        );
+        assert_eq!(
+            r.binary_signature_of(&doc, &n1).expect("sig").as_deref(),
+            Some(sig_before.as_str()),
+            "a rejected provider vector writes nothing"
+        );
+    }
+
+    // R-2 keeps the existing unusable class (`embedding_unavailable`).
+    for bad in [
         vec![0.0, 0.0, 0.0, 0.0],      // all-zero (R-2)
         vec![f32::NAN, 1.0, 0.0, 0.0], // non-finite (R-2)
     ] {
@@ -597,4 +632,121 @@ async fn mid_session_failure_flips_the_wire_status_and_a_success_clears_it() {
     assert_eq!(v["state"], "Ready", "a successful embed clears the latch");
     assert_eq!(v["subsystems"]["vector"], true);
     assert!(v["lastError"].is_null(), "no cause remains");
+}
+
+// ---------------------------------------------------------------------------
+// D-41 — the width mismatch at the served boundary: named 503, distinct code,
+// and a status cause that is not "provider unreachable".
+// ---------------------------------------------------------------------------
+
+struct WireWideProvider(Vec<f32>);
+
+impl gnosis::EmbeddingProvider for WireWideProvider {
+    fn embed(
+        &self,
+        _text: &str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Vec<f32>, gnosis::StoreError>> + Send + '_>,
+    > {
+        let v = self.0.clone();
+        Box::pin(async move { Ok(v) })
+    }
+    fn is_available(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
+        Box::pin(async { true })
+    }
+}
+
+struct WireDownProvider;
+
+impl gnosis::EmbeddingProvider for WireDownProvider {
+    fn embed(
+        &self,
+        _text: &str,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Vec<f32>, gnosis::StoreError>> + Send + '_>,
+    > {
+        Box::pin(async { Err(gnosis::StoreError::EmbeddingUnavailable) })
+    }
+    fn is_available(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
+        Box::pin(async { true })
+    }
+}
+
+fn d41_query_body() -> String {
+    serde_json::json!({
+        "schemaVersion": 1,
+        "idFormat": "opaque-string-v1",
+        "payload": {"query": "quartz", "wikiId": "wiki-0", "mode": "vector", "topK": 3}
+    })
+    .to_string()
+}
+
+#[tokio::test]
+async fn d41_a_width_mismatch_is_the_named_503_and_not_unreachable() {
+    use gnosis::relate::wire_handle_async;
+
+    // A 16-wide store and a provider that answers 768 coordinates.
+    let r = RelateStore::open_memory(16).expect("adapter");
+    let provider = WireWideProvider(vec![1.0; 768]);
+    let resp =
+        wire_handle_async(&r, "POST", "/rag/query", &d41_query_body(), Some(&provider)).await;
+    assert_eq!(
+        resp.status, 503,
+        "the named outcome is a 503: {}",
+        resp.body
+    );
+    let env = Envelope::from_json(&resp.body).expect("error envelope");
+    assert_eq!(env.payload["code"], "embedding_dimension_mismatch");
+    assert_eq!(
+        env.payload["message"],
+        "embedding dimension mismatch: stored vector width 16, provider width 768",
+        "both widths are named"
+    );
+
+    let status = wire_handle_async(&r, "GET", "/engine/status", "", Some(&provider)).await;
+    assert_eq!(status.status, 200);
+    let v: serde_json::Value = serde_json::from_str(&status.body).expect("status json");
+    assert_eq!(v["state"], "Degraded");
+    assert_eq!(v["subsystems"]["vector"], false);
+    assert_eq!(v["subsystems"]["embedding"], true);
+    assert_eq!(
+        v["lastError"], "the store's vector width does not match the provider's",
+        "the fourth fixed literal, never the unreachable one"
+    );
+    assert_ne!(
+        v["lastError"],
+        "the configured embedding provider is unreachable"
+    );
+
+    // A genuinely unreachable provider keeps FS-13 and its own sentence.
+    let down = RelateStore::open_memory(16).expect("adapter");
+    let resp = wire_handle_async(
+        &down,
+        "POST",
+        "/rag/query",
+        &d41_query_body(),
+        Some(&WireDownProvider),
+    )
+    .await;
+    assert_eq!(resp.status, 503);
+    let env = Envelope::from_json(&resp.body).expect("error envelope");
+    assert_eq!(
+        env.payload["code"], "embedding_unavailable",
+        "distinct from the mismatch"
+    );
+    let status =
+        wire_handle_async(&down, "GET", "/engine/status", "", Some(&WireDownProvider)).await;
+    let v: serde_json::Value = serde_json::from_str(&status.body).expect("status json");
+    assert_eq!(
+        v["lastError"], "the configured embedding provider is unreachable",
+        "the unreachable cause keeps its byte-identical sentence"
+    );
+    assert_ne!(
+        v["lastError"],
+        "the store's vector width does not match the provider's"
+    );
 }

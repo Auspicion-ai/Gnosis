@@ -1,6 +1,6 @@
 //! §7.2 F2 — `StoreError` → stable wire-code string + reverse lookup.
-//! Contract: `docs/specs/engine-wire-contract.md` §5 (the **22**-variant table
-//! after D-D1's §2.14 fold).
+//! Contract: `docs/specs/engine-wire-contract.md` §5 (the **23**-variant table
+//! after D-D1's §2.14 fold and D-41's dimension-mismatch row).
 
 use crate::store::StoreError;
 
@@ -14,9 +14,10 @@ pub struct WireCodeRow {
 
 impl StoreError {
     /// The stable, unique, non-empty wire-code string for this variant (§5).
-    /// Pure, total, never panics, never empty, pairwise-unique over the **22**
-    /// variants (the §2.14 fold's new outcome is the 22nd). `ValidationError(m)`
-    /// always yields the fixed `"validation_error"`.
+    /// Pure, total, never panics, never empty, pairwise-unique over the **23**
+    /// variants (the §2.14 fold's `PersistenceUnavailable` is the 22nd, D-41's
+    /// `EmbeddingDimensionMismatch` the 23rd). `ValidationError(m)` always yields
+    /// the fixed `"validation_error"`.
     pub fn wire_code(&self) -> &'static str {
         use StoreError::*;
         match self {
@@ -33,6 +34,9 @@ impl StoreError {
             HopLimitExceeded => "hop_limit_exceeded",
             CycleDetected => "cycle_detected",
             EmbeddingUnavailable => "embedding_unavailable",
+            // D-41: the width mismatch is a distinct outcome from FS-13's
+            // unreachable provider (503, both §11 rows).
+            EmbeddingDimensionMismatch { .. } => "embedding_dimension_mismatch",
             VectorIndexUnavailable => "vector_index_unavailable",
             LexicalIndexUnavailable => "lexical_index_unavailable",
             RerankerUnavailable => "reranker_unavailable",
@@ -48,10 +52,14 @@ impl StoreError {
     }
 }
 
-/// Maps a canonical wire code → the unit variant; for `"validation_error"`
+/// Maps a canonical wire code → the variant; for `"validation_error"`
 /// requires/uses `message`; `None` for any unknown/foreign code (§5 reverse
-/// lookup). Bijective for the 21 unit variants and for `validation_error` paired
-/// with a message.
+/// lookup). Bijective for the 22 unit variants and for `validation_error` paired
+/// with a message — except the width-carrying `"embedding_dimension_mismatch"`,
+/// whose two widths are reconstructed from the **engine's own fixed sentence**
+/// (`StoreError::parse_dimension_mismatch_message`, the exact inverse of its
+/// `Display`); an absent or non-canonical message is `None` rather than a
+/// fabricated width.
 pub fn from_wire(code: &str, message: Option<&str>) -> Option<StoreError> {
     use StoreError::*;
     Some(match code {
@@ -72,6 +80,12 @@ pub fn from_wire(code: &str, message: Option<&str>) -> Option<StoreError> {
         "hop_limit_exceeded" => HopLimitExceeded,
         "cycle_detected" => CycleDetected,
         "embedding_unavailable" => EmbeddingUnavailable,
+        // D-41: the widths ride the canonical `message` (the frame's shape is
+        // unchanged); a message that is not the engine's spelling is unknown.
+        "embedding_dimension_mismatch" => {
+            let (stored, provider) = StoreError::parse_dimension_mismatch_message(message?)?;
+            EmbeddingDimensionMismatch { stored, provider }
+        }
         "vector_index_unavailable" => VectorIndexUnavailable,
         "lexical_index_unavailable" => LexicalIndexUnavailable,
         "reranker_unavailable" => RerankerUnavailable,
@@ -87,10 +101,10 @@ pub fn from_wire(code: &str, message: Option<&str>) -> Option<StoreError> {
     })
 }
 
-/// The §5 table — the **22** (code, variant_name, display) rows. `display` mirrors
+/// The §5 table — the **23** (code, variant_name, display) rows. `display` mirrors
 /// the store enum's `Display` text (the `message` the wire carries for a
 /// `ValidationError` is dynamic, so its row uses the fixed `"validation failed"`
-/// label).
+/// label; D-41's width-carrying row uses the same fixed-label discipline).
 pub fn code_table() -> &'static [WireCodeRow] {
     &[
         WireCodeRow {
@@ -209,6 +223,15 @@ pub fn code_table() -> &'static [WireCodeRow] {
             code: "persistence_unavailable",
             variant_name: "PersistenceUnavailable",
             display: "the durable write failed and the commit did not land (safe to retry)",
+        },
+        WireCodeRow {
+            // **D-41 — the catalogue's appended 23rd row.** The widths are
+            // carried dynamically on the wire `message` (like `ValidationError`'s
+            // `m`), so this row's `display` is the fixed label; the §11
+            // rationalization is the R-1 width law.
+            code: "embedding_dimension_mismatch",
+            variant_name: "EmbeddingDimensionMismatch",
+            display: "embedding dimension mismatch",
         },
     ]
 }

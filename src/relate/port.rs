@@ -641,6 +641,26 @@ impl PortStore {
         }
     }
 
+    /// **D-41 — the fourth, additive `Degraded` cause** (`Incompatible`: the
+    /// store's persisted vector width differs from the provider's). It is
+    /// forwarded to the adapter's latch and — deliberately — does **not** set the
+    /// façade's boot `EngineState`: the readiness gate stays as booted so a
+    /// vector/hybrid request reaches the embedding boundary and refuses with the
+    /// **named** 503 `embedding_dimension_mismatch` (both widths), not the
+    /// generic `engine_unavailable` that a `Degraded` façade state would return
+    /// first. The status projection still reads `Degraded` + the fourth sentence
+    /// through `status_last_error` (U14's derivation).
+    pub fn set_status_incompatible(&self, incompatible: bool) {
+        self.inner.set_status_incompatible(incompatible);
+    }
+
+    /// **D-41 — the store's vector width** (the persisted index's width on a
+    /// durable store), for the boot's comparison with the provider's measured
+    /// width.
+    pub fn vector_dim(&self) -> usize {
+        self.inner.vector_dim()
+    }
+
     /// The adapter's **real** embedding write (§4.5.3a): set one node's full-field
     /// embedding on the graph. The relate ANN index is transactional, so the
     /// vector leg sees the write immediately — there is no derived snapshot to

@@ -455,16 +455,17 @@ fn s5_error_envelope_shape() {
 }
 
 // ---------------------------------------------------------------------------
-// S6 — §6.1 exhaustiveness: 8 CRUD-reachable StoreError variants ⊆ 22 §11 rows
+// S6 — §6.1 exhaustiveness: 8 CRUD-reachable StoreError variants ⊆ 23 §11 rows
 //
 // **D-D1 SAME-UNIT SET** (`docs/specs/durable-store-spec.md` §2.14 item (h), `:1097`):
-// the §11 catalogue golden moves **21 ⇒ 22** rows — the Q2 fold's 22nd outcome
-// (`persistence_unavailable` ⇒ 503) joins it — so this subset assertion reads 22.
-// The 8 CRUD-reachable variants (§2.14 items (e)/(f)) each keep their pre-existing row.
+// the §11 catalogue golden moved **21 ⇒ 22** rows (the Q2 fold's
+// `persistence_unavailable`), and **D-41** appends the **23rd**
+// (`embedding_dimension_mismatch`). The 8 CRUD-reachable variants (§2.14 items
+// (e)/(f)) each keep their pre-existing row.
 // ---------------------------------------------------------------------------
 
 #[test]
-fn s6_crud_reachable_store_errors_subset_of_22_rows() {
+fn s6_crud_reachable_store_errors_subset_of_23_rows() {
     let crud_reachable = vec![
         StoreError::DocumentNotFound,
         StoreError::WikiNotFound,
@@ -477,8 +478,8 @@ fn s6_crud_reachable_store_errors_subset_of_22_rows() {
     let table = code_table();
     assert_eq!(
         table.len(),
-        22,
-        "the §11 map has exactly 22 rows (the Q2 fold's 22nd outcome)"
+        23,
+        "the §11 map has exactly 23 rows (the Q2 fold's 22nd + D-41's 23rd)"
     );
     for e in &crud_reachable {
         let code = e.wire_code();

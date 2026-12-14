@@ -3123,7 +3123,8 @@ async fn auth_exempt_status_has_no_content() {
 // spelling and status, disjoint from the §11 map, and the closed sets did NOT
 // move. Terms: 1 one-site count + 1 one-site INSTRUMENT SELF-TEST (the A-1
 // positive control) + 1 + 2 + 5 + 1 + 1 + 1 = 13 ≤ cap 55, of which the two sweep
-// cases cover 132 and 154 SUB-CHECKS respectively (§13.1 note 2).
+// cases cover 138 and 161 SUB-CHECKS respectively (§13.1 note 2; the 132/154
+// forms are the AUTH-era record — D-41 grew the map to 23 rows).
 // ===========================================================================
 
 /// [`AUTH_PTP10`] — **`P-TP-10`** (§5.3/§5.5/§15: the code's one home, its bytes,
@@ -3272,7 +3273,7 @@ async fn auth_transport_code_disjoint() {
     );
     cases += 1;
 
-    // ---- SWEEP 1: the tree-wide `7 × 22 = 154`, as ONE case --------------
+    // ---- SWEEP 1: the tree-wide `7 × 23 = 161`, as ONE case --------------
     // §5.3's counting criterion is the count of transport-code SPELLINGS outside
     // the §11 map — i.e. the distinct wire-code string literals a transport
     // renderer can emit and that `StoreError::from_wire` does not resolve.
@@ -3294,12 +3295,23 @@ async fn auth_transport_code_disjoint() {
         TRANSPORT_AUTH_CODE,
     ];
     let map: Vec<&'static str> = code_table().iter().map(|row| row.code).collect();
-    assert_eq!(map.len(), 22, "§15: the §11 map stays 22 rows");
+    assert_eq!(
+        map.len(),
+        23,
+        "D-41: the §11 map carries 23 rows (AUTH added none)"
+    );
     let mut tree_checks: u32 = 0;
     for code in tree {
         for row in &map {
+            // D-41's row carries its widths in the canonical message; every other
+            // row resolves from the code alone.
+            let message = if row == &"embedding_dimension_mismatch" {
+                gnosis::StoreError::dimension_mismatch_message(16, 768)
+            } else {
+                "m".to_string()
+            };
             assert!(
-                from_wire(row, Some("m")).is_some(),
+                from_wire(row, Some(&message)).is_some(),
                 "§11: the map's own row {row} must keep resolving"
             );
             assert_ne!(
@@ -3308,15 +3320,18 @@ async fn auth_transport_code_disjoint() {
             );
             assert!(
                 from_wire(code, Some("m")).is_none(),
-                "§5.5: `StoreError::from_wire({code:?})` must be None against the 22-row map"
+                "§5.5: `StoreError::from_wire({code:?})` must be None against the 23-row map"
             );
             tree_checks += 1;
         }
     }
-    assert_eq!(tree_checks, 154, "§15: 7 × 22 = 154 tree-wide pairs");
+    assert_eq!(
+        tree_checks, 161,
+        "§15: 7 × 23 = 161 tree-wide pairs at D-41's date"
+    );
     cases += 1;
 
-    // ---- SWEEP 2: the family sub-sweep `6 × 22 = 132`, as ONE case -------
+    // ---- SWEEP 2: the family sub-sweep `6 × 23 = 138`, as ONE case -------
     let mut family_checks: u32 = 0;
     for code in family {
         for row in &map {
@@ -3324,22 +3339,28 @@ async fn auth_transport_code_disjoint() {
             family_checks += 1;
         }
     }
-    assert_eq!(family_checks, 132, "§6.2 row 14: 6 × 22 = 132 family pairs");
+    assert_eq!(
+        family_checks, 138,
+        "§6.2 row 14: 6 × 23 = 138 family pairs at D-41's date"
+    );
     // this unit's OWN new pairs, named inside the sweep
     let mut own_checks: u32 = 0;
     for row in &map {
         assert_ne!(
             row, &TRANSPORT_AUTH_CODE,
-            "§12 item 3: this unit's own `1 × 22 = 22` pairs"
+            "§12 item 3: this unit's own `1 × 23 = 23` pairs"
         );
         own_checks += 1;
     }
-    assert_eq!(own_checks, 22, "§15: the new code's own 1 × 22 = 22 pairs");
+    assert_eq!(
+        own_checks, 23,
+        "§15: the new code's own 1 × 23 = 23 pairs at D-41's date"
+    );
     // NOTE (A-11 — RE-STATED to §13.1 note 2's PRINTED terms) — this sub-sweep is
     // priced INSIDE the tree-wide sweep's case, not as a case of its own: §13.1
     // note 2 makes ONE case of a sweep, and §13.1 P-TP-10's terms print the two
-    // sweeps as the single term `2` (the tree-wide `7 × 22` and its family
-    // sub-sweep `6 × 22`). The superseded *"pricing it separately would make the
+    // sweeps as the single term `2` (the tree-wide `7 × 23` and its family
+    // sub-sweep `6 × 23` at D-41's date). The superseded *"pricing it separately would make the
     // row's terms 13"* rationale is DELETED — it is false of this row: the in-force
     // terms are `1 + 1 + 2 + 5 + 1 + 1 + 1 = 12` plus the one-site instrument's
     // self-test = 13, and neither sweep's pricing is what 13 is made of.
@@ -3416,31 +3437,33 @@ async fn auth_transport_code_disjoint() {
     }
 
     // ---- the `code_table()` count (1 case) -------------------------------
-    // ---- the `code_table()` count (1 case) -------------------------------
+    // **D-41:** the map grows 22 → **23** (the dimension-mismatch row), so this
+    // AUTH-era 22-row pin is re-pointed; AUTH itself added no row.
     assert_eq!(
         code_table().len(),
-        22,
-        "§15: `code_table()` keeps 22 rows — no §11 23rd row (that alternative is REJECTED)"
+        23,
+        "D-41: `code_table()` carries 23 rows (the §11 map grew 22 → 23 with \
+         `embedding_dimension_mismatch`)"
     );
     let mut distinct: BTreeSet<&str> = BTreeSet::new();
     for row in code_table() {
         assert!(
             distinct.insert(row.code),
-            "§13.1 P-TP-10: all 22 `code_table()` codes are pairwise distinct; {} repeats",
+            "§13.1 P-TP-10: all 23 `code_table()` codes are pairwise distinct; {} repeats",
             row.code
         );
     }
     cases += 1;
 
     // ---- the variant count (1 case) --------------------------------------
-    // The §11 map is keyed by `StoreError` variant: `validation_error` is the one
-    // code naming two variants, so `22 rows − 1 = 21` unit variants + the one
-    // payload variant = the enum's 22 variants, unmoved.
+    // The §11 map is keyed by `StoreError` variant: the 23 rows name 23 variants
+    // after D-41 (22 unit + `ValidationError`).
     let variants: BTreeSet<&str> = code_table().iter().map(|row| row.variant_name).collect();
     assert_eq!(
         variants.len(),
-        22,
-        "§15: the `StoreError` enum stays 22 variants — `AUTH` adds NO `StoreError` variant"
+        23,
+        "D-41: the `StoreError` enum carries 23 variants (22 unit + ValidationError); \
+         AUTH adds none"
     );
     cases += 1;
 
@@ -3462,7 +3485,14 @@ async fn auth_transport_code_disjoint() {
     // break the row's own arithmetic.
     let mut non_401_statuses: Vec<u16> = Vec::new();
     for row in code_table() {
-        match from_wire(row.code, Some("m")) {
+        // D-41's row carries its widths in the canonical message; every other
+        // row ignores the message (the code alone reconstructs the variant).
+        let message = if row.code == "embedding_dimension_mismatch" {
+            gnosis::StoreError::dimension_mismatch_message(16, 768)
+        } else {
+            "m".to_string()
+        };
+        match from_wire(row.code, Some(&message)) {
             Some(variant) => match server_status(&variant) {
                 Some((status, code)) => {
                     assert_eq!(code, row.code, "§11: the server never invents a code");
@@ -3475,8 +3505,8 @@ async fn auth_transport_code_disjoint() {
     }
     assert_eq!(
         non_401_statuses.len(),
-        22,
-        "§5.3: `server_status`'s 22 arms"
+        23,
+        "D-41: `server_status`'s 23 arms"
     );
     assert!(
         !non_401_statuses.contains(&401),
@@ -3501,8 +3531,8 @@ async fn auth_transport_code_disjoint() {
     println!("[P-TP-10][strat:auth-code-disjoint] HELD");
     println!("[P-TP-10] generated cases: {cases} HELD=true");
     println!(
-        "[P-TP-10] sub-checks: {tree_checks} (tree-wide 7 × 22) + {family_checks} (family 6 × 22) + \
-         {own_checks} (this unit's 1 × 22) pair comparisons inside the sweep cases"
+        "[P-TP-10] sub-checks: {tree_checks} (tree-wide 7 × 23) + {family_checks} (family 6 × 23) + \
+         {own_checks} (this unit's 1 × 23) pair comparisons inside the sweep cases"
     );
     assert_eq!(
         cases, 13,

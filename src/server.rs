@@ -12,10 +12,10 @@ use crate::store::StoreError;
 use crate::wire::decode::DecodeError;
 
 /// The server-side §11 mapping of a `StoreError` to its HTTP status + wire code
-/// (§7.1). Total over the §11 map (**22** rows after D-D1's §2.14 fold — the new
-/// arm is the map's only new arm); the wire code is always `e.wire_code()` (the
-/// server never invents a code). `None` for a variant with no §11 row (there is
-/// none among the 22).
+/// (§7.1). Total over the §11 map (**23** rows after D-41's dimension-mismatch
+/// row; D-D1's §2.14 fold added the 22nd); the wire code is always
+/// `e.wire_code()` (the server never invents a code). `None` for a variant with
+/// no §11 row (there is none among the 23).
 pub fn server_status(e: &StoreError) -> Option<(u16, &'static str)> {
     use StoreError::*;
     let status = match e {
@@ -32,6 +32,10 @@ pub fn server_status(e: &StoreError) -> Option<(u16, &'static str)> {
         HopLimitExceeded => 422,
         CycleDetected => 409,
         EmbeddingUnavailable => 503,
+        // D-41: a persisted-store/provider width mismatch is an availability
+        // condition of the vector leg (503), not `engine_error`/502 — the
+        // provider answered a well-formed vector, the store simply cannot use it.
+        EmbeddingDimensionMismatch { .. } => 503,
         VectorIndexUnavailable => 503,
         LexicalIndexUnavailable => 503,
         RerankerUnavailable => 503,

@@ -497,6 +497,10 @@ fn error_corpus() -> Vec<StoreError> {
         StoreError::EngineError,
         StoreError::TraceUnavailable,
         StoreError::EmbeddingUnavailable,
+        StoreError::EmbeddingDimensionMismatch {
+            stored: 16,
+            provider: 768,
+        },
         StoreError::VectorIndexUnavailable,
         StoreError::LexicalIndexUnavailable,
         StoreError::RerankerUnavailable,
