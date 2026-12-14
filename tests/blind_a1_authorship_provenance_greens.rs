@@ -1265,10 +1265,13 @@ async fn a1g13_remove_pin_prior_canonical_is_an_alias() {
 
 /// **Claim (a negative existence property).** The reserved authority-rejection token (the name the
 /// decision row and the design pass give the *future* lock's rejection — `A1 §2.4`) occurs **zero**
-/// times in `src/`, `tests/` and `Cargo.toml`; `StoreError`'s variant count is unchanged (**22** =
-/// 21 unit variants + `ValidationError(String)`); the §11 map and `code_table()` are unchanged
-/// (**22** rows, pairwise-distinct codes); and **no comparison of two `Authority` values is used to
-/// reject, gate, narrow, clamp or arbitrate a write** — a lower-authority caller's write succeeds.
+/// times in `src/`, `tests/` and `Cargo.toml`; `StoreError`'s variant count is unchanged by the
+/// authority work (**22** = 21 unit variants + `ValidationError(String)`) — **D-41 amendment
+/// (2026-12-14): the enum is now 23 variants with two data-bearing variants, `ValidationError(String)`
+/// and `EmbeddingDimensionMismatch { stored, provider }`; the authority reservation still holds**;
+/// the §11 map and `code_table()` are **23** rows after D-41 (pairwise-distinct codes); and **no
+/// comparison of two `Authority` values is used to reject, gate, narrow, clamp or arbitrate a
+/// write** — a lower-authority caller's write succeeds.
 ///
 /// **Cell.** `A1` §2.4 items 1–6 (*"the token occurs **zero** times in `src/`, `tests/` and
 /// `Cargo.toml`"*; *"the enum stays **22 variants (21 unit + `ValidationError(String)`)**"*;
@@ -1341,29 +1344,35 @@ async fn a1g14_insufficient_authority_is_absent() {
         !declared.contains(&token),
         "A1 §2.4 item 1: `StoreError` must not declare the reserved token; declaration: {declared:?}"
     );
-    // The load-bearing half of the count claim (`A1 §2.4` item 1 / §13: 22 variants = 21 unit +
-    // `ValidationError(String)`) is read from the declaration's own comma-separated variant list.
-    let variants: Vec<&str> = declared
-        .split_once('{')
-        .map(|(_, body)| body)
-        .unwrap_or("")
-        .trim_end_matches('}')
-        .split(',')
-        .map(str::trim)
-        .filter(|term| !term.is_empty())
-        .collect();
+    // The load-bearing half of the count claim (`A1 §2.4` item 1 / §13) is read from the
+    // declaration's own variant list. **D-41 amendment (2026-12-14):** the enum is now **23
+    // variants** and carries **two** data-bearing variants — `ValidationError(String)` (the
+    // A1 payload) and `EmbeddingDimensionMismatch { stored, provider }` (D-41's named
+    // outcome; a struct variant). The split below is brace-aware so the struct's field
+    // commas are not counted as variants.
+    let variants = top_level_variants(&declared);
     assert_eq!(
         variants.len(),
-        22,
-        "A1 §2.4 item 1 / §13: `StoreError` stays 22 variants (21 unit + `ValidationError(String)`) \
-         — the reservation is a prohibition on `src/`, and no variant was smuggled in; declaration: \
+        23,
+        "A1 §2.4 item 1 / §13: `StoreError` is 23 variants after D-41 (22 unit + `ValidationError`, \
+         plus `EmbeddingDimensionMismatch {{ stored, provider }}` — the authority reservation is a \
+         prohibition on `src/`, and no authority-naming variant was smuggled in; declaration: \
          {declared:?}"
     );
-    let payload_variants: Vec<&&str> = variants.iter().filter(|v| v.contains('(')).collect();
+    let mut data_bearing: Vec<&str> = variants
+        .iter()
+        .filter(|v| v.contains('(') || v.contains('{'))
+        .map(|v| {
+            v.split(|c: char| c == '(' || c == '{' || c.is_whitespace())
+                .next()
+                .unwrap_or("")
+        })
+        .collect();
+    data_bearing.sort_unstable();
     assert_eq!(
-        payload_variants.len(),
-        1,
-        "A1 §2.4 item 1: exactly one variant carries a payload (`ValidationError(String)`); \
+        data_bearing,
+        ["EmbeddingDimensionMismatch", "ValidationError"],
+        "A1 §2.4 item 1 / D-41: exactly the two known data-bearing variants; \
          declaration: {declared:?}"
     );
 
@@ -1686,4 +1695,41 @@ fn collect_token_hits(dir: &Path, token: &str, hits: &mut Vec<String>) {
             }
         }
     }
+}
+
+/// Split a rustdoc enum declaration into its top-level variant terms, ignoring the commas
+/// inside a struct variant's braces (D-41's `EmbeddingDimensionMismatch { stored, provider }`).
+/// The rustdoc text also carries a `Show N variants` toggle phrase before the first variant;
+/// it stays attached to that variant and is harmless for the count/name assertions.
+fn top_level_variants(decl: &str) -> Vec<String> {
+    let body = decl.split_once('{').map(|(_, b)| b).unwrap_or("").trim();
+    let body = body.strip_suffix('}').unwrap_or(body);
+    let mut out: Vec<String> = Vec::new();
+    let mut depth = 0usize;
+    let mut cur = String::new();
+    for ch in body.chars() {
+        match ch {
+            '{' => {
+                depth += 1;
+                cur.push(ch);
+            }
+            '}' => {
+                depth = depth.saturating_sub(1);
+                cur.push(ch);
+            }
+            ',' if depth == 0 => {
+                let term = cur.trim();
+                if !term.is_empty() {
+                    out.push(term.to_string());
+                }
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    let term = cur.trim();
+    if !term.is_empty() {
+        out.push(term.to_string());
+    }
+    out
 }
