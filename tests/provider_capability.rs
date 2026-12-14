@@ -3,10 +3,13 @@
 //! Three rules at named boundaries, one named outcome:
 //!
 //! * **R-1 (width law)** — every provider-produced vector that enters the store or
-//!   the query planner has `len == W`; a mismatch is `StoreError::EmbeddingUnavailable`
-//!   (FS-13, 503) and no vector is written and no ANN scan runs.
+//!   the query planner has `len == W`; a mismatch is
+//!   `StoreError::EmbeddingDimensionMismatch { stored, provider }` (D-41, 503
+//!   `embedding_dimension_mismatch`, both widths named) and no vector is written
+//!   and no ANN scan runs.
 //! * **R-2 (usability law)** — every accepted provider vector is finite with a
-//!   non-zero norm; `NaN`/`±inf`/all-zero is the same named outcome.
+//!   non-zero norm; `NaN`/`±inf`/all-zero is `EmbeddingUnavailable` (FS-13, 503 —
+//!   the distinct unusable class).
 //! * **R-3 (capability law)** — a durable boot may not claim a usable vector leg
 //!   until the wired provider discriminates on one fixed pair of probe texts.
 //!
@@ -227,12 +230,13 @@ fn hybrid_options(wiki: &WikiId) -> RagQueryOptions {
     }
 }
 
-fn is_unavailable<T: std::fmt::Debug>(r: Result<T, StoreError>) -> bool {
-    matches!(r, Err(StoreError::EmbeddingUnavailable))
-}
-
 fn spike_unavailable<T: std::fmt::Debug>(r: Result<T, SpikeError>) -> bool {
     matches!(r, Err(SpikeError::Store(StoreError::EmbeddingUnavailable)))
+}
+
+/// D-41: the width law's distinct outcome, carrying both widths.
+fn is_dimension_mismatch<T: std::fmt::Debug>(r: Result<T, StoreError>) -> bool {
+    matches!(r, Err(StoreError::EmbeddingDimensionMismatch { .. }))
 }
 
 // ---------------------------------------------------------------------------
@@ -340,7 +344,7 @@ fn raw_store() -> (RelateStore, DocumentId) {
 }
 
 #[test]
-fn r1_write_with_wrong_width_is_embedding_unavailable() {
+fn r1_write_with_wrong_width_is_a_named_dimension_mismatch() {
     let (store, doc) = raw_store();
     let good = [1.0, 0.0, 0.0, 0.0];
     store
@@ -356,10 +360,16 @@ fn r1_write_with_wrong_width_is_embedding_unavailable() {
         vec![1.0, 0.0, 0.0, 0.0, 0.0], // W + 1
         Vec::new(),                    // zero-length (R-1 with len == 0)
     ] {
-        assert!(
-            spike_unavailable(store.set_node_embedding(&doc, &nid("n1"), &bad)),
-            "width mismatch {bad:?} must be EmbeddingUnavailable, not an anonymous 502"
-        );
+        let err = store
+            .set_node_embedding(&doc, &nid("n1"), &bad)
+            .expect_err("a width mismatch is refused");
+        match err {
+            SpikeError::Store(StoreError::EmbeddingDimensionMismatch { stored, provider }) => {
+                assert_eq!(stored, 4, "the store's width is named");
+                assert_eq!(provider, bad.len(), "the provider's width is named");
+            }
+            other => panic!("width mismatch {bad:?} must be the named mismatch, got {other:?}"),
+        }
         assert_eq!(
             store.binary_signature_of(&doc, &nid("n1")).expect("sig"),
             Some(sig_before.clone()),
@@ -412,7 +422,7 @@ fn r2_a_finite_non_zero_width_correct_vector_is_stored_verbatim() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn r1_query_with_wrong_width_is_embedding_unavailable() {
+async fn r1_query_with_wrong_width_is_a_named_dimension_mismatch() {
     let store = Store::open_memory(4).expect("store");
     let wiki = store.create_wiki("w").await.expect("wiki").wiki_id;
     let doc = seed_doc(&store, &wiki, "q", &[("n1", "quartz")]).await;
@@ -423,16 +433,16 @@ async fn r1_query_with_wrong_width_is_embedding_unavailable() {
     store.set_embedding_provider(Arc::new(FixedProvider(vec![1.0, 0.0, 0.0])));
 
     assert!(
-        is_unavailable(store.rag_query("quartz", &vector_options(&wiki)).await),
+        is_dimension_mismatch(store.rag_query("quartz", &vector_options(&wiki)).await),
         "mode=vector: the width law precedes the ANN scan"
     );
     assert!(
-        is_unavailable(store.rag_query("quartz", &hybrid_options(&wiki)).await),
+        is_dimension_mismatch(store.rag_query("quartz", &hybrid_options(&wiki)).await),
         "mode=hybrid: the dense leg's ingest is the same boundary"
     );
     let binary = store.rag_query("quartz", &binary_options(&wiki)).await;
     assert!(
-        is_unavailable(binary),
+        is_dimension_mismatch(binary),
         "binaryFirstPass: the R-1 guard precedes the coarse pass, so the silent \
          empty Ok is unreachable for a provider mismatch"
     );
@@ -457,8 +467,14 @@ async fn r1_vector_search_binary_first_pass_width_mismatch_is_named() {
         .await
         .expect_err("a wrong-width provider vector is an error");
     assert!(
-        matches!(err, StoreError::EmbeddingUnavailable),
-        "the façade's own embed site names the outcome: {err:?}"
+        matches!(
+            err,
+            StoreError::EmbeddingDimensionMismatch {
+                stored: 4,
+                provider: 3
+            }
+        ),
+        "the façade's own embed site names the width mismatch (both widths): {err:?}"
     );
 }
 
@@ -703,4 +719,196 @@ async fn a_later_success_does_not_clear_the_unusable_latch() {
         Some("the configured embedding provider cannot produce usable embeddings"),
         "the Unusable cause outranks the (now clear) Unreachable one"
     );
+}
+
+// ---------------------------------------------------------------------------
+// D-41 — the persisted-width cause (the distinct outcome + status)
+// ---------------------------------------------------------------------------
+
+/// The exact sentence, code and status D-41 pins (one authority for the text).
+#[test]
+fn d41_the_dimension_mismatch_names_both_widths() {
+    let e = StoreError::EmbeddingDimensionMismatch {
+        stored: 16,
+        provider: 768,
+    };
+    assert_eq!(e.wire_code(), "embedding_dimension_mismatch");
+    assert_eq!(
+        gnosis::server::server_status(&e),
+        Some((503, "embedding_dimension_mismatch"))
+    );
+    assert_eq!(
+        e.to_string(),
+        "embedding dimension mismatch: stored vector width 16, provider width 768"
+    );
+    // The canonical sentence round-trips through the wire inverse; no message is
+    // no width pair (never a fabricated one).
+    assert_eq!(
+        gnosis::wire::error::from_wire("embedding_dimension_mismatch", Some(&e.to_string())),
+        Some(e.clone())
+    );
+    assert_eq!(
+        gnosis::wire::error::from_wire("embedding_dimension_mismatch", None),
+        None
+    );
+    // A genuine unreachable provider is the other outcome, with its own code.
+    assert_eq!(
+        StoreError::EmbeddingUnavailable.wire_code(),
+        "embedding_unavailable"
+    );
+    assert_ne!(StoreError::EmbeddingUnavailable.to_string(), e.to_string());
+}
+
+/// The status distinguishes the two causes; the mismatch outranks the
+/// request-dependent causes (the documented precedence).
+#[test]
+fn d41_the_status_distinguishes_incompatible_from_unreachable() {
+    let store = RelateStore::open_memory(16).expect("store");
+    store.set_status_incompatible(true);
+    let status = store.get_engine_status_with(true);
+    assert_eq!(status.state, EngineState::Degraded);
+    assert_eq!(
+        status.last_error.as_deref(),
+        Some("the store's vector width does not match the provider's")
+    );
+    assert!(!status.subsystems.vector);
+    assert!(status.subsystems.embedding);
+
+    // Precedence: incompatible > unusable > unreachable.
+    store.set_status_unusable(true);
+    store.set_status_degraded(true);
+    assert_eq!(
+        store.get_engine_status_with(true).last_error.as_deref(),
+        Some("the store's vector width does not match the provider's"),
+        "the structural mismatch outranks the request-dependent causes"
+    );
+
+    let unreachable = RelateStore::open_memory(4).expect("store");
+    unreachable.set_status_degraded(true);
+    assert_eq!(
+        unreachable
+            .get_engine_status_with(true)
+            .last_error
+            .as_deref(),
+        Some("the configured embedding provider is unreachable")
+    );
+}
+
+/// The embed boundary separates a width mismatch from an unreachable provider —
+/// both on the typed outcome and on the status sentence.
+#[tokio::test]
+async fn d41_the_embed_boundary_separates_a_mismatch_from_an_unreachable_provider() {
+    struct DownProvider;
+    impl EmbeddingProvider for DownProvider {
+        fn embed(
+            &self,
+            _text: &str,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<f32>, StoreError>> + Send + '_>> {
+            Box::pin(async { Err(StoreError::EmbeddingUnavailable) })
+        }
+        fn is_available(&self) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+            Box::pin(async { true })
+        }
+    }
+
+    // (1) Mismatch: the store is 16 wide, the provider answers 768.
+    let store = Store::open_memory(16).expect("store");
+    let wiki = store.create_wiki("w").await.expect("wiki").wiki_id;
+    let doc = seed_doc(&store, &wiki, "q", &[("n1", "quartz")]).await;
+    store
+        .set_node_embedding(&doc, &nid("n1"), &{
+            let mut v = vec![0.0f32; 16];
+            v[0] = 1.0;
+            v
+        })
+        .expect("seed");
+    store.set_engine_state(EngineState::Ready);
+    store.set_embedding_provider(Arc::new(FixedProvider(vec![1.0; 768])));
+    let err = store
+        .rag_query("quartz", &vector_options(&wiki))
+        .await
+        .expect_err("a width mismatch is refused");
+    assert!(
+        matches!(
+            err,
+            StoreError::EmbeddingDimensionMismatch {
+                stored: 16,
+                provider: 768
+            }
+        ),
+        "{err:?}"
+    );
+    let status = store.get_engine_status().await;
+    assert_eq!(status.state, EngineState::Degraded);
+    assert_eq!(
+        status.last_error.as_deref(),
+        Some("the store's vector width does not match the provider's")
+    );
+    assert!(status.subsystems.embedding);
+    assert!(!status.subsystems.vector);
+
+    // (2) Unreachable: the provider itself fails; nothing about the width moved.
+    let down = Store::open_memory(16).expect("store");
+    let down_wiki = down.create_wiki("w").await.expect("wiki").wiki_id;
+    down.set_engine_state(EngineState::Ready);
+    down.set_embedding_provider(Arc::new(DownProvider));
+    let err = down
+        .rag_query("quartz", &vector_options(&down_wiki))
+        .await
+        .expect_err("an unreachable provider is refused");
+    assert!(
+        matches!(err, StoreError::EmbeddingUnavailable),
+        "the unreachable provider keeps its own outcome: {err:?}"
+    );
+    let status = down.get_engine_status().await;
+    assert_eq!(status.state, EngineState::Degraded);
+    assert_eq!(
+        status.last_error.as_deref(),
+        Some("the configured embedding provider is unreachable"),
+        "never the mismatch sentence"
+    );
+}
+
+/// The persisted index width is the store's width across a durable reopen; a
+/// matching width still works (the boot's detection source).
+#[tokio::test]
+async fn d41_a_durable_reopen_keeps_the_persisted_width() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let path = tmp.path().join("store");
+    let path = path.to_string_lossy().to_string();
+    {
+        let store = RelateStore::open_path(&path, 16).expect("open at 16");
+        assert_eq!(store.vector_dim(), 16);
+    }
+
+    // Reopen requesting the provider's 768: the persisted 16 wins.
+    let store = RelateStore::open_path(&path, 768).expect("reopen");
+    assert_eq!(
+        store.vector_dim(),
+        16,
+        "the index's own width survives the reopen"
+    );
+    let err = store
+        .ensure_usable_embedding(&vec![1.0f32; 768])
+        .expect_err("a 768-wide vector is the named mismatch");
+    assert!(
+        matches!(
+            err,
+            SpikeError::Store(StoreError::EmbeddingDimensionMismatch {
+                stored: 16,
+                provider: 768
+            })
+        ),
+        "{err:?}"
+    );
+
+    // Matching widths still work on a fresh durable store.
+    let tmp2 = tempfile::tempdir().expect("tempdir");
+    let path2 = tmp2.path().join("store");
+    let path2 = path2.to_string_lossy().to_string();
+    let store = RelateStore::open_path(&path2, 768).expect("open at 768");
+    assert_eq!(store.vector_dim(), 768);
+    store
+        .ensure_usable_embedding(&vec![0.5f32; 768])
+        .expect("a width-correct vector is accepted");
 }

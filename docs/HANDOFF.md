@@ -412,3 +412,30 @@ This section is the **upstream ask** the ontology-surface record's condition **C
 | 1 | **The canonical contract has no ontology surface at all** | Auspicion Suite top-level `docs/specs/gnosis.md` | Add an additive **§4.2.10 "Ontology surface — reserved built-ins + custom types, properties and constraints"** that states: **(a) the reservation** — the 4 node kinds, 9 edge kinds, the frozen `Node`/`Edge` field set, the seven init-time constraints and the 22 pre-ontology routes are **immutable and additive-only**; a removal or rename is a separate breaking migration, never an ontology operation; **(b) the registry** — one **global** registry per engine store (schema, not content), versioned (`ontologyVersion`, `registrySchemaVersion: 1`), with custom **types** (node/relationship), **per-type properties** (a closed scalar/list value-type set) and per-type `unique`/`exists`/`key` **constraints** compiled to label-scoped relate constraints under the reserved `ont_` prefix; **(c) the annotation model** — an instance's type and property values are an **annotation keyed by graph identity** (`(documentId, nodeId)` for a node; the six-term `edgeKey` for a relationship), **never** a `Node`/`Edge` field and **never** a write to `n.kind`/`e.kind`, so the document body bytes and the CRUD write semantics are unchanged; **(d) the six routes** — `GET /ontology`, `POST /ontology/types`, `POST /ontology/properties`, `POST /ontology/constraints`, `GET /ontology/instances`, `POST /ontology/instances` (appended as rows 23–28 of a 28-row `route_bijection()`; `ENGINE_ENDPOINTS` stays 11; no new wire code, `StoreError` variant or §11 row); **(e) the status key** — one additive camelCase `ontology` key on the status report (`{version, valid, counts:{nodeTypes, relationshipTypes, properties, constraints}}`), with `valid:false` never reading `Ready`; **(f) deletion** — tombstone-first, hard remove only after zero instances and as a separate breaking migration; and **(g) the boundary** — the engine records declarations and annotations and **authorizes nothing**: policy authorization stays shell-side (C5), and the engine's only transport duty is the existing per-boot Bearer-token check. **What this ask does NOT do:** it moves no canonical line, adds no engine route or wire field beyond the landed six, adds no error code, no `StoreError` variant and no §11 row, and it authorizes no code — the engine side is **landed and closed** (`docs/specs/ontology-surface-spec.md` §12; decisions `ONTOLOGY-SURFACE-LANDED`). |
 
 **What this section does not create:** no new engine obligation, no new consumer obligation (the consumer half is the adoption of `docs/specs/ontology-surface-spec.md` §3.7 and its shapes), and no tracker row beyond the C-9 pointer. **Layer (RCA-12):** the engine half is lib + wire + live-HTTP, all landed; this ask is a **canonical-contract documentation reconcile** only.
+
+## Consumer adoption ask — the dimension-mismatch outcome and its status cause (D-41, filed 2026-12-14)
+
+**Owner: the Astrographer shell (the consumer repo).** Engine-side D-41 is **landed**
+(`docs/specs/engine-wire-contract.md` §11 row 23 + §18; `docs/defects.md` §FIXED's
+`D-41` row): a persisted-vector width mismatch is now **503
+`embedding_dimension_mismatch`** with both widths in the `message`, distinct from
+FS-13's `embedding_unavailable`, and `GET /engine/status` can carry a **fourth**
+fixed `lastError` sentence, `the store's vector width does not match the provider's`
+(`state:"Degraded"`, `vector:false`, `embedding:true`). What the shell owes:
+
+1. **Decode the 23rd code.** A client that enumerates §11 codes must add
+   `embedding_dimension_mismatch` (503); render its `message` verbatim — it names
+   **both** widths (`embedding dimension mismatch: stored vector width 16,
+   provider width 768`) and is the operator's re-provisioning signal, not a
+   transient provider failure.
+2. **Do not re-map it to "provider unreachable".** The unreachable sentence remains
+   only for `embedding_unavailable` (and the capability-degraded `Unusable` cause);
+   a width mismatch is a store/provider configuration fact, so a "retry later" or
+   "start Ollama" remediation is wrong for it.
+3. **Admit the fourth status literal.** Any shell-side allowlist of `lastError`
+   values gains `the store's vector width does not match the provider's`.
+4. **No route, key, frame or body-shape change.** The error frame stays
+   `{code, message}`; the `HealthReport` keys are unchanged; the 503 status class is
+   the existing availability class.
+
+The engine does not patch the consumer's source; this is the adoption record.

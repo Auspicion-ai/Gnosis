@@ -1149,8 +1149,21 @@ pub enum StoreError {
     /// without a `trace` (a result set without a trace is not a valid `RagResult`).
     TraceUnavailable,
     /// FS-13 (§4.5.3/§4.6.1) — `ragQuery`/`ragStream` in `mode: 'vector'`/
-    /// `'hybrid'` (or with `hyde: true`) when the embedding provider is unreachable.
+    /// `'hybrid'` (or with `hyde: true`) when the embedding provider is
+    /// **unreachable** (or refuses), and — R-2's usability law — when it answers
+    /// with a non-finite or zero-norm vector. D-41 keeps this variant for the
+    /// genuinely-unreachable/unusable provider; a **width** mismatch is the
+    /// distinct `EmbeddingDimensionMismatch` below.
     EmbeddingUnavailable,
+    /// **D-41 — the persisted store's vector width does not match the provider's
+    /// width** (`docs/specs/provider-capability-spec.md` R-1; the third §11
+    /// row's growth after `PersistenceUnavailable`). Both widths are carried so
+    /// the operator sees *why* the vector leg refuses (e.g. *"stored vector
+    /// width 16, provider width 768"*) instead of a blind "provider unreachable".
+    /// The store's width is the **persisted** relate vector index's width
+    /// (`vector.dimensions`); the provider's is the offending vector's length at
+    /// the embedding boundary. HTTP 503 `embedding_dimension_mismatch`.
+    EmbeddingDimensionMismatch { stored: usize, provider: usize },
     /// FS-14 (§4.5.3/§4.6.1) — **RESERVED (D-3 / C-6, `relate-cutover-spec.md`
     /// §4.2/§13).** The variant and its §11 row (`503
     /// "vector_index_unavailable"`) stay for wire stability and for the wire
@@ -1204,6 +1217,15 @@ impl fmt::Display for StoreError {
             EngineError => "engine returned a malformed result",
             TraceUnavailable => "result carries no provenance trace",
             EmbeddingUnavailable => "embedding provider unreachable",
+            // D-41: both widths are named, through the one authority below so
+            // the wire `from_wire` inverse parses exactly what this emits.
+            EmbeddingDimensionMismatch { stored, provider } => {
+                return write!(
+                    f,
+                    "{}",
+                    StoreError::dimension_mismatch_message(*stored, *provider)
+                )
+            }
             VectorIndexUnavailable => "vector index is not built (reserved: no producer)",
             LexicalIndexUnavailable => "lexical BM25 index is not built",
             RerankerUnavailable => "reranker model unavailable",
@@ -1220,6 +1242,36 @@ impl fmt::Display for StoreError {
 }
 
 impl Error for StoreError {}
+
+/// **D-41 — the one authority for the width-mismatch sentence.** `Display`
+/// renders it and the wire reverse lookup (`from_wire`) parses it back, so the
+/// message the operator sees and the message the decoder understands are the
+/// same bytes; the widths travel in the error frame's `message` (the wire has no
+/// structured width field, and the §11/§5 body shape stays unchanged).
+const DIMENSION_MISMATCH_PREFIX: &str = "embedding dimension mismatch: stored vector width ";
+const DIMENSION_MISMATCH_INFIX: &str = ", provider width ";
+
+impl StoreError {
+    /// The fixed width-mismatch sentence (`Display`'s text for
+    /// [`StoreError::EmbeddingDimensionMismatch`]).
+    pub fn dimension_mismatch_message(stored: usize, provider: usize) -> String {
+        format!("{DIMENSION_MISMATCH_PREFIX}{stored}{DIMENSION_MISMATCH_INFIX}{provider}")
+    }
+
+    /// The strict inverse of [`Self::dimension_mismatch_message`]: the two
+    /// widths, or `None` for any other text. Non-empty ASCII digits only (a
+    /// leading `+` or whitespace is not the engine's own spelling).
+    pub fn parse_dimension_mismatch_message(message: &str) -> Option<(usize, usize)> {
+        let rest = message.strip_prefix(DIMENSION_MISMATCH_PREFIX)?;
+        let (stored, rest) = rest.split_once(DIMENSION_MISMATCH_INFIX)?;
+        let digits = |s: &str| {
+            (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| s.parse::<usize>().ok())
+                .flatten()
+        };
+        Some((digits(stored)?, digits(rest)?))
+    }
+}
 
 // ---------------------------------------------------------------------------
 // §4.1.5 — the RagStore (persistence seam)

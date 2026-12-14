@@ -178,6 +178,22 @@ fn unavailable<T: std::fmt::Debug>(r: Result<T, StoreError>) -> bool {
     matches!(r, Err(StoreError::EmbeddingUnavailable))
 }
 
+/// D-41: R-1's width mismatch is the distinct `EmbeddingDimensionMismatch`
+/// (`embedding_dimension_mismatch`, 503); R-2's unusable class stays
+/// `EmbeddingUnavailable`.
+fn spike_dimension_mismatch<T: std::fmt::Debug>(r: Result<T, SpikeError>) -> bool {
+    matches!(
+        r,
+        Err(SpikeError::Store(
+            StoreError::EmbeddingDimensionMismatch { .. }
+        ))
+    )
+}
+
+fn dimension_mismatch<T: std::fmt::Debug>(r: Result<T, StoreError>) -> bool {
+    matches!(r, Err(StoreError::EmbeddingDimensionMismatch { .. }))
+}
+
 fn vector_opts(wiki: &WikiId) -> RagQueryOptions {
     RagQueryOptions {
         wiki_id: Some(wiki.clone()),
@@ -259,8 +275,8 @@ async fn p_im_53_width_law() {
                 .expect("sig")
                 .expect("present");
             assert!(
-                spike_unavailable(raw.set_node_embedding(&doc, &nid("n1"), &bad)),
-                "P-IM-53 write arm: width {width}, shape {shape}"
+                spike_dimension_mismatch(raw.set_node_embedding(&doc, &nid("n1"), &bad)),
+                "P-IM-53 write arm: width {width}, shape {shape} is the named mismatch"
             );
             assert_eq!(
                 raw.binary_signature_of(&doc, &nid("n1"))
@@ -284,17 +300,17 @@ async fn p_im_53_width_law() {
             store.set_embedding_provider(Arc::new(FixedProvider(bad.clone())));
 
             assert!(
-                unavailable(store.rag_query("quartz", &vector_opts(&wiki)).await),
+                dimension_mismatch(store.rag_query("quartz", &vector_opts(&wiki)).await),
                 "P-IM-53 mode=vector: width {width}, shape {shape}"
             );
             cases += 1;
             assert!(
-                unavailable(store.rag_query("quartz", &hybrid_opts(&wiki)).await),
+                dimension_mismatch(store.rag_query("quartz", &hybrid_opts(&wiki)).await),
                 "P-IM-53 mode=hybrid: width {width}, shape {shape}"
             );
             cases += 1;
             assert!(
-                unavailable(store.rag_query("quartz", &binary_opts(&wiki)).await),
+                dimension_mismatch(store.rag_query("quartz", &binary_opts(&wiki)).await),
                 "P-IM-53 binaryFirstPass (never an empty Ok): width {width}, shape {shape}"
             );
             cases += 1;
@@ -315,7 +331,11 @@ async fn p_im_53_width_law() {
                     )
                     .await
                     .expect_err("wrong width is an error");
-                assert!(matches!(err, StoreError::EmbeddingUnavailable));
+                assert!(matches!(
+                    err,
+                    StoreError::EmbeddingDimensionMismatch { stored, provider }
+                        if stored == width && provider == width - 1
+                ));
             }
         }
     }

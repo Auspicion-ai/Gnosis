@@ -78,8 +78,17 @@ enforced) and its **outcome** (the one fail-state that carries it).
 ### R-1 — Dimension law
 
 > **Every provider-produced vector that enters the store or the query planner has
-> `len == W`. A violation is `StoreError::EmbeddingUnavailable` (503) and no vector
-> is written and no ANN scan runs.**
+> `len == W`. A violation is `StoreError::EmbeddingDimensionMismatch { stored, provider }`
+> (503 `embedding_dimension_mismatch`, both widths named) and no vector is
+> written and no ANN scan runs.** ***(D-41 AMENDMENT, 2026-12-14: this rule
+> originally mapped the width violation onto `EmbeddingUnavailable` (FS-13, 503).
+> The consumer's D-41 report showed that mapping makes a persisted-width mismatch
+> read as *"the provider is unreachable"*; the outcome is now the distinct
+> variant above and `EmbeddingUnavailable` is kept strictly for a genuinely
+> unreachable/refusing provider (and for R-2's unusable class). The rule's
+> boundary list and "no write, no scan" clause are unchanged; §3's option-A
+> table and §5's `r1_*` witness names are the dated record of the earlier
+> mapping.)***
 
 - **Boundaries:** `RelateStore::set_node_embedding` (`src/relate/store.rs:2160-2200`);
   the served CRUD write's embed loop (`src/relate/wire.rs:331-340`); `embed_query`
@@ -542,3 +551,33 @@ counter) are untouched; the probe runs only on the durable boot.
   closed).
 - The canonical `docs/specs/gnosis.md` FS-13 wording is amended **here**; the
   upstream architecture repo still owes the same edit (`docs/HANDOFF.md`).
+
+---
+
+## 10. D-41 amendment (2026-12-14) — the width outcome is named
+
+The width law's outcome moves from FS-13's `EmbeddingUnavailable` to the distinct
+`StoreError::EmbeddingDimensionMismatch { stored, provider }` (503
+`embedding_dimension_mismatch`). The cause, measured by the consumer: a durable
+store created at width 16, reopened against a provider measuring 768, read as
+*"the configured embedding provider is unreachable"* because the guard returned
+FS-13 and U14's runtime latch turns that variant into the unreachable sentence.
+The width and reachability facts are different, and a provider answering a
+well-formed 768-wide vector is not unreachable.
+
+| element | in force after D-41 |
+| --- | --- |
+| R-1 boundary outcome | `EmbeddingDimensionMismatch { stored, provider }`, `Display` = `embedding dimension mismatch: stored vector width <stored>, provider width <provider>` |
+| R-2 boundary outcome | unchanged: `EmbeddingUnavailable` (the unusable class) |
+| provider unreachable/refused | unchanged: `EmbeddingUnavailable` |
+| wire | §11 gains a **23rd** row (503 `embedding_dimension_mismatch`); `code_table()` 22 → 23; the frame shape is unchanged (both widths ride `message`; `from_wire` parses the canonical sentence) |
+| status cause | an additive fourth `Degraded` cause (`set_status_incompatible`): `the store's vector width does not match the provider's`; precedence invalid ontology > width mismatch > unusable > unreachable |
+| boot | the durable open reads the **persisted** index width from relate's catalog (`SHOW INDEXES … options.indexConfig`), adopts it as the store width, and the boot compares it with the provider's measured width; a mismatch is served `Degraded` and the vector leg refuses with the named 503 — never "unreachable" |
+| store width source | the vector index's own `vector.dimensions` (the authority the ANN enforces); no second width record is written to the graph |
+
+The R-1/R-2 register rows (`P-IM-53`/`P-IM-54`) keep their strata and caps; only
+the asserted variant in `P-IM-53`'s arms moves (`tests/props_provider_capability.rs`),
+and R-2's arms keep `EmbeddingUnavailable`. Witnesses: the four `d41_*` cells in
+`tests/provider_capability.rs`, `tests/relate_wire.rs::d41_a_width_mismatch_is_the_named_503_and_not_unreachable`,
+and the live `tests/blind_provider_capability_greens.rs::l_d41_persisted_width_mismatch_is_named_not_unreachable`
+(including the durable reopen).

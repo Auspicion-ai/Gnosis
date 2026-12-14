@@ -98,6 +98,34 @@ pub struct SpikeNode {
     pub embedding: Option<Vec<f32>>,
 }
 
+/// **D-41 — the persisted vector index's width**, read from relate's own catalog
+/// (the authority its ANN scan enforces: `resolve_vector_index` rejects a query
+/// whose length differs from the index's `vector.dimensions`). `None` when the
+/// store has no `node_vec` index yet (a fresh store — `init_schema` creates it at
+/// the caller's width) or the stored options carry no dimension (the index then
+/// enforces none, so the caller's width is not contradicted).
+///
+/// The query is the documented catalog surface (`SHOW INDEXES YIELD name, options
+/// WHERE name = 'node_vec' RETURN options`); no second width record is kept in
+/// the graph, so there is no artifact to drift from the index.
+fn persisted_vector_dim(db: &Database) -> SpikeResult<Option<usize>> {
+    let mut c = db.connect()?;
+    let r = c.query("SHOW INDEXES YIELD name, options WHERE name = 'node_vec' RETURN options")?;
+    let Some(row) = r.rows.first() else {
+        return Ok(None);
+    };
+    let Some(Value::Map(options)) = row.first() else {
+        return Ok(None);
+    };
+    let Some(Value::Map(config)) = options.get("indexConfig") else {
+        return Ok(None);
+    };
+    Ok(match config.get("vector.dimensions") {
+        Some(Value::Int(dim)) => usize::try_from(*dim).ok(),
+        _ => None,
+    })
+}
+
 /// A BM25/vector hit.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Hit {
@@ -146,6 +174,16 @@ impl RelateEngine {
     }
 
     fn from_db(db: Database, dim: usize, lexical: LexicalIndex) -> SpikeResult<Self> {
+        // **D-41 — the persisted width wins on a durable reopen.** The vector
+        // index is created once (`init_schema`'s `CREATE VECTOR INDEX …
+        // IF NOT EXISTS` is a no-op afterwards), so a reopen requested at a
+        // different width would otherwise carry a `dim` the stored ANN does not
+        // have: every provider vector and every query would fail at relate as an
+        // anonymous `EngineError`/502. Read the **persisted** index width from
+        // relate's own catalog (the one authority the ANN enforces) and adopt
+        // it, so `dim()` is always the index's real width and the caller can
+        // detect the difference from its requested/provider width.
+        let dim = persisted_vector_dim(&db)?.unwrap_or(dim);
         let engine = Self {
             db,
             dim,
@@ -741,6 +779,12 @@ impl RelateEngine {
     }
 
     /// The configured embedding dimension (the adapter's schema statements).
+    ///
+    /// **D-41:** on a durable store this is the **persisted** vector index's
+    /// width (read from the catalog at open), not blindly the width the caller
+    /// requested — the index is created once and `IF NOT EXISTS` never alters
+    /// it. A caller whose provider width differs then sees the difference here
+    /// (and at the embedding boundary as `EmbeddingDimensionMismatch`).
     pub fn dim(&self) -> usize {
         self.dim
     }

@@ -288,10 +288,18 @@ fn reserved_set_matches_the_tree() {
         "rows 1–22 keep their positions and bytes"
     );
 
-    // --- wire codes: 22, with distinct non-empty tokens -----------------------
+    // --- wire codes: the reserved 22 + D-41's appended 23rd --------------------
     let codes = code_table();
-    assert_eq!(RESERVED_WIRE_CODE_COUNT, 22, "§1.5: 22 wire codes");
-    assert_eq!(codes.len(), RESERVED_WIRE_CODE_COUNT, "§11 stays 22 rows");
+    assert_eq!(RESERVED_WIRE_CODE_COUNT, 22, "§1.5: 22 reserved wire codes");
+    assert_eq!(
+        codes.len(),
+        RESERVED_WIRE_CODE_COUNT + 1,
+        "§11 keeps its 22 reserved rows; D-41 appends the 23rd"
+    );
+    assert_eq!(
+        codes[RESERVED_WIRE_CODE_COUNT].code, "embedding_dimension_mismatch",
+        "D-41's row is the appended one"
+    );
     let mut seen_codes: Vec<&str> = Vec::new();
     for row in codes {
         assert!(!row.code.is_empty(), "§5: a wire code is non-empty");
@@ -2623,9 +2631,18 @@ fn engine_endpoints_and_wire_codes_unmoved() {
     let codes = code_table();
     assert_eq!(
         RESERVED_WIRE_CODE_COUNT, 22,
-        "§1.5: the wire-code count is frozen at 22"
+        "§1.5: the reserved wire-code count stays 22"
     );
-    assert_eq!(codes.len(), expected_codes.len(), "§1.5: 22 rows");
+    assert_eq!(
+        codes.len(),
+        expected_codes.len() + 1,
+        "§1.5: the 22 rows the ontology unit saw, plus D-41's appended 23rd"
+    );
+    assert_eq!(
+        codes[expected_codes.len()].code,
+        "embedding_dimension_mismatch",
+        "D-41's row is appended after the reserved 22, never interleaved"
+    );
     for (row, expected) in codes.iter().zip(expected_codes) {
         assert_eq!(
             row.code, expected,

@@ -112,13 +112,14 @@ const PSM3: u64 = 0x50534D33; // "PSM3"
 const PTP1: u64 = 0x50545031; // "PTP1"
 
 /// Per-row budget caps (sum = 350 ≤ 400). P-IM-3 is 60 because its deterministic
-/// case count is 51 (21 enumeration + 10 random + 20 from-wire inverse), which
+/// case count is 55 (23 enumeration + 10 random + 22 from-wire inverse), which
 /// exceeds a 40 budget; the count is fixed and legitimate, so the budget tracks it.
 ///
 /// **D-D1 SAME-UNIT SET** (`docs/defects.md`'s
 /// `7-2-REGISTER-NON-EXECUTABLE-ON-21-VARIANTS`): with the fold's 22nd variant the
-/// `P-IM-3` count becomes **53** (22 enumeration + 10 random + 21 from-wire inverse)
-/// — still **≤ 60**, so no cap moves; the ledger's `≤ 400` total is unchanged.
+/// `P-IM-3` count became **53** (22 enumeration + 10 random + 21 from-wire inverse);
+/// **D-41**'s 23rd variant moves it to **55** (23 + 10 + 22) — still **≤ 60**, so
+/// no cap moves; the ledger's `≤ 400` total is unchanged.
 const B_IM1: u32 = 60;
 const B_IM2: u32 = 40;
 const B_IM3: u32 = 60;
@@ -180,6 +181,12 @@ fn error_corpus() -> Vec<StoreError> {
     // 22nd variant is IN the `P-IM-1`/`P-IM-3` executed corpus (the unit's landed
     // green stage removed the red-stage gate, so this is now unconditional).
     v.push(StoreError::PersistenceUnavailable);
+    // **D-41** — the width-carrying mismatch variant (both widths are asserted
+    // through the canonical message, so the codec round-trip covers it too).
+    v.push(StoreError::EmbeddingDimensionMismatch {
+        stored: 16,
+        provider: 768,
+    });
     // ValidationError with boundary + structured + multi-codepoint messages.
     let msgs: Vec<String> = vec![
         "".to_string(),
@@ -401,13 +408,13 @@ fn p_im_2_result_bijective() {
 // P-IM-3 (IM) — strat:code-unique — wire_code uniqueness/stability/non-empty.
 // ---------------------------------------------------------------------------
 //
-// Invariant: 22 distinct variants → 22 pairwise-distinct non-empty ASCII codes;
+// Invariant: 23 distinct variants → 23 pairwise-distinct non-empty ASCII codes;
 // equal variants (incl. any two ValidationError messages) yield equal codes.
 // **D-D1 SAME-UNIT SET** (`docs/defects.md`'s
 // `7-2-REGISTER-NON-EXECUTABLE-ON-21-VARIANTS`; the register's `P-IM-3` row already
-// reads **22**): the executed enumeration is now the **22 distinct variants → 22
-// pairwise-distinct codes** totality (the D-D1 green stage removed the red-stage
-// gate, so this is unconditional).
+// read **22**): the executed enumeration is the **23 distinct variants → 23
+// pairwise-distinct codes** totality after D-41's dimension-mismatch variant (the
+// D-D1 green stage removed the red-stage gate, so this is unconditional).
 #[test]
 fn p_im_3_code_unique() {
     let errors = error_corpus();
@@ -415,7 +422,7 @@ fn p_im_3_code_unique() {
     let mut cases: u32 = 0;
     let mut cexes: Vec<String> = Vec::new();
 
-    // Enumeration: all 22 variants exactly once (dedupe by variant).
+    // Enumeration: all 23 variants exactly once (dedupe by variant).
     let all = all_store_errors();
     let codes: Vec<&str> = all.iter().map(|e| e.wire_code()).collect();
     let mut seen = std::collections::HashSet::new();
@@ -454,11 +461,19 @@ fn p_im_3_code_unique() {
         }
         cases += 1;
     }
-    // From-wire bijectivity for the unit variants (inverse of wire_code).
+    // From-wire bijectivity for the unit variants (inverse of wire_code). D-41's
+    // width-carrying variant is reconstructed from its canonical message (the
+    // frame shape is unchanged), so it uses that message as its inverse input.
     for e in all {
         if !matches!(e, StoreError::ValidationError(_)) {
+            let message = match &e {
+                StoreError::EmbeddingDimensionMismatch { stored, provider } => {
+                    Some(StoreError::dimension_mismatch_message(*stored, *provider))
+                }
+                _ => None,
+            };
             assert_eq!(
-                from_wire(e.wire_code(), None).as_ref(),
+                from_wire(e.wire_code(), message.as_deref()).as_ref(),
                 Some(&e),
                 "[P-IM-3] from_wire inverse of wire_code for {e:?}"
             );
@@ -477,16 +492,17 @@ fn p_im_3_code_unique() {
     );
 }
 
-/// The 21 unit (non-ValidationError) `StoreError` variants + a ValidationError.
+/// The 22 unit (non-ValidationError) `StoreError` variants + a ValidationError.
 ///
 /// **D-D1 SAME-UNIT SET** (`docs/defects.md`'s
 /// **`7-2-REGISTER-NON-EXECUTABLE-ON-21-VARIANTS`** + `docs/specs/durable-store-spec.md`
 /// §2.14 item (h), `:1097`): the `7-2` register's `P-IM-1`/`P-IM-3` rows already read
 /// the **22**-variant totality, so the **executed corpus** moves with them — the 21st
 /// unit variant (`PersistenceUnavailable`) joins the enumeration and the `take(20)`
-/// cap is now `take(21)` (the D-D1 green stage removed the red-stage gate).
+/// cap is now `take(22)` after D-41's dimension-mismatch variant (the D-D1 green stage
+/// removed the red-stage gate).
 fn all_store_errors() -> Vec<StoreError> {
-    let unit_cap = 21usize;
+    let unit_cap = 22usize;
     error_corpus()
         .into_iter()
         .filter(|e| !matches!(e, StoreError::ValidationError(_)))

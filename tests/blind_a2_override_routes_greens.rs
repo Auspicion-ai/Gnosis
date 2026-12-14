@@ -1585,8 +1585,8 @@ fn a2g19_no_code_names_an_authority_rejection_and_the_guard_is_equality_not_rank
     let table = code_table();
     assert_eq!(
         table.len(),
-        22,
-        "§3.7 note 1 / §13.1 P-IM-39: `code_table()` stays 22 rows"
+        23,
+        "§3.7 note 1 / §13.1 P-IM-39: `code_table()` carries 23 rows at D-41's date"
     );
     let mut codes: Vec<&str> = table.iter().map(|r| r.code).collect();
     codes.sort_unstable();
@@ -1595,7 +1595,7 @@ fn a2g19_no_code_names_an_authority_rejection_and_the_guard_is_equality_not_rank
     assert_eq!(
         before,
         codes.len(),
-        "§13.1 P-IM-39: the 22 codes are pairwise distinct"
+        "§13.1 P-IM-39: the 23 codes are pairwise distinct"
     );
 
     // The reserved token is assembled, never spelled (the `P-TP-8`/N7 needle rule).

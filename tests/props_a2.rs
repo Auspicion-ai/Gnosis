@@ -1338,13 +1338,14 @@ fn p_im_39_closed_sets_unmoved() {
             );
         }
     }
-    // (3) `code_table()` — 22 rows, codes pairwise distinct, variants named.
+    // (3) `code_table()` — 23 rows at D-41's date, codes pairwise distinct,
+    // variants named.
     cases += 1;
     let codes: &[WireCodeRow] = gnosis::wire::error::code_table();
-    if codes.len() != 22 {
+    if codes.len() != 23 {
         push_cex!(
             cexes,
-            "§3.7 note 1: `code_table()` carries {} rows, expected 22 (unmoved)",
+            "§3.7 note 1: `code_table()` carries {} rows, expected 23 at D-41's date (A2 adds none)",
             codes.len()
         );
     }
@@ -1364,21 +1365,21 @@ fn p_im_39_closed_sets_unmoved() {
         seen_codes.push(row.code);
         seen_variants.push(row.variant_name);
     }
-    // (4) the `StoreError` variant count is 22 (the §11 map's own size), read off
-    // the declaration text rather than remembered.
+    // (4) the `StoreError` variant count is 23 (the §11 map's own size after
+    // D-41), read off the declaration text rather than remembered.
     cases += 1;
     let variants = store_error_variants();
-    if variants != 22 {
+    if variants != 23 {
         push_cex!(
             cexes,
-            "§3.7 note 1: `StoreError` declares {variants} variants, expected 22 — A2 adds no \
-             variant (the equality guard reuses `ValidationError`)"
+            "§3.7 note 1: `StoreError` declares {variants} variants, expected 23 at D-41's \
+             date — A2 adds no variant (the equality guard reuses `ValidationError`)"
         );
     }
     // (5) `server_status` is total over the enumerated variants: every variant's
     // `wire_code` appears exactly once in the code table.
     cases += 1;
-    let enumerated: [StoreError; 22] = [
+    let enumerated: [StoreError; 23] = [
         StoreError::DocumentNotFound,
         StoreError::WikiNotFound,
         StoreError::ValidationError("x".to_string()),
@@ -1401,6 +1402,10 @@ fn p_im_39_closed_sets_unmoved() {
         StoreError::CommunityNotFound,
         StoreError::SubTaskDagFailed,
         StoreError::PersistenceUnavailable,
+        StoreError::EmbeddingDimensionMismatch {
+            stored: 16,
+            provider: 768,
+        },
     ];
     if enumerated.len() != variants {
         push_cex!(
