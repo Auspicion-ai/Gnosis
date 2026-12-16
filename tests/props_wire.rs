@@ -112,14 +112,15 @@ const PSM3: u64 = 0x50534D33; // "PSM3"
 const PTP1: u64 = 0x50545031; // "PTP1"
 
 /// Per-row budget caps (sum = 350 ≤ 400). P-IM-3 is 60 because its deterministic
-/// case count is 55 (23 enumeration + 10 random + 22 from-wire inverse), which
+/// case count is 57 (24 enumeration + 10 random + 23 from-wire inverse), which
 /// exceeds a 40 budget; the count is fixed and legitimate, so the budget tracks it.
 ///
 /// **D-D1 SAME-UNIT SET** (`docs/defects.md`'s
 /// `7-2-REGISTER-NON-EXECUTABLE-ON-21-VARIANTS`): with the fold's 22nd variant the
 /// `P-IM-3` count became **53** (22 enumeration + 10 random + 21 from-wire inverse);
-/// **D-41**'s 23rd variant moves it to **55** (23 + 10 + 22) — still **≤ 60**, so
-/// no cap moves; the ledger's `≤ 400` total is unchanged.
+/// **D-41**'s 23rd variant moves it to **55** (23 + 10 + 22), and **ER-01 E1**'s
+/// `FactNotFound` to **57** (24 + 10 + 23) — still **≤ 60**, so no cap moves; the
+/// ledger's `≤ 400` total is unchanged.
 const B_IM1: u32 = 60;
 const B_IM2: u32 = 40;
 const B_IM3: u32 = 60;
@@ -156,6 +157,7 @@ fn item(doc: &str, node: &str, score: f64) -> RagResultItem {
 fn error_corpus() -> Vec<StoreError> {
     let mut v = vec![
         StoreError::DocumentNotFound,
+        StoreError::FactNotFound,
         StoreError::WikiNotFound,
         StoreError::ConflictError,
         StoreError::DocumentInUse,
@@ -408,11 +410,11 @@ fn p_im_2_result_bijective() {
 // P-IM-3 (IM) — strat:code-unique — wire_code uniqueness/stability/non-empty.
 // ---------------------------------------------------------------------------
 //
-// Invariant: 23 distinct variants → 23 pairwise-distinct non-empty ASCII codes;
+// Invariant: 24 distinct variants → 24 pairwise-distinct non-empty ASCII codes;
 // equal variants (incl. any two ValidationError messages) yield equal codes.
 // **D-D1 SAME-UNIT SET** (`docs/defects.md`'s
 // `7-2-REGISTER-NON-EXECUTABLE-ON-21-VARIANTS`; the register's `P-IM-3` row already
-// read **22**): the executed enumeration is the **23 distinct variants → 23
+// read **22**): the executed enumeration is the **24 distinct variants → 24
 // pairwise-distinct codes** totality after D-41's dimension-mismatch variant (the
 // D-D1 green stage removed the red-stage gate, so this is unconditional).
 #[test]
@@ -422,7 +424,7 @@ fn p_im_3_code_unique() {
     let mut cases: u32 = 0;
     let mut cexes: Vec<String> = Vec::new();
 
-    // Enumeration: all 23 variants exactly once (dedupe by variant).
+    // Enumeration: all 24 variants exactly once (dedupe by variant).
     let all = all_store_errors();
     let codes: Vec<&str> = all.iter().map(|e| e.wire_code()).collect();
     let mut seen = std::collections::HashSet::new();
@@ -492,17 +494,17 @@ fn p_im_3_code_unique() {
     );
 }
 
-/// The 22 unit (non-ValidationError) `StoreError` variants + a ValidationError.
+/// The 23 unit (non-ValidationError) `StoreError` variants + a ValidationError.
 ///
 /// **D-D1 SAME-UNIT SET** (`docs/defects.md`'s
 /// **`7-2-REGISTER-NON-EXECUTABLE-ON-21-VARIANTS`** + `docs/specs/durable-store-spec.md`
 /// §2.14 item (h), `:1097`): the `7-2` register's `P-IM-1`/`P-IM-3` rows already read
 /// the **22**-variant totality, so the **executed corpus** moves with them — the 21st
 /// unit variant (`PersistenceUnavailable`) joins the enumeration and the `take(20)`
-/// cap is now `take(22)` after D-41's dimension-mismatch variant (the D-D1 green stage
-/// removed the red-stage gate).
+/// cap is now `take(23)` after D-41's dimension-mismatch variant and ER-01 E1's
+/// `FactNotFound` (the D-D1 green stage removed the red-stage gate).
 fn all_store_errors() -> Vec<StoreError> {
-    let unit_cap = 22usize;
+    let unit_cap = 23usize;
     error_corpus()
         .into_iter()
         .filter(|e| !matches!(e, StoreError::ValidationError(_)))

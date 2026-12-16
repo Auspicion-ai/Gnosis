@@ -410,6 +410,18 @@ impl PortStore {
         self.inner.last_token().unwrap_or(0)
     }
 
+    /// **ER-01 E1 — the engine's RAW commit sequence.** Every committed write
+    /// (document, graph, fact, ontology) advances it; reads leave it untouched.
+    /// This is **not** [`Self::epoch`]/`last_token()` (the adapter's *change*
+    /// sequence, which does not move on a plain fact write — facts are not
+    /// change rows today). The fact read surface uses this as its page
+    /// `watermark`, so a fact write is visible to a pager even though it writes
+    /// no `:Change` row. The accepted cost is `ER-01-WATERMARK-CHURN`: an
+    /// unrelated committed write also restarts the pager.
+    pub fn commit_epoch(&self) -> u64 {
+        self.inner.engine().last_token().unwrap_or(0)
+    }
+
     // -----------------------------------------------------------------------
     // U1c — the minimal inherent wrappers the served `gnosis-server` needs.
     // These are non-`RagStore` calls (the trait does not carry the cursor/feed,

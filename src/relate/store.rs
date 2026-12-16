@@ -4389,6 +4389,14 @@ impl RelateStore {
                 "page must be >= 1 and page_size must be in 1..=100".into(),
             )));
         }
+        // **ER-01 E1:** a `cited_node_id` is meaningful only as one half of the
+        // exact `(cited_document_id, cited_node_id)` pair; a node without its
+        // document is the pinned `validation_error`, never a silent wildcard.
+        if filter.cited_node_id.is_some() && filter.cited_document_id.is_none() {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "cited_node_id requires cited_document_id".into(),
+            )));
+        }
         let mut c = self.engine.connection()?;
         let mut p = BTreeMap::new();
         p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
@@ -4405,11 +4413,32 @@ impl RelateStore {
             .rows
             .iter()
             .map(|row| (fact_from_row(row), as_str(&row[8]).unwrap_or_default()))
-            .filter(|(_, state)| {
-                filter
+            .filter(|(fact, state)| {
+                // The canonical state filter (the home document's state).
+                let state_ok = filter
                     .state
                     .map(|wanted| parse_doc_state(state) == wanted)
-                    .unwrap_or(true)
+                    .unwrap_or(true);
+                // ER-01 E1 — the home filter (`document_id`) and the two reverse
+                // filters AND with `state` and with each other. Citations are
+                // stored as the flat `"<doc>\u{1f}<node>"` strings; matching the
+                // typed pairs is the same predicate as that exact/prefix
+                // containment, without re-splitting the stored strings.
+                let home_ok = filter
+                    .document_id
+                    .as_ref()
+                    .map(|wanted| &fact.document_id == wanted)
+                    .unwrap_or(true);
+                let cited_ok = match (&filter.cited_document_id, &filter.cited_node_id) {
+                    (Some(doc), Some(node)) => {
+                        fact.citations.iter().any(|(d, n)| d == doc && n == node)
+                    }
+                    (Some(doc), None) => fact.citations.iter().any(|(d, _)| d == doc),
+                    // `(None, Some(_))` was refused above; `(None, None)` is the
+                    // unfiltered reverse leg.
+                    _ => true,
+                };
+                state_ok && home_ok && cited_ok
             })
             .collect();
         matched.sort_by(|a, b| a.0.fact_key.cmp(&b.0.fact_key));

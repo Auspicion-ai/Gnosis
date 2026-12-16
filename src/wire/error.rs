@@ -1,6 +1,7 @@
 //! §7.2 F2 — `StoreError` → stable wire-code string + reverse lookup.
-//! Contract: `docs/specs/engine-wire-contract.md` §5 (the **23**-variant table
-//! after D-D1's §2.14 fold and D-41's dimension-mismatch row).
+//! Contract: `docs/specs/engine-wire-contract.md` §5 (the **24**-variant table
+//! after D-D1's §2.14 fold, D-41's dimension-mismatch row and ER-01 E1's
+//! `fact_not_found` row).
 
 use crate::store::StoreError;
 
@@ -14,14 +15,16 @@ pub struct WireCodeRow {
 
 impl StoreError {
     /// The stable, unique, non-empty wire-code string for this variant (§5).
-    /// Pure, total, never panics, never empty, pairwise-unique over the **23**
+    /// Pure, total, never panics, never empty, pairwise-unique over the **24**
     /// variants (the §2.14 fold's `PersistenceUnavailable` is the 22nd, D-41's
-    /// `EmbeddingDimensionMismatch` the 23rd). `ValidationError(m)` always yields
-    /// the fixed `"validation_error"`.
+    /// `EmbeddingDimensionMismatch` the 23rd, ER-01 E1's `FactNotFound` the
+    /// 24th). `ValidationError(m)` always yields the fixed `"validation_error"`.
     pub fn wire_code(&self) -> &'static str {
         use StoreError::*;
         match self {
             DocumentNotFound => "not_found",
+            // ER-01 E1 — the map's 24th row: the served fact read's unknown key.
+            FactNotFound => "fact_not_found",
             WikiNotFound => "wiki_not_found",
             ValidationError(_) => "validation_error",
             ConflictError => "conflict",
@@ -54,7 +57,7 @@ impl StoreError {
 
 /// Maps a canonical wire code → the variant; for `"validation_error"`
 /// requires/uses `message`; `None` for any unknown/foreign code (§5 reverse
-/// lookup). Bijective for the 22 unit variants and for `validation_error` paired
+/// lookup). Bijective for the 23 unit variants and for `validation_error` paired
 /// with a message — except the width-carrying `"embedding_dimension_mismatch"`,
 /// whose two widths are reconstructed from the **engine's own fixed sentence**
 /// (`StoreError::parse_dimension_mismatch_message`, the exact inverse of its
@@ -64,6 +67,7 @@ pub fn from_wire(code: &str, message: Option<&str>) -> Option<StoreError> {
     use StoreError::*;
     Some(match code {
         "not_found" => DocumentNotFound,
+        "fact_not_found" => FactNotFound,
         "wiki_not_found" => WikiNotFound,
         // A `validation_error` without a `message` falls through `?` to `None`,
         // which the codec surfaces as `UnknownCode("validation_error")`; there
@@ -101,7 +105,7 @@ pub fn from_wire(code: &str, message: Option<&str>) -> Option<StoreError> {
     })
 }
 
-/// The §5 table — the **23** (code, variant_name, display) rows. `display` mirrors
+/// The §5 table — the **24** (code, variant_name, display) rows. `display` mirrors
 /// the store enum's `Display` text (the `message` the wire carries for a
 /// `ValidationError` is dynamic, so its row uses the fixed `"validation failed"`
 /// label; D-41's width-carrying row uses the same fixed-label discipline).
@@ -232,6 +236,14 @@ pub fn code_table() -> &'static [WireCodeRow] {
             code: "embedding_dimension_mismatch",
             variant_name: "EmbeddingDimensionMismatch",
             display: "embedding dimension mismatch",
+        },
+        WireCodeRow {
+            // **ER-01 E1 — the catalogue's appended 24th row.** The served fact
+            // read's unknown-key outcome; the in-process `get_fact` keeps
+            // `DocumentNotFound` (the documented canonical divergence).
+            code: "fact_not_found",
+            variant_name: "FactNotFound",
+            display: "fact not found",
         },
     ]
 }

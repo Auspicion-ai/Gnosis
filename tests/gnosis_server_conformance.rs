@@ -338,8 +338,9 @@ fn route_bijection_has_17_rows() {
     // **O1 (`ONTOLOGY-SURFACE`, 2026-12-11):** the pre-unit reading was **22**
     // (kept as the dated record); O1 appended `GET /ontology` after row 22.
     // **O2** appends `POST /ontology/types` after row 23 (24), **O3** appends
-    // rows 25/27/28, and **O4** inserts row 26, so the in-force count is **28**.
-    assert_eq!(table.len(), 28, "the routing table has exactly 28 rows");
+    // rows 25/27/28, and **O4** inserts row 26; **ER-01 E1** appends the two fact
+    // read rows (29/30), so the in-force count is **30**.
+    assert_eq!(table.len(), 30, "the routing table has exactly 30 rows");
 }
 
 /// §5.2 — the 17 paths are pairwise distinct (a bijection: each path maps to

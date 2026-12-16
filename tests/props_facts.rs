@@ -220,6 +220,7 @@ fn list_default() -> ListFactsFilter {
         state: None,
         page: None,
         page_size: None,
+        ..Default::default()
     }
 }
 fn list_opts(page: Option<u64>, page_size: Option<u64>) -> ListFactsFilter {
@@ -227,6 +228,7 @@ fn list_opts(page: Option<u64>, page_size: Option<u64>) -> ListFactsFilter {
         state: None,
         page,
         page_size,
+        ..Default::default()
     }
 }
 
@@ -2087,6 +2089,7 @@ async fn audit_state_filter_determinism() {
         state: Some(DocState::Draft),
         page: Some(page),
         page_size: Some(100),
+        ..Default::default()
     };
     // No state mutation anywhere between reads.
     let mut collected: Vec<String> = Vec::new();

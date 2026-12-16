@@ -12,14 +12,17 @@ use crate::store::StoreError;
 use crate::wire::decode::DecodeError;
 
 /// The server-side §11 mapping of a `StoreError` to its HTTP status + wire code
-/// (§7.1). Total over the §11 map (**23** rows after D-41's dimension-mismatch
-/// row; D-D1's §2.14 fold added the 22nd); the wire code is always
-/// `e.wire_code()` (the server never invents a code). `None` for a variant with
-/// no §11 row (there is none among the 23).
+/// (§7.1). Total over the §11 map (**24** rows after D-41's dimension-mismatch
+/// row and ER-01 E1's `fact_not_found` row; D-D1's §2.14 fold added the 22nd);
+/// the wire code is always `e.wire_code()` (the server never invents a code).
+/// `None` for a variant with no §11 row (there is none among the 24).
 pub fn server_status(e: &StoreError) -> Option<(u16, &'static str)> {
     use StoreError::*;
     let status = match e {
         DocumentNotFound => 404,
+        // ER-01 E1 — the served fact read's unknown key is a not-found (404),
+        // distinct from `DocumentNotFound`'s 404 `not_found` code.
+        FactNotFound => 404,
         WikiNotFound => 404,
         ValidationError(_) => 400,
         ConflictError => 409,
@@ -198,5 +201,13 @@ pub fn route_bijection() -> &'static [(&'static str, &'static str)] {
             "POST /ontology/instances",
             "assign_ontology_instance_handler",
         ),
+        // **ER-01 E1 (2026-12-16)** — the two **fact read** rows, APPENDED after
+        // the ontology rows (29 and 30) so rows 1–28 keep their positions and
+        // bytes. GET-only, one distinct handler each, plain JSON; the page is
+        // `{items,total,page,page_size,cursor,watermark}` and the item carries
+        // the read-only `authorship`. No writer is added, no `Cites` edge, no
+        // change row, and `ENGINE_ENDPOINTS` stays **11**.
+        ("GET /wikis/:id/facts", "list_facts_handler"),
+        ("GET /wikis/:id/facts/:fact_key", "get_fact_handler"),
     ]
 }

@@ -278,3 +278,29 @@ presented `Authorship` verbatim with `propose_candidate_fact` recording only on 
 authority-rejection variant is **absent** with no lock and no authority-based rejection anywhere
 (`14`). The 4 cells this set cannot reach are recorded NOT-VERIFIED with their structural reasons
 (§3), never as passes.
+
+## ER-01 E1 dated amendment (2026-12-16) — the `StoreError` count is 24
+
+**This is an additive dated marker; every figure above stands as the A1/D-41
+record.** Unit `ER-01` E1 (`docs/specs/er-01-fact-read-surface-review.md` §11/§12)
+appends the **24th** `StoreError` variant, `FactNotFound` (wire code
+`fact_not_found`, 404, the served fact read's unknown key). The in-force counts
+for the A1 census cells are therefore:
+
+- `StoreError`: **24 variants** = **23 unit** + `ValidationError(String)`.
+- The **data-bearing set stays exactly the two**: `ValidationError(String)` and
+  `EmbeddingDimensionMismatch { stored, provider }`. `FactNotFound` is a **unit**
+  variant, so `a1g14`'s two-variant assertion is unmoved.
+- `code_table()`: **24 rows**, the 24th appended after D-41's
+  `embedding_dimension_mismatch`; the codes remain pairwise distinct.
+- `wire_code()` / `from_wire()`: 24 arms, bijective over the 23 unit variants
+  plus `validation_error`-with-a-message.
+- The reserved authority-rejection token remains absent (`0` in `src/`,
+  `tests/` and `Cargo.toml`); `from_wire` resolves none. No A1 invariant, cap,
+  id, tag or `strat:` id moves.
+
+**Measured at the landing:** `tests/blind_a1_authorship_provenance_greens.rs`'s
+`a1g14` reads the generated rustdoc declaration (24 variants, data-bearing set
+exactly two), `tests/props_a1.rs`'s `P-TP-8` count probe reads 24/24, and the
+full suite is **960 / 0 / 2** (the E1 delta). The D-41 cells above are the dated
+23-row record.

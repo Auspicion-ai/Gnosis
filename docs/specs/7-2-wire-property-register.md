@@ -148,3 +148,15 @@ than the variant count moves.)***
 - **Determinism/seeding.** Use one deterministic pinned seed per binary, ≤100
   cases per row, ≤400 total; stop-after-5; report each row held/broken with its
   `Strategy-id`.
+
+***(ER-01 E1 DATED AMENDMENT, 2026-12-16 — `P-IM-3`'s corpus/count, additive; no
+row, id, kind, cap, tag or `strat:` id moves. The fact read surface's
+`StoreError::FactNotFound` (`"fact_not_found"`, 404) joins the `P-IM-1`/`P-IM-3`
+error corpus as the **24th** variant, so `P-IM-3`'s executed count moves
+**55 ⇒ 57** (24 enumeration + 10 random + 23 from-wire inverse), still
+**≤ its pinned `B_IM3 = 60`** cap; `code_table()` is **24** rows, `wire_code()` is
+24 arms and `from_wire` remains bijective over the **23 unit** variants plus
+`validation_error`-with-a-message. The invariant's meaning, the layer's `≤ 400`
+total and every other row are unchanged. The **23**-variant cells above are the
+D-41-era dated record; the landed measurement is in
+`docs/specs/er-01-fact-read-surface-review.md` §12.)***

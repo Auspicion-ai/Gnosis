@@ -1309,18 +1309,19 @@ async fn a1g14_insufficient_authority_is_absent() {
         "A1 §2.4 item 6: the reserved token must occur ZERO times in `Cargo.toml`"
     );
 
-    // (ii) the public surface: no variant, and the table is at D-41's 23 rows.
+    // (ii) the public surface: no variant, and the table is at ER-01's 24 rows.
     let table = gnosis::wire::error::code_table();
     assert_eq!(
         table.len(),
-        23,
-        "A1 §2.4 items 2/3 / §13: `code_table()` carries 23 rows at D-41's date (the §11 map \
-         grew 22 → 23 with D-41's dimension-mismatch row; A1 adds none)"
+        24,
+        "A1 §2.4 items 2/3 / §13: `code_table()` carries 24 rows at ER-01's date (the §11 map \
+         grew 22 → 23 with D-41's dimension-mismatch row and 23 → 24 with ER-01 E1's \
+         `fact_not_found`; A1 adds none)"
     );
     let codes: BTreeSet<&str> = table.iter().map(|row| row.code).collect();
     assert_eq!(
         codes.len(),
-        23,
+        24,
         "A1 §2.4 item 3 / §5.5: the transport-code set's rows are pairwise-distinct"
     );
     let names: Vec<&str> = table.iter().map(|row| row.variant_name).collect();
@@ -1353,11 +1354,11 @@ async fn a1g14_insufficient_authority_is_absent() {
     let variants = top_level_variants(&declared);
     assert_eq!(
         variants.len(),
-        23,
-        "A1 §2.4 item 1 / §13: `StoreError` is 23 variants after D-41 (22 unit + `ValidationError`, \
-         plus `EmbeddingDimensionMismatch {{ stored, provider }}` — the authority reservation is a \
-         prohibition on `src/`, and no authority-naming variant was smuggled in; declaration: \
-         {declared:?}"
+        24,
+        "A1 §2.4 item 1 / §13: `StoreError` is 24 variants after D-41 and ER-01 E1 \
+         (23 unit + `ValidationError`, plus `EmbeddingDimensionMismatch {{ stored, provider }}` \
+         and `FactNotFound` — the authority reservation is a prohibition on `src/`, and no \
+         authority-naming variant was smuggled in; declaration: {declared:?}"
     );
     let mut data_bearing: Vec<&str> = variants
         .iter()

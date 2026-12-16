@@ -40,6 +40,7 @@ use gnosis::{
 fn all_store_errors() -> Vec<StoreError> {
     let mut v = vec![
         StoreError::DocumentNotFound,
+        StoreError::FactNotFound,
         StoreError::WikiNotFound,
         StoreError::ValidationError("empty query".to_string()),
         StoreError::ConflictError,
@@ -82,6 +83,7 @@ fn unit_store_errors() -> Vec<StoreError> {
 /// The §5 wire-code table as the contract pins it: (variant, exact code).
 const WIRE_CODES: &[(&str, &str)] = &[
     ("DocumentNotFound", "not_found"),
+    ("FactNotFound", "fact_not_found"),
     ("WikiNotFound", "wiki_not_found"),
     ("ValidationError", "validation_error"),
     ("ConflictError", "conflict"),
@@ -248,6 +250,7 @@ fn wellformed_results() -> Vec<RagResult> {
 fn store_error_variant_name(e: &StoreError) -> &'static str {
     match e {
         StoreError::DocumentNotFound => "DocumentNotFound",
+        StoreError::FactNotFound => "FactNotFound",
         StoreError::WikiNotFound => "WikiNotFound",
         StoreError::ValidationError(_) => "ValidationError",
         StoreError::ConflictError => "ConflictError",
@@ -274,7 +277,7 @@ fn store_error_variant_name(e: &StoreError) -> &'static str {
     }
 }
 
-/// Every one of the 23 variants maps to the exact §5 wire-code string (looked up
+/// Every one of the 24 variants maps to the exact §5 wire-code string (looked up
 /// by variant name, so §5-table order vs enum declaration order cannot mismatch).
 ///
 /// **D-D1 SAME-UNIT SET** (`docs/specs/durable-store-spec.md` §2.14 item (h), `:1097`):
@@ -299,11 +302,15 @@ fn wire_code_matches_contract_table_exhaustive() {
     }
 }
 
-/// All 23 codes are non-empty, pairwise-unique, and ASCII.
+/// All 24 codes are non-empty, pairwise-unique, and ASCII.
 #[test]
 fn wire_code_all_nonempty_unique_ascii() {
     let codes: Vec<&str> = all_store_errors().iter().map(|e| e.wire_code()).collect();
-    assert_eq!(codes.len(), 23, "exactly 23 variants (the Q2 fold + D-41)");
+    assert_eq!(
+        codes.len(),
+        24,
+        "exactly 24 variants (the Q2 fold + D-41 + ER-01 E1)"
+    );
     let mut seen = std::collections::HashSet::new();
     for c in &codes {
         assert!(!c.is_empty(), "code must be non-empty");
@@ -332,7 +339,7 @@ fn wire_code_is_stable_and_validation_error_fixed() {
     );
 }
 
-/// `code_table()` returns all 23 rows matching the §5 (code, display) mapping,
+/// `code_table()` returns all 24 rows matching the §5 (code, display) mapping,
 /// with the codes unique / non-empty.
 ///
 /// **D-D1 SAME-UNIT SET** (`docs/specs/durable-store-spec.md` §2.14 item (h), `:1097`):
@@ -344,8 +351,8 @@ fn code_table_exhaustive_and_matches_contract_codes() {
     let table = code_table();
     assert_eq!(
         table.len(),
-        23,
-        "exactly 23 rows (the Q2 fold's 22nd + D-41's 23rd)"
+        24,
+        "exactly 24 rows (the Q2 fold's 22nd + D-41's 23rd + ER-01 E1's 24th)"
     );
     assert!(
         table.iter().any(|r| r.code == "persistence_unavailable"),
@@ -356,6 +363,10 @@ fn code_table_exhaustive_and_matches_contract_codes() {
             .iter()
             .any(|r| r.code == "embedding_dimension_mismatch"),
         "D-41's width-mismatch row appears in the catalogue"
+    );
+    assert!(
+        table.iter().any(|r| r.code == "fact_not_found"),
+        "ER-01 E1's fact-not-found row appears in the catalogue"
     );
     let mut seen = std::collections::HashSet::new();
     for row in table {
@@ -460,7 +471,7 @@ fn decode_error_roundtrips_all_23_variants() {
     }
 }
 
-/// `decode_chunk(&encode_chunk(&RagChunk::Error(e))) == Ok(Error(e))` for all 23.
+/// `decode_chunk(&encode_chunk(&RagChunk::Error(e))) == Ok(Error(e))` for all 24.
 #[test]
 fn decode_chunk_roundtrips_error_all_variants() {
     for e in all_store_errors() {

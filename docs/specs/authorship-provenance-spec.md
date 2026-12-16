@@ -1246,3 +1246,26 @@ than by reading a silent choice.
 `docs/specs/4-4-consistency-property-register.md`; `docs/specs/p2-gnosis-server.md` §5.2/§5.5;
 `docs/specs/f4-llm-enrichment-integration.md:139-149`; `docs/pending.md`'s F4-LLM row;
 `docs/specs/p2-gnosis-server-live-pending-battery.md` §3.6 (A2's `R-L9`).
+
+## ER-01 E1 dated amendment (2026-12-16) — the `StoreError` count is 24
+
+**Additive dated marker; no A1 clause, register row, cap, id, tag or `strat:`
+id moves.** Unit `ER-01` E1 appends `StoreError::FactNotFound` (the served fact
+read's unknown key, wire code `fact_not_found`, 404), so the in-force figures
+that the A1 record reads as **23** are now:
+
+- `StoreError` is **24 variants** = **23 unit + `ValidationError(String)`**.
+- The **two data-bearing variants stay** `ValidationError(String)` and
+  `EmbeddingDimensionMismatch { stored, provider }`; `FactNotFound` is unit.
+- `code_table()` is **24 rows** (D-41's `embedding_dimension_mismatch` remains
+  the 23rd; `fact_not_found` is appended 24th), codes pairwise distinct.
+- `from_wire` remains bijective over the **23 unit** variants plus
+  `validation_error`-with-a-message; `server_status` is total over all 24.
+- `P-TP-8`'s reservation is untouched: the authority-rejection token is still
+  absent from `src/`, `tests/` and `Cargo.toml`, and no authority-naming code
+  exists.
+
+Where an A1 cell above prints **23** (`§2.4` items 1–3, `§7.1`'s `P-TP-8`
+observable, `§13`'s census), that cell is the D-41-era dated record; this marker
+is the in-force reading. The A1 blind cell `a1g14` was re-derived to 24 with the
+data-bearing set still exactly two.

@@ -98,6 +98,10 @@ const ONTOLOGY_PROPERTY_ROWS: [&str; 1] = ["POST /ontology/properties"];
 const ONTOLOGY_CONSTRAINT_ROWS: [&str; 1] = ["POST /ontology/constraints"];
 const ONTOLOGY_INSTANCE_ROWS: [&str; 2] = ["GET /ontology/instances", "POST /ontology/instances"];
 
+/// **ER-01 E1 (2026-12-16)** — the two fact **read** rows, appended after the
+/// ontology family (29/30). No fact writer is a row.
+const FACT_READ_ROWS: [&str; 2] = ["GET /wikis/:id/facts", "GET /wikis/:id/facts/:fact_key"];
+
 fn a(source: AuthorshipSource, authority: Authority) -> Authorship {
     Authorship { source, authority }
 }
@@ -219,9 +223,9 @@ fn a2g01_route_bijection_carries_the_21_pinned_rows_with_the_four_appended() {
     let table = route_bijection();
     assert_eq!(
         table.len(),
-        28,
-        "§2.3 / O4: route_bijection() carries 17 + 4 + 1 + 1 + 1 + 1 + 1 + 2 = 28 rows (the pre-unit \
-         27 is the dated record)"
+        30,
+        "§2.3 / O4 / ER-01 E1: route_bijection() carries 17 + 4 + 1 + 1 + 1 + 1 + 1 + 2 + 2 = 30 \
+         rows (the pre-unit 27 is the dated record)"
     );
 
     let rows: Vec<&str> = table.iter().map(|(p, _)| *p).collect();
@@ -256,8 +260,8 @@ fn a2g01_route_bijection_carries_the_21_pinned_rows_with_the_four_appended() {
     sorted_rows.dedup();
     assert_eq!(
         sorted_rows.len(),
-        28,
-        "§13.1 P-IM-38 / O4: the table's rows stay pairwise distinct"
+        30,
+        "§13.1 P-IM-38 / O4 / ER-01 E1: the table's rows stay pairwise distinct"
     );
 
     let mut sorted_handlers = handlers.clone();
@@ -265,7 +269,7 @@ fn a2g01_route_bijection_carries_the_21_pinned_rows_with_the_four_appended() {
     sorted_handlers.dedup();
     assert_eq!(
         sorted_handlers.len(),
-        28,
+        30,
         "§2.2 note 2: every handler is reachable by exactly one path — the handler bijection \
          (§2.2's four rows may not share one generic handler)"
     );
@@ -291,11 +295,12 @@ fn a2g02_route_surface_is_closed_at_the_pinned_paths() {
     expected.extend(ONTOLOGY_PROPERTY_ROWS.iter().map(|p| (*p).to_string()));
     expected.extend(ONTOLOGY_CONSTRAINT_ROWS.iter().map(|p| (*p).to_string()));
     expected.extend(ONTOLOGY_INSTANCE_ROWS.iter().map(|p| (*p).to_string()));
+    expected.extend(FACT_READ_ROWS.iter().map(|p| (*p).to_string()));
     expected.sort();
     assert_eq!(
         expected.len(),
-        28,
-        "§2.3 / O4: 11 + 3 + 3 + 4 + 1 + 1 + 1 + 1 + 1 + 2 = 28 pinned paths"
+        30,
+        "§2.3 / O4 / ER-01 E1: 11 + 3 + 3 + 4 + 1 + 1 + 1 + 1 + 1 + 2 + 2 = 30 pinned paths"
     );
 
     let mut actual: Vec<String> = route_rows().iter().map(|p| (*p).to_string()).collect();
@@ -1585,8 +1590,8 @@ fn a2g19_no_code_names_an_authority_rejection_and_the_guard_is_equality_not_rank
     let table = code_table();
     assert_eq!(
         table.len(),
-        23,
-        "§3.7 note 1 / §13.1 P-IM-39: `code_table()` carries 23 rows at D-41's date"
+        24,
+        "§3.7 note 1 / §13.1 P-IM-39: `code_table()` carries 24 rows at ER-01's date"
     );
     let mut codes: Vec<&str> = table.iter().map(|r| r.code).collect();
     codes.sort_unstable();
@@ -1595,7 +1600,7 @@ fn a2g19_no_code_names_an_authority_rejection_and_the_guard_is_equality_not_rank
     assert_eq!(
         before,
         codes.len(),
-        "§13.1 P-IM-39: the 23 codes are pairwise distinct"
+        "§13.1 P-IM-39: the 24 codes are pairwise distinct"
     );
 
     // The reserved token is assembled, never spelled (the `P-TP-8`/N7 needle rule).
