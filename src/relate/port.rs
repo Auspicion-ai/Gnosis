@@ -3,6 +3,7 @@
 //! (the same async method names/arguments as the `RagStore` CRUD subset) so a
 //! landed test body compiles with only its `Store` import swapped.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use crate::{
@@ -178,6 +179,18 @@ impl PortStore {
         filter: &ListFactsFilter,
     ) -> Result<FactList, StoreError> {
         self.inner.list_facts(wiki_id, filter).map_err(store_error)
+    }
+
+    /// **ER-01 E2** — the batched citation wiki resolution: one lookup for the
+    /// page's distinct cited documents. A missing document is absent from the
+    /// map (the caller projects `wiki_id: null`).
+    pub async fn wiki_ids_for_documents(
+        &self,
+        document_ids: &[DocumentId],
+    ) -> Result<HashMap<DocumentId, WikiId>, StoreError> {
+        self.inner
+            .wiki_ids_for_documents(document_ids)
+            .map_err(store_error)
     }
 
     pub async fn update_fact(

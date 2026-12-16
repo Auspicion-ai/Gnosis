@@ -17,7 +17,8 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use gnosis::facts::{
-    fact_effective_page, get_fact_view, list_facts_page, parse_fact_query, FactReadQuery,
+    fact_effective_page, get_fact_view, list_facts_page, parse_fact_query, project_citations,
+    FactReadQuery,
 };
 use gnosis::relate::PortStore as Store;
 use gnosis::{
@@ -693,6 +694,91 @@ async fn cross_wiki_citations_are_marked_and_a_fact_may_carry_many() {
 }
 
 // ---------------------------------------------------------------------------
+// The batched citation resolution (ER-01 E2)
+// ---------------------------------------------------------------------------
+
+/// **ER-01 E2 — the batched citation resolution.** A page of 20 facts × 3
+/// citations (home, same-wiki and cross-wiki) resolves every citation's wiki
+/// from the single per-page lookup map, with the marking unchanged. The pure
+/// projection half is also pinned for a citation whose document is absent from
+/// the map: `wiki_id: null`, `cross_wiki: false`, never dropped.
+#[tokio::test]
+async fn batched_citation_wikis_stay_correct_across_many_facts() {
+    let store = Store::new();
+    let (wiki, home) = fixture(&store, "w1").await;
+    let same = new_doc(&store, &wiki, "same").await;
+    seed_nodes(&store, &same, &["s1"]).await;
+    let other_wiki = new_wiki(&store, "w2").await;
+    let foreign = new_doc(&store, &other_wiki, "foreign").await;
+    seed_nodes(&store, &foreign, &["f1"]).await;
+
+    for i in 0..20 {
+        create_fact(
+            &store,
+            &wiki,
+            &home,
+            &format!("f{i:02}"),
+            &[
+                (home.document_id.clone(), nid("n1")),
+                (same.document_id.clone(), nid("s1")),
+                (foreign.document_id.clone(), nid("f1")),
+            ],
+        )
+        .await;
+    }
+
+    let page = list_facts_page(
+        &store,
+        &wiki,
+        FactReadQuery {
+            page_size: Some(100),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(page.total, 20, "all 20 facts are on the page");
+    assert_eq!(page.items.len(), 20);
+    for item in &page.items {
+        assert_eq!(item.citations.len(), 3, "every citation survives batching");
+        for citation in &item.citations {
+            let (expected_wiki, expected_cross) = if citation.document_id == home.document_id.0
+                || citation.document_id == same.document_id.0
+            {
+                (Some(wiki.0.as_str()), false)
+            } else {
+                assert_eq!(citation.document_id, foreign.document_id.0);
+                (Some(other_wiki.0.as_str()), true)
+            };
+            assert_eq!(citation.wiki_id.as_deref(), expected_wiki);
+            assert_eq!(citation.cross_wiki, expected_cross);
+        }
+    }
+
+    // The pure projection: an absent document is `null`, not a dropped citation.
+    let mut known = HashMap::new();
+    known.insert(same.document_id.clone(), wiki.clone());
+    let projected = project_citations(
+        &wiki,
+        &known,
+        &[
+            (same.document_id.clone(), nid("s1")),
+            (DocumentId("gone".to_string()), nid("g1")),
+        ],
+    );
+    assert_eq!(projected.len(), 2);
+    assert_eq!(
+        projected[0].wiki_id.as_deref(),
+        Some(wiki.0.as_str()),
+        "a known citation names its wiki"
+    );
+    assert!(!projected[0].cross_wiki);
+    assert_eq!(projected[1].document_id, "gone");
+    assert_eq!(projected[1].wiki_id, None, "a missing document is null");
+    assert!(!projected[1].cross_wiki);
+}
+
+// ---------------------------------------------------------------------------
 // Token-less 401 on both routes (the live transport)
 // ---------------------------------------------------------------------------
 
@@ -802,13 +888,106 @@ async fn er01_reverse_scan_bench_1k_and_10k() {
         };
         let started = Instant::now();
         let list = store.list_facts(&wiki, &filter).await.unwrap();
-        let elapsed = started.elapsed();
+        let scan_elapsed = started.elapsed();
         assert_eq!(list.total as usize, count);
+
+        // **ER-01 E2** — the served page leg: the same scan plus the
+        // citation-wiki projection (N per-citation lookups before E2, one
+        // batched lookup after). Sampled three times beside the scan so the
+        // projection's own delta is visible; the scan leg itself is untouched
+        // by E2.
+        let mut page_samples = Vec::new();
+        for _ in 0..3 {
+            let started = Instant::now();
+            let page = list_facts_page(
+                &store,
+                &wiki,
+                FactReadQuery {
+                    cited_document_id: Some(cited.document_id.0.clone()),
+                    page_size: Some(100),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            page_samples.push(started.elapsed());
+            assert_eq!(page.total as usize, count);
+            assert_eq!(page.items.len(), 100);
+        }
         println!(
-            "[ER-01 scan] {count} facts: {:?} (total={}, page items={})",
-            elapsed,
+            "[ER-01 scan] {count} facts: scan {:?} (total={}, page items={}); \
+             page+projection samples {:?}",
+            scan_elapsed,
             list.total,
-            list.items.len()
+            list.items.len(),
+            page_samples
         );
     }
+}
+
+/// **ER-01 E2 — the projection leg in isolation.** One page of 100 facts × 3
+/// citations (300 citation projections) over a trivial 100-fact scan, so the
+/// timing is the citation-wiki resolution: 300 per-citation document lookups
+/// before E2, one batched `IN $docs` lookup after. The big bench above is
+/// scan-dominated; this probe is where the N+1 lived.
+///
+/// Ignored with the scan bench; run with the same `--ignored` filter.
+#[tokio::test]
+#[ignore = "measured projection bench (cost probe); run with --ignored"]
+async fn er01_projection_bench_300_citations() {
+    let store = Store::new();
+    let (wiki, home) = fixture(&store, "projection").await;
+    let same = new_doc(&store, &wiki, "same").await;
+    seed_nodes(&store, &same, &["s1"]).await;
+    let other_wiki = new_wiki(&store, "w2").await;
+    let foreign = new_doc(&store, &other_wiki, "foreign").await;
+    seed_nodes(&store, &foreign, &["f1"]).await;
+    for i in 0..100 {
+        create_fact(
+            &store,
+            &wiki,
+            &home,
+            &format!("f{i:03}"),
+            &[
+                (home.document_id.clone(), nid("n1")),
+                (same.document_id.clone(), nid("s1")),
+                (foreign.document_id.clone(), nid("f1")),
+            ],
+        )
+        .await;
+    }
+    let warm = list_facts_page(
+        &store,
+        &wiki,
+        FactReadQuery {
+            page_size: Some(100),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(warm.items.len(), 100);
+    let mut samples = Vec::new();
+    for _ in 0..3 {
+        let started = Instant::now();
+        let page = list_facts_page(
+            &store,
+            &wiki,
+            FactReadQuery {
+                page_size: Some(100),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        samples.push(started.elapsed());
+        assert_eq!(page.items.len(), 100);
+        for item in &page.items {
+            assert_eq!(item.citations.len(), 3);
+        }
+    }
+    println!(
+        "[ER-01 projection] 100 facts x 3 citations (300 projections): samples {:?}",
+        samples
+    );
 }

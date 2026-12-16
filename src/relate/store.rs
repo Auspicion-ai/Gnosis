@@ -3568,6 +3568,46 @@ impl RelateStore {
         }))
     }
 
+    /// **ER-01 E2 — the batched citation wiki resolution.** One lookup for every
+    /// distinct cited document on a page: `MATCH (d:Doc) WHERE d.doc_id IN
+    /// $docs RETURN d.doc_id, d.wiki_id`. A cited document missing from the
+    /// store simply has no row, so the caller projects its citation with
+    /// `wiki_id: null` (never dropped) — the same semantics as the E1
+    /// per-citation `get_document` read, in one query instead of N.
+    pub fn wiki_ids_for_documents(
+        &self,
+        document_ids: &[DocumentId],
+    ) -> SpikeResult<HashMap<DocumentId, WikiId>> {
+        if document_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert(
+            "docs".to_string(),
+            Value::List(
+                document_ids
+                    .iter()
+                    .map(|d| Value::String(d.0.as_str().into()))
+                    .collect::<Vec<_>>()
+                    .into(),
+            ),
+        );
+        let r = self.engine.write(
+            &mut c,
+            "MATCH (d:Doc) WHERE d.doc_id IN $docs \
+             RETURN d.doc_id AS doc, d.wiki_id AS wiki",
+            p,
+        )?;
+        let mut out = HashMap::with_capacity(r.rows.len());
+        for row in &r.rows {
+            if let (Some(doc), Some(wiki)) = (as_str(&row[0]), as_str(&row[1])) {
+                out.insert(DocumentId(doc), WikiId(wiki));
+            }
+        }
+        Ok(out)
+    }
+
     pub fn list_documents(
         &self,
         wiki_id: &WikiId,

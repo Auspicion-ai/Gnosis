@@ -393,6 +393,9 @@ the P1a/A2/AUTH blind sets, and `tests/gnosis_server_conformance.rs` /
 
 ### 12.5 What remains
 
+*(The E1-time record; **E2 has since landed — see §13**, which closes the
+batching half and leaves the rest below in force.)*
+
 - **E2:** cross-wiki citation **batching** (the per-citation document lookup is
   correctness-first today); the canonical `listFacts`/`getFact` additive
   amendment (the upstream ask filed in `docs/HANDOFF.md`); any further docs.
@@ -402,3 +405,89 @@ the P1a/A2/AUTH blind sets, and `tests/gnosis_server_conformance.rs` /
 - **Unchanged residuals:** `ER-01-WATERMARK-CHURN` (unrelated commits restart a
   fact pager; option C is the ready replacement), no `Cites` edge, no fact
   change rows, no `/changes` frame for fact reads, and no fact writer.
+
+## 13. E2 landed (2026-12-16)
+
+**Status: LANDED-GREEN — the batching unit, no behaviour change.** §11 remains
+the authority: no decision moved, no route/census row moved, no wire byte
+changed. E2 replaces the per-citation citation-wiki lookup with one lookup per
+page (and one per exact-key read).
+
+### 13.1 The batching shape
+
+- The page path (`facts::list_facts_page`) collects the **unique** cited
+  `document_id`s across the page's facts, resolves them with **one** store call
+  (`RelateStore::wiki_ids_for_documents`, exposed on `PortStore`), and projects
+  every citation from that map. The exact query:
+  `MATCH (d:Doc) WHERE d.doc_id IN $docs RETURN d.doc_id AS doc, d.wiki_id AS wiki`.
+- The exact-key path (`facts::get_fact_view`) uses the same helper over its one
+  fact's citations — also one lookup, not N.
+- The pure half of the projection is `facts::project_citations` (map + citations
+  → `FactCitationView`s); `project_fact` only adds the fact fields around it.
+- **Semantics unchanged:** a citation whose document is missing from the store
+  has no row in the map and projects `wiki_id: null`, `cross_wiki: false`,
+  never dropped; a resolved citation names its document's wiki; `cross_wiki` is
+  `wiki_id != the scoped wiki`; the empty-citation case issues no query at all.
+  No wire field, route, status code or ordering moved.
+
+### 13.2 The measured before/after
+
+Same bench, `debug = 1`, 7 GiB box, `CARGO_BUILD_JOBS=2`,
+`--test-threads=1`, one wiki, facts citing one document, `cited_document_id`
+over the whole set. E1's bench timed the store scan only; E2 adds the **served
+page leg** (`list_facts_page`, i.e. the same scan plus the citation-wiki
+projection), because that is where the N+1 lived. Three page samples per size:
+
+| facts/wiki | scan before | scan after | page before (median) | page after (median) | delta |
+| --- | --- | --- | --- | --- | --- |
+| 1 000 | 260.1 ms | 253.5 ms | **620.3 ms** | **282.9 ms** | **−337.4 ms (−54.4 %)** |
+| 10 000 | 2.4506 s | 2.5260 s | **2.4110 s** | **2.3715 s** | **−39.5 ms (−1.6 %)** |
+
+The 10k page leg is scan-dominated: its run-to-run spread (2.33–2.53 s) exceeds
+the projection delta, so that cell does not resolve the batching. The isolated
+probe does: **100 facts × 3 citations (300 projections) over a trivial scan**,
+same box/profile:
+
+| 300 citation projections | samples | median |
+| --- | --- | --- |
+| before (300 `get_document` reads) | 941.1 / 1 037.8 / 1 168.5 ms | **1 037.8 ms** |
+| after (one `IN $docs` lookup) | 34.0 / 30.8 / 31.1 ms | **31.0 ms** |
+
+**Delta: −1 006.8 ms (−97.0 %), ~33×.** The N+1 is gone; the projection is now
+one query plus an in-memory map walk.
+
+**The stated ceiling does not move:** 1k ≤ 250 ms and 10k ≤ 2.5 s (the E1
+figure). E2 touches only the projection, and the scan leg's code is unchanged;
+today the scan samples on this box read 232–260 ms (1k) and 2.383–2.526 s (10k)
+against E1's recorded 179.7 ms / 1.760 s — the box is running ~30 % slower this
+session, and the 10k scan straddles the 2.5 s line on cold-run variance alone.
+That drift is **not** an E2 regression and does not move the ceiling; it is
+flagged for the supervisor because the E3 trigger is a measured crossing, and a
+reproducible 10k crossing would still be E3's (the scan's) to answer.
+
+### 13.3 Tests and verification
+
+- One new conformance cell:
+  `batched_citation_wikis_stay_correct_across_many_facts` — 20 facts × 3
+  citations (home, same-wiki and cross-wiki) through `list_facts_page`, plus the
+  pure null case (`project_citations` with a cited document absent from the map
+  ⇒ `wiki_id: null`, `cross_wiki: false`, two citations, none dropped).
+- One new ignored projection bench:
+  `er01_projection_bench_300_citations`; the E1 scan bench keeps its name and
+  gains the page leg.
+- Full suite: **961 / 0 / 3** on 65 result lines (E1: 960 / 0 / 2; the delta is
+  the one new conformance cell and the one new ignored projection bench, on the
+  same targets — E2 adds no target). Moved targets: **304 / 0 / 1** on the 16
+  `relate_*`/durable targets, unchanged.
+- `cargo build`, `cargo clippy --all-targets`, `cargo fmt --check`: green.
+
+### 13.4 What remains
+
+- **E3's trigger** is unchanged: a bench crossing the stated scan ceiling
+  (reproducibly, past the box variance above) or a consumer report that the
+  O(facts) reverse scan is the bottleneck — then the derived, rebuildable
+  `Cites` edge and/or fact change rows (option B) lands as its own unit.
+- **Unchanged residuals:** `ER-01-WATERMARK-CHURN`, no `Cites` edge, no fact
+  change rows, no `/changes` frame for fact reads, no fact writer, and the
+  canonical `listFacts`/`getFact` amendment still an upstream ask (filed in
+  `docs/HANDOFF.md`; E2 does not duplicate it).

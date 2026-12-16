@@ -22,7 +22,7 @@
 //! **Authorship** is the A1 `{source, authority}` record, read-only. **No fact
 //! writer** is added by this module.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use serde::Serialize;
 
@@ -196,9 +196,14 @@ pub async fn list_facts_page(
         cited_node_id: query.cited_node_id.as_ref().map(|n| NodeId(n.clone())),
     };
     let list = store.list_facts(wiki_id, &filter).await?;
+    // **ER-01 E2 — one lookup per page.** Collect the unique cited document ids
+    // across the page's facts, resolve their wikis in a single batched query,
+    // then project every citation from that map. The per-citation N+1 is gone;
+    // the projection's semantics are unchanged.
+    let cited_wikis = cited_wikis(store, &list.items).await?;
     let mut items = Vec::with_capacity(list.items.len());
     for fact in &list.items {
-        items.push(project_fact(store, wiki_id, fact).await?);
+        items.push(project_fact(wiki_id, &cited_wikis, fact));
     }
     Ok(FactPageView {
         items,
@@ -226,41 +231,69 @@ pub async fn get_fact_view(
         Err(StoreError::DocumentNotFound) => return Err(StoreError::FactNotFound),
         Err(other) => return Err(other),
     };
-    project_fact(store, wiki_id, &fact).await
+    let cited_wikis = cited_wikis(store, std::slice::from_ref(&fact)).await?;
+    Ok(project_fact(wiki_id, &cited_wikis, &fact))
 }
 
-async fn project_fact(
+/// **ER-01 E2** — resolve the wikis of a page's (or one fact's) cited documents
+/// in **one** batched lookup. The set is deduplicated and ordered for a stable
+/// query; an empty citation set issues no query at all.
+async fn cited_wikis(
     store: &PortStore,
-    wiki_id: &WikiId,
-    fact: &Fact,
-) -> Result<FactView, StoreError> {
-    let mut citations = Vec::with_capacity(fact.citations.len());
-    for (document_id, node_id) in &fact.citations {
-        let cited_wiki = match store.get_document(document_id).await {
-            Ok(document) => Some(document.wiki_id.0),
-            // A corrupt store may carry a citation whose document is gone: it is
-            // reported with `wiki_id: null`, never silently dropped.
-            Err(StoreError::DocumentNotFound) => None,
-            Err(other) => return Err(other),
-        };
-        let cross_wiki = cited_wiki
-            .as_deref()
-            .map(|cited| cited != wiki_id.0.as_str())
-            .unwrap_or(false);
-        citations.push(FactCitationView {
-            document_id: document_id.0.clone(),
-            node_id: node_id.0.clone(),
-            wiki_id: cited_wiki,
-            cross_wiki,
-        });
+    facts: &[Fact],
+) -> Result<HashMap<DocumentId, WikiId>, StoreError> {
+    let mut unique: BTreeSet<DocumentId> = BTreeSet::new();
+    for fact in facts {
+        for (document_id, _) in &fact.citations {
+            unique.insert(document_id.clone());
+        }
     }
-    Ok(FactView {
+    if unique.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let documents: Vec<DocumentId> = unique.into_iter().collect();
+    store.wiki_ids_for_documents(&documents).await
+}
+
+/// The pure half of the citation projection: `wiki_id` is the cited document's
+/// wiki, read from `cited_wikis` (a missing entry stays `None`, never a dropped
+/// citation); `cross_wiki` is `wiki_id != the scoped wiki`, and a missing
+/// document reads `false` (there is no other wiki to cross into).
+pub fn project_citations(
+    wiki_id: &WikiId,
+    cited_wikis: &HashMap<DocumentId, WikiId>,
+    citations: &[(DocumentId, NodeId)],
+) -> Vec<FactCitationView> {
+    citations
+        .iter()
+        .map(|(document_id, node_id)| {
+            let cited_wiki = cited_wikis.get(document_id).map(|wiki| wiki.0.clone());
+            let cross_wiki = cited_wiki
+                .as_deref()
+                .map(|cited| cited != wiki_id.0.as_str())
+                .unwrap_or(false);
+            FactCitationView {
+                document_id: document_id.0.clone(),
+                node_id: node_id.0.clone(),
+                wiki_id: cited_wiki,
+                cross_wiki,
+            }
+        })
+        .collect()
+}
+
+fn project_fact(
+    wiki_id: &WikiId,
+    cited_wikis: &HashMap<DocumentId, WikiId>,
+    fact: &Fact,
+) -> FactView {
+    FactView {
         fact_key: fact.fact_key.clone(),
         document_id: fact.document_id.0.clone(),
         node_id: fact.node_id.0.clone(),
         value: fact.value.clone(),
-        citations,
+        citations: project_citations(wiki_id, cited_wikis, &fact.citations),
         updated_at: fact.updated_at.clone(),
         authorship: fact.authorship,
-    })
+    }
 }
