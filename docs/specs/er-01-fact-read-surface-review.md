@@ -196,7 +196,9 @@ The user answered the first review round:
 | 1 | **Add a new code**: `fact_not_found` (404), §11 **23 → 24**, the wire-code table 24. The canonical `getFact`'s `DocumentNotFound` mapping stays as a dated record. |
 | 4 | **Both** cross-wiki signals per citation: `wiki_id` **and** `cross_wiki`. |
 | 5 | **Expose `authorship`** in the fact read (read-only; the A1 `{source, authority}` pair). |
-| 2/3/6 | Elaborated below; still open for the user's pick. |
+| 2 | **Option A — the engine commit sequence** as the watermark (it moves on fact writes; the consumer accepts the snapshot restart). **Named issue:** an unrelated committed write restarts a fact pager — `ER-01-WATERMARK-CHURN`, to be revisited (option C, a fact-set revision, is the ready replacement) if paging churn becomes a consumer problem. |
+| 3 | **Both allowed**: the `cited_document_id` + `cited_node_id` pair (exact chunk) and `cited_document_id` alone (document-wide); a node without a document is `validation_error`; the home and reverse filters AND when combined. |
+| 6 | **Scan first, measured** (a bench at ~1k/10k facts/wiki, a stated ceiling); the derived `Cites` edge is E3 when the bench or a consumer report crosses it. |
 
 ## 10. Elaborations for the open decisions
 
@@ -248,3 +250,36 @@ stays stable; a `lookup` field would leak a strategy that may change per store).
 wiki and a stated ceiling; land the `Cites` edge in E3 when the bench or a
 consumer report crosses it. If `rag_impact` is P1 and the expected fact volume is
 already high, build the edge in E1 instead and skip the scan phase.
+
+
+## 11. Final shape (all six decisions in force)
+
+- **Routes** (appended 29, 30): `GET /wikis/:id/facts` and
+  `GET /wikis/:id/facts/:fact_key`; the wiki-scoped paged envelope
+  `{items, total, page, page_size, cursor, watermark}`.
+- **Item**: `{fact_key, document_id, node_id, value, citations:[{document_id,
+  node_id, wiki_id, cross_wiki}], updated_at, authorship:{source, authority}}`.
+- **Filters**: `document_id` (home), `cited_document_id` (+ optional
+  `cited_node_id`), `state` (the home document's state); page/page_size
+  `1..=100`; the filters AND.
+- **Refusals**: `wiki_not_found` (404), `validation_error` (page bounds, empty
+  key, node without document), **`fact_not_found`** (404; §11 23 → 24, wire
+  codes 24), no `resync_required` (the fact cursor is a snapshot, not a feed
+  position).
+- **Watermark**: the engine commit sequence; cursor `"<commit>:<page>"`; a
+  changed commit restarts at page 1. **`ER-01-WATERMARK-CHURN`**: unrelated
+  committed writes also restart the pager (accepted for v1; option C is the
+  replacement if it bites).
+- **Reverse lookup**: the flat-list containment scan first (measured ceiling);
+  the `Cites` edge (derived, rebuildable) is E3.
+- **Contract moves**: `route_bijection()` 28 → 30; live `router()` 25 → 27; the
+  A2/AUTH matrices and the reservation test move by two appended rows; the wire
+  codes 23 → 24; `ENGINE_ENDPOINTS` stays 11; the canonical `listFacts` filter
+  grows additively (upstream ask).
+- **Units**: **E1** store filters + the two routes + the projection + the scan +
+  tests; **E2** cross-wiki batching, the watermark accessor, the canonical
+  amendment, docs; **E3** the `Cites` edge and/or fact change rows (option B) if
+  the bench or the feed needs them.
+
+**Gate-1 verdict stands:** the decisions resolve the six conditions; **E1's code
+still needs the user's go-ahead.**
