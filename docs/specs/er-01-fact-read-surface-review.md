@@ -491,3 +491,21 @@ reproducible 10k crossing would still be E3's (the scan's) to answer.
   change rows, no `/changes` frame for fact reads, no fact writer, and the
   canonical `listFacts`/`getFact` amendment still an upstream ask (filed in
   `docs/HANDOFF.md`; E2 does not duplicate it).
+
+### 13.1 Quiet re-baseline (2026-12-16) — the ceiling holds; E3 stays parked
+
+E2 flagged that its scan samples ran ~30 % above E1's recorded numbers on box
+variance (one 10k sample straddling 2.5 s). A quiet re-run of the ignored benches
+(`cargo test --test er01_fact_read_surface -- --ignored --nocapture`, debug=1)
+measures:
+
+| case | measured | ceiling |
+| --- | --- | --- |
+| 1k facts, reverse scan | **223.5 ms** (page+projection 220.0–233.4 ms) | 250 ms |
+| 10k facts, reverse scan | **2.130 s** (page+projection 2.102–2.154 s) | 2.5 s |
+| 300 citation projections | **26.1–26.5 ms** | — |
+
+Both legs are within the stated ceiling; the earlier 2.4–2.5 s samples were box
+variance, not a reproducible crossing. **E3's trigger (a reproducible crossing or
+a consumer report) is therefore not fired**: the O(facts) scan stays, the derived
+`Cites` edge and fact change rows remain parked, and no code changes here.
