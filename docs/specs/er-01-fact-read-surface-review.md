@@ -186,3 +186,65 @@ GET /wikis/:id/facts/:fact_key
 right shape; conditions 1–6 (§1) are the acceptance criteria for E1/E2, and the
 canonical `listFacts` amendment is an upstream ask. **No unit's code is
 authorized by this record.**
+
+## 9. Decisions (2026-12-16)
+
+The user answered the first review round:
+
+| # | Decision |
+| --- | --- |
+| 1 | **Add a new code**: `fact_not_found` (404), §11 **23 → 24**, the wire-code table 24. The canonical `getFact`'s `DocumentNotFound` mapping stays as a dated record. |
+| 4 | **Both** cross-wiki signals per citation: `wiki_id` **and** `cross_wiki`. |
+| 5 | **Expose `authorship`** in the fact read (read-only; the A1 `{source, authority}` pair). |
+| 2/3/6 | Elaborated below; still open for the user's pick. |
+
+## 10. Elaborations for the open decisions
+
+### 10.1 The watermark (decision 2)
+
+| Option | How it moves | Pros | Cons |
+| --- | --- | --- | --- |
+| **A. Engine commit sequence** | every committed write (doc, graph, fact, ontology) | no new machinery; detects fact writes; monotonic across reopen (U2b measured 3→4→5) | **over-invalidates**: any unrelated write moves it, so a fact pager restarts on unrelated churn; cannot tell a fact change from a document edit |
+| **B. Fact change rows** (C-3 extension) | fact mutations write `:Change` rows in their transaction | precise; uniform with the node/edge pages and `resync_required`; **the feed gains fact events**, which `rag_impact` can subscribe to | the closed `kind` set grows (20 → 24/25) — a contract amendment + the U4 blind `KIND_SET`; ~10 fact methods fold the row into their transactions (the named C-3 remainder), with concurrency tests; the 256-row retention then applies |
+| **C. A fact-set revision** | a `fact_revision` Meta bumped inside each fact transaction | precise (only fact writes move it); cheap; no contract/feed change; no retention coupling | yet another revision counter; still no feed events (consumers poll the fact page); new persisted state |
+
+**Recommendation:** if `rag_impact` is **event-driven** (it wants to react to fact
+changes), choose **B** — it is the durable answer and finishes the named C-3
+remainder. If it only needs **snapshot paging**, choose **C** — precise at a
+similar cost, without A's spurious restarts. A is the smallest change but its
+over-invalidation is a real usability problem for a pager; it is acceptable only
+as a v0 bridge.
+
+### 10.2 The reverse filter (decision 3)
+
+| Option | Meaning | Cost |
+| --- | --- | --- |
+| **Pair required** (`cited_document_id` + `cited_node_id`) | "facts citing this exact chunk" — the impact basis | exact string containment over the flat citation list (O(facts)) |
+| **Doc alone** | "facts citing any node of this document" — a document-level view | prefix containment (`doc\u{1f}`) over the same list (O(facts)) |
+| **Both allowed** (node requires doc) | the exact chunk when the node is given, the document-wide set otherwise | same class; no extra schema |
+| **Neither** (list only) | the consumer pages and filters | the per-impact page-everything problem the request names |
+
+The **home** `document_id` and the reverse filters **AND** when combined (facts
+that both live in and cite the document) — document that; a consumer answering
+"home or cited" issues the two calls (home, cited).
+
+**Recommendation: both allowed** (node requires the document; a node without a
+document is `validation_error`). It preserves the exact-chunk impact query and
+adds the document-level view for free; both are the same scan class.
+
+### 10.3 Index now or scan first (decision 6)
+
+| Option | Shape | Pros | Cons |
+| --- | --- | --- | --- |
+| **Scan** | `WHERE $cite IN f.citations` over the wiki's facts | no new schema; correct; simple | O(facts) per impact query; needs a measured ceiling and consumer caching |
+| **`Cites` edge** | a derived edge `(:Fact)-[:CITES]->(:N)` (or a `(doc,node)→facts` adapter map), rebuilt from the citation arrays at open and maintained in the fact transaction | indexed traversal: O(degree) instead of O(facts) | every fact mutation maintains the edges (C-3-shaped transactions); a rebuild sweep at open; a derived artifact that must equal the arrays (tests) |
+| **Relate list index** | an index on `f.citations` | none of the write-path cost | relate v1.5.0 does not index list containment; not available |
+
+The request's "the response should say which it did" is best served by the
+**contract + a measured bench**, not a per-response implementation key (the wire
+stays stable; a `lookup` field would leak a strategy that may change per store).
+
+**Recommendation:** **scan first, measured**, with a bench at ~1k/10k facts per
+wiki and a stated ceiling; land the `Cites` edge in E3 when the bench or a
+consumer report crosses it. If `rag_impact` is P1 and the expected fact volume is
+already high, build the edge in E1 instead and skip the scan phase.
