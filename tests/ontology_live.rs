@@ -806,7 +806,7 @@ async fn assert_unauthenticated(resp: reqwest::Response, what: &str) {
 }
 
 /// §7 O6 `router_registrations_match_the_bijection` — the live `router()` has the
-/// 25 registrations, every one of the 28 `(verb, path)` rows is routed, and the
+/// 27 registrations, every one of the 30 `(verb, path)` rows is routed, and the
 /// A2 discipline's controls hold: a token-less wrong-verb probe is 401 first, a
 /// token-carrying one is the route's own 405 (never 404), and an unpinned path is
 /// 404 with the token.
@@ -840,8 +840,8 @@ async fn router_registrations_match_the_bijection() {
     let region = &bin[start..end];
     assert_eq!(
         region.matches(".route(").count(),
-        25,
-        "§3.1: the live router declares 25 registrations for the 28 rows"
+        27,
+        "§3.1: the live router declares 27 registrations for the 30 rows"
     );
 
     // --- every row: wrong verb with the token is 405 (never 404), and its own
@@ -904,7 +904,7 @@ async fn router_registrations_match_the_bijection() {
         );
         checked += 1;
     }
-    assert_eq!(checked, 28, "§3.1: all 28 rows are routed");
+    assert_eq!(checked, 30, "§3.1: all 30 rows are routed");
 
     // --- the closed surface: an unpinned path is 404 with the token ----------
     for path in ["/ontology/nope", "/graph/nope"] {
@@ -924,7 +924,7 @@ async fn router_registrations_match_the_bijection() {
         assert_eq!(
             resp.status().as_u16(),
             404,
-            "§3.1: {path} is unpinned — the surface is closed at the 28 rows"
+            "§3.1: {path} is unpinned — the surface is closed at the 30 rows"
         );
     }
 

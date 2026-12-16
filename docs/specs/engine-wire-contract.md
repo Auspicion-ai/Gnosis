@@ -1001,6 +1001,14 @@ exact inverse of its `Display`), so an absent or non-canonical message is `None`
 — plus `validation_error`-with-a-message. Every `21`/`22`-family sentence below is
 the D-D1-era dated record; none is a live count after this marker.)***
 
+***(ER-01 E1 IN-FORCE COUNT, 2026-12-16 — this marker is the in-force reading:
+the map is **24 rows** and the enum is **24 variants** = **23 unit +
+`ValidationError(String)`**. `FactNotFound` (`"fact_not_found"`, 404) is the
+24th, appended by `docs/specs/er-01-fact-read-surface-review.md` §11/§12;
+`code_table()` is 24 rows, `from_wire` is bijective over the 23 unit variants
+plus `validation_error`-with-a-message, and `server_status` is total over all
+24. The D-41 marker above is the dated 23-row record.)***
+
 Maps the canonical code → the unit variant; for `"validation_error"` uses
 `message` (required) → `ValidationError(msg.into())`; returns `None` for any
 non-canonical / unknown / foreign code. Bijective for the **21** unit variants, plus `validation_error` paired with a message — i.e. over the enum's **22** variants (**21 unit + `ValidationError(String)`**) ***(DOC-REVIEW gate (D-D1), gate 8, 2026-09-22 — THE HEADLINE COUNT IS CORRECTED HERE BECAUSE THE MARKER THAT FOLLOWS CONTRADICTS ITS OWN ARITHMETIC: this cell said *"Bijective for the **22** unit variants"*, and the marker beside it headlines *"The in-force count is **22 unit**"*, while quoting — correctly — the landed reverse lookup's own words *"Bijective for the 21 unit variants and for `validation_error` paired with a message"* (`src/wire/error.rs:53`, re-read by this pass). The landed enum is **22 variants total = 21 UNIT variants + `ValidationError(String)`** (`src/store/mod.rs:1198-1269`; the proofreader's measurement, re-read by this pass), so there is **no reading under which the unit set is 22**. **What moves:** the headline only — *"22 unit"* ⇒ *"21 unit + the message-carrying variant"*; **the code's own doc-comment drift** (`src/wire/error.rs:53` still says *"21 unit variants"* while the enum has 21 unit variants after the fold — that text is the LANDED spelling and is **not** stale; the stale figure was this cell's gloss) is outside this role's wall and needs no edit. **Everything else in this cell stands:** the `None`-for-unknown-code rule, the `validation_error`-with-a-message pairing, the totality, and every status/code; `code_table()`'s **22** rows and the `wire_code()` arm set (`src/wire/error.rs:20-48`) agree with the corrected count, and §11's catalogue is **22 rows**. **No register row, §11 row, count elsewhere, route or code moves by this correction.**)*** ***(D-D1 INSTALL-SITE AMENDMENT (BLIND-GREENS COUNT FIX), 2026-09-22 — THE LIVE COUNT WAS STALE AND IS CORRECTED: this read *"Bijective for the **21** unit variants"* (kept verbatim as this cell's dated record, and it is the wording the blind-greens pass filed). The in-force count is **22 unit**, because the fold's `PersistenceUnavailable` is a unit variant and the enum is 22 variants total = **22 unit + `ValidationError(String)`**; the LANDED reverse lookup is the authority and states the same count in its own text (`src/wire/error.rs:53`, `from_wire`'s doc: *"Bijective for the 21 unit variants and for `validation_error` paired with a message"* — **21 + the one message-carrying variant = the enum's 22**), and the `wire_code()` arm set is `src/wire/error.rs:20-48` = **22 arms**, the 21 unit variants plus the message-carrying one; `code_table()`'s **22** rows agree. Nothing else in this cell moves: the `validation_error`-with-a-message pairing, the `None`-for-unknown-code rule, the totality, and every status/code stay element-wise unchanged, and no wire code is renamed or remapped by this correction.***)*** ***(PROOFREADER gate (D-D1), 2026-09-22 — THE MARKER IMMEDIATELY ABOVE CORRECTS THE **LIVE COUNT** BUT MIS-STATES WHICH COUNT: its own arithmetic contradicts its headline, and the landed enum settles it. **Measured this pass:** `src/store/mod.rs:1198-1269`'s landed `StoreError` is **22 variants total = 21 UNIT variants + `ValidationError(String)`** (the 20 pre-fold unit variants plus the fold's `PersistenceUnavailable`), so there is **no reading under which the unit set is 22**. The marker's own quotation of the landed reverse lookup states the correct split verbatim — *"Bijective for the 21 unit variants and for `validation_error` paired with a message"* (`src/wire/error.rs:53`) — while its headline reads *"The in-force count is **22 unit**"* and then glosses *"22 variants total = **22 unit + `ValidationError(String)`**"*, i.e. 23. **In force, stated once: the enum is `22` variants total = `21` unit + `1` message-carrying; `from_wire` is bijective over the **21** unit variants plus `validation_error`-with-a-message; `code_table()` is `22` rows; `wire_code()` is `22` arms.** The superseded *"22 unit"* headline is kept verbatim above as its dated record. **What this correction does NOT change:** the §11 map's `21 ⇒ 22` row-count reading, the 22nd row's code/status/meaning, the pairwise-disjointness assertion, and every cap, id, tag and row; it re-opens no adjudication — it settles arithmetic only.***)***
@@ -1534,6 +1542,7 @@ agree on. The **which-variant-fires** ruling for the retrieval surface is §16.*
 | `"sub_task_dag_failed"` | `SubTaskDagFailed` | 500 | FS-26 |
 | `"persistence_unavailable"` | `PersistenceUnavailable` | **503** | **the durable write failed: the commit did NOT land, the previous revision is intact, and the outcome is SAFE-TO-RETRY** (the fold's 22nd row — rationalization from `docs/specs/durable-store-spec.md` §2.14, **not** an `FS-n`: the canonical taxonomy read this pass **ends at FS-26**, and the upstream ask to add a matching fail-state entry is that spec's §5.5 item 5) |
 | `"embedding_dimension_mismatch"` | `EmbeddingDimensionMismatch { stored, provider }` | **503** | **D-41 (2026-12-14): the persisted store's vector width does not match the provider's** — the provider answered a well-formed vector of another width (the store's ANN index was created at `stored`; the provider returns `provider`). Both widths ride the error frame's `message` ("embedding dimension mismatch: stored vector width 16, provider width 768"); distinct from FS-13's unreachable/refusing provider, which keeps `embedding_unavailable`. Rationalization: the width law (R-1) of `docs/specs/provider-capability-spec.md`; the status side is the fourth fixed `lastError` literal (below) |
+| `"fact_not_found"` | `FactNotFound` | 404 | **ER-01 E1 (2026-12-16): the served fact read's unknown `factKey`** (`GET /wikis/:id/facts/:fact_key`). Distinct from `not_found` so a consumer can tell an unknown fact from an unknown document (the D-41 diagnosability argument); the **in-process** `getFact` keeps its canonical `DocumentNotFound` record, so only the wire projection translates it. No other path produces this variant. |
 
 **The 22nd row's meaning, pinned so the table is not read as a bare code (from the source contract, §2.14 clause 5):**
 **(i) a 503 `persistence_unavailable` on a mutating request means NOTHING LANDED** — the previous revision is intact,
@@ -1566,6 +1575,21 @@ the fold's own state. **Status side:** the fourth fixed `lastError` literal
 `"the store's vector width does not match the provider's"` (precedence: invalid ontology > width mismatch >
 unusable > unreachable), `vector:false`, `embedding:true`, `state:"Degraded"`; a matching-width store/provider still
 reads `Ready`. **V-8's body keys do not move** (§12).
+
+**⚠️ THIRD GROWTH (2026-12-16) — ER-01 E1 appends the map's 24th row.** The fact
+read surface (`GET /wikis/:id/facts` and `GET /wikis/:id/facts/:fact_key`,
+`docs/specs/er-01-fact-read-surface-review.md` §11) exposes an unknown `factKey`
+as the distinct **`FactNotFound` ⇒ 404 `"fact_not_found"`** instead of folding it
+into `document_not_found`. The variant is a **unit** variant, so the enum's
+data-bearing set stays the two (`ValidationError(String)` and
+`EmbeddingDimensionMismatch { stored, provider }`); the map is now **24 rows**,
+`code_table()` is **24**, `wire_code()`/`from_wire()` are bijective over the **23
+unit variants** plus `validation_error`-with-a-message, and `server_status()` is
+total over all 24. The in-process `PortStore::get_fact` keeps the canonical
+`DocumentNotFound` record (the review's documented divergence); the wire
+projection translates that one variant. No `/changes` frame, no fact writer and
+no `ENGINE_ENDPOINTS` move accompanies the row. The `23`-row sentences above are
+the D-41-era dated record.
 
 ---
 

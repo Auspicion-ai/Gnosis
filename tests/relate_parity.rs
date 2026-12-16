@@ -709,6 +709,7 @@ async fn fact_lifecycle() {
         state: None,
         page: Some(1),
         page_size: Some(1),
+        ..Default::default()
     };
     let rl = r.list_facts(&wiki, &filter).expect("r list");
     assert_eq!(rl.total, 1);

@@ -376,6 +376,7 @@ async fn list_facts_returns_paginated_shape() {
                 state: None,
                 page: Some(1),
                 page_size: Some(3),
+                ..Default::default()
             },
         )
         .await

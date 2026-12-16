@@ -1316,6 +1316,44 @@ async fn changes_feed_handler(
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
+/// **ER-01 E1** — `GET /wikis/:id/facts`, the paged wiki-scoped fact read.
+///
+/// The query map is the served filter set (`document_id`, `cited_document_id`,
+/// `cited_node_id`, `state`, `page`, `page_size`, `cursor`); the shared parser
+/// in `gnosis::facts` refuses a malformed filter as 400 `validation_error` and
+/// the page is assembled by `gnosis::facts::list_facts_page`. The response is
+/// plain JSON `{items,total,page,page_size,cursor,watermark}`; the page's
+/// watermark is the engine's raw commit sequence and the cursor is its snapshot
+/// token. There is no `resync_required` for facts.
+async fn list_facts_handler(
+    State(store): State<AppState>,
+    Path(wiki_id): Path<String>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let query = match gnosis::facts::parse_fact_query(&params) {
+        Ok(query) => query,
+        Err(e) => return transport_error_response(&e),
+    };
+    match gnosis::facts::list_facts_page(&store, &WikiId(wiki_id), query).await {
+        Ok(page) => (StatusCode::OK, Json(page)).into_response(),
+        Err(e) => transport_error_response(&e),
+    }
+}
+
+/// **ER-01 E1** — `GET /wikis/:id/facts/:fact_key`, one fact in the same
+/// projection. An unknown wiki is 404 `wiki_not_found`; an unknown fact is the
+/// new 404 `fact_not_found` (the in-process `get_fact` keeps its canonical
+/// `DocumentNotFound`); a whitespace/empty key is 400 `validation_error`.
+async fn get_fact_handler(
+    State(store): State<AppState>,
+    Path((wiki_id, fact_key)): Path<(String, String)>,
+) -> Response {
+    match gnosis::facts::get_fact_view(&store, &WikiId(wiki_id), &fact_key).await {
+        Ok(item) => (StatusCode::OK, Json(item)).into_response(),
+        Err(e) => transport_error_response(&e),
+    }
+}
+
 fn router(store: Arc<Store>) -> Router {
     Router::new()
         .route("/rag/query", post(rag_query_handler))
@@ -1390,6 +1428,11 @@ fn router(store: Arc<Store>) -> Router {
             "/ontology/instances",
             post(assign_ontology_instance_handler),
         )
+        // ER-01 E1 — the two fact read routes, APPENDED as the 26th and 27th
+        // registrations so no pre-growth registration moves (`route_bijection()`
+        // rows 29/30). GET-only, each with its own distinct handler.
+        .route("/wikis/:id/facts", get(list_facts_handler))
+        .route("/wikis/:id/facts/:fact_key", get(get_fact_handler))
         .with_state(store)
 }
 

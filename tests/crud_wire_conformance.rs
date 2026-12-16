@@ -298,12 +298,12 @@ fn error_envelope_shape() {
 // ---------------------------------------------------------------------------
 
 /// §6.1 — the 8 CRUD-reachable `StoreError` variants each have a `wire_code()`
-/// present in the §11 `code_table()` (**23** rows — the Q2 fold's 22nd outcome
+/// present in the §11 `code_table()` (**24** rows — the Q2 fold's 22nd outcome
 /// joins the catalogue and D-41 appends the 23rd;
 /// `docs/specs/durable-store-spec.md` §2.14 item (h), `:1097`).
 /// No new §11 row is added for a CRUD-reachable variant.
 #[test]
-fn crud_reachable_store_errors_are_subset_of_23_rows() {
+fn crud_reachable_store_errors_are_subset_of_24_rows() {
     let crud_reachable = vec![
         StoreError::DocumentNotFound,
         StoreError::WikiNotFound,
@@ -316,8 +316,8 @@ fn crud_reachable_store_errors_are_subset_of_23_rows() {
     let table = code_table();
     assert_eq!(
         table.len(),
-        23,
-        "the §11 map has exactly 23 rows (the Q2 fold's 22nd + D-41's 23rd)"
+        24,
+        "the §11 map has exactly 24 rows (the Q2 fold's 22nd + D-41's 23rd + ER-01 E1's 24th)"
     );
     for e in &crud_reachable {
         let code = e.wire_code();

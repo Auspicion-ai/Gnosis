@@ -2203,9 +2203,9 @@ async fn p_sm_10_rederive_preserves_provenance() {
 // ===========================================================================
 
 /// **`P-TP-8`** — the reserved rejection variant occurs **zero** times in `src/`,
-/// `tests/` and `Cargo.toml`; `code_table().len() == 23` (D-41's row); the
-/// `StoreError` variant count is unchanged by A1 (23 = 22 unit +
-/// `ValidationError(String)` at D-41's date); the transport
+/// `tests/` and `Cargo.toml`; `code_table().len() == 24` (D-41's row plus ER-01
+/// E1's `fact_not_found`); the `StoreError` variant count is unchanged by A1
+/// (24 = 23 unit + `ValidationError(String)` at ER-01's date); the transport
 /// decode set is unmoved; **no comparison of two `Authority` values is used to
 /// reject, gate, narrow, clamp or arbitrate a write** — with the R-C `max`
 /// reduction in `merge_facts` **named as the one sanctioned comparison**; and a
@@ -2251,18 +2251,18 @@ async fn p_tp_8_reserved_variant_negative_probe() {
 
     // (2) The count/purity probes (the two counts + the transport set).
     cases += 2;
-    if gnosis::error::code_table().len() != 23 {
+    if gnosis::error::code_table().len() != 24 {
         push_cex!(
             cexes,
-            "code_table() has {} rows, not the 23 the reservation pins",
+            "code_table() has {} rows, not the 24 the reservation pins",
             gnosis::error::code_table().len()
         );
     }
     let variants = store_error_variants();
-    if variants != 23 {
+    if variants != 24 {
         push_cex!(
             cexes,
-            "StoreError has {variants} variants; the reservation pins 23 (22 unit + ValidationError(String) at D-41's date)"
+            "StoreError has {variants} variants; the reservation pins 24 (23 unit + ValidationError(String) at ER-01's date)"
         );
     }
     // The §5.5 transport decode set is unmoved: the NEW-2 statuses still render.

@@ -228,11 +228,9 @@ fn reserved_set_matches_the_tree() {
     // --- routes: the reserved 22, with the ontology family's rows appended -----
     let routes = route_bijection();
     assert_eq!(RESERVED_ROUTE_COUNT, 22, "§1.5: 22 pre-existing routes");
-    let reserved_routes: Vec<(&str, &str)> = routes
-        .iter()
-        .copied()
-        .filter(|(verb_path, _)| !verb_path.contains(" /ontology"))
-        .collect();
+    // Rows 1–22 are the reserved window; ER-01 E1's two fact rows are appended
+    // after the ontology rows (29/30), never interleaved.
+    let reserved_routes: Vec<(&str, &str)> = routes[..RESERVED_ROUTE_COUNT].to_vec();
     assert_eq!(
         reserved_routes.len(),
         RESERVED_ROUTE_COUNT,
@@ -240,9 +238,9 @@ fn reserved_set_matches_the_tree() {
     );
     assert_eq!(
         routes.len(),
-        RESERVED_ROUTE_COUNT + 6,
+        RESERVED_ROUTE_COUNT + 8,
         "O1 appends GET /ontology; O2 appends POST /ontology/types; O3 appends rows 25/27/28; \
-         O4 inserts row 26"
+         O4 inserts row 26; ER-01 E1 appends the two fact read rows (29/30)"
     );
     assert_eq!(
         routes[RESERVED_ROUTE_COUNT],
@@ -284,6 +282,16 @@ fn reserved_set_matches_the_tree() {
         "§3.1 row 28: O3's instance write row follows the read row"
     );
     assert_eq!(
+        routes[RESERVED_ROUTE_COUNT + 6],
+        ("GET /wikis/:id/facts", "list_facts_handler"),
+        "ER-01 E1 row 29: the paged fact read is appended after the ontology rows"
+    );
+    assert_eq!(
+        routes[RESERVED_ROUTE_COUNT + 7],
+        ("GET /wikis/:id/facts/:fact_key", "get_fact_handler"),
+        "ER-01 E1 row 30: the exact-key fact read is the last appended row"
+    );
+    assert_eq!(
         &routes[..RESERVED_ROUTE_COUNT],
         &reserved_routes[..],
         "rows 1–22 keep their positions and bytes"
@@ -294,12 +302,17 @@ fn reserved_set_matches_the_tree() {
     assert_eq!(RESERVED_WIRE_CODE_COUNT, 22, "§1.5: 22 reserved wire codes");
     assert_eq!(
         codes.len(),
-        RESERVED_WIRE_CODE_COUNT + 1,
-        "§11 keeps its 22 reserved rows; D-41 appends the 23rd"
+        RESERVED_WIRE_CODE_COUNT + 2,
+        "§11 keeps its 22 reserved rows; D-41 appends the 23rd and ER-01 E1 the 24th"
     );
     assert_eq!(
         codes[RESERVED_WIRE_CODE_COUNT].code, "embedding_dimension_mismatch",
-        "D-41's row is the appended one"
+        "D-41's row is the 23rd"
+    );
+    assert_eq!(
+        codes[RESERVED_WIRE_CODE_COUNT + 1].code,
+        "fact_not_found",
+        "ER-01 E1's row is the appended 24th"
     );
     let mut seen_codes: Vec<&str> = Vec::new();
     for row in codes {
@@ -2846,8 +2859,8 @@ fn route_bijection_appends_six_rows() {
     let table = route_bijection();
     assert_eq!(
         table.len(),
-        PRE_ONTOLOGY_ROWS.len() + ONTOLOGY_ROWS.len(),
-        "§3.1: 22 + 6 = 28 rows"
+        PRE_ONTOLOGY_ROWS.len() + ONTOLOGY_ROWS.len() + 2,
+        "§3.1: 22 + 6 + 2 = 30 rows (the ontology family plus ER-01 E1's two fact rows)"
     );
 
     // Rows 1–22: exact, positional equality (order AND spelling).
@@ -2859,9 +2872,19 @@ fn route_bijection_appends_six_rows() {
 
     // Rows 23–28: the six ontology rows, appended in the spec's order.
     assert_eq!(
-        &table[PRE_ONTOLOGY_ROWS.len()..],
+        &table[PRE_ONTOLOGY_ROWS.len()..PRE_ONTOLOGY_ROWS.len() + ONTOLOGY_ROWS.len()],
         &ONTOLOGY_ROWS[..],
         "§3.1: the six ontology rows are APPENDED in rows 23–28's order"
+    );
+    // Rows 29–30: ER-01 E1's two fact read rows, appended after the ontology
+    // family (never interleaved).
+    assert_eq!(
+        &table[PRE_ONTOLOGY_ROWS.len() + ONTOLOGY_ROWS.len()..],
+        &[
+            ("GET /wikis/:id/facts", "list_facts_handler"),
+            ("GET /wikis/:id/facts/:fact_key", "get_fact_handler"),
+        ],
+        "ER-01 E1: the two fact read rows are the appended 29th/30th rows"
     );
 
     // The handler bijection holds over the whole 28-row table.
@@ -2873,7 +2896,7 @@ fn route_bijection_appends_six_rows() {
         );
         handlers.push(handler);
     }
-    assert_eq!(handlers.len(), 28);
+    assert_eq!(handlers.len(), 30);
 
     // The six ontology handlers are pairwise distinct from each other and from
     // every landed handler (C-7's "pairwise distinct" clause).
@@ -2904,7 +2927,7 @@ fn route_bijection_appends_six_rows() {
 
     // §1.5's reserved count is still 22, and the ontology family is exactly 6.
     assert_eq!(RESERVED_ROUTE_COUNT, 22);
-    assert_eq!(table.len(), RESERVED_ROUTE_COUNT + 6);
+    assert_eq!(table.len(), RESERVED_ROUTE_COUNT + 8);
 
     // §5.4: no drop route, ever.
     for (verb_path, _) in table {
@@ -2986,13 +3009,18 @@ fn engine_endpoints_and_wire_codes_unmoved() {
     );
     assert_eq!(
         codes.len(),
-        expected_codes.len() + 1,
-        "§1.5: the 22 rows the ontology unit saw, plus D-41's appended 23rd"
+        expected_codes.len() + 2,
+        "§1.5: the 22 rows the ontology unit saw, plus D-41's 23rd and ER-01 E1's 24th"
     );
     assert_eq!(
         codes[expected_codes.len()].code,
         "embedding_dimension_mismatch",
         "D-41's row is appended after the reserved 22, never interleaved"
+    );
+    assert_eq!(
+        codes[expected_codes.len() + 1].code,
+        "fact_not_found",
+        "ER-01 E1's 24th row is appended after D-41's row"
     );
     for (row, expected) in codes.iter().zip(expected_codes) {
         assert_eq!(

@@ -3,6 +3,7 @@
 //! (the same async method names/arguments as the `RagStore` CRUD subset) so a
 //! landed test body compiles with only its `Store` import swapped.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use crate::{
@@ -178,6 +179,18 @@ impl PortStore {
         filter: &ListFactsFilter,
     ) -> Result<FactList, StoreError> {
         self.inner.list_facts(wiki_id, filter).map_err(store_error)
+    }
+
+    /// **ER-01 E2** — the batched citation wiki resolution: one lookup for the
+    /// page's distinct cited documents. A missing document is absent from the
+    /// map (the caller projects `wiki_id: null`).
+    pub async fn wiki_ids_for_documents(
+        &self,
+        document_ids: &[DocumentId],
+    ) -> Result<HashMap<DocumentId, WikiId>, StoreError> {
+        self.inner
+            .wiki_ids_for_documents(document_ids)
+            .map_err(store_error)
     }
 
     pub async fn update_fact(
@@ -408,6 +421,18 @@ impl PortStore {
 
     pub fn epoch(&self) -> u64 {
         self.inner.last_token().unwrap_or(0)
+    }
+
+    /// **ER-01 E1 — the engine's RAW commit sequence.** Every committed write
+    /// (document, graph, fact, ontology) advances it; reads leave it untouched.
+    /// This is **not** [`Self::epoch`]/`last_token()` (the adapter's *change*
+    /// sequence, which does not move on a plain fact write — facts are not
+    /// change rows today). The fact read surface uses this as its page
+    /// `watermark`, so a fact write is visible to a pager even though it writes
+    /// no `:Change` row. The accepted cost is `ER-01-WATERMARK-CHURN`: an
+    /// unrelated committed write also restarts the pager.
+    pub fn commit_epoch(&self) -> u64 {
+        self.inner.engine().last_token().unwrap_or(0)
     }
 
     // -----------------------------------------------------------------------

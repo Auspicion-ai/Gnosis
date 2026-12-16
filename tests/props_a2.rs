@@ -307,7 +307,7 @@ const U5IA_MAINTENANCE_ROW: &str = "POST /engine/maintenance";
 
 /// §2.3's arithmetic.
 const LANDED_ROWS: usize = 17;
-const IN_FORCE_ROWS: usize = 28;
+const IN_FORCE_ROWS: usize = 30;
 const ENGINE_ENDPOINT_ROWS: usize = 11;
 
 /// §3.3's token sets, in the §3.2 table's order.
@@ -1191,7 +1191,7 @@ fn p_im_38_route_rows_and_live_router_parity() {
     if table.len() != IN_FORCE_ROWS {
         push_cex!(
             cexes,
-            "§2.3: `route_bijection()` carries {} rows, expected 22 = 17 + 4 + 1",
+            "§2.3: `route_bijection()` carries {} rows, expected 30 = 17 + 13",
             table.len()
         );
     }
@@ -1342,10 +1342,10 @@ fn p_im_39_closed_sets_unmoved() {
     // variants named.
     cases += 1;
     let codes: &[WireCodeRow] = gnosis::wire::error::code_table();
-    if codes.len() != 23 {
+    if codes.len() != 24 {
         push_cex!(
             cexes,
-            "§3.7 note 1: `code_table()` carries {} rows, expected 23 at D-41's date (A2 adds none)",
+            "§3.7 note 1: `code_table()` carries {} rows, expected 24 at ER-01's date (A2 adds none)",
             codes.len()
         );
     }
@@ -1369,7 +1369,7 @@ fn p_im_39_closed_sets_unmoved() {
     // D-41), read off the declaration text rather than remembered.
     cases += 1;
     let variants = store_error_variants();
-    if variants != 23 {
+    if variants != 24 {
         push_cex!(
             cexes,
             "§3.7 note 1: `StoreError` declares {variants} variants, expected 23 at D-41's \
@@ -1379,7 +1379,7 @@ fn p_im_39_closed_sets_unmoved() {
     // (5) `server_status` is total over the enumerated variants: every variant's
     // `wire_code` appears exactly once in the code table.
     cases += 1;
-    let enumerated: [StoreError; 23] = [
+    let enumerated: [StoreError; 24] = [
         StoreError::DocumentNotFound,
         StoreError::WikiNotFound,
         StoreError::ValidationError("x".to_string()),
@@ -1406,6 +1406,7 @@ fn p_im_39_closed_sets_unmoved() {
             stored: 16,
             provider: 768,
         },
+        StoreError::FactNotFound,
     ];
     if enumerated.len() != variants {
         push_cex!(
@@ -2898,10 +2899,14 @@ fn p_im_43_route_surface_closed() {
     pinned.push("POST /ontology/constraints");
     pinned.push("GET /ontology/instances");
     pinned.push("POST /ontology/instances");
+    // **ER-01 E1 (2026-12-16):** the two fact read rows are the appended
+    // 29th/30th paths, so the closure stays exact.
+    pinned.push("GET /wikis/:id/facts");
+    pinned.push("GET /wikis/:id/facts/:fact_key");
     if pinned.len() != IN_FORCE_ROWS {
         push_cex!(
             cexes,
-            "§2.3: the pinned set is 28 paths, not {}",
+            "§2.3: the pinned set is 30 paths, not {}",
             pinned.len()
         );
     }
@@ -3320,8 +3325,8 @@ fn p_tp_9_count_census_and_reservation_probe() {
     // **`U5-INDEX-AVAILABILITY` RED STAGE (2026-09-27 — coupled edit (iii)):** the two
     // runtime-built needles move with the in-force literals (`22` / `17 + 5`), and so
     // does the in-force expectation prose below. `expected_class1` is NOT lowered.
-    let row_count = needle(&["2", "8"]); // 28 — the in-force `route_bijection()` row count
-    let arithmetic = needle(&["1", "7", " + ", "1", "1"]); // 17 + 11
+    let row_count = needle(&["3", "0"]); // 30 — the in-force `route_bijection()` row count
+    let arithmetic = needle(&["1", "7", " + ", "1", "3"]); // 17 + 13
     let endpoints = needle(&["1", "1"]); // 11 — the `ENGINE_ENDPOINTS` count
 
     // (i) the sweep.
@@ -3334,11 +3339,11 @@ fn p_tp_9_count_census_and_reservation_probe() {
     // executed count is unchanged.)
     {
         let len_needle = needle(&[".", "len", "()"]);
-        let one_line = ["    assert_eq!(rows.len(), 17 + 11, \"the in-force arithmetic\");"];
+        let one_line = ["    assert_eq!(rows.len(), 17 + 13, \"the in-force arithmetic\");"];
         let multi_line = [
             "    assert_eq!(",
             "        rows.len(),",
-            "        17 + 11,",
+            "        17 + 13,",
             "    );",
         ];
         for (label, lines) in [
@@ -3353,8 +3358,8 @@ fn p_tp_9_count_census_and_reservation_probe() {
             if condense(&read) != condense(&arithmetic) {
                 push_cex!(
                     cexes,
-                    "§13.1 P-TP-9(i)/N-8: {label} (`rows.len(), 17 + 11`) must read the WHOLE count \
-                     expression `17 + 11`, got `{read}` — a reader that stops at the first digit run \
+                    "§13.1 P-TP-9(i)/N-8: {label} (`rows.len(), 17 + 13`) must read the WHOLE count \
+                     expression `17 + 13`, got `{read}` — a reader that stops at the first digit run \
                      reports a conforming site STALE"
                 );
             }
@@ -3394,7 +3399,7 @@ fn p_tp_9_count_census_and_reservation_probe() {
             "fn comment_only_route_list() {",
             "    // the table's own rows, read off the live router",
             "    let probes = [(\"GET\", \"/engine/status\")];",
-            "    assert_eq!(probes.len(), 17 + 11, \"the route rows\");",
+            "    assert_eq!(probes.len(), 17 + 13, \"the route rows\");",
             "}",
         ];
         for (label, lines, want) in [
@@ -3456,7 +3461,7 @@ fn p_tp_9_count_census_and_reservation_probe() {
                     push_cex!(
                         cexes,
                         "§13.1 P-TP-9(i): {}:{} carries a STALE row-count literal ({}) — the \
-                         in-force value is 28 / 17 + 11",
+                         in-force value is 30 / 17 + 13",
                         site.file,
                         site.line,
                         site.text

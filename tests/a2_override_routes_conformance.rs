@@ -219,6 +219,11 @@ const ONTOLOGY_INSTANCE_ROW_GROWTH: usize = 2;
 /// at its numeric path position (row 26), so the in-force count moves `27 ⇒ 28`
 /// and the roster grows by one.
 const ONTOLOGY_CONSTRAINT_ROW_GROWTH: usize = 1;
+/// **ER-01 E1 (2026-12-16).** The fact read surface appends two GET rows —
+/// `GET /wikis/:id/facts` and `GET /wikis/:id/facts/:fact_key` — after row 28,
+/// so the in-force count moves `28 ⇒ 30` and the path roster grows with it.
+/// `ENGINE_ENDPOINTS` stays 11.
+const FACT_READ_ROW_GROWTH: usize = 2;
 const IN_FORCE_ROWS: usize = LANDED_ROWS
     + A2_ROW_GROWTH
     + MAINTENANCE_ROW_GROWTH
@@ -226,7 +231,8 @@ const IN_FORCE_ROWS: usize = LANDED_ROWS
     + ONTOLOGY_TYPE_ROW_GROWTH
     + ONTOLOGY_PROPERTY_ROW_GROWTH
     + ONTOLOGY_CONSTRAINT_ROW_GROWTH
-    + ONTOLOGY_INSTANCE_ROW_GROWTH; // 28
+    + ONTOLOGY_INSTANCE_ROW_GROWTH
+    + FACT_READ_ROW_GROWTH; // 30
 
 /// The unit's appended row, in the table's own `(verb + path, handler)` spelling.
 const MAINTENANCE_ROWS: [(&str, &str); 1] =
@@ -255,6 +261,12 @@ const ONTOLOGY_INSTANCE_ROWS: [(&str, &str); 2] = [
         "POST /ontology/instances",
         "assign_ontology_instance_handler",
     ),
+];
+
+/// ER-01 E1's appended rows (29/30), same spelling.
+const FACT_READ_ROWS: [(&str, &str); 2] = [
+    ("GET /wikis/:id/facts", "list_facts_handler"),
+    ("GET /wikis/:id/facts/:fact_key", "get_fact_handler"),
 ];
 
 /// §2.3 / §3.1: `ENGINE_ENDPOINTS` stays **11** (A2 adds no `CrudMethod`).
@@ -824,7 +836,8 @@ fn wrong_verb_expectation_is_the_three_way_split() {
         other_rows,
         IN_FORCE_ROWS - A2_ROW_GROWTH - ENGINE_ENDPOINT_ROWS,
         "§13.1 P-IM-38(c): the retrieval trio + the 3 U4 rows + the unit's one \
-         POST-only maintenance row + the ontology rows (28 − 4 − 11 = 13) answer 405"
+         POST-only maintenance row + the ontology rows + ER-01 E1's two fact rows \
+         (30 − 4 − 11 = 15) answer 405"
     );
     assert_eq!(
         override_rows + crud_rows + other_rows,
@@ -878,6 +891,8 @@ fn route_surface_is_closed_at_the_21_pinned_rows() {
     // inserted at row 26, between the property and instance rows.
     pinned.extend(ONTOLOGY_CONSTRAINT_ROWS.iter().map(|(vp, _)| *vp));
     pinned.extend(ONTOLOGY_INSTANCE_ROWS.iter().map(|(vp, _)| *vp));
+    // **ER-01 E1:** the two fact read rows are the appended 29th/30th paths.
+    pinned.extend(FACT_READ_ROWS.iter().map(|(vp, _)| *vp));
     assert_eq!(
         pinned.len(),
         IN_FORCE_ROWS,
@@ -940,8 +955,10 @@ fn route_surface_is_closed_at_the_21_pinned_rows() {
         for seg in ["/communities", "/entities", "/facts"] {
             if path.contains(seg) {
                 assert!(
-                    A2_ROWS.iter().any(|(vp, _)| vp == verb_path),
-                    "§7.1: a read-ish path {verb_path} is not one of §2.2's four rows"
+                    A2_ROWS.iter().any(|(vp, _)| vp == verb_path)
+                        || FACT_READ_ROWS.iter().any(|(vp, _)| vp == verb_path),
+                    "§7.1: a read-ish path {verb_path} is neither one of §2.2's four rows nor \
+                     ER-01 E1's two fact read rows"
                 );
             }
         }

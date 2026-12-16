@@ -489,6 +489,22 @@ pub struct ListFactsFilter {
     pub state: Option<DocState>,
     pub page: Option<u64>,
     pub page_size: Option<u64>,
+    /// **ER-01 E1 — additive home filter.** When present, a fact is included
+    /// only if its **home** document is this `documentId` (the fact's own
+    /// `document_id`, never a cited document). `None` means "no home filter".
+    pub document_id: Option<DocumentId>,
+    /// **ER-01 E1 — additive reverse filter (document).** When present, a fact
+    /// is included only if at least one citation names a node of this
+    /// `documentId` (the citation's document component equals it). `None` means
+    /// "no reverse filter".
+    pub cited_document_id: Option<DocumentId>,
+    /// **ER-01 E1 — additive reverse filter (exact chunk).** When present (the
+    /// cited document must also be present), a fact is included only if its
+    /// citation set contains this exact `(cited_document_id, cited_node_id)`
+    /// pair. A node without a document is `ValidationError` (the cited pair is
+    /// the only meaningful reading). `None` means "any node of the cited
+    /// document".
+    pub cited_node_id: Option<NodeId>,
 }
 
 /// `listFacts` return shape `{items, total, page, pageSize}` (§4.5.4).
@@ -1112,6 +1128,14 @@ pub fn classify_cursor(token: &str, floor: u64) -> CursorRetention {
 pub enum StoreError {
     /// FS-1 — unknown `documentId`.
     DocumentNotFound,
+    /// **ER-01 E1 — the map's 24th row, 404 `fact_not_found`.** An unknown
+    /// `factKey` on the **wire** fact read (`GET /wikis/:id/facts/:fact_key`).
+    /// The **in-process** `get_fact` keeps its canonical `DocumentNotFound`
+    /// record (`src/relate/store.rs`; the canonical `getFact` fail-state); the
+    /// wire route translates that one variant so a consumer can tell an unknown
+    /// fact from an unknown document (the D-41 diagnosability argument). No
+    /// other path produces this variant.
+    FactNotFound,
     /// FS-2 — unknown `wikiId`.
     WikiNotFound,
     /// FS-3 — validation failure (empty/overlong title/name, invalid graph,
@@ -1204,6 +1228,7 @@ impl fmt::Display for StoreError {
         use StoreError::*;
         let msg = match self {
             DocumentNotFound => "document not found",
+            FactNotFound => "fact not found",
             WikiNotFound => "wiki not found",
             ValidationError(m) => m.as_str(),
             ConflictError => "optimistic-concurrency conflict: stale base revision",

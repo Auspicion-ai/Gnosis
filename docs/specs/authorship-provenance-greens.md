@@ -79,7 +79,7 @@
 | **11** | `A1 §3` (the table + notes 2/3/4) + `§7.1 P-IM-37` + `§14.3` clause 1/note 3 | all **seven** surfaces record the **presented** `Authorship` verbatim (both overwrite surfaces too), the five ranks covered across the surface set, with one **off-diagonal** pair persisted unchanged | that | **GREEN** |
 | **12** | `A1 §3` note 5 | a **rejected** candidate commits nothing and records nothing (no `Fact`, empty fact store); the `Rejection` shape is `{code, field, message}` with no `authorship` member; the **accepted** path records | that | **GREEN** |
 | **13** | `A1 §2.5` item 2 (the REMOVE pin) + `§4.1` item 3 + `§7.1 P-IM-36` + `§12` item 12 | the second `resolve_entities` call flips `e1` to an alias ⇒ `entity_canonical_authorship(e1) == Ok(None)` (**never `Some(old)`**); the new canonical reads the **new** value (never a re-keyed copy); a canonical that never flipped keeps its entry | that (the three-key probe) | **GREEN** |
-| **14** | `A1 §2.4` items 1–6 + `§7.1 P-TP-8` + `§7.1` note 5 + `§2.3` item 4 + `§14.3` clause 6(a)/(b) | the reserved authority-rejection token is absent from `src/`, `tests/` and `Cargo.toml` (three explicit sweeps; the token is **assembled at runtime**, never spelled — see §4 **G-g**); `StoreError` is 22 variants with one payload variant; `code_table()` is 22 pairwise-distinct rows naming no authority code; `from_wire` resolves none; and a **lower-authority** write is **not** refused | that (all three sweeps zero; 22/22 variants with one payload; `from_wire("insufficient_authority") == None`; both lower-authority overwrites `Ok`) | **GREEN** |
+| **14** | `A1 §2.4` items 1–6 + `§7.1 P-TP-8` + `§7.1` note 5 + `§2.3` item 4 + `§14.3` clause 6(a)/(b) | the reserved authority-rejection token is absent from `src/`, `tests/` and `Cargo.toml` (three explicit sweeps; the token is **assembled at runtime**, never spelled — see §4 **G-g**); `StoreError` is 22 variants with one payload variant; `code_table()` is 22 pairwise-distinct rows naming no authority code ***(D-41 AMENDMENT, 2026-12-14 — the enum is 23 variants with two data-bearing variants (`ValidationError(String)` and `EmbeddingDimensionMismatch { stored, provider }`); `code_table()` is 23 rows. The authority half of the claim is unchanged.)***; `from_wire` resolves none; and a **lower-authority** write is **not** refused | that (all three sweeps zero; 22/22 variants with one payload; `from_wire("insufficient_authority") == None`; both lower-authority overwrites `Ok`) | **GREEN** |
 | **15** | `A1 §5.2` item 1 + `§5.3` items 3/4 + `§13` (`FORMAT_VERSION 1 ⇒ 2`) | a fresh durable store's header version is **2**; the artifact carries `entity_authorship` (the honest empty, `§5.3` item 3); no serde rename; fresh `epoch`/`journal_len`/`floor` are 0 | that | **GREEN** |
 | **16** | `A1 §7.1 P-IM-34`'s **note-15 widening** + `§5.1` item 2 + `durable-store-spec.md §2.2` | a **new process** boots on the same path, writes the three carriers through the public API and exits; a **second process** boots on that path and reads all three back with the written values | that (two real processes, file-barrier-ordered, child exit verified) | **GREEN** |
 
@@ -138,7 +138,7 @@ tests"`). It is green again after the correction, and the tree now reads **0** o
 | # | cell | why it is not verified here |
 | --- | --- | --- |
 | 1 | `A1 §2.4` item 2 / `§13`'s **§11 row count** (`22 — unmoved`) and `§2.4` item 4's **transport-code set** | The `A1` surfaces are unrouted (`§1`), so no HTTP status is observable from any `cargo test` target, and `server_status`'s row count lives in the routed §11 catalogue (`engine-wire-contract.md` §11) whose owner is the D-D1/`A2` wire layer. What **is** verified: the `code_table()` row count/distinctness/absence of an authority code (14). |
-| 2 | `A1 §2.4` item 3's **`wire_code()` exhaustiveness** (the claim that a hypothetical variant would be a *compile* error) | A compile-shape claim over a `match` arm set; the honest instrument is a source-text witness over `src/`, which the blind rule forbids. What **is** verified: 22 variants in the declaration, no authority-naming row, `from_wire` resolves none (14). |
+| 2 | `A1 §2.4` item 3's **`wire_code()` exhaustiveness** (the claim that a hypothetical variant would be a *compile* error) | A compile-shape claim over a `match` arm set; the honest instrument is a source-text witness over `src/`, which the blind rule forbids. What **is** verified: 23 variants in the declaration after D-41 (the count cell amended there), no authority-naming row, `from_wire` resolves none (14). |
 | 3 | `A1 §2.2` note 2's **`Copy`/`Hash`/`Serialize`/`Deserialize` derive list**, beyond the ordering half | Scenario 02's probe is the `P-IM-33`-named one (the ordering discipline) and scenario 03 exercises `Serialize`/`Deserialize` behaviourally at the pinned spellings; a full derive-list census is a source-text witness `P-IM-33` does not name as an observable. |
 | 4 | `A1 §4.1` item 4's **failed-commit pre-image/compare-and-set rollback** (`"a failed commit must leave NO new authorship entry"`) | Reaching a failed `commit_locked` inside `resolve_entities` needs the store directory to become unwritable between `open_store` and the call — the D-D1 §6.3/gap-4 injection route (`chmod 0555`), whose **platform-conditioned** behaviour (a root-run test bypasses mode bits) the contract itself says must be **reported, never asserted green**. Not asserted here; the scenario that could carry it was not authored rather than authored and weakened. |
 
@@ -278,3 +278,29 @@ presented `Authorship` verbatim with `propose_candidate_fact` recording only on 
 authority-rejection variant is **absent** with no lock and no authority-based rejection anywhere
 (`14`). The 4 cells this set cannot reach are recorded NOT-VERIFIED with their structural reasons
 (§3), never as passes.
+
+## ER-01 E1 dated amendment (2026-12-16) — the `StoreError` count is 24
+
+**This is an additive dated marker; every figure above stands as the A1/D-41
+record.** Unit `ER-01` E1 (`docs/specs/er-01-fact-read-surface-review.md` §11/§12)
+appends the **24th** `StoreError` variant, `FactNotFound` (wire code
+`fact_not_found`, 404, the served fact read's unknown key). The in-force counts
+for the A1 census cells are therefore:
+
+- `StoreError`: **24 variants** = **23 unit** + `ValidationError(String)`.
+- The **data-bearing set stays exactly the two**: `ValidationError(String)` and
+  `EmbeddingDimensionMismatch { stored, provider }`. `FactNotFound` is a **unit**
+  variant, so `a1g14`'s two-variant assertion is unmoved.
+- `code_table()`: **24 rows**, the 24th appended after D-41's
+  `embedding_dimension_mismatch`; the codes remain pairwise distinct.
+- `wire_code()` / `from_wire()`: 24 arms, bijective over the 23 unit variants
+  plus `validation_error`-with-a-message.
+- The reserved authority-rejection token remains absent (`0` in `src/`,
+  `tests/` and `Cargo.toml`); `from_wire` resolves none. No A1 invariant, cap,
+  id, tag or `strat:` id moves.
+
+**Measured at the landing:** `tests/blind_a1_authorship_provenance_greens.rs`'s
+`a1g14` reads the generated rustdoc declaration (24 variants, data-bearing set
+exactly two), `tests/props_a1.rs`'s `P-TP-8` count probe reads 24/24, and the
+full suite is **960 / 0 / 2** (the E1 delta). The D-41 cells above are the dated
+23-row record.

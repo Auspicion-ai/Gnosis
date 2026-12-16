@@ -254,7 +254,7 @@ consequence are §2.3 item 2's decision cell; the consequence for the order test
 rejection — is **RESERVED**, and this unit pins the reservation's full negative shape:
 
 1. **No variant**: `pub enum StoreError` (`src/store/mod.rs:1198`) gains **nothing**. The enum stays
-   **22 variants (21 unit + `ValidationError(String)`)**. ***(A1 REMAND ROUND 1, 2026-09-22 — MUST-FIX 3, A CITED LINE THAT DID NOT RESOLVE: this item placed the enum at `:961`; `:961` is `pub graph: Graph,` inside `UpdateDocumentRequest` (`src/store/mod.rs:957-964`). The enum is at **`:1198`** (`src/store/mod.rs:1198`, its doc comment at `:1196-1197`, `DocumentNotFound` its first variant at `:1200`), so the `file:line` above is the repaired citation; this unit adds no variant there.**)***
+   **22 variants (21 unit + `ValidationError(String)`)**. ***(D-41 AMENDMENT, 2026-12-14 — the enum is now **23** variants and carries a second data-bearing variant, `EmbeddingDimensionMismatch { stored, provider }` (D-41's named dimension-mismatch outcome); the authority reservation this item states is unchanged: no authority-naming variant/code, `from_wire` resolves none. The count half of this item is superseded in fact; `tests/blind_a1_authorship_provenance_greens.rs::a1g14` pins the 23-variant set and its two data-bearing variants.)*** ***(A1 REMAND ROUND 1, 2026-09-22 — MUST-FIX 3, A CITED LINE THAT DID NOT RESOLVE: this item placed the enum at `:961`; `:961` is `pub graph: Graph,` inside `UpdateDocumentRequest` (`src/store/mod.rs:957-964`). The enum is at **`:1198`** (`src/store/mod.rs:1198`, its doc comment at `:1196-1197`, `DocumentNotFound` its first variant at `:1200`), so the `file:line` above is the repaired citation; this unit adds no variant there.**)***
 2. **No §11 row**: the documented HTTP-status map stays at **22 rows** (`engine-wire-contract.md:1447-1484`).
 3. **No `wire_code()` arm and no `code_table()` row**: `src/wire/error.rs`'s `wire_code()` (`:20-48`) is an
    **exhaustive** match over the enum, so a hypothetical variant would be a compile error; `code_table()` stays
@@ -1246,3 +1246,26 @@ than by reading a silent choice.
 `docs/specs/4-4-consistency-property-register.md`; `docs/specs/p2-gnosis-server.md` §5.2/§5.5;
 `docs/specs/f4-llm-enrichment-integration.md:139-149`; `docs/pending.md`'s F4-LLM row;
 `docs/specs/p2-gnosis-server-live-pending-battery.md` §3.6 (A2's `R-L9`).
+
+## ER-01 E1 dated amendment (2026-12-16) — the `StoreError` count is 24
+
+**Additive dated marker; no A1 clause, register row, cap, id, tag or `strat:`
+id moves.** Unit `ER-01` E1 appends `StoreError::FactNotFound` (the served fact
+read's unknown key, wire code `fact_not_found`, 404), so the in-force figures
+that the A1 record reads as **23** are now:
+
+- `StoreError` is **24 variants** = **23 unit + `ValidationError(String)`**.
+- The **two data-bearing variants stay** `ValidationError(String)` and
+  `EmbeddingDimensionMismatch { stored, provider }`; `FactNotFound` is unit.
+- `code_table()` is **24 rows** (D-41's `embedding_dimension_mismatch` remains
+  the 23rd; `fact_not_found` is appended 24th), codes pairwise distinct.
+- `from_wire` remains bijective over the **23 unit** variants plus
+  `validation_error`-with-a-message; `server_status` is total over all 24.
+- `P-TP-8`'s reservation is untouched: the authority-rejection token is still
+  absent from `src/`, `tests/` and `Cargo.toml`, and no authority-naming code
+  exists.
+
+Where an A1 cell above prints **23** (`§2.4` items 1–3, `§7.1`'s `P-TP-8`
+observable, `§13`'s census), that cell is the D-41-era dated record; this marker
+is the in-force reading. The A1 blind cell `a1g14` was re-derived to 24 with the
+data-bearing set still exactly two.

@@ -427,6 +427,7 @@ fn list_opts(
         state,
         page,
         page_size,
+        ..Default::default()
     }
 }
 

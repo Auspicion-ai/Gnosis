@@ -329,6 +329,7 @@ fn list_facts_opts() -> ListFactsFilter {
         state: None,
         page: None,
         page_size: None,
+        ..Default::default()
     }
 }
 

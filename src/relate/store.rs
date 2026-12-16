@@ -4416,6 +4416,46 @@ impl RelateStore {
         }))
     }
 
+    /// **ER-01 E2 — the batched citation wiki resolution.** One lookup for every
+    /// distinct cited document on a page: `MATCH (d:Doc) WHERE d.doc_id IN
+    /// $docs RETURN d.doc_id, d.wiki_id`. A cited document missing from the
+    /// store simply has no row, so the caller projects its citation with
+    /// `wiki_id: null` (never dropped) — the same semantics as the E1
+    /// per-citation `get_document` read, in one query instead of N.
+    pub fn wiki_ids_for_documents(
+        &self,
+        document_ids: &[DocumentId],
+    ) -> SpikeResult<HashMap<DocumentId, WikiId>> {
+        if document_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert(
+            "docs".to_string(),
+            Value::List(
+                document_ids
+                    .iter()
+                    .map(|d| Value::String(d.0.as_str().into()))
+                    .collect::<Vec<_>>()
+                    .into(),
+            ),
+        );
+        let r = self.engine.write(
+            &mut c,
+            "MATCH (d:Doc) WHERE d.doc_id IN $docs \
+             RETURN d.doc_id AS doc, d.wiki_id AS wiki",
+            p,
+        )?;
+        let mut out = HashMap::with_capacity(r.rows.len());
+        for row in &r.rows {
+            if let (Some(doc), Some(wiki)) = (as_str(&row[0]), as_str(&row[1])) {
+                out.insert(DocumentId(doc), WikiId(wiki));
+            }
+        }
+        Ok(out)
+    }
+
     pub fn list_documents(
         &self,
         wiki_id: &WikiId,
@@ -5237,6 +5277,14 @@ impl RelateStore {
                 "page must be >= 1 and page_size must be in 1..=100".into(),
             )));
         }
+        // **ER-01 E1:** a `cited_node_id` is meaningful only as one half of the
+        // exact `(cited_document_id, cited_node_id)` pair; a node without its
+        // document is the pinned `validation_error`, never a silent wildcard.
+        if filter.cited_node_id.is_some() && filter.cited_document_id.is_none() {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "cited_node_id requires cited_document_id".into(),
+            )));
+        }
         let mut c = self.engine.connection()?;
         let mut p = BTreeMap::new();
         p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
@@ -5253,11 +5301,32 @@ impl RelateStore {
             .rows
             .iter()
             .map(|row| (fact_from_row(row), as_str(&row[8]).unwrap_or_default()))
-            .filter(|(_, state)| {
-                filter
+            .filter(|(fact, state)| {
+                // The canonical state filter (the home document's state).
+                let state_ok = filter
                     .state
                     .map(|wanted| parse_doc_state(state) == wanted)
-                    .unwrap_or(true)
+                    .unwrap_or(true);
+                // ER-01 E1 — the home filter (`document_id`) and the two reverse
+                // filters AND with `state` and with each other. Citations are
+                // stored as the flat `"<doc>\u{1f}<node>"` strings; matching the
+                // typed pairs is the same predicate as that exact/prefix
+                // containment, without re-splitting the stored strings.
+                let home_ok = filter
+                    .document_id
+                    .as_ref()
+                    .map(|wanted| &fact.document_id == wanted)
+                    .unwrap_or(true);
+                let cited_ok = match (&filter.cited_document_id, &filter.cited_node_id) {
+                    (Some(doc), Some(node)) => {
+                        fact.citations.iter().any(|(d, n)| d == doc && n == node)
+                    }
+                    (Some(doc), None) => fact.citations.iter().any(|(d, _)| d == doc),
+                    // `(None, Some(_))` was refused above; `(None, None)` is the
+                    // unfiltered reverse leg.
+                    _ => true,
+                };
+                state_ok && home_ok && cited_ok
             })
             .collect();
         matched.sort_by(|a, b| a.0.fact_key.cmp(&b.0.fact_key));

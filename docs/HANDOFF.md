@@ -477,3 +477,29 @@ What the shell should rely on (and what it must not assume):
    written relative to the boot's provider/store work.
 
 The engine does not patch the consumer's source; this is the adoption record.
+
+## Upstream ask — the additive `listFacts`/`getFact` fact-read amendment (filed 2026-12-16, unit `ER-01` E1)
+
+This section is the **upstream ask** `docs/specs/er-01-fact-read-surface-review.md`
+§11/§12 owes: the canonical `docs/specs/gnosis.md` §4.5.4 table still describes
+`listFacts` as `(wikiId, {state?, page?, pageSize?})` and `getFact` as
+`(factKey, {wikiId})` with `{factKey, value, documentId, nodeId, updatedAt,
+citations}`. It is appended at the end of this file on purpose, so no line
+number above it moves. **Owner:** the canonical contract's owner (the Auspicion
+Suite top-level repo). **This repo must NOT edit the canonical copy** —
+`docs/specs/gnosis.md` is a copied contract; this is the ask.
+
+| # | item | owner | the ask |
+| --- | --- | --- | --- |
+| 1 | **`listFacts` has no home/reverse filters** | Auspicion Suite top-level `docs/specs/gnosis.md` | Add the **additive** filter fields `documentId?` (the fact's home), `citedDocumentId?` (facts citing any node of the document) and `citedNodeId?` (the exact cited chunk; requires `citedDocumentId`, otherwise `ValidationError`). They AND with `state?`, `page?` and `pageSize?`; ordering stays `factKey` ascending. |
+| 2 | **`getFact`'s return shape predates `authorship`** | the same | Add the A1 read-only `authorship: {source, authority}` field to the returned `Fact`, and record that it is provenance, never a permission. |
+| 3 | **The served fact page's snapshot watermark** | the same | State that a served fact page carries `{items, total, page, pageSize, cursor, watermark}`, where `watermark` is the engine's **commit** sequence (not the change sequence) and `cursor` is the snapshot token `"<commit>:<page>"`; a changed commit restarts at page 1 and there is **no** `resyncRequired` for facts (they are not trimmed). The named residual is `ER-01-WATERMARK-CHURN` (an unrelated commit restarts the pager). |
+| 4 | **The unknown-fact vocabulary** | the same | Record the engine's wire code **`fact_not_found`** (404) for the served exact-key read, distinct from `not_found`; the in-process canonical `getFact` may keep `DocumentNotFound` or adopt the distinct outcome, provided the wire/canonical mapping is stated. The engine's choice is the documented divergence: in-process `DocumentNotFound`, wire `fact_not_found`. |
+| 5 | **Cross-wiki citation marking** | the same | State that a citation carries `{documentId, nodeId, wikiId, crossWiki}` on the served read: `wikiId` is the cited document's wiki, `crossWiki` is `wikiId != the scoped wiki`, and a citation whose document is missing is projected with `wikiId: null`, never dropped. |
+
+**What this ask does NOT do:** it moves no canonical line, adds no engine route
+beyond the landed two (`GET /wikis/:id/facts`, `GET /wikis/:id/facts/:fact_key`),
+no fact writer, no `Cites` edge, no fact change row and no `/changes` frame; the
+`ENGINE_ENDPOINTS` count stays 11. The engine side is **landed** (the review's
+§12; decisions unchanged). **Layer (RCA-12):** lib + wire + live-HTTP, all
+landed; this ask is a canonical-contract documentation reconcile only.
