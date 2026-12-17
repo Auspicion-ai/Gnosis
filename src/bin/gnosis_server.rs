@@ -50,10 +50,12 @@ use gnosis::ontology::{
     OntologyValueType,
 };
 use gnosis::wire::graph::{
-    decode_create_fact_request, decode_override_request, encode_create_fact_error,
-    encode_create_fact_response_with_token, encode_override_error,
+    decode_create_fact_request, decode_delete_fact_request, decode_override_request,
+    decode_update_fact_request, encode_create_fact_error, encode_create_fact_response_with_token,
+    encode_fact_action_error, encode_fact_action_response_with_token, encode_override_error,
     encode_override_response_with_token, override_result_value, CommunityWireBody, FactWireBody,
-    OverrideMethod, OverrideRequestArgs, ResolutionResultWireBody,
+    OverrideMethod, OverrideRequestArgs, ResolutionResultWireBody, DELETE_FACT_METHOD,
+    UPDATE_FACT_METHOD,
 };
 use gnosis::wire::ontology::{
     decode_ontology_request, encode_ontology_applied, encode_ontology_error, encode_ontology_noop,
@@ -1384,6 +1386,7 @@ async fn create_fact_handler(State(store): State<AppState>, body: String) -> Res
         .create_fact_changed(
             &args.wiki_id,
             &args.document_id,
+            args.node_id.as_ref(),
             &args.fact_key,
             &args.value,
             &citations,
@@ -1395,10 +1398,8 @@ async fn create_fact_handler(State(store): State<AppState>, body: String) -> Res
             // The response body is the E1 read's item projection, built from the
             // just-committed fact (never a second fact read): the same batched
             // citation-wiki lookup and the same pure projection.
-            let cited = gnosis::facts::citation_documents(std::slice::from_ref(&fact));
-            match store.wiki_ids_for_documents(&cited).await {
-                Ok(cited_wikis) => {
-                    let view = gnosis::facts::project_fact(&args.wiki_id, &cited_wikis, &fact);
+            match fact_view_of(&store, &args.wiki_id, &fact).await {
+                Ok(view) => {
                     let result = override_result_value(&view);
                     (
                         StatusCode::OK,
@@ -1423,6 +1424,136 @@ fn create_fact_error_response(e: &StoreError) -> Response {
         Json(env),
     )
         .into_response()
+}
+
+/// The E1 item projection for one just-mutated fact: the same batched
+/// citation-wiki lookup and the same pure projection both read routes serve, so
+/// the create/update/delete responses are byte-identical to a read's item.
+async fn fact_view_of(
+    store: &AppState,
+    scoped: &WikiId,
+    fact: &gnosis::Fact,
+) -> Result<gnosis::facts::FactView, StoreError> {
+    let cited = gnosis::facts::citation_documents(std::slice::from_ref(fact));
+    let cited_wikis = store.wiki_ids_for_documents(&cited).await?;
+    Ok(gnosis::facts::project_fact(scoped, &cited_wikis, fact))
+}
+
+/// The lifecycle routes' refusal envelope (`updateFact`/`deleteFact`): the §11
+/// status and the route's own method token, never a `commitToken`. The
+/// in-process unknown-fact class is the canonical `DocumentNotFound`; on these
+/// routes it can only mean the fact, so it renders the E1 **`fact_not_found`**
+/// (404) — the same translation the fact read performs.
+fn fact_lifecycle_error_response(method: &str, e: &StoreError) -> Response {
+    let mapped = match e {
+        StoreError::DocumentNotFound => StoreError::FactNotFound,
+        other => other.clone(),
+    };
+    let (status, _) = server_status(&mapped).unwrap_or((500, ""));
+    let env = encode_fact_action_error(method, mapped);
+    (
+        StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+        Json(env),
+    )
+        .into_response()
+}
+
+/// **ER-02 W3** — `POST /graph/facts/:fact_key/update` (row 32).
+///
+/// `payload.method = "updateFact"`; `args = {caller, wikiId, authorship, value,
+/// citations:[{documentId,nodeId}], precondition?}`. The key is the **path** and
+/// is never rewritten; `wikiId` is the pair's other half (the store's natural key
+/// is `(wikiId, factKey)`). The store's `update_fact_changed` runs the register's
+/// rules, the stored `last_seq` precondition (a mismatch is 409 `conflict` and
+/// writes nothing) and the `update_fact` `:Change` row in **one** transaction;
+/// the row's `seq` is the response's `commitToken`. On success the `result` is
+/// the E1 FactView, `resultVersion` is 2.
+async fn update_fact_handler(
+    State(store): State<AppState>,
+    Path(fact_key): Path<String>,
+    body: String,
+) -> Response {
+    let env = match Envelope::from_json(&body) {
+        Ok(env) => env,
+        Err(e) => return decode_error_response(&e),
+    };
+    let args = match decode_update_fact_request(&env) {
+        Ok(args) => args,
+        Err(e) => return decode_error_response(&e),
+    };
+    let precondition = match args.parsed_precondition() {
+        Ok(p) => p,
+        Err(e) => return fact_lifecycle_error_response(UPDATE_FACT_METHOD, &e),
+    };
+    let citations = args.citation_pairs();
+    let request = gnosis::UpdateFactRequest {
+        value: args.value,
+        citations,
+    };
+    let authorship: gnosis::Authorship = args.authorship.into();
+    let wiki = args.wiki_id;
+    match store
+        .update_fact_changed(&wiki, &fact_key, &request, &authorship, precondition)
+        .await
+    {
+        Ok((fact, seq)) => match fact_view_of(&store, &wiki, &fact).await {
+            Ok(view) => (
+                StatusCode::OK,
+                Json(encode_fact_action_response_with_token(
+                    UPDATE_FACT_METHOD,
+                    override_result_value(&view),
+                    seq,
+                )),
+            )
+                .into_response(),
+            Err(e) => fact_lifecycle_error_response(UPDATE_FACT_METHOD, &e),
+        },
+        Err(e) => fact_lifecycle_error_response(UPDATE_FACT_METHOD, &e),
+    }
+}
+
+/// **ER-02 W4** — `POST /graph/facts/:fact_key/delete` (row 33).
+///
+/// `payload.method = "deleteFact"`; `args = {caller, wikiId, precondition?}`. The
+/// store's `delete_fact` retires the `:Fact` row and writes the **`delete_fact`**
+/// `:Change` row in **one** transaction (a new member of the closed `kind` set —
+/// the 20 → 21 amendment). The `result` is the **retired FactView** (the last
+/// projection before removal, decision 5), `resultVersion` is 2, and
+/// `commitToken` is the row's `seq`. A referenced fact is deletable; its
+/// reference reads `BROKEN` in the consistency report (decision 2).
+async fn delete_fact_handler(
+    State(store): State<AppState>,
+    Path(fact_key): Path<String>,
+    body: String,
+) -> Response {
+    let env = match Envelope::from_json(&body) {
+        Ok(env) => env,
+        Err(e) => return decode_error_response(&e),
+    };
+    let args = match decode_delete_fact_request(&env) {
+        Ok(args) => args,
+        Err(e) => return decode_error_response(&e),
+    };
+    let precondition = match args.parsed_precondition() {
+        Ok(p) => p,
+        Err(e) => return fact_lifecycle_error_response(DELETE_FACT_METHOD, &e),
+    };
+    let wiki = args.wiki_id;
+    match store.delete_fact(&wiki, &fact_key, precondition).await {
+        Ok((retired, seq)) => match fact_view_of(&store, &wiki, &retired).await {
+            Ok(view) => (
+                StatusCode::OK,
+                Json(encode_fact_action_response_with_token(
+                    DELETE_FACT_METHOD,
+                    override_result_value(&view),
+                    seq,
+                )),
+            )
+                .into_response(),
+            Err(e) => fact_lifecycle_error_response(DELETE_FACT_METHOD, &e),
+        },
+        Err(e) => fact_lifecycle_error_response(DELETE_FACT_METHOD, &e),
+    }
 }
 
 fn router(store: Arc<Store>) -> Router {
@@ -1510,6 +1641,14 @@ fn router(store: Arc<Store>) -> Router {
         // `:Change` row commit in one transaction and the row's `seq` is the
         // response's decimal commit stamp.
         .route("/graph/facts", post(create_fact_handler))
+        // ER-02 W3/W4 — the fact **lifecycle** routes, APPENDED as the 29th and
+        // 30th registrations so no pre-growth registration moves
+        // (`route_bijection()` rows 32/33). POST-only, one distinct handler each;
+        // the update writes its `update_fact` row, the delete retires the fact
+        // with its `delete_fact` row, each inside its own transaction, and each
+        // row's `seq` is that response's decimal commit stamp.
+        .route("/graph/facts/:fact_key/update", post(update_fact_handler))
+        .route("/graph/facts/:fact_key/delete", post(delete_fact_handler))
         .with_state(store)
 }
 

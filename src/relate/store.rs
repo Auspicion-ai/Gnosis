@@ -4969,16 +4969,26 @@ impl RelateStore {
             if n > 0 {
                 return Err(SpikeError::Store(StoreError::DocumentInUse));
             }
-            // A committed fact citing a node of this document also blocks the
-            // delete (the landed delete gate scans the fact store, not only edges).
+            // A committed fact citing a node of this document blocks the delete
+            // (the landed delete gate scans the fact store, not only edges).
+            //
+            // **ER-02 W4 — option A (2026-12-17): the gate covers the fact's
+            // HOME too.** A fact homed in this document but citing elsewhere would
+            // otherwise survive with a dangling home (the E1 list's
+            // `MATCH (d:Doc {doc_id: f.document_id})` join would drop it while
+            // `get_fact` still served it). The fact delete (`delete_fact`) is the
+            // documented way to lift the refusal; `P-SM-4`'s text is amended to
+            // "cites **or homes**".
             let prefix = format!("{}\u{1f}", document_id.0);
             let facts = self.engine.write(
                 &mut c,
-                "MATCH (f:Fact) RETURN f.citations AS cites",
+                "MATCH (f:Fact) RETURN f.citations AS cites, f.document_id AS home",
                 BTreeMap::new(),
             )?;
             for row in &facts.rows {
-                if as_str_list(&row[0]).iter().any(|c| c.starts_with(&prefix)) {
+                if as_str(&row[1]).as_deref() == Some(document_id.0.as_str())
+                    || as_str_list(&row[0]).iter().any(|c| c.starts_with(&prefix))
+                {
                     return Err(SpikeError::Store(StoreError::DocumentInUse));
                 }
             }
@@ -5145,10 +5155,18 @@ impl RelateStore {
     // Facts and citations
     // ------------------------------------------------------------------
 
+    /// **ER-02 W2 (C1)** — `createFact` with the **optional home node**:
+    /// `node_id: Option<&NodeId>` after the home document. `Some(n)` requires `n`
+    /// to resolve as a node **inside** `document_id` (the citation-miss
+    /// `ValidationError` otherwise); `None` keeps the derived `fact-<fact_key>`
+    /// default. **ER-02 W3 (C4)** — the stored `:Fact` row carries `last_seq`
+    /// (its latest change sequence; `0` when this path records no change row).
+    #[allow(clippy::too_many_arguments)]
     pub fn create_fact(
         &self,
         wiki_id: &WikiId,
         document_id: &DocumentId,
+        node_id: Option<&NodeId>,
         fact_key: &str,
         value: &str,
         citations: &[(DocumentId, NodeId)],
@@ -5157,6 +5175,7 @@ impl RelateStore {
         let (fact, _) = self.create_fact_inner(
             wiki_id,
             document_id,
+            node_id,
             fact_key,
             value,
             citations,
@@ -5171,27 +5190,35 @@ impl RelateStore {
     /// cursor), never a store-head re-read.
     ///
     /// The change row is the **`create_fact`** kind (already in the contract's
-    /// closed vocabulary), scoped to the wiki, with `nodeIds` = the derived home
-    /// node (`fact-<fact_key>`) and no edges.
+    /// closed vocabulary), scoped to the wiki, with `nodeIds` = the fact's home
+    /// node (the derived `fact-<fact_key>` by default, or ER-02 W2's presented
+    /// `node_id`) and no edges.
+    #[allow(clippy::too_many_arguments)]
     pub fn create_fact_changed(
         &self,
         wiki_id: &WikiId,
         document_id: &DocumentId,
+        node_id: Option<&NodeId>,
         fact_key: &str,
         value: &str,
         citations: &[(DocumentId, NodeId)],
         authorship: &Authorship,
     ) -> SpikeResult<(Fact, u64)> {
         let _guard = self.change_lock.lock().unwrap();
+        // The wiki check precedes the home-node resolution, so a ghost wiki is
+        // the uniform `WikiNotFound` (P-SM-5) even when a `node_id` is presented.
+        self.require_wiki(wiki_id)?;
+        let home = self.resolve_fact_home(document_id, node_id, fact_key)?;
         let req = self.next_change_req(ChangeSpec {
             kind: "create_fact".to_string(),
             wiki_id: Some(wiki_id.0.clone()),
-            node_ids: vec![format!("fact-{fact_key}")],
+            node_ids: vec![home],
             edge_ids: Vec::new(),
         });
         self.create_fact_inner(
             wiki_id,
             document_id,
+            node_id,
             fact_key,
             value,
             citations,
@@ -5200,11 +5227,33 @@ impl RelateStore {
         )
     }
 
+    /// The fact's home node: the presented `node_id` (which must resolve inside
+    /// `document_id`) or the derived `fact-<fact_key>` default. **ER-02 W2.**
+    fn resolve_fact_home(
+        &self,
+        document_id: &DocumentId,
+        node_id: Option<&NodeId>,
+        fact_key: &str,
+    ) -> SpikeResult<String> {
+        match node_id {
+            Some(node) => {
+                if !self.node_exists(document_id, node)? {
+                    return Err(SpikeError::Store(StoreError::ValidationError(
+                        "fact home node does not resolve in the home document".into(),
+                    )));
+                }
+                Ok(node.0.clone())
+            }
+            None => Ok(format!("fact-{fact_key}")),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn create_fact_inner(
         &self,
         wiki_id: &WikiId,
         document_id: &DocumentId,
+        node_id: Option<&NodeId>,
         fact_key: &str,
         value: &str,
         citations: &[(DocumentId, NodeId)],
@@ -5237,6 +5286,12 @@ impl RelateStore {
         if self.doc_wiki_of(document_id)?.is_none() {
             return Err(SpikeError::Store(StoreError::DocumentNotFound));
         }
+        // **ER-02 W2 (C1)** — the presented home node must resolve *inside* the
+        // home document (the citation-miss validation class).
+        let home = self.resolve_fact_home(document_id, node_id, fact_key)?;
+        // **ER-02 W3 (C4)** — the fact's latest change sequence: the row this
+        // transaction writes, or `0` when the caller records no change row.
+        let last_seq = change.as_ref().map(|r| r.predicted).unwrap_or(0);
         let deduped = dedup(citations);
         let now = now();
         let mut c = self.engine.connection()?;
@@ -5270,16 +5325,14 @@ impl RelateStore {
                 "doc".to_string(),
                 Value::String(document_id.0.as_str().into()),
             );
-            p.insert(
-                "node".to_string(),
-                Value::String(format!("fact-{fact_key}").as_str().into()),
-            );
+            p.insert("node".to_string(), Value::String(home.as_str().into()));
             p.insert(
                 "uid".to_string(),
                 Value::String(format!("{}\u{1f}{}", wiki_id.0, fact_key).as_str().into()),
             );
             p.insert("now".to_string(), Value::String(now.as_str().into()));
             p.insert("cites".to_string(), citations_value(&deduped));
+            p.insert("last_seq".to_string(), Value::Int(last_seq as i64));
             p.insert(
                 "auth_source".to_string(),
                 Value::String(authorship_source_str(authorship.source).into()),
@@ -5292,7 +5345,7 @@ impl RelateStore {
                 &mut c,
                 "CREATE (f:Fact {uid: $uid, wiki_id: $wiki, fact_key: $key, value: $value, \
                                  document_id: $doc, node_id: $node, updated_at: $now, \
-                                 citations: $cites, auth_source: $auth_source, \
+                                 citations: $cites, last_seq: $last_seq, auth_source: $auth_source, \
                                  auth_authority: $auth_authority})",
                 p,
             );
@@ -5449,14 +5502,112 @@ impl RelateStore {
         self.retry_on_conflict(|| self.try_update_fact(wiki_id, fact_key, request, authorship))
     }
 
-    fn try_update_fact(
+    /// **ER-02 W3 (C2/C4/C5)** — the wire `updateFact`: the register's rules, the
+    /// stored `last_seq` write, and the `update_fact` `:Change` row in **one**
+    /// transaction. The returned `u64` is that row's own `seq` (the token / feed
+    /// cursor).
+    ///
+    /// The rules are the §4.3 register's: the key is the **path** and never
+    /// rewritten (`fact_key` is not a parameter of the write); `citations`
+    /// **replace** the stored array (a re-point is an overwrite, not an append);
+    /// `value`/`citations` non-empty and every citation resolving
+    /// (`ValidationError`); `updated_at` is non-decreasing — the write stores
+    /// `max(now, previous)`; the presented `authorship` is recorded verbatim.
+    ///
+    /// **C4** — the optional `precondition` compares against the fact's stored
+    /// `last_seq`; a mismatch is `ConflictError` (409 `conflict`) and **nothing is
+    /// written** (no SET, no row, no cursor move). `last_seq` is `0` for a fact
+    /// whose latest write recorded no change row (the plain in-process paths).
+    ///
+    /// No conflict retry runs here: the change row's `seq` is predicted once
+    /// under `change_lock`, so a write-write conflict surfaces as the landed
+    /// 409 rather than being silently re-numbered.
+    pub fn update_fact_changed(
         &self,
         wiki_id: &WikiId,
         fact_key: &str,
         request: &UpdateFactRequest,
         authorship: &Authorship,
-    ) -> SpikeResult<Fact> {
+        precondition: Option<u64>,
+    ) -> SpikeResult<(Fact, u64)> {
+        let _guard = self.change_lock.lock().unwrap();
         self.require_wiki(wiki_id)?;
+        self.validate_fact_update(request)?;
+        let req = self.next_change_req(ChangeSpec {
+            kind: "update_fact".to_string(),
+            wiki_id: Some(wiki_id.0.clone()),
+            node_ids: Vec::new(),
+            edge_ids: Vec::new(),
+        });
+        let deduped = dedup(&request.citations);
+        let mut c = self.engine.connection()?;
+        c.begin()?;
+        let existing = {
+            let outcome = (|| -> SpikeResult<Fact> {
+                let existing = self.get_fact_on(&mut c, wiki_id, fact_key)?;
+                let stored = self.fact_last_seq_on(&mut c, wiki_id, fact_key)?;
+                if let Some(presented) = precondition {
+                    if Some(presented) != stored {
+                        // C4: the stale token is the conflict; nothing is written.
+                        return Err(SpikeError::Store(StoreError::ConflictError));
+                    }
+                }
+                // The register's non-decreasing rule: `max(now, previous)`.
+                let updated_at = std::cmp::max(now(), existing.updated_at.clone());
+                let mut p = BTreeMap::new();
+                p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
+                p.insert(
+                    "key".to_string(),
+                    Value::String(fact_key.to_string().as_str().into()),
+                );
+                p.insert(
+                    "value".to_string(),
+                    Value::String(request.value.as_str().into()),
+                );
+                p.insert("cites".to_string(), citations_value(&deduped));
+                p.insert("now".to_string(), Value::String(updated_at.as_str().into()));
+                p.insert("last_seq".to_string(), Value::Int(req.predicted as i64));
+                p.insert(
+                    "auth_source".to_string(),
+                    Value::String(authorship_source_str(authorship.source).into()),
+                );
+                p.insert(
+                    "auth_authority".to_string(),
+                    Value::String(authorship_authority_str(authorship.authority).into()),
+                );
+                self.engine.write(
+                    &mut c,
+                    "MATCH (f:Fact {wiki_id: $wiki, fact_key: $key}) \
+                     SET f.value = $value, f.citations = $cites, f.updated_at = $now, \
+                         f.last_seq = $last_seq, \
+                         f.auth_source = $auth_source, f.auth_authority = $auth_authority",
+                    p,
+                )?;
+                Ok(existing)
+            })();
+            match outcome {
+                Ok(existing) => existing,
+                Err(e) => {
+                    let _ = c.rollback();
+                    return Err(e);
+                }
+            }
+        };
+        self.write_change_on(&mut c, &req)?;
+        let cut = self.trim_changes_on(&mut c, req.predicted)?;
+        let bookmark = self.commit(&mut c)?;
+        let seq = self.finish_change(&req, bookmark, cut)?;
+        // §4.4.3 on-fact-update: every snapshot embed to the changed fact's
+        // location is STALE; each referencing document's revision bumps.
+        self.propagate_fact_staleness(&existing.document_id, &existing.node_id)?;
+        // §4.4.1a: a community incorporating the fact location flips STALE.
+        self.mark_communities_stale(&[loc_key(&existing.document_id, &existing.node_id)])?;
+        Ok((self.get_fact(wiki_id, fact_key)?, seq))
+    }
+
+    /// The register's C2 rules, shared by both update paths: a non-empty value, a
+    /// non-empty citation list, every citation resolving.
+    fn validate_fact_update(&self, request: &UpdateFactRequest) -> SpikeResult<()> {
         if request.value.trim().is_empty() {
             return Err(SpikeError::Store(StoreError::ValidationError(
                 "fact value must be non-empty".into(),
@@ -5474,8 +5625,22 @@ impl RelateStore {
                 )));
             }
         }
+        Ok(())
+    }
+
+    fn try_update_fact(
+        &self,
+        wiki_id: &WikiId,
+        fact_key: &str,
+        request: &UpdateFactRequest,
+        authorship: &Authorship,
+    ) -> SpikeResult<Fact> {
+        self.require_wiki(wiki_id)?;
+        self.validate_fact_update(request)?;
         let existing = self.get_fact(wiki_id, fact_key)?;
         let deduped = dedup(&request.citations);
+        // The register's non-decreasing rule: `max(now, previous)`.
+        let updated_at = std::cmp::max(now(), existing.updated_at.clone());
         let mut c = self.engine.connection()?;
         let mut p = BTreeMap::new();
         p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
@@ -5488,7 +5653,7 @@ impl RelateStore {
             Value::String(request.value.as_str().into()),
         );
         p.insert("cites".to_string(), citations_value(&deduped));
-        p.insert("now".to_string(), Value::String(now().as_str().into()));
+        p.insert("now".to_string(), Value::String(updated_at.as_str().into()));
         p.insert(
             "auth_source".to_string(),
             Value::String(authorship_source_str(authorship.source).into()),
@@ -5497,10 +5662,14 @@ impl RelateStore {
             "auth_authority".to_string(),
             Value::String(authorship_authority_str(authorship.authority).into()),
         );
+        // **ER-02 W3 (C4)** — the plain in-process path records **no** change row,
+        // so its recorded sequence resets to the sentinel `0`: an outstanding wire
+        // token can no longer match, and a precondition is never satisfied by a
+        // write the change feed cannot show.
         self.engine.write(
             &mut c,
             "MATCH (f:Fact {wiki_id: $wiki, fact_key: $key}) \
-             SET f.value = $value, f.citations = $cites, f.updated_at = $now, \
+             SET f.value = $value, f.citations = $cites, f.updated_at = $now, f.last_seq = 0, \
                  f.auth_source = $auth_source, f.auth_authority = $auth_authority",
             p,
         )?;
@@ -5511,6 +5680,200 @@ impl RelateStore {
         // §4.4.1a: a community incorporating the fact location flips STALE.
         self.mark_communities_stale(&[loc_key(&existing.document_id, &existing.node_id)])?;
         self.get_fact(wiki_id, fact_key)
+    }
+
+    /// `get_fact`'s row read on the caller's **open transaction** (so an update's
+    /// precondition, its SET and its change row share one snapshot). Same column
+    /// order as [`Self::get_fact`]'s projection.
+    fn get_fact_on(
+        &self,
+        c: &mut relate::Connection,
+        wiki_id: &WikiId,
+        fact_key: &str,
+    ) -> SpikeResult<Fact> {
+        let mut p = BTreeMap::new();
+        p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
+        p.insert(
+            "key".to_string(),
+            Value::String(fact_key.to_string().as_str().into()),
+        );
+        let r = self.engine.write(
+            c,
+            "MATCH (f:Fact {wiki_id: $wiki, fact_key: $key}) \
+             RETURN f.fact_key AS key, f.value AS value, f.document_id AS doc, \
+                    f.node_id AS node, f.updated_at AS updated, f.citations AS cites, \
+                    f.auth_source AS src, f.auth_authority AS auth",
+            p,
+        )?;
+        r.rows
+            .first()
+            .map(|row| fact_from_row(row))
+            .ok_or(SpikeError::Store(StoreError::DocumentNotFound))
+    }
+
+    /// The fact's stored `last_seq` (C4) on the caller's open transaction; a row
+    /// written before the property existed reads `None` (the pre-W3 shape), which
+    /// no presented precondition can match.
+    fn fact_last_seq_on(
+        &self,
+        c: &mut relate::Connection,
+        wiki_id: &WikiId,
+        fact_key: &str,
+    ) -> SpikeResult<Option<u64>> {
+        let mut p = BTreeMap::new();
+        p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
+        p.insert(
+            "key".to_string(),
+            Value::String(fact_key.to_string().as_str().into()),
+        );
+        let r = self.engine.write(
+            c,
+            "MATCH (f:Fact {wiki_id: $wiki, fact_key: $key}) RETURN f.last_seq AS last_seq",
+            p,
+        )?;
+        Ok(r.rows
+            .first()
+            .and_then(|row| as_i64(&row[0]))
+            .map(|v| v.max(0) as u64))
+    }
+
+    /// **ER-02 W4 (C3/C5/C6)** — `deleteFact`: retire a fact. The `:Fact` row and
+    /// its **`delete_fact`** `:Change` row commit in **one** transaction; the
+    /// returned `u64` is that row's own `seq` (the token / feed cursor), and the
+    /// returned [`Fact`] is the **retired projection** (the last value before
+    /// removal — the delete response's body).
+    ///
+    /// Rules:
+    ///
+    /// * the key is the identity: an unknown key is `DocumentNotFound` (the wire
+    ///   translates it to the E1 `fact_not_found`), a blank key is
+    ///   `ValidationError`;
+    /// * the optional `precondition` compares against the stored `last_seq`
+    ///   (**C4**); a mismatch is `ConflictError` and nothing is written;
+    /// * **decision 2 — mark broken, never refuse**: a `reference` edge whose
+    ///   target is the retired home node stays in the store with its state flipped
+    ///   (`Link`/`Crosslink` → `Broken`, `Embed` → `Stale`) and its source
+    ///   document's revision bumped, in the same transaction, so the §4.4.4
+    ///   consistency report reads the reference as `BROKEN` instead of a silently
+    ///   dangled `Resolved`;
+    /// * communities incorporating the retired location are marked stale after
+    ///   the commit (§4.4.1a), exactly as an update does.
+    pub fn delete_fact(
+        &self,
+        wiki_id: &WikiId,
+        fact_key: &str,
+        precondition: Option<u64>,
+    ) -> SpikeResult<(Fact, u64)> {
+        let _guard = self.change_lock.lock().unwrap();
+        self.require_wiki(wiki_id)?;
+        if fact_key.trim().is_empty() {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "fact key must be non-empty".into(),
+            )));
+        }
+        // The retired home node names the change row, so the fact is read before
+        // the row is numbered; the transaction re-reads it (a concurrent delete is
+        // the transaction's `DocumentNotFound`).
+        let existing = self.get_fact(wiki_id, fact_key)?;
+        let req = self.next_change_req(ChangeSpec {
+            kind: "delete_fact".to_string(),
+            wiki_id: Some(wiki_id.0.clone()),
+            node_ids: vec![existing.node_id.0.clone()],
+            edge_ids: Vec::new(),
+        });
+        let mut c = self.engine.connection()?;
+        c.begin()?;
+        let outcome = (|| -> SpikeResult<()> {
+            let live = self.get_fact_on(&mut c, wiki_id, fact_key)?;
+            let stored = self.fact_last_seq_on(&mut c, wiki_id, fact_key)?;
+            if let Some(presented) = precondition {
+                if Some(presented) != stored {
+                    return Err(SpikeError::Store(StoreError::ConflictError));
+                }
+            }
+            self.mark_fact_references_broken_on(&mut c, &live.document_id, &live.node_id)?;
+            let mut p = BTreeMap::new();
+            p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
+            p.insert(
+                "key".to_string(),
+                Value::String(fact_key.to_string().as_str().into()),
+            );
+            self.engine.write(
+                &mut c,
+                "MATCH (f:Fact {wiki_id: $wiki, fact_key: $key}) DELETE f",
+                p,
+            )?;
+            Ok(())
+        })();
+        if let Err(e) = outcome {
+            let _ = c.rollback();
+            return Err(e);
+        }
+        self.write_change_on(&mut c, &req)?;
+        let cut = self.trim_changes_on(&mut c, req.predicted)?;
+        let bookmark = self.commit(&mut c)?;
+        let seq = self.finish_change(&req, bookmark, cut)?;
+        // §4.4.1a: a community incorporating the retired location flips STALE.
+        self.mark_communities_stale(&[loc_key(&existing.document_id, &existing.node_id)])?;
+        Ok((existing, seq))
+    }
+
+    /// **ER-02 W4 — decision 2 (mark broken).** Flip every committed edge that
+    /// targets the retired fact's home node inside the caller's open transaction:
+    /// a `Link`/`Crosslink` becomes `Broken`, an `Embed` becomes `Stale` (the
+    /// archive propagation's own split, `propagate_target_archive_on`), and each
+    /// source document's revision bumps. The edge is **kept** — the consistency
+    /// report names it instead of the store silently dropping the reference.
+    fn mark_fact_references_broken_on(
+        &self,
+        c: &mut relate::Connection,
+        fact_doc: &DocumentId,
+        fact_node: &NodeId,
+    ) -> SpikeResult<()> {
+        let mut p = BTreeMap::new();
+        p.insert("td".to_string(), Value::String(fact_doc.0.as_str().into()));
+        p.insert("tn".to_string(), Value::String(fact_node.0.as_str().into()));
+        let rows = self.engine.write(
+            c,
+            "MATCH (e:Edge {tgt_doc: $td, tgt_node: $tn}) \
+             WHERE e.kind IN ['Link', 'Embed', 'Crosslink'] \
+             RETURN e.doc_id AS src_doc, e.src_node AS sn, e.tgt_node AS tn, e.kind AS kind",
+            p,
+        )?;
+        let mut docs: Vec<String> = Vec::new();
+        for row in &rows.rows {
+            let src_doc = as_str(&row[0]).unwrap_or_default();
+            let sn = as_str(&row[1]).unwrap_or_default();
+            let tn = as_str(&row[2]).unwrap_or_default();
+            let kind = as_str(&row[3]).unwrap_or_default();
+            let new_state = if kind == "Embed" { "Stale" } else { "Broken" };
+            let mut pe = BTreeMap::new();
+            pe.insert("doc".to_string(), Value::String(src_doc.as_str().into()));
+            pe.insert("sn".to_string(), Value::String(sn.as_str().into()));
+            pe.insert("tn".to_string(), Value::String(tn.as_str().into()));
+            pe.insert("kind".to_string(), Value::String(kind.as_str().into()));
+            pe.insert("state".to_string(), Value::String(new_state.into()));
+            self.engine.write(
+                c,
+                "MATCH (e:Edge {doc_id: $doc, src_node: $sn, tgt_node: $tn, kind: $kind}) \
+                 SET e.state = $state",
+                pe,
+            )?;
+            if !docs.contains(&src_doc) {
+                docs.push(src_doc);
+            }
+        }
+        for doc in docs {
+            let mut pd = BTreeMap::new();
+            pd.insert("doc".to_string(), Value::String(doc.as_str().into()));
+            pd.insert("now".to_string(), Value::String(now().as_str().into()));
+            self.engine.write(
+                c,
+                "MATCH (d:Doc {doc_id: $doc}) SET d.revision = d.revision + 1, d.updated_at = $now",
+                pd,
+            )?;
+        }
+        Ok(())
     }
 
     fn propagate_fact_staleness(
@@ -5988,6 +6351,7 @@ impl RelateStore {
         let fact = self.create_fact(
             wiki_id,
             &candidate.citations[0].0,
+            None,
             &candidate.fact_key,
             &candidate.value,
             &candidate.citations,
@@ -6005,6 +6369,11 @@ impl RelateStore {
     /// **highest-authority member's whole `Authorship`** (ties by first
     /// appearance in `fact_keys`). The presented argument is required but never
     /// sets the record's provenance (the landed surface ignores it).
+    ///
+    /// **ER-02 W3 (C4):** the merged row's stored `last_seq` resets to the
+    /// sentinel `0` — like the plain in-process update, this path records no
+    /// change row, so an outstanding wire `precondition` can never be satisfied
+    /// by a write the change feed cannot show.
     pub fn merge_facts(
         &self,
         fact_keys: &[String],
@@ -6109,7 +6478,7 @@ impl RelateStore {
         self.engine.write(
             &mut c,
             "MATCH (f:Fact {wiki_id: $wiki, fact_key: $key}) \
-             SET f.citations = $cites, f.updated_at = $now, \
+             SET f.citations = $cites, f.updated_at = $now, f.last_seq = 0, \
                  f.auth_source = $src, f.auth_authority = $auth",
             p,
         )?;

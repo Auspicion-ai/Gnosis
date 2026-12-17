@@ -376,6 +376,7 @@ async fn a1_s1_carrier_shapes_round_trip_in_process() {
         .create_fact(
             &w,
             &members[0].0,
+            None,
             "license",
             "MIT",
             &[members[0].clone()],
@@ -402,6 +403,7 @@ async fn a1_s1_carrier_shapes_round_trip_in_process() {
         .create_fact(
             &w,
             &members[0].0,
+            None,
             "off",
             "v",
             &[members[0].clone()],
@@ -486,7 +488,7 @@ async fn a1_s4_all_seven_surfaces_record_verbatim() {
 
     // Surfaces 5/6/7 — the three manual fact surfaces, each at a distinct rank.
     let f5 = store
-        .create_fact(&w, &doc, "k5", "v", &[members[0].clone()], &ranks[4])
+        .create_fact(&w, &doc, None, "k5", "v", &[members[0].clone()], &ranks[4])
         .await
         .unwrap();
     assert_eq!(
@@ -594,7 +596,7 @@ async fn a1_f7_empty_citations_refuse_and_record_nothing() {
     let (w, doc, _members) = fixture(&store, "nocite", &["n1"]).await;
 
     let err = store
-        .create_fact(&w, &doc, "k", "v", &[], &human_senior())
+        .create_fact(&w, &doc, None, "k", "v", &[], &human_senior())
         .await
         .unwrap_err();
     assert!(
@@ -835,15 +837,15 @@ async fn a1_s11_merge_carries_whole_authorship_of_highest_authority_member() {
     // the ordered component and its `source` must come from the SAME member
     // (§4.2 item 3).
     store
-        .create_fact(&w, &doc, "canonical", "MIT", &cite, &system())
+        .create_fact(&w, &doc, None, "canonical", "MIT", &cite, &system())
         .await
         .unwrap();
     store
-        .create_fact(&w, &doc, "high", "MIT", &cite, &human_senior())
+        .create_fact(&w, &doc, None, "high", "MIT", &cite, &human_senior())
         .await
         .unwrap();
     store
-        .create_fact(&w, &doc, "mid", "MIT", &cite, &agent_agent())
+        .create_fact(&w, &doc, None, "mid", "MIT", &cite, &agent_agent())
         .await
         .unwrap();
 
@@ -919,13 +921,14 @@ async fn a1_s12_tie_break_is_first_appearance_in_fact_keys() {
     // Two DISTINCT `Authorship` values of the SAME authority (equal rank,
     // different `source`) — the only way to observe the tie-break.
     store
-        .create_fact(&w, &doc, "canonical", "MIT", &cite, &human_junior())
+        .create_fact(&w, &doc, None, "canonical", "MIT", &cite, &human_junior())
         .await
         .unwrap();
     store
         .create_fact(
             &w,
             &doc,
+            None,
             "tied",
             "MIT",
             &cite,
@@ -983,11 +986,11 @@ async fn a1_f4_conflicting_merge_refuses_before_any_write() {
     let cite = vec![members[0].clone()];
 
     store
-        .create_fact(&w, &doc, "canonical", "MIT", &cite, &agent_agent())
+        .create_fact(&w, &doc, None, "canonical", "MIT", &cite, &agent_agent())
         .await
         .unwrap();
     store
-        .create_fact(&w, &doc, "conflicting", "GPL", &cite, &human_senior())
+        .create_fact(&w, &doc, None, "conflicting", "GPL", &cite, &human_senior())
         .await
         .unwrap();
 

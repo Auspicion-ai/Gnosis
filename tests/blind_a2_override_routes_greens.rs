@@ -106,6 +106,12 @@ const FACT_READ_ROWS: [&str; 2] = ["GET /wikis/:id/facts", "GET /wikis/:id/facts
 /// reads (31). It is a fifth `/graph/*` row but **not** an A2 `OverrideMethod`
 /// row (`OVERRIDE_ENDPOINTS` stays four).
 const FACT_WRITE_ROWS: [&str; 1] = ["POST /graph/facts"];
+/// **ER-02 W3/W4 (2026-12-17):** the two fact lifecycle POST rows, appended as
+/// the 32nd/33rd paths.
+const FACT_LIFECYCLE_ROWS: [&str; 2] = [
+    "POST /graph/facts/:fact_key/update",
+    "POST /graph/facts/:fact_key/delete",
+];
 
 fn a(source: AuthorshipSource, authority: Authority) -> Authorship {
     Authorship { source, authority }
@@ -228,9 +234,9 @@ fn a2g01_route_bijection_carries_the_21_pinned_rows_with_the_four_appended() {
     let table = route_bijection();
     assert_eq!(
         table.len(),
-        31,
-        "§2.3 / O4 / ER-01 E1 / ER-01W W1: route_bijection() carries 17 + 4 + 1 + 1 + 1 + 1 + \
-         1 + 2 + 2 + 1 = 31 rows (the pre-unit 27 is the dated record)"
+        33,
+        "§2.3 / O4 / ER-01 E1 / ER-01W W1 / ER-02 W3/W4: route_bijection() carries 17 + 4 + 1 + \
+         1 + 1 + 1 + 1 + 2 + 2 + 1 + 2 = 33 rows (the pre-unit 27 is the dated record)"
     );
 
     let rows: Vec<&str> = table.iter().map(|(p, _)| *p).collect();
@@ -265,8 +271,8 @@ fn a2g01_route_bijection_carries_the_21_pinned_rows_with_the_four_appended() {
     sorted_rows.dedup();
     assert_eq!(
         sorted_rows.len(),
-        31,
-        "§13.1 P-IM-38 / O4 / ER-01 E1 / ER-01W W1: the table's rows stay pairwise distinct"
+        33,
+        "§13.1 P-IM-38 / O4 / ER-01 E1 / ER-01W W1 / ER-02: the table's rows stay pairwise distinct"
     );
 
     let mut sorted_handlers = handlers.clone();
@@ -274,7 +280,7 @@ fn a2g01_route_bijection_carries_the_21_pinned_rows_with_the_four_appended() {
     sorted_handlers.dedup();
     assert_eq!(
         sorted_handlers.len(),
-        31,
+        33,
         "§2.2 note 2: every handler is reachable by exactly one path — the handler bijection \
          (§2.2's four rows may not share one generic handler)"
     );
@@ -302,12 +308,13 @@ fn a2g02_route_surface_is_closed_at_the_pinned_paths() {
     expected.extend(ONTOLOGY_INSTANCE_ROWS.iter().map(|p| (*p).to_string()));
     expected.extend(FACT_READ_ROWS.iter().map(|p| (*p).to_string()));
     expected.extend(FACT_WRITE_ROWS.iter().map(|p| (*p).to_string()));
+    expected.extend(FACT_LIFECYCLE_ROWS.iter().map(|p| (*p).to_string()));
     expected.sort();
     assert_eq!(
         expected.len(),
-        31,
-        "§2.3 / O4 / ER-01 E1 / ER-01W W1: 11 + 3 + 3 + 4 + 1 + 1 + 1 + 1 + 1 + 2 + 2 + 1 = 31 \
-         pinned paths"
+        33,
+        "§2.3 / O4 / ER-01 E1 / ER-01W W1 / ER-02: 11 + 3 + 3 + 4 + 1 + 1 + 1 + 1 + 1 + 2 + 2 + \
+         1 + 2 = 33 pinned paths"
     );
 
     let mut actual: Vec<String> = route_rows().iter().map(|p| (*p).to_string()).collect();
@@ -315,9 +322,9 @@ fn a2g02_route_surface_is_closed_at_the_pinned_paths() {
 
     assert_eq!(
         actual, expected,
-        "§13.1 P-IM-43: the table's path set equals the pinned 31-path set exactly — no extra, \
+        "§13.1 P-IM-43: the table's path set equals the pinned 33-path set exactly — no extra, \
          no missing (a read route or an excluded-override route would be an extra path; \
-         ER-01W W1's createFact row is pinned)"
+         ER-01W W1's createFact row and ER-02's two lifecycle rows are pinned)"
     );
 
     // §13.1 P-IM-43's named negatives: no pagination/snapshot/revision surface rides a row.
@@ -500,6 +507,7 @@ async fn a2g05_the_four_checked_operations_return_the_pinned_shapes_and_their_ow
         .create_fact(
             &w,
             &did,
+            None,
             "f1",
             "v",
             &ids[0..1],
@@ -511,6 +519,7 @@ async fn a2g05_the_four_checked_operations_return_the_pinned_shapes_and_their_ow
         .create_fact(
             &w,
             &did,
+            None,
             "f2",
             "v",
             &ids[1..2],
@@ -872,6 +881,7 @@ async fn a2g12_route4_records_the_rc_max_and_refuses_a_higher_presentation() {
         .create_fact(
             &w,
             &did,
+            None,
             "f1",
             "v",
             &ids[0..1],
@@ -883,6 +893,7 @@ async fn a2g12_route4_records_the_rc_max_and_refuses_a_higher_presentation() {
         .create_fact(
             &w,
             &did,
+            None,
             "f2",
             "v",
             &ids[1..2],
@@ -1012,6 +1023,7 @@ async fn a2g13_landed_argument_refusals_precede_the_guard_and_nothing_lands() {
         .create_fact(
             &w,
             &did,
+            None,
             "f1",
             "v",
             &ids[0..1],
@@ -1093,6 +1105,7 @@ async fn a2g14_merge_retry_converges_with_one_journal_entry_and_a_new_token_per_
         .create_fact(
             &w,
             &did,
+            None,
             "f1",
             "v",
             &ids[0..1],
@@ -1104,6 +1117,7 @@ async fn a2g14_merge_retry_converges_with_one_journal_entry_and_a_new_token_per_
         .create_fact(
             &w,
             &did,
+            None,
             "f2",
             "v",
             &ids[1..2],

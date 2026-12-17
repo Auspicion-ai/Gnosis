@@ -660,6 +660,7 @@ async fn fact_lifecycle() {
         .create_fact(
             &wiki,
             &doc,
+            None,
             "capital",
             "quartz",
             std::slice::from_ref(&citation),
@@ -684,6 +685,7 @@ async fn fact_lifecycle() {
         r.create_fact(
             &wiki,
             &doc,
+            None,
             "capital",
             "x",
             std::slice::from_ref(&citation),
@@ -694,7 +696,7 @@ async fn fact_lifecycle() {
     ));
     // Minimum-citation invariant.
     assert!(matches!(
-        r.create_fact(&wiki, &doc, "other", "x", &[], &author_human())
+        r.create_fact(&wiki, &doc, None, "other", "x", &[], &author_human())
             .expect_err("r no citation"),
         gnosis::relate::SpikeError::Store(StoreError::ValidationError(_))
     ));
@@ -738,6 +740,7 @@ async fn update_fact_propagates_stale_to_embeds() {
     r.create_fact(
         &wiki,
         &target,
+        None,
         "cap",
         "v1",
         std::slice::from_ref(&citation),
@@ -1206,6 +1209,7 @@ async fn merge_facts_unions_citations() {
     r.create_fact(
         &wiki,
         &rf.doc_a1,
+        None,
         "m1",
         "same",
         std::slice::from_ref(&c1),
@@ -1215,6 +1219,7 @@ async fn merge_facts_unions_citations() {
     r.create_fact(
         &wiki,
         &rf.doc_a1,
+        None,
         "m2",
         "same",
         std::slice::from_ref(&c2),
@@ -1247,6 +1252,7 @@ async fn merge_facts_unions_citations() {
     r.create_fact(
         &wiki,
         &rf.doc_a1,
+        None,
         "m3",
         "other",
         std::slice::from_ref(&c1),
@@ -1415,6 +1421,7 @@ async fn profile_summary_lists_both_facts() {
         r.create_fact(
             &wiki,
             &rf.doc_a1,
+            None,
             key,
             value,
             std::slice::from_ref(&cite),

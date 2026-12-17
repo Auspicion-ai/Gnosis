@@ -310,9 +310,18 @@ const U5IA_MAINTENANCE_ROW: &str = "POST /engine/maintenance";
 /// family (`OVERRIDE_ENDPOINTS`) stays the four §2.2 rows.
 const FACT_WRITE_ROW: (&str, &str) = ("POST /graph/facts", "create_fact_handler");
 
+/// **ER-02 W3/W4 (2026-12-17):** the two fact **lifecycle** rows, in the table's
+/// own spelling. They are the sixth and seventh `/graph/*` rows but **not**
+/// `A2_ROWS` entries: the A2 family (`OVERRIDE_ENDPOINTS`) stays the four §2.2
+/// rows.
+const FACT_LIFECYCLE_ROWS: [(&str, &str); 2] = [
+    ("POST /graph/facts/:fact_key/update", "update_fact_handler"),
+    ("POST /graph/facts/:fact_key/delete", "delete_fact_handler"),
+];
+
 /// §2.3's arithmetic.
 const LANDED_ROWS: usize = 17;
-const IN_FORCE_ROWS: usize = 31;
+const IN_FORCE_ROWS: usize = 33;
 const ENGINE_ENDPOINT_ROWS: usize = 11;
 
 /// §3.3's token sets, in the §3.2 table's order.
@@ -1196,7 +1205,7 @@ fn p_im_38_route_rows_and_live_router_parity() {
     if table.len() != IN_FORCE_ROWS {
         push_cex!(
             cexes,
-            "§2.3: `route_bijection()` carries {} rows, expected 31 = 17 + 14",
+            "§2.3: `route_bijection()` carries {} rows, expected 33 = 17 + 16",
             table.len()
         );
     }
@@ -1767,7 +1776,7 @@ async fn p_im_40_authorship_required_and_pinned() {
             ("p40-k2", members[1].clone(), presented),
         ] {
             store
-                .create_fact(&w, &doc, key, "p40-value", &[member], &authored)
+                .create_fact(&w, &doc, None, key, "p40-value", &[member], &authored)
                 .await
                 .expect("create_fact with its required `authorship`");
         }
@@ -2206,7 +2215,7 @@ async fn p_im_41_equality_guard_no_silent_overwrite() {
             ("k2", human_senior(), members[1].clone()),
         ] {
             store
-                .create_fact(&w, &doc, key, "v", &[member], &rank)
+                .create_fact(&w, &doc, None, key, "v", &[member], &rank)
                 .await
                 .expect("create_fact");
         }
@@ -2317,7 +2326,7 @@ async fn p_im_41_equality_guard_no_silent_overwrite() {
             ("k2", human_senior(), members[1].clone()),
         ] {
             store
-                .create_fact(&w, &doc, key, "v", &[member], &rank)
+                .create_fact(&w, &doc, None, key, "v", &[member], &rank)
                 .await
                 .expect("create_fact");
         }
@@ -2346,6 +2355,7 @@ async fn p_im_41_equality_guard_no_silent_overwrite() {
             .create_fact(
                 &w,
                 &doc,
+                None,
                 "k1",
                 "value-a",
                 &[members[0].clone()],
@@ -2357,6 +2367,7 @@ async fn p_im_41_equality_guard_no_silent_overwrite() {
             .create_fact(
                 &w,
                 &doc,
+                None,
                 "k2",
                 "value-b",
                 &[members[1].clone()],
@@ -2396,11 +2407,11 @@ async fn p_im_41_equality_guard_no_silent_overwrite() {
         let first = au(AuthorshipSource::Agent, Authority::HumanSenior);
         let second = au(AuthorshipSource::Human, Authority::HumanSenior);
         store
-            .create_fact(&w, &doc, "k1", "v", &[members[0].clone()], &first)
+            .create_fact(&w, &doc, None, "k1", "v", &[members[0].clone()], &first)
             .await
             .expect("create_fact");
         store
-            .create_fact(&w, &doc, "k2", "v", &[members[1].clone()], &second)
+            .create_fact(&w, &doc, None, "k2", "v", &[members[1].clone()], &second)
             .await
             .expect("create_fact");
         let keys = vec!["k1".to_string(), "k2".to_string()];
@@ -2634,11 +2645,11 @@ async fn p_im_42_merge_retry_converges() {
         let a = au(SOURCES[(i as usize) % SOURCES.len()], rank_a);
         let b = au(SOURCES[((i + 1) as usize) % SOURCES.len()], rank_b);
         store
-            .create_fact(&w, &doc, &k1, "same-value", &[members[0].clone()], &a)
+            .create_fact(&w, &doc, None, &k1, "same-value", &[members[0].clone()], &a)
             .await
             .expect("create_fact");
         store
-            .create_fact(&w, &doc, &k2, "same-value", &[members[1].clone()], &b)
+            .create_fact(&w, &doc, None, &k2, "same-value", &[members[1].clone()], &b)
             .await
             .expect("create_fact");
         // §5.2 route 4: the client presents the `max` of the named members.
@@ -2741,6 +2752,7 @@ async fn p_im_42_merge_retry_converges() {
             .create_fact(
                 &w,
                 &doc,
+                None,
                 "retry-one",
                 "same-value",
                 &[members[0].clone()],
@@ -2752,6 +2764,7 @@ async fn p_im_42_merge_retry_converges() {
             .create_fact(
                 &w,
                 &doc,
+                None,
                 "retry-two",
                 "same-value",
                 &[members[1].clone()],
@@ -2910,10 +2923,14 @@ fn p_im_43_route_surface_closed() {
     pinned.push("GET /wikis/:id/facts/:fact_key");
     // **ER-01W W1 (2026-12-16):** the fact create row is the appended 31st path.
     pinned.push(FACT_WRITE_ROW.0);
+    // **ER-02 W3/W4 (2026-12-17):** the two fact lifecycle rows are the appended
+    // 32nd/33rd paths, so the closure stays exact.
+    pinned.push(FACT_LIFECYCLE_ROWS[0].0);
+    pinned.push(FACT_LIFECYCLE_ROWS[1].0);
     if pinned.len() != IN_FORCE_ROWS {
         push_cex!(
             cexes,
-            "§2.3: the pinned set is 31 paths, not {}",
+            "§2.3: the pinned set is 33 paths, not {}",
             pinned.len()
         );
     }
@@ -2947,9 +2964,9 @@ fn p_im_43_route_surface_closed() {
         "declare_segment",
         "add_triple",
         // §7.3's fact-writing surfaces. **ER-01W W1** routes `createFact` (row
-        // 31), so only the two remaining fact writers stay excluded here; the
-        // routed row is pinned above and admitted by the `/graph/*` check below.
-        "update_fact",
+        // 31) and **ER-02 W3** routes `updateFact` (row 32), so only the still
+        // un-routed `propose_candidate_fact` stays excluded here; the routed rows
+        // are pinned above and admitted by the `/graph/*` check below.
         "propose_candidate_fact",
     ];
     let excluded_tokens = ["snapshot", "since=", "revision="];
@@ -2989,7 +3006,7 @@ fn p_im_43_route_surface_closed() {
             }
         }
         // The `/graph/*` rows are §2.2's four (all POSTs) plus ER-01W W1's
-        // appended `createFact` row (also a POST).
+        // appended `createFact` row and ER-02's two lifecycle rows (all POSTs).
         let path = verb_path.split_once(' ').expect("verb + path").1;
         if path.starts_with("/graph/") {
             if !verb_path.starts_with("POST ") {
@@ -2999,11 +3016,14 @@ fn p_im_43_route_surface_closed() {
                      `createFact` POST, got {verb_path}"
                 );
             }
-            if !A2_ROWS.iter().any(|(vp, _)| vp == verb_path) && *verb_path != FACT_WRITE_ROW.0 {
+            if !A2_ROWS.iter().any(|(vp, _)| vp == verb_path)
+                && *verb_path != FACT_WRITE_ROW.0
+                && !FACT_LIFECYCLE_ROWS.iter().any(|(vp, _)| vp == verb_path)
+            {
                 push_cex!(
                     cexes,
-                    "§7.1: {verb_path} is not one of the four pinned override rows or W1's \
-                     `createFact` row"
+                    "§7.1: {verb_path} is not one of the four pinned override rows, W1's \
+                     `createFact` row or ER-02's two lifecycle rows"
                 );
             }
         }
@@ -3020,10 +3040,10 @@ fn p_im_43_route_surface_closed() {
     // The §4.2.8.1 exclusion table's own count term: three overrides excluded, one
     // routed, one lib-only (§7.2's `1 + 3 + 1 = 5`).
     cases += 1;
-    if excluded_handlers.len() != 12 {
+    if excluded_handlers.len() != 11 {
         push_cex!(
             cexes,
-            "§7.1/§7.2/§7.3: the named-negative roster must be 7 + 3 + 2 = 12, not {}",
+            "§7.1/§7.2/§7.3: the named-negative roster must be 7 + 3 + 1 = 11, not {}",
             excluded_handlers.len()
         );
     }
@@ -3074,6 +3094,7 @@ async fn p_sm_11_override_exclusions_unmoved() {
             .create_fact(
                 &w,
                 &doc,
+                None,
                 "sm-fact",
                 "v",
                 &[members[0].clone()],
@@ -3336,8 +3357,8 @@ fn p_tp_9_count_census_and_reservation_probe() {
     // **`U5-INDEX-AVAILABILITY` RED STAGE (2026-09-27 — coupled edit (iii)):** the two
     // runtime-built needles move with the in-force literals (`22` / `17 + 5`), and so
     // does the in-force expectation prose below. `expected_class1` is NOT lowered.
-    let row_count = needle(&["3", "1"]); // 31 — the in-force `route_bijection()` row count
-    let arithmetic = needle(&["1", "7", " + ", "1", "4"]); // 17 + 14
+    let row_count = needle(&["3", "3"]); // 33 — the in-force `route_bijection()` row count
+    let arithmetic = needle(&["1", "7", " + ", "1", "6"]); // 17 + 16
     let endpoints = needle(&["1", "1"]); // 11 — the `ENGINE_ENDPOINTS` count
 
     // (i) the sweep.
@@ -3350,11 +3371,11 @@ fn p_tp_9_count_census_and_reservation_probe() {
     // executed count is unchanged.)
     {
         let len_needle = needle(&[".", "len", "()"]);
-        let one_line = ["    assert_eq!(rows.len(), 17 + 14, \"the in-force arithmetic\");"];
+        let one_line = ["    assert_eq!(rows.len(), 17 + 16, \"the in-force arithmetic\");"];
         let multi_line = [
             "    assert_eq!(",
             "        rows.len(),",
-            "        17 + 14,",
+            "        17 + 16,",
             "    );",
         ];
         for (label, lines) in [
@@ -3369,8 +3390,8 @@ fn p_tp_9_count_census_and_reservation_probe() {
             if condense(&read) != condense(&arithmetic) {
                 push_cex!(
                     cexes,
-                    "§13.1 P-TP-9(i)/N-8: {label} (`rows.len(), 17 + 14`) must read the WHOLE count \
-                     expression `17 + 14`, got `{read}` — a reader that stops at the first digit run \
+                    "§13.1 P-TP-9(i)/N-8: {label} (`rows.len(), 17 + 16`) must read the WHOLE count \
+                     expression `17 + 16`, got `{read}` — a reader that stops at the first digit run \
                      reports a conforming site STALE"
                 );
             }
@@ -3410,7 +3431,7 @@ fn p_tp_9_count_census_and_reservation_probe() {
             "fn comment_only_route_list() {",
             "    // the table's own rows, read off the live router",
             "    let probes = [(\"GET\", \"/engine/status\")];",
-            "    assert_eq!(probes.len(), 17 + 14, \"the route rows\");",
+            "    assert_eq!(probes.len(), 17 + 16, \"the route rows\");",
             "}",
         ];
         for (label, lines, want) in [
@@ -3472,7 +3493,7 @@ fn p_tp_9_count_census_and_reservation_probe() {
                     push_cex!(
                         cexes,
                         "§13.1 P-TP-9(i): {}:{} carries a STALE row-count literal ({}) — the \
-                         in-force value is 31 / 17 + 14",
+                         in-force value is 31 / 17 + 16",
                         site.file,
                         site.line,
                         site.text

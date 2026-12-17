@@ -195,6 +195,7 @@ async fn smoke<S: RagStore>(store: &S) -> (WikiId, DocumentId) {
         .create_fact(
             &wiki,
             &doc,
+            None,
             "color",
             "violet",
             &[(doc.clone(), nid("n1"))],
@@ -587,11 +588,11 @@ async fn checked_merge_facts_guards_the_rc_max() {
     let n1 = (doc.clone(), nid("n1"));
     let n2 = (doc.clone(), nid("n2"));
     store
-        .create_fact(&wiki, &doc, "f1", "same", &[n1], &human_senior())
+        .create_fact(&wiki, &doc, None, "f1", "same", &[n1], &human_senior())
         .await
         .expect("create_fact f1");
     store
-        .create_fact(&wiki, &doc, "f2", "same", &[n2], &agent())
+        .create_fact(&wiki, &doc, None, "f2", "same", &[n2], &agent())
         .await
         .expect("create_fact f2");
 

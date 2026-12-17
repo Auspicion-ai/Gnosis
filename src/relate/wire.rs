@@ -10,8 +10,10 @@ use crate::crud::{
     CrudResult,
 };
 use crate::wire::graph::{
-    decode_create_fact_request, encode_create_fact_error, encode_create_fact_response_with_token,
-    CommunityWireBody, FactWireBody, ResolutionResultWireBody,
+    decode_create_fact_request, decode_delete_fact_request, decode_update_fact_request,
+    encode_create_fact_error, encode_create_fact_response_with_token, encode_fact_action_error,
+    encode_fact_action_response_with_token, CommunityWireBody, FactWireBody,
+    ResolutionResultWireBody, DELETE_FACT_METHOD, UPDATE_FACT_METHOD,
 };
 use crate::{
     decode_override_request, encode_override_error, encode_override_response_with_token,
@@ -130,6 +132,28 @@ pub fn handle(store: &RelateStore, verb: &str, path_and_query: &str, body: &str)
         // and its own token-carrying response; it is not an `OverrideMethod`
         // (the A2 family stays the four §2.2 rows).
         ("POST", "/graph/facts") => create_fact_response(store, body),
+        // **ER-02 W3/W4** — the fact lifecycle actions
+        // (`POST /graph/facts/:fact_key/update|delete`). The key is the path
+        // segment (percent-decoded here, the transport's job); an empty key is
+        // the router's 404, never a decoded mutation.
+        ("POST", p) if p.starts_with("/graph/facts/") && p.ends_with("/update") => {
+            match fact_action_key(p, "/update") {
+                Some(key) => update_fact_response(store, &key, body),
+                None => WireResponse::json(
+                    404,
+                    json!({"code": "not_found", "message": "no such route"}),
+                ),
+            }
+        }
+        ("POST", p) if p.starts_with("/graph/facts/") && p.ends_with("/delete") => {
+            match fact_action_key(p, "/delete") {
+                Some(key) => delete_fact_response(store, &key, body),
+                None => WireResponse::json(
+                    404,
+                    json!({"code": "not_found", "message": "no such route"}),
+                ),
+            }
+        }
         (
             "POST",
             "/graph/communities"
@@ -580,6 +604,7 @@ fn create_fact_response(store: &RelateStore, body: &str) -> WireResponse {
     match store.create_fact_changed(
         &args.wiki_id,
         &args.document_id,
+        args.node_id.as_ref(),
         &args.fact_key,
         &args.value,
         &citations,
@@ -611,6 +636,127 @@ fn create_fact_response(store: &RelateStore, body: &str) -> WireResponse {
                 body: payload.to_json().unwrap_or_default(),
             }
         }
+    }
+}
+
+/// **ER-02 W3/W4** — the `:fact_key` of a `/graph/facts/<key>/<action>` path, or
+/// `None` for an empty segment (the router's 404). The segment is
+/// percent-decoded here, so a key with a space/`%` travels intact.
+fn fact_action_key(path: &str, suffix: &str) -> Option<String> {
+    let inner = path
+        .strip_prefix("/graph/facts/")?
+        .strip_suffix(suffix)?
+        .trim_end_matches('/');
+    if inner.is_empty() {
+        return None;
+    }
+    Some(percent_decode(inner))
+}
+
+/// **ER-02 W3** — the lib dispatcher's `POST /graph/facts/:fact_key/update`
+/// arm: the same decode, the same transactional store call (`update_fact_changed`
+/// — the register's rules, the `last_seq` precondition and the `update_fact` row
+/// in one commit) and the same E1 projection the bin handler serves.
+fn update_fact_response(store: &RelateStore, fact_key: &str, body: &str) -> WireResponse {
+    let env = match Envelope::from_json(body) {
+        Ok(env) => env,
+        Err(e) => return decode_error(&e),
+    };
+    let args = match decode_update_fact_request(&env) {
+        Ok(args) => args,
+        Err(e) => return decode_error(&e),
+    };
+    let precondition = match args.parsed_precondition() {
+        Ok(p) => p,
+        Err(e) => {
+            return fact_action_error_response(
+                UPDATE_FACT_METHOD,
+                crate::relate::SpikeError::Store(e),
+            )
+        }
+    };
+    let request = crate::UpdateFactRequest {
+        value: args.value.clone(),
+        citations: args.citation_pairs(),
+    };
+    let authorship = crate::Authorship::from(args.authorship);
+    let wiki = args.wiki_id.clone();
+    match store.update_fact_changed(&wiki, fact_key, &request, &authorship, precondition) {
+        Ok((fact, seq)) => fact_projection_response(store, UPDATE_FACT_METHOD, &wiki, &fact, seq),
+        Err(e) => fact_action_error_response(UPDATE_FACT_METHOD, e),
+    }
+}
+
+/// **ER-02 W4** — the lib dispatcher's `POST /graph/facts/:fact_key/delete` arm:
+/// the retired fact's E1 projection as `result`, the `delete_fact` row's `seq` as
+/// the token.
+fn delete_fact_response(store: &RelateStore, fact_key: &str, body: &str) -> WireResponse {
+    let env = match Envelope::from_json(body) {
+        Ok(env) => env,
+        Err(e) => return decode_error(&e),
+    };
+    let args = match decode_delete_fact_request(&env) {
+        Ok(args) => args,
+        Err(e) => return decode_error(&e),
+    };
+    let precondition = match args.parsed_precondition() {
+        Ok(p) => p,
+        Err(e) => {
+            return fact_action_error_response(
+                DELETE_FACT_METHOD,
+                crate::relate::SpikeError::Store(e),
+            )
+        }
+    };
+    let wiki = args.wiki_id.clone();
+    match store.delete_fact(&wiki, fact_key, precondition) {
+        Ok((retired, seq)) => {
+            fact_projection_response(store, DELETE_FACT_METHOD, &wiki, &retired, seq)
+        }
+        Err(e) => fact_action_error_response(DELETE_FACT_METHOD, e),
+    }
+}
+
+/// The fact-mutation response: the E1 item projection built from the
+/// just-committed (or just-retired) fact through one batched citation-wiki
+/// lookup, then the token-carrying envelope with the route's own method token.
+fn fact_projection_response(
+    store: &RelateStore,
+    method: &str,
+    wiki: &WikiId,
+    fact: &crate::Fact,
+    seq: u64,
+) -> WireResponse {
+    let cited = crate::facts::citation_documents(std::slice::from_ref(fact));
+    match store.wiki_ids_for_documents(&cited) {
+        Ok(cited_wikis) => {
+            let view = crate::facts::project_fact(wiki, &cited_wikis, fact);
+            let payload =
+                encode_fact_action_response_with_token(method, override_result_value(&view), seq);
+            WireResponse {
+                status: 200,
+                content_type: JSON,
+                body: payload.to_json().unwrap_or_default(),
+            }
+        }
+        Err(e) => store_error_response(&spike_store_error(e)),
+    }
+}
+
+/// The lifecycle routes' refusal envelope with the §11 status. The in-process
+/// unknown-fact class (`DocumentNotFound`) renders the E1 `fact_not_found`, the
+/// same translation the fact read performs.
+fn fact_action_error_response(method: &str, e: crate::relate::SpikeError) -> WireResponse {
+    let store_err = match spike_store_error(e) {
+        StoreError::DocumentNotFound => StoreError::FactNotFound,
+        other => other,
+    };
+    let (status, _) = crate::server_status(&store_err).unwrap_or((500, "engine_error"));
+    let payload = encode_fact_action_error(method, store_err);
+    WireResponse {
+        status,
+        content_type: JSON,
+        body: payload.to_json().unwrap_or_default(),
     }
 }
 

@@ -1410,7 +1410,7 @@ async fn p_tp3_merge_facts_union_stable() {
                 }
             }
             store
-                .create_fact(&w, &did, k, "same-value", &cites, &a1_authorship())
+                .create_fact(&w, &did, None, k, "same-value", &cites, &a1_authorship())
                 .await
                 .unwrap();
         }

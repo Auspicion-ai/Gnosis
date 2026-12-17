@@ -177,6 +177,7 @@ fn create_fact_changed_commits_the_fact_and_its_change_row_together() {
         .create_fact_changed(
             &wiki,
             &home,
+            None,
             "license",
             "MIT",
             &[(home.clone(), nid("n1"))],
@@ -227,6 +228,7 @@ fn forced_commit_failure_leaves_no_fact_and_no_change_row() {
         .create_fact_changed(
             &wiki,
             &home,
+            None,
             "license",
             "MIT",
             &[(home.clone(), nid("n1"))],
@@ -271,6 +273,7 @@ fn a_missing_home_document_is_document_not_found_on_both_store_paths() {
             .create_fact(
                 &wiki,
                 &dangling,
+                None,
                 "k",
                 "v",
                 &[(home.clone(), nid("n1"))],
@@ -281,6 +284,7 @@ fn a_missing_home_document_is_document_not_found_on_both_store_paths() {
             .create_fact_changed(
                 &wiki,
                 &dangling,
+                None,
                 "k",
                 "v",
                 &[(home.clone(), nid("n1"))],

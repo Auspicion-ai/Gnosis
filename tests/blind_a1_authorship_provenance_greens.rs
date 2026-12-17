@@ -464,7 +464,15 @@ async fn a1g06_merge_record_is_the_r_c_max() {
         ("m-mid", "same-value", llm_host),
     ] {
         store
-            .create_fact(&wiki.wiki_id, &doc_id, key, value, &citation, &authorship)
+            .create_fact(
+                &wiki.wiki_id,
+                &doc_id,
+                None,
+                key,
+                value,
+                &citation,
+                &authorship,
+            )
             .await
             .expect("create_fact");
     }
@@ -557,7 +565,15 @@ async fn a1g06_merge_record_is_the_r_c_max() {
         ("t-second", "tie-value", off_diag_human),
     ] {
         store
-            .create_fact(&wiki.wiki_id, &doc_id, key, value, &citation, &authorship)
+            .create_fact(
+                &wiki.wiki_id,
+                &doc_id,
+                None,
+                key,
+                value,
+                &citation,
+                &authorship,
+            )
             .await
             .expect("create_fact");
     }
@@ -727,6 +743,7 @@ async fn a1g08_set_reference_state_is_not_a_carrier_write() {
         .create_fact(
             &wiki.wiki_id,
             &doc_id,
+            None,
             "a1g08-fact",
             "value",
             &[(doc_id.clone(), n1.clone())],
@@ -877,6 +894,7 @@ async fn a1g11_seven_surfaces_record_presented_verbatim() {
         .create_fact(
             &wiki.wiki_id,
             &doc_id,
+            None,
             "f-merge",
             "v",
             &citation,
@@ -913,6 +931,7 @@ async fn a1g11_seven_surfaces_record_presented_verbatim() {
         .create_fact(
             &wiki.wiki_id,
             &doc_id,
+            None,
             "f-create",
             "v1",
             &citation,
@@ -1429,7 +1448,7 @@ async fn a1g14_insufficient_authority_is_absent() {
     );
 
     let fact = store
-        .create_fact(&wiki.wiki_id, &doc_id, "f", "v", &citation, &senior)
+        .create_fact(&wiki.wiki_id, &doc_id, None, "f", "v", &citation, &senior)
         .await
         .expect("create_fact at the top rank");
     assert_eq!(fact.authorship, senior, "the top rank is recorded");

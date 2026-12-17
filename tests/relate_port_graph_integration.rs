@@ -1779,6 +1779,7 @@ async fn merge_facts_unions_citations_and_keeps_canonical_value() {
         .create_fact(
             &w,
             &doc.document_id,
+            None,
             "licence",
             "MIT",
             &[(doc.document_id.clone(), nid("n1"))],
@@ -1790,6 +1791,7 @@ async fn merge_facts_unions_citations_and_keeps_canonical_value() {
         .create_fact(
             &w,
             &doc.document_id,
+            None,
             "license",
             "MIT",
             &[
@@ -1840,6 +1842,7 @@ async fn merge_facts_conflicting_values_is_conflict_error() {
         .create_fact(
             &w,
             &doc.document_id,
+            None,
             "a",
             "MIT",
             &[(doc.document_id.clone(), nid("n1"))],
@@ -1851,6 +1854,7 @@ async fn merge_facts_conflicting_values_is_conflict_error() {
         .create_fact(
             &w,
             &doc.document_id,
+            None,
             "b",
             "Apache",
             &[(doc.document_id.clone(), nid("n1"))],
@@ -1911,6 +1915,7 @@ async fn merge_facts_invalid_canonical_key_is_validation_error() {
         .create_fact(
             &w,
             &doc.document_id,
+            None,
             "a",
             "v",
             &[(doc.document_id.clone(), nid("n1"))],
@@ -2134,6 +2139,7 @@ async fn merge_facts_persists_merged_fact_to_store() {
         .create_fact(
             &w,
             &doc.document_id,
+            None,
             "licence",
             "MIT",
             &[(doc.document_id.clone(), nid("n1"))],
@@ -2145,6 +2151,7 @@ async fn merge_facts_persists_merged_fact_to_store() {
         .create_fact(
             &w,
             &doc.document_id,
+            None,
             "license",
             "MIT",
             &[

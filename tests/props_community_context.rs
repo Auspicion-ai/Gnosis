@@ -646,6 +646,7 @@ async fn p_sm2_state_reflects_staleness() {
                 .create_fact(
                     &w2,
                     &doc2.document_id,
+                    None,
                     "k1",
                     "v1",
                     &[(doc2.document_id.clone(), nid("n1"))],
@@ -998,6 +999,7 @@ async fn neg1_fact_incorporation_isolation() {
         .create_fact(
             &w,
             &doc.document_id,
+            None,
             "k1",
             "v1",
             &[(doc.document_id.clone(), nid("n1"))],
