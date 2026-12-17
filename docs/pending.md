@@ -294,3 +294,43 @@ user-authorized golden move landed (`"the configured embedding provider is
 unreachable"`), so all six items are now closed (1 by U10, 2 by U11, 3 by U9,
 4 by U8, 5–6 by U9). The `OPEN` word in the heading above is kept as the row's
 dated record. The cutover record is `docs/specs/relate-cutover-spec.md` §23.**)*
+
+## `A2-ADVERSARIAL-FOLLOWUPS` — R1/R2 IN FORCE (2026-12-17); the rest future
+
+The adversarial review of the ontology + fact surfaces
+(`docs/specs/ontology-facts-adversarial-report.md`) found 0 CRITICAL / 3 HIGH /
+4 MED / 9 LOW. The user took the two proposed rules as recommended **as the
+current version** (the fixes land now; the batched-commits revisit is a future
+update):
+
+- **H2 = cascade** — annotations follow their home document on delete/rewrite,
+  with immediate status revalidation (no orphan window, no green `valid:false`).
+- **H3 = refuse** — `updateDocument` refuses (`DocumentInUse`/409) when a
+  committed fact's citation **or home** would be removed; the fact update route
+  re-points first.
+- **H1** (required-property declaration locking instance writes) — validate-first
+  + immediate status revalidation, scheduled with R1.
+
+Also deferred: **R3/A1b** (entity-scoped annotation labels, so a same-named node
+and relationship type have independent native constraints; the shared
+`Ont_<type>` label over-refuses cross-entity values and the owner's hard-remove
+drops the survivor's backstop), **R4** (fact home wiki must equal `wikiId`),
+**R5** (fact mutation responses do no post-commit fallible work), **R6** (wire
+casing/`doc_in_use`), **R7** (`precondition:"0"`, total page, N+1 benches), and
+**R8** (the blind set + property register over the 33 candidate invariants in the
+report's §3).
+
+**In force now:** H2 (cascade the annotations), H3 (refuse a rewrite that would
+dangle a committed fact), H1 (validate-first + immediate status revalidation) —
+implemented by R1/R2 on `fix/a2-integrity`. **Landed by R1/R2 (2026-12-17):**
+`declare_ontology_property` refuses a default-less `required:true` over existing
+instances (400, no version bump) and materializes a supplied default on them in
+the declaration transaction; `delete_document` cascades the annotations whose
+identity lives in the document and `update_document` prunes only the vanished
+identities; a dirty flag revalidates the §6.4 findings on the next validity read
+(property declarations and migrations revalidate inline, while
+type/constraint/tombstone declarations and data writes set the dirty flag);
+`update_document` refuses
+(`DocumentInUse`/409 `doc_in_use`) when a committed fact's citation or home node
+would be removed. **Future:** R3–R8 and the batched-commits revisit. The A1 fix
+and the report are on `fix/ontology-constraint-entity` (`e34977e`).

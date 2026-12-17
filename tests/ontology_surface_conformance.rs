@@ -15,11 +15,12 @@
 
 use gnosis::ontology::{
     compile_constraint_cypher, constraint_name, constraint_names, is_reserved_type_name,
-    reserved_type_names, type_content_hash, OntologyBody, OntologyBuiltins, OntologyConstraintDrop,
-    OntologyConstraintDropOutcome, OntologyConstraintKind, OntologyCounts, OntologyEntity,
-    OntologyIdentity, OntologyMigrationKind, OntologyStatus, OntologyValueType,
-    MAX_VERSION_ENTRIES, REGISTRY_SCHEMA_VERSION, REGISTRY_SCHEMA_VERSION_MIGRATED,
-    RESERVED_EDGE_KINDS, RESERVED_NODE_KINDS, RESERVED_ROUTE_COUNT, RESERVED_WIRE_CODE_COUNT,
+    reserved_type_names, type_content_hash, OntologyBody, OntologyBuiltins,
+    OntologyConstraintDeclaration, OntologyConstraintDrop, OntologyConstraintDropOutcome,
+    OntologyConstraintKind, OntologyCounts, OntologyEntity, OntologyIdentity,
+    OntologyMigrationKind, OntologyStatus, OntologyValueType, MAX_VERSION_ENTRIES,
+    REGISTRY_SCHEMA_VERSION, REGISTRY_SCHEMA_VERSION_MIGRATED, RESERVED_EDGE_KINDS,
+    RESERVED_NODE_KINDS, RESERVED_ROUTE_COUNT, RESERVED_WIRE_CODE_COUNT,
 };
 use gnosis::relate::{
     OntologyConstraintDeclareOutcome, OntologyDeclareOutcome, OntologyPropertyDeclareOutcome,
@@ -1026,6 +1027,121 @@ fn default_is_applied_on_instance_write() {
     );
 }
 
+/// **A2-R1a (H1)** — a `required:true`, default-less property declaration over an
+/// existing instance that lacks it is refused `400 validation_error` (the §5.6
+/// shape, naming the count and identities). Nothing is written, the version does
+/// not move, the registry stays `valid:true`, and the instance-write path is
+/// never locked by the declaration.
+#[test]
+fn required_property_over_existing_instances_without_default_is_refused() {
+    let (store, _wiki, doc) = fixture(&["n1"]);
+    store
+        .declare_ontology_type(OntologyEntity::Node, "Person")
+        .expect("the type lands");
+    store
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &node_identity(&doc, "n1"),
+            &std::collections::BTreeMap::new(),
+        )
+        .expect("the existing annotation lands without the property");
+    let version_before = store.ontology_registry().version;
+
+    let err = store
+        .declare_ontology_property(
+            OntologyEntity::Node,
+            "Person",
+            "name",
+            OntologyValueType::String,
+            true,
+            None,
+        )
+        .expect_err("a required declaration over existing instances is refused");
+    match err {
+        gnosis::relate::SpikeError::Store(StoreError::ValidationError(message)) => {
+            assert!(
+                message.contains("existing node instance"),
+                "the refusal names the offender count: {message}"
+            );
+            assert!(
+                message.contains("doc-1/n1") || message.contains("n1"),
+                "the refusal names the offending identity: {message}"
+            );
+        }
+        other => panic!("expected 400 validation_error, got {other:?}"),
+    }
+
+    let body = store.ontology_registry();
+    assert_eq!(body.version, version_before, "a refusal bumps no version");
+    assert!(body.valid, "the registry stays valid — no invalid window");
+    assert!(
+        body.properties.is_empty(),
+        "the refused declaration wrote nothing"
+    );
+
+    // The instance-write path is not locked: the same write still succeeds (the
+    // declaration is not in force), and the status keeps reading valid.
+    store
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &node_identity(&doc, "n1"),
+            &std::collections::BTreeMap::new(),
+        )
+        .expect("instance writes still work after a refused declaration");
+    assert!(store.ontology_status().valid);
+}
+
+/// **A2-R1a (H1)** — a `required:true` declaration **with a default** proceeds and
+/// materializes the default on the existing annotations in the same transaction,
+/// so "required means present" stays true and the registry stays valid.
+#[test]
+fn required_property_with_default_materializes_existing_instances() {
+    let (store, _wiki, doc) = fixture(&["n1"]);
+    store
+        .declare_ontology_type(OntologyEntity::Node, "Person")
+        .expect("the type lands");
+    store
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &node_identity(&doc, "n1"),
+            &std::collections::BTreeMap::new(),
+        )
+        .expect("the existing annotation lands without the property");
+    let version_before = store.ontology_registry().version;
+
+    store
+        .declare_ontology_property(
+            OntologyEntity::Node,
+            "Person",
+            "role",
+            OntologyValueType::String,
+            true,
+            Some(serde_json::json!("member")),
+        )
+        .expect("a required declaration with a default proceeds");
+
+    let body = store.ontology_registry();
+    assert_eq!(
+        body.version,
+        version_before + 1,
+        "an applied declaration bumps the version once"
+    );
+    assert!(
+        body.valid,
+        "the materialized default keeps the registry valid"
+    );
+    let stored = read_one(&store, &doc, "n1");
+    assert_eq!(
+        stored.properties.get("role"),
+        Some(&serde_json::json!("member")),
+        "the default was materialized on the existing annotation"
+    );
+    assert!(store.ontology_status().valid);
+}
+
 /// §7 O3 `undeclared_property_is_refused_on_write_and_ignored_on_read` — an
 /// undeclared supplied key is a 400; an undeclared stored column is ignored by
 /// the projection (never an error).
@@ -1128,6 +1244,345 @@ fn annotation_survives_document_rewrite() {
         Some(&serde_json::json!("a@b")),
         "§2.3/C-4: the annotation is untouched by updateDocument's :N rewrite"
     );
+}
+
+/// **A2-R1b (H2, decision A)** — a rewrite prunes exactly the annotations whose
+/// identity disappeared and keeps the survivors, and the registry/status read
+/// `valid:true` immediately (no reopen), with no integrity orphans. This is the
+/// survival test's other half: `n1` survives, `n2` is dropped.
+#[test]
+fn document_rewrite_prunes_only_the_dropped_annotations_and_stays_valid() {
+    let (store, _wiki, doc) = fixture(&["n1", "n2"]);
+    declare_type_property(&store, "email", OntologyValueType::String, false, None);
+    for (node, email) in [("n1", "one@example"), ("n2", "two@example")] {
+        let mut supplied = std::collections::BTreeMap::new();
+        supplied.insert("email".to_string(), serde_json::json!(email));
+        store
+            .assign_ontology_instance(
+                OntologyEntity::Node,
+                "Person",
+                &node_identity(&doc, node),
+                &supplied,
+            )
+            .expect("both annotations land");
+    }
+
+    let before = store.get_document(&doc).unwrap().unwrap();
+    let rewritten = graph_with(&doc, vec![content_node(&doc, "n1", "kept")], Vec::new());
+    let (after, token) = store
+        .update_document_meta_changed(&doc, &rewritten, &[], before.revision, None, None)
+        .expect("the rewrite lands");
+    assert!(token > 0, "the change-aware rewrite carries its own token");
+    assert_eq!(after.revision, before.revision + 1);
+    assert!(
+        store
+            .changes_since(0)
+            .expect("the change feed is readable")
+            .iter()
+            .any(|row| row.kind == "update_document" && row.seq == token),
+        "the update_document row and the token still agree after the prune"
+    );
+
+    // Immediate revalidation: no reopen, no dirty window.
+    let body = store.ontology_registry();
+    assert!(
+        body.valid,
+        "the rewrite left no orphan; errors={:?}",
+        body.errors
+    );
+    assert!(body.errors.is_empty());
+    assert!(store.ontology_status().valid);
+    let integrity = store.ontology_integrity().expect("the integrity read");
+    assert!(integrity.valid);
+    assert!(
+        integrity.orphans.is_empty(),
+        "the dropped node's annotation was pruned"
+    );
+
+    let (items, total) = store
+        .list_ontology_instances("Person", 1, 20, Some(&doc.0), None)
+        .expect("the instance read");
+    assert_eq!(total, 1, "only the surviving node's annotation remains");
+    assert_eq!(items[0].identity, node_identity(&doc, "n1"));
+    assert_eq!(
+        items[0].properties.get("email"),
+        Some(&serde_json::json!("one@example")),
+        "the surviving annotation kept its value"
+    );
+}
+
+/// **A2-R1b (H2, decision A)** — the rewrite's edge prune: an annotation whose
+/// edge identity is absent from the new graph is removed; the surviving edge's
+/// annotation is kept. The registry stays valid immediately.
+#[test]
+fn document_rewrite_prunes_a_dropped_edge_annotation_and_keeps_the_survivor() {
+    let (store, doc, first, second) = fixture_with_two_links();
+    store
+        .declare_ontology_type(OntologyEntity::Relationship, "Person")
+        .expect("relationship type");
+    store
+        .declare_ontology_property(
+            OntologyEntity::Relationship,
+            "Person",
+            "email",
+            OntologyValueType::String,
+            false,
+            None,
+        )
+        .expect("relationship property");
+    let mut supplied = std::collections::BTreeMap::new();
+    supplied.insert("email".to_string(), serde_json::json!("a@b"));
+    for edge in [&first, &second] {
+        store
+            .assign_ontology_instance(
+                OntologyEntity::Relationship,
+                "Person",
+                &relationship_identity(edge),
+                &supplied,
+            )
+            .expect("the edge annotation lands");
+    }
+
+    let current = store.get_document(&doc).unwrap().unwrap();
+    let rewritten = graph_with(
+        &doc,
+        vec![
+            content_node(&doc, "n1", "v"),
+            content_node(&doc, "n2", "v"),
+            content_node(&doc, "n3", "v"),
+        ],
+        vec![first.clone()],
+    );
+    store
+        .update_document(&doc, &rewritten, &[], current.revision)
+        .expect("the rewrite lands");
+
+    let body = store.ontology_registry();
+    assert!(
+        body.valid,
+        "no orphan after the edge prune: {:?}",
+        body.errors
+    );
+    assert!(store.ontology_integrity().unwrap().orphans.is_empty());
+    let (items, total) = store
+        .list_ontology_instances("Person", 1, 20, None, None)
+        .expect("the instance read");
+    assert_eq!(total, 1, "only the surviving edge's annotation remains");
+    assert_eq!(items[0].identity, relationship_identity(&first));
+}
+
+/// **A2-R1b (H2, decision A)** — an edge annotation whose identity is an edge
+/// **owned by** the deleted document must also go when both endpoints live in
+/// another document (the annotation carries no owning-document column). The
+/// delete matches the six-term identity against `D`'s `:Edge` rows before the
+/// edge delete, so no orphan can remain.
+#[test]
+fn document_delete_cascades_an_edge_annotation_owned_by_the_document_with_external_endpoints() {
+    let (store, wiki, doc) = fixture(&["n1"]);
+    let other = store
+        .create_document(&wiki, "other", &[], None)
+        .expect("second document")
+        .document_id;
+    let current = store.get_document(&other).unwrap().unwrap();
+    store
+        .update_document(
+            &other,
+            &graph_with(
+                &other,
+                vec![
+                    content_node(&other, "m1", "v"),
+                    content_node(&other, "m2", "v"),
+                ],
+                Vec::new(),
+            ),
+            &[],
+            current.revision,
+        )
+        .expect("the other document's graph lands");
+    // An edge owned by `doc` whose endpoints both live in `other`.
+    let external = link_edge(
+        (other.clone(), NodeId("m1".into())),
+        (other.clone(), NodeId("m2".into())),
+    );
+    let before = store.get_document(&doc).unwrap().unwrap();
+    store
+        .update_document(
+            &doc,
+            &graph_with(
+                &doc,
+                vec![content_node(&doc, "n1", "v")],
+                vec![external.clone()],
+            ),
+            &[],
+            before.revision,
+        )
+        .expect("the external edge lands on the deleted document");
+
+    store
+        .declare_ontology_type(OntologyEntity::Relationship, "Person")
+        .expect("relationship type");
+    store
+        .declare_ontology_property(
+            OntologyEntity::Relationship,
+            "Person",
+            "email",
+            OntologyValueType::String,
+            false,
+            None,
+        )
+        .expect("relationship property");
+    let mut supplied = std::collections::BTreeMap::new();
+    supplied.insert("email".to_string(), serde_json::json!("a@b"));
+    store
+        .assign_ontology_instance(
+            OntologyEntity::Relationship,
+            "Person",
+            &relationship_identity(&external),
+            &supplied,
+        )
+        .expect("the external edge annotation lands");
+
+    store
+        .delete_document(&doc)
+        .expect("the delete cascades the owned edge's annotation");
+    let body = store.ontology_registry();
+    assert!(body.valid, "no orphan remains; errors={:?}", body.errors);
+    assert!(store.ontology_integrity().unwrap().orphans.is_empty());
+    let (_, total) = store
+        .list_ontology_instances("Person", 1, 20, None, None)
+        .expect("relationship instances");
+    assert_eq!(total, 0);
+    // The other document (and its own nodes) are untouched.
+    assert!(store.get_document(&other).unwrap().is_some());
+}
+
+/// **A2-R1b (H2, decision A)** — `delete_document(D)` removes the node and edge
+/// annotations whose identity lives in `D` in the same transaction. The registry
+/// reads `valid:true` immediately and after a durable reopen, with no orphan and
+/// no surviving instance row.
+#[test]
+fn document_delete_cascades_node_and_edge_annotations_and_stays_valid_after_reopen() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let path = tmp.path().join("store");
+    let path = path.to_str().expect("utf8 path");
+    let doc_id;
+    {
+        let store = RelateStore::open_path(path, 4).expect("the durable store opens");
+        let wiki = store.create_wiki("W").expect("wiki").wiki_id;
+        let doc = store
+            .create_document(&wiki, "T", &[], None)
+            .expect("document")
+            .document_id;
+        let first = link_edge(
+            (doc.clone(), NodeId("n1".into())),
+            (doc.clone(), NodeId("n2".into())),
+        );
+        let graph = graph_with(
+            &doc,
+            vec![content_node(&doc, "n1", "v"), content_node(&doc, "n2", "v")],
+            vec![first.clone()],
+        );
+        let current = store.get_document(&doc).unwrap().unwrap();
+        store
+            .update_document(&doc, &graph, &[], current.revision)
+            .expect("the graph lands");
+
+        store
+            .declare_ontology_type(OntologyEntity::Node, "Person")
+            .expect("node type");
+        store
+            .declare_ontology_property(
+                OntologyEntity::Node,
+                "Person",
+                "email",
+                OntologyValueType::String,
+                false,
+                None,
+            )
+            .expect("node property");
+        store
+            .declare_ontology_type(OntologyEntity::Relationship, "Person")
+            .expect("relationship type");
+        store
+            .declare_ontology_property(
+                OntologyEntity::Relationship,
+                "Person",
+                "email",
+                OntologyValueType::String,
+                false,
+                None,
+            )
+            .expect("relationship property");
+
+        let mut supplied = std::collections::BTreeMap::new();
+        supplied.insert("email".to_string(), serde_json::json!("a@b"));
+        store
+            .assign_ontology_instance(
+                OntologyEntity::Node,
+                "Person",
+                &node_identity(&doc, "n1"),
+                &supplied,
+            )
+            .expect("node annotation");
+        store
+            .assign_ontology_instance(
+                OntologyEntity::Relationship,
+                "Person",
+                &relationship_identity(&first),
+                &supplied,
+            )
+            .expect("edge annotation");
+        assert!(store.ontology_registry().valid);
+
+        let token = store
+            .delete_document_changed(&doc)
+            .expect("the document delete cascades its annotations");
+        assert!(token > 0, "the change-aware delete carries its own token");
+        assert!(
+            store
+                .changes_since(0)
+                .expect("the change feed is readable")
+                .iter()
+                .any(|row| row.kind == "delete_document" && row.seq == token),
+            "the delete_document row and the token still agree after the cascade"
+        );
+
+        let body = store.ontology_registry();
+        assert!(
+            body.valid,
+            "the cascade left no orphan; errors={:?}",
+            body.errors
+        );
+        assert!(body.errors.is_empty());
+        let integrity = store.ontology_integrity().expect("the integrity read");
+        assert!(integrity.valid);
+        assert!(integrity.orphans.is_empty());
+        let (_, node_total) = store
+            .list_ontology_instances("Person", 1, 20, None, None)
+            .expect("instances");
+        assert_eq!(node_total, 0, "the node and edge annotations are both gone");
+        doc_id = doc;
+    }
+
+    let reopened = RelateStore::open_path(path, 4).expect("the durable store reopens");
+    let body = reopened.ontology_registry();
+    assert!(
+        body.valid,
+        "no orphan may remain for the next durable open; errors={:?}",
+        body.errors
+    );
+    assert!(body.errors.is_empty());
+    assert!(reopened.ontology_status().valid);
+    assert_eq!(
+        reopened.get_engine_status_with(true).state,
+        gnosis::EngineState::Ready,
+        "without a provider the boot's status is not degraded by an orphan"
+    );
+    let (_, total) = reopened
+        .list_ontology_instances("Person", 1, 20, None, None)
+        .expect("instances survive the reopen");
+    assert_eq!(total, 0);
+    let _ = doc_id;
 }
 
 /// §7 O3 `custom_type_is_never_written_to_kind` — the annotation path never
@@ -1350,12 +1805,20 @@ fn orphan_annotation_is_reported_without_error() {
             &supplied,
         )
         .unwrap();
-    // Rewrite the document without n1: the annotation's identity is now gone.
-    let before = store.get_document(&doc).unwrap().unwrap();
-    let graph = graph_with(&doc, vec![content_node(&doc, "n2", "v")], Vec::new());
-    store
-        .update_document(&doc, &graph, &[], before.revision)
-        .unwrap();
+    // **A2-R1b (H2)** — a document rewrite now prunes the vanished identity, so
+    // an orphan is no longer produced by the normal path. Stand in for a
+    // hand-edited store: delete the node directly, leaving its annotation
+    // behind. The integrity read must still report it (never silently delete).
+    {
+        let mut c = store.engine().connection().expect("a connection");
+        c.query(&format!(
+            "MATCH (n:N {{doc_id: '{}', node_id: 'n1'}}) DELETE n",
+            doc.0
+        ))
+        .expect("the hand-edit removes the node");
+    }
+    // A mutation revalidates the §6.4 findings (H1b); the integrity read also
+    // recomputes them live.
     let report = store
         .ontology_integrity()
         .expect("the integrity read never errors");
@@ -1405,14 +1868,24 @@ fn unique_constraint_rejects_duplicate_value() {
     declare_person_email(&store);
 
     assert_eq!(
-        compile_constraint_cypher("Person", "email", OntologyConstraintKind::Unique),
-        "CREATE CONSTRAINT ont_person_email_unique IF NOT EXISTS FOR (v:Ont_Person) \
+        compile_constraint_cypher(
+            OntologyEntity::Node,
+            "Person",
+            "email",
+            OntologyConstraintKind::Unique
+        ),
+        "CREATE CONSTRAINT ont_node_person_email_unique IF NOT EXISTS FOR (v:Ont_Person) \
          REQUIRE v.email IS UNIQUE",
         "§5.3: the compiled statement is the deterministic label-scoped form"
     );
     assert_eq!(
-        constraint_name("Person", "email", OntologyConstraintKind::Unique),
-        "ont_person_email_unique"
+        constraint_name(
+            OntologyEntity::Node,
+            "Person",
+            "email",
+            OntologyConstraintKind::Unique
+        ),
+        "ont_node_person_email_unique"
     );
 
     let outcome = store
@@ -1436,7 +1909,7 @@ fn unique_constraint_rejects_duplicate_value() {
     assert_eq!(body.constraints[0]["kind"], "unique");
     assert_eq!(body.constraints[0]["type"], "Person");
     assert_eq!(body.constraints[0]["property"], "email");
-    assert_eq!(body.constraints[0]["name"], "ont_person_email_unique");
+    assert_eq!(body.constraints[0]["name"], "ont_node_person_email_unique");
 
     store
         .assign_ontology_instance(
@@ -1679,25 +2152,26 @@ fn equivalent_constraint_is_idempotent() {
 
 /// §7 O4 `constraint_conflict_is_409` — a second declaration that owns the same
 /// deterministic compiled name but a different natural key is `409 conflict`.
-/// A node and relationship type with the same name share the annotation label,
-/// so their same-property constraints collide by name.
+/// A1 keeps the entity in the name, so the reachable collision is two type
+/// spellings that lower-case to one compiled name (`Person` / `PERSON`), not a
+/// node/relationship pair (those now have distinct names).
 #[test]
 fn constraint_conflict_is_409() {
     let store = RelateStore::open_memory(4).expect("the in-memory adapter opens");
     declare_person_email(&store);
     store
-        .declare_ontology_type(OntologyEntity::Relationship, "Person")
-        .expect("the relationship type is declared");
+        .declare_ontology_type(OntologyEntity::Node, "PERSON")
+        .expect("the upper-case type is declared");
     store
         .declare_ontology_property(
-            OntologyEntity::Relationship,
-            "Person",
+            OntologyEntity::Node,
+            "PERSON",
             "email",
             OntologyValueType::String,
             false,
             None,
         )
-        .expect("the relationship property is declared");
+        .expect("the upper-case property is declared");
 
     store
         .declare_ontology_constraint(
@@ -1709,8 +2183,8 @@ fn constraint_conflict_is_409() {
         .expect("the first constraint lands");
     let conflict = store
         .declare_ontology_constraint(
-            OntologyEntity::Relationship,
-            "Person",
+            OntologyEntity::Node,
+            "PERSON",
             "email",
             OntologyConstraintKind::Unique,
         )
@@ -1727,6 +2201,481 @@ fn constraint_conflict_is_409() {
         1,
         "a conflict lands nothing"
     );
+}
+
+/// A1 — a fixture with three content nodes and two `Link` edges, so a node
+/// type and a relationship type of the same name each have instances to
+/// annotate.
+fn fixture_with_two_links() -> (RelateStore, DocumentId, Edge, Edge) {
+    let (store, _wiki, doc) = fixture(&["n1", "n2", "n3"]);
+    let first = link_edge(
+        (doc.clone(), NodeId("n1".into())),
+        (doc.clone(), NodeId("n2".into())),
+    );
+    let second = link_edge(
+        (doc.clone(), NodeId("n2".into())),
+        (doc.clone(), NodeId("n3".into())),
+    );
+    let current = store.get_document(&doc).unwrap().unwrap();
+    let graph = graph_with(
+        &doc,
+        vec![
+            content_node(&doc, "n1", "v"),
+            content_node(&doc, "n2", "v"),
+            content_node(&doc, "n3", "v"),
+        ],
+        vec![first.clone(), second.clone()],
+    );
+    store
+        .update_document(&doc, &graph, &[], current.revision)
+        .expect("the graph with two Link edges lands");
+    (store, doc, first, second)
+}
+
+/// Declare `Person.email` on both entity kinds.
+fn declare_person_email_both(store: &RelateStore) {
+    for entity in [OntologyEntity::Node, OntologyEntity::Relationship] {
+        store
+            .declare_ontology_type(entity, "Person")
+            .expect("the Person type is declared for the entity");
+        store
+            .declare_ontology_property(
+                entity,
+                "Person",
+                "email",
+                OntologyValueType::String,
+                false,
+                None,
+            )
+            .expect("the email property is declared for the entity");
+    }
+}
+
+fn relationship_identity(edge: &Edge) -> OntologyIdentity {
+    OntologyIdentity::Relationship(gnosis::EdgeIdRef::of(edge))
+}
+
+/// The A1 grammar, measured from `SHOW CONSTRAINTS`: every custom `ont_` name
+/// carries the entity token, so a node type and a relationship type of the
+/// same name cannot collide.
+fn assert_entity_scoped_native_names(store: &RelateStore) {
+    for name in native_constraint_names(store)
+        .into_iter()
+        .filter(|name| name.starts_with("ont_"))
+    {
+        assert!(
+            name.starts_with("ont_node_") || name.starts_with("ont_rel_"),
+            "§5.3 (A1): every compiled name is entity-scoped, found {name:?}"
+        );
+    }
+}
+
+/// A1 — a node `Person` and a relationship `Person` may both declare
+/// `email` `unique`: two registry declarations with distinct entity-scoped
+/// names, and the rule is enforced for both entity kinds. (The native catalog
+/// is schema-addressed, so relate coalesces the schema-equivalent pair onto one
+/// label-scoped constraint; the duplicate refusal is what proves it enforces.)
+#[test]
+fn node_and_relationship_same_name_unique_constraints_coexist() {
+    let (store, doc, first, second) = fixture_with_two_links();
+    declare_person_email_both(&store);
+
+    let node = store
+        .declare_ontology_constraint(
+            OntologyEntity::Node,
+            "Person",
+            "email",
+            OntologyConstraintKind::Unique,
+        )
+        .expect("the node constraint lands");
+    assert!(matches!(
+        node,
+        OntologyConstraintDeclareOutcome::Applied { .. }
+    ));
+    let relationship = store
+        .declare_ontology_constraint(
+            OntologyEntity::Relationship,
+            "Person",
+            "email",
+            OntologyConstraintKind::Unique,
+        )
+        .expect("the relationship constraint lands, not a 409");
+    assert!(matches!(
+        relationship,
+        OntologyConstraintDeclareOutcome::Applied { .. }
+    ));
+
+    // The equivalent redeclaration of either entity-scoped declaration is the
+    // read-only no-op shape (§3.4), not a second entry or a version bump.
+    let version = store.ontology_registry().version;
+    let repeat = store
+        .declare_ontology_constraint(
+            OntologyEntity::Relationship,
+            "Person",
+            "email",
+            OntologyConstraintKind::Unique,
+        )
+        .expect("the identical relationship redeclaration is a no-op");
+    assert!(matches!(
+        repeat,
+        OntologyConstraintDeclareOutcome::Unchanged { .. }
+    ));
+    assert_eq!(
+        store.ontology_registry().version,
+        version,
+        "§3.4: a no-op does not bump the version"
+    );
+
+    let body = store.ontology_registry();
+    assert_eq!(body.counts.constraints, 2);
+    let names: Vec<&str> = body
+        .constraints
+        .iter()
+        .filter_map(|constraint| constraint["name"].as_str())
+        .collect();
+    assert!(names.contains(&"ont_node_person_email_unique"), "{names:?}");
+    assert!(names.contains(&"ont_rel_person_email_unique"), "{names:?}");
+    assert_ne!(
+        constraint_name(
+            OntologyEntity::Node,
+            "Person",
+            "email",
+            OntologyConstraintKind::Unique
+        ),
+        constraint_name(
+            OntologyEntity::Relationship,
+            "Person",
+            "email",
+            OntologyConstraintKind::Unique
+        ),
+        "A1: the entity term keeps the two compiled names distinct"
+    );
+    assert_entity_scoped_native_names(&store);
+    let native = native_constraint_names(&store);
+    assert!(
+        native
+            .iter()
+            .any(|name| name == "ont_node_person_email_unique"),
+        "the first declaration's entity-scoped name is measured in SHOW CONSTRAINTS: {native:?}"
+    );
+    assert!(
+        !native.iter().any(|name| name == "ont_person_email_unique"),
+        "A1: the legacy type-scoped name is never emitted: {native:?}"
+    );
+
+    // Each entity's own instance set enforces: a duplicate within the node
+    // type is refused and a duplicate within the relationship type is refused,
+    // while each type's first distinct value is accepted.
+    store
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &node_identity(&doc, "n1"),
+            &with_email("node@example"),
+        )
+        .expect("the node's first value lands");
+    let duplicate_node = store
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &node_identity(&doc, "n2"),
+            &with_email("node@example"),
+        )
+        .expect_err("a duplicate within the node type is refused");
+    assert!(
+        matches!(
+            duplicate_node,
+            gnosis::relate::SpikeError::Store(StoreError::ValidationError(_))
+        ),
+        "the node unique rule enforces: {duplicate_node:?}"
+    );
+    store
+        .assign_ontology_instance(
+            OntologyEntity::Relationship,
+            "Person",
+            &relationship_identity(&first),
+            &with_email("rel@example"),
+        )
+        .expect("the relationship's first distinct value lands");
+    let duplicate_relationship = store
+        .assign_ontology_instance(
+            OntologyEntity::Relationship,
+            "Person",
+            &relationship_identity(&second),
+            &with_email("rel@example"),
+        )
+        .expect_err("a duplicate within the relationship type is refused");
+    assert!(
+        matches!(
+            duplicate_relationship,
+            gnosis::relate::SpikeError::Store(StoreError::ValidationError(_))
+        ),
+        "the relationship unique rule enforces: {duplicate_relationship:?}"
+    );
+}
+
+/// A1 — the `exists` kind has the same entity-scoped pair: both declarations
+/// land with distinct names and each entity kind's missing value is refused.
+#[test]
+fn node_and_relationship_same_name_exists_constraints_coexist() {
+    let (store, doc, first, _second) = fixture_with_two_links();
+    declare_person_email_both(&store);
+
+    for entity in [OntologyEntity::Node, OntologyEntity::Relationship] {
+        let outcome = store
+            .declare_ontology_constraint(entity, "Person", "email", OntologyConstraintKind::Exists)
+            .expect("the exists constraint lands for the entity");
+        assert!(matches!(
+            outcome,
+            OntologyConstraintDeclareOutcome::Applied { .. }
+        ));
+    }
+    let body = store.ontology_registry();
+    assert_eq!(body.counts.constraints, 2);
+    assert_entity_scoped_native_names(&store);
+
+    let empty = std::collections::BTreeMap::new();
+    let missing_node = store
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &node_identity(&doc, "n1"),
+            &empty,
+        )
+        .expect_err("the node exists rule refuses an absent value");
+    assert!(matches!(
+        missing_node,
+        gnosis::relate::SpikeError::Store(StoreError::ValidationError(_))
+    ));
+    store
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &node_identity(&doc, "n1"),
+            &with_email("node@example"),
+        )
+        .expect("the node value satisfies exists");
+    let missing_relationship = store
+        .assign_ontology_instance(
+            OntologyEntity::Relationship,
+            "Person",
+            &relationship_identity(&first),
+            &empty,
+        )
+        .expect_err("the relationship exists rule refuses an absent value");
+    assert!(matches!(
+        missing_relationship,
+        gnosis::relate::SpikeError::Store(StoreError::ValidationError(_))
+    ));
+    store
+        .assign_ontology_instance(
+            OntologyEntity::Relationship,
+            "Person",
+            &relationship_identity(&first),
+            &with_email("rel@example"),
+        )
+        .expect("the relationship value satisfies exists");
+}
+
+/// A1 — the `key` kind (unique + exists) coexists on both entity kinds and is
+/// enforced per entity.
+#[test]
+fn node_and_relationship_same_name_key_constraints_coexist() {
+    let (store, doc, first, second) = fixture_with_two_links();
+    declare_person_email_both(&store);
+
+    for entity in [OntologyEntity::Node, OntologyEntity::Relationship] {
+        store
+            .declare_ontology_constraint(entity, "Person", "email", OntologyConstraintKind::Key)
+            .expect("the key constraint lands for the entity");
+    }
+    let body = store.ontology_registry();
+    assert_eq!(body.counts.constraints, 2);
+    assert_entity_scoped_native_names(&store);
+
+    store
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &node_identity(&doc, "n1"),
+            &with_email("node@example"),
+        )
+        .expect("the node key value lands");
+    let duplicate_node = store
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &node_identity(&doc, "n2"),
+            &with_email("node@example"),
+        )
+        .expect_err("the node key refuses a duplicate");
+    assert!(matches!(
+        duplicate_node,
+        gnosis::relate::SpikeError::Store(StoreError::ValidationError(_))
+    ));
+    let missing_relationship = store
+        .assign_ontology_instance(
+            OntologyEntity::Relationship,
+            "Person",
+            &relationship_identity(&first),
+            &std::collections::BTreeMap::new(),
+        )
+        .expect_err("the relationship key refuses an absent value");
+    assert!(matches!(
+        missing_relationship,
+        gnosis::relate::SpikeError::Store(StoreError::ValidationError(_))
+    ));
+    store
+        .assign_ontology_instance(
+            OntologyEntity::Relationship,
+            "Person",
+            &relationship_identity(&first),
+            &with_email("rel@example"),
+        )
+        .expect("the relationship key value lands");
+    let duplicate_relationship = store
+        .assign_ontology_instance(
+            OntologyEntity::Relationship,
+            "Person",
+            &relationship_identity(&second),
+            &with_email("rel@example"),
+        )
+        .expect_err("the relationship key refuses a duplicate");
+    assert!(matches!(
+        duplicate_relationship,
+        gnosis::relate::SpikeError::Store(StoreError::ValidationError(_))
+    ));
+}
+
+/// A1 — a pre-A1 store carries the type-scoped name. Declaring the same schema
+/// for the other entity reconciles it inside the declaration's transaction:
+/// the legacy native constraint leaves `SHOW CONSTRAINTS`, an entity-scoped
+/// constraint is created and enforces, and both registry declarations carry
+/// entity-scoped names.
+#[test]
+fn legacy_type_scoped_constraint_is_reconciled_on_declaration() {
+    let (store, doc, first, second) = fixture_with_two_links();
+    declare_person_email_both(&store);
+    store
+        .declare_ontology_constraint(
+            OntologyEntity::Node,
+            "Person",
+            "email",
+            OntologyConstraintKind::Unique,
+        )
+        .expect("the node constraint lands");
+
+    // Simulate a store created before A1: the native constraint and the
+    // registry declaration both carry the old type-scoped name.
+    {
+        let mut c = store.engine().connection().expect("a connection");
+        c.query("DROP CONSTRAINT ont_node_person_email_unique IF EXISTS")
+            .expect("the new-name constraint drops");
+        c.query(
+            "CREATE CONSTRAINT ont_person_email_unique IF NOT EXISTS FOR (v:Ont_Person) \
+             REQUIRE v.email IS UNIQUE",
+        )
+        .expect("the legacy-name constraint is created");
+        let r = c
+            .query("MATCH (m:Meta {name: 'ontology_registry'}) RETURN m.constraints AS constraints")
+            .expect("the registry read succeeds");
+        let mut constraints: Vec<OntologyConstraintDeclaration> =
+            serde_json::from_str(r.rows[0][0].as_string().expect("the JSON text"))
+                .expect("the registry parses");
+        assert_eq!(constraints[0].name, "ont_node_person_email_unique");
+        constraints[0].name = "ont_person_email_unique".to_string();
+        let json = serde_json::to_string(&constraints).expect("the registry serializes");
+        let mut params = std::collections::BTreeMap::new();
+        params.insert(
+            "constraints".to_string(),
+            relate::Value::String(json.into()),
+        );
+        c.query_with_params(
+            "MATCH (m:Meta {name: 'ontology_registry'}) SET m.constraints = $constraints",
+            params,
+        )
+        .expect("the legacy declaration is written");
+    }
+    assert!(native_constraint_names(&store)
+        .iter()
+        .any(|name| name == "ont_person_email_unique"));
+
+    let outcome = store
+        .declare_ontology_constraint(
+            OntologyEntity::Relationship,
+            "Person",
+            "email",
+            OntologyConstraintKind::Unique,
+        )
+        .expect("the entity-scoped declaration lands and reconciles the legacy name");
+    assert!(matches!(
+        outcome,
+        OntologyConstraintDeclareOutcome::Applied { .. }
+    ));
+
+    let native = native_constraint_names(&store);
+    assert!(
+        !native.iter().any(|name| name == "ont_person_email_unique"),
+        "A1: the legacy name is dropped inside the declaration: {native:?}"
+    );
+    assert!(
+        native
+            .iter()
+            .any(|name| name == "ont_node_person_email_unique"),
+        "A1: an entity-scoped constraint is created: {native:?}"
+    );
+    assert_entity_scoped_native_names(&store);
+    let body = store.ontology_registry();
+    assert_eq!(body.counts.constraints, 2);
+    for constraint in &body.constraints {
+        let name = constraint["name"].as_str().expect("a name");
+        assert!(
+            name == "ont_node_person_email_unique" || name == "ont_rel_person_email_unique",
+            "A1: the reconciled registry names are entity-scoped, found {name:?}"
+        );
+    }
+
+    // The reconciled schema still enforces for both entity kinds.
+    store
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &node_identity(&doc, "n1"),
+            &with_email("node@example"),
+        )
+        .expect("the node's first value lands");
+    let duplicate_node = store
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &node_identity(&doc, "n2"),
+            &with_email("node@example"),
+        )
+        .expect_err("the reconciled native constraint still refuses a node duplicate");
+    assert!(matches!(
+        duplicate_node,
+        gnosis::relate::SpikeError::Store(StoreError::ValidationError(_))
+    ));
+    store
+        .assign_ontology_instance(
+            OntologyEntity::Relationship,
+            "Person",
+            &relationship_identity(&first),
+            &with_email("rel@example"),
+        )
+        .expect("the relationship's first distinct value lands");
+    let duplicate_relationship = store
+        .assign_ontology_instance(
+            OntologyEntity::Relationship,
+            "Person",
+            &relationship_identity(&second),
+            &with_email("rel@example"),
+        )
+        .expect_err("the reconciled native constraint still refuses a relationship duplicate");
+    assert!(matches!(
+        duplicate_relationship,
+        gnosis::relate::SpikeError::Store(StoreError::ValidationError(_))
+    ));
 }
 
 /// §7 O4 `reserved_seven_are_never_droppable` — there is no drop route, the
@@ -1810,8 +2759,13 @@ fn key_constraint_enforces_uniqueness_and_presence() {
     let (store, _wiki, doc) = fixture(&["n1", "n2", "n3"]);
     declare_person_email(&store);
     assert_eq!(
-        compile_constraint_cypher("Person", "email", OntologyConstraintKind::Key),
-        "CREATE CONSTRAINT ont_person_email_key IF NOT EXISTS FOR (v:Ont_Person) \
+        compile_constraint_cypher(
+            OntologyEntity::Node,
+            "Person",
+            "email",
+            OntologyConstraintKind::Key
+        ),
+        "CREATE CONSTRAINT ont_node_person_email_key IF NOT EXISTS FOR (v:Ont_Person) \
          REQUIRE v.email IS KEY",
         "§5.3: the key kind compiles to the IS KEY form"
     );
@@ -2247,7 +3201,12 @@ fn hard_remove_with_zero_instances_drops_the_constraint_and_bumps_schema() {
             OntologyConstraintKind::Unique,
         )
         .expect("the unique constraint lands");
-    let compiled = constraint_name("Person", "email", OntologyConstraintKind::Unique);
+    let compiled = constraint_name(
+        OntologyEntity::Node,
+        "Person",
+        "email",
+        OntologyConstraintKind::Unique,
+    );
     assert!(
         native_constraint_names(&store).contains(&compiled),
         "§5.3: the declaration compiled the native constraint {compiled:?}"
@@ -2380,7 +3339,12 @@ fn hard_remove_migration_record_is_durable() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let path = tmp.path().join("store");
     let path = path.to_str().expect("utf8 path");
-    let compiled = constraint_name("Person", "email", OntologyConstraintKind::Unique);
+    let compiled = constraint_name(
+        OntologyEntity::Node,
+        "Person",
+        "email",
+        OntologyConstraintKind::Unique,
+    );
     let record;
     let body_version;
     {
@@ -2559,7 +3523,11 @@ fn boot_detects_orphaned_annotation_and_reads_degraded() {
             .create_document(&wiki, "T", &[], None)
             .expect("document")
             .document_id;
-        let graph = graph_with(&doc, vec![content_node(&doc, "n1", "v")], Vec::new());
+        let graph = graph_with(
+            &doc,
+            vec![content_node(&doc, "n1", "v"), content_node(&doc, "n2", "v")],
+            Vec::new(),
+        );
         let current = store.get_document(&doc).unwrap().unwrap();
         store
             .update_document(&doc, &graph, &[], current.revision)
@@ -2575,12 +3543,17 @@ fn boot_detects_orphaned_annotation_and_reads_degraded() {
                 &std::collections::BTreeMap::new(),
             )
             .expect("the annotation lands");
-        // Rewrite n1 away: the annotation's identity is now gone.
-        let before = store.get_document(&doc).unwrap().unwrap();
-        let rewritten = graph_with(&doc, vec![content_node(&doc, "n2", "v")], Vec::new());
-        store
-            .update_document(&doc, &rewritten, &[], before.revision)
-            .expect("the rewrite lands");
+        // **A2-R1b (H2)** — a rewrite now prunes the vanished annotation, so
+        // stand in for a hand-edited store: delete n1 directly, leaving the
+        // annotation behind. The boot validator must still catch it.
+        {
+            let mut c = store.engine().connection().expect("a connection");
+            c.query(&format!(
+                "MATCH (n:N {{doc_id: '{}', node_id: 'n1'}}) DELETE n",
+                doc.0
+            ))
+            .expect("the hand-edit removes the node");
+        }
         doc_id = doc;
     }
 
@@ -2734,18 +3707,21 @@ fn status_is_never_ready_on_an_invalid_registry() {
             &std::collections::BTreeMap::new(),
         )
         .expect("the annotation lands");
-    // Adding a required property with no default leaves the existing annotation
-    // missing a required value: §6.4 item (3), data inconsistency.
+    // **A2-R1b (H1b/H2)** — a normal rewrite would now prune the annotation, so
+    // stand in for a hand-edited store: remove the node directly, leaving the
+    // annotation orphaned. A declaration then revalidates (dirty flag) and the
+    // status must read Degraded without a reopen.
+    {
+        let mut c = store.engine().connection().expect("a connection");
+        c.query(&format!(
+            "MATCH (n:N {{doc_id: '{}', node_id: 'n1'}}) DELETE n",
+            doc.0
+        ))
+        .expect("the hand-edit removes the node");
+    }
     store
-        .declare_ontology_property(
-            OntologyEntity::Node,
-            "Person",
-            "email",
-            OntologyValueType::String,
-            true,
-            None,
-        )
-        .expect("the declaration itself is accepted");
+        .declare_ontology_type(OntologyEntity::Node, "Repair")
+        .expect("a declaration is allowed and revalidates the registry");
 
     let summary = store.ontology_status();
     assert!(!summary.valid, "§6.4: the registry is invalid");
@@ -2754,8 +3730,9 @@ fn status_is_never_ready_on_an_invalid_registry() {
             .ontology_registry()
             .errors
             .iter()
-            .any(|e| e.contains("required")),
-        "the finding names the missing required property"
+            .any(|e| e.contains("orphaned")),
+        "the finding names the orphaned annotation; errors={:?}",
+        store.ontology_registry().errors
     );
 
     let status = store.get_engine_status_with(true);
@@ -3293,8 +4270,18 @@ fn rename_moves_the_compiled_constraint_to_the_new_type() {
             OntologyConstraintKind::Unique,
         )
         .expect("the new constraint lands");
-    let old = constraint_name("Person", "email", OntologyConstraintKind::Unique);
-    let new = constraint_name("Human", "email", OntologyConstraintKind::Unique);
+    let old = constraint_name(
+        OntologyEntity::Node,
+        "Person",
+        "email",
+        OntologyConstraintKind::Unique,
+    );
+    let new = constraint_name(
+        OntologyEntity::Node,
+        "Human",
+        "email",
+        OntologyConstraintKind::Unique,
+    );
     assert!(native_constraint_names(&store).contains(&old));
     assert!(native_constraint_names(&store).contains(&new));
     store

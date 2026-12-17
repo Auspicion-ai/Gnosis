@@ -39,6 +39,16 @@ authorship)` (`src/relate/store.rs:5148`):
 - it is one `engine.write` (a single auto-committed statement), **no `:Change`
   row** — the named U2/C-3 remainder for plain fact mutations.
 
+**A2-R2 amendment (2026-12-17).** The create-time checks above are unchanged, but
+the later normal path that could dangle a committed fact — `updateDocument`'s
+delete-and-recreate of the document's `:N`/`:Edge` rows — is now gated too:
+`update_document` refuses `DocumentInUse` when a committed fact's citation or
+home node would be removed (before any deletion, in the rewrite's transaction;
+scope: every committed `:Fact`, cross-wiki citations included). The fact update
+route re-points a citation first; a home-vanishing fact is retired with the fact
+delete. See `docs/specs/er-02-fact-lifecycle-review.md` §7.1 and
+`docs/specs/4-3-facts-property-register.md` P-SM-4.
+
 ## 3. Recommended shape
 
 **A dedicated override route, not a CRUD method** (the CRUD enum is 11 and

@@ -1068,6 +1068,277 @@ fn a_citing_fact_still_blocks_the_document_delete() {
 }
 
 // ---------------------------------------------------------------------------
+// A2-R2 (H3) — the rewrite gate: the same P-SM-4 predicate over updateDocument
+// ---------------------------------------------------------------------------
+
+/// **A2-R2 (H3, decision A).** A rewrite that would remove a committed fact's
+/// **cited** node is refused `DocumentInUse` (409 `doc_in_use`); nothing changes.
+/// Re-pointing the citation with the fact update route is the remedy, after which
+/// the same rewrite succeeds.
+#[test]
+fn a_rewrite_that_would_remove_a_cited_node_is_refused_until_the_fact_is_repointed() {
+    let store = RelateStore::open_memory(2).expect("adapter");
+    let (wiki, home) = seeded_wiki(&store, "w1");
+    store
+        .create_fact(
+            &wiki,
+            &home,
+            None,
+            "cite-n2",
+            "cites n2",
+            &[(home.clone(), nid("n2"))],
+            &agent_authorship(),
+        )
+        .expect("createFact");
+
+    let before = store.get_document(&home).unwrap().unwrap();
+    let err = store
+        .update_document_meta_changed(
+            &home,
+            &graph_with_nodes(&home, &["n1"]),
+            &[],
+            before.revision,
+            None,
+            None,
+        )
+        .expect_err("a rewrite dropping the cited node is refused");
+    assert!(
+        matches!(store_error(err), StoreError::DocumentInUse),
+        "the rewrite gate is the P-SM-4 class: 409 doc_in_use"
+    );
+    assert!(
+        store
+            .changes_since(0)
+            .expect("the change feed is readable")
+            .is_empty(),
+        "a refused rewrite writes no change row"
+    );
+
+    // Nothing was written: the revision, both nodes, and the fact are intact.
+    let after = store.get_document(&home).unwrap().unwrap();
+    assert_eq!(
+        after.revision, before.revision,
+        "a refusal bumps no revision"
+    );
+    assert!(
+        after.graph.nodes.iter().any(|n| n.node_id == nid("n2")),
+        "the cited node still exists"
+    );
+    let fact = store
+        .get_fact(&wiki, "cite-n2")
+        .expect("the fact is intact");
+    assert_eq!(fact.citations, vec![(home.clone(), nid("n2"))]);
+
+    // Re-point the citation with the fact update route; then the rewrite lands.
+    let request = UpdateFactRequest {
+        value: "cites n1".to_string(),
+        citations: vec![(home.clone(), nid("n1"))],
+    };
+    store
+        .update_fact_changed(&wiki, "cite-n2", &request, &agent_authorship(), None)
+        .expect("the fact update re-points the citation");
+    store
+        .update_document_meta(
+            &home,
+            &graph_with_nodes(&home, &["n1"]),
+            &[],
+            before.revision,
+            None,
+            None,
+        )
+        .expect("the rewrite succeeds once no committed citation names n2");
+    let fact = store.get_fact(&wiki, "cite-n2").expect("the fact survives");
+    assert_eq!(fact.citations, vec![(home.clone(), nid("n1"))]);
+}
+
+/// **A2-R2 (H3, decision A).** A rewrite that would remove a committed fact's
+/// **home** node is refused; the fact delete (the retired view) is the remedy
+/// (the home cannot be re-pointed yet — A3 is future).
+#[test]
+fn a_rewrite_that_would_remove_the_home_node_is_refused_until_the_fact_is_deleted() {
+    let store = RelateStore::open_memory(2).expect("adapter");
+    let (wiki, home) = seeded_wiki(&store, "w1");
+    let elsewhere = seeded_second_doc(&store, &wiki, "elsewhere");
+    store
+        .create_fact(
+            &wiki,
+            &home,
+            Some(&nid("n2")),
+            "homed-n2",
+            "homed at n2",
+            &[(elsewhere.clone(), nid("m1"))],
+            &agent_authorship(),
+        )
+        .expect("createFact with a presented home");
+
+    let before = store.get_document(&home).unwrap().unwrap();
+    let err = store
+        .update_document_meta(
+            &home,
+            &graph_with_nodes(&home, &["n1"]),
+            &[],
+            before.revision,
+            None,
+            None,
+        )
+        .expect_err("a rewrite dropping the home node is refused");
+    assert!(matches!(store_error(err), StoreError::DocumentInUse));
+    let fact = store
+        .get_fact(&wiki, "homed-n2")
+        .expect("the fact is intact");
+    assert_eq!(fact.document_id, home);
+    assert_eq!(fact.node_id, nid("n2"));
+
+    store
+        .delete_fact(&wiki, "homed-n2", None)
+        .expect("the fact delete retires it");
+    store
+        .update_document_meta(
+            &home,
+            &graph_with_nodes(&home, &["n1"]),
+            &[],
+            before.revision,
+            None,
+            None,
+        )
+        .expect("the fact delete lifted the rewrite refusal");
+}
+
+/// **A2-R2 (H3, decision A).** A rewrite that keeps every cited/home node is
+/// allowed — the gate is about removed identities, not about rewriting at all.
+#[test]
+fn a_rewrite_that_keeps_the_cited_and_home_nodes_is_allowed() {
+    let store = RelateStore::open_memory(2).expect("adapter");
+    let (wiki, home) = seeded_wiki(&store, "w1");
+    store
+        .create_fact(
+            &wiki,
+            &home,
+            Some(&nid("n2")),
+            "kept",
+            "cited and homed at n2",
+            &[(home.clone(), nid("n2"))],
+            &agent_authorship(),
+        )
+        .expect("createFact");
+
+    let before = store.get_document(&home).unwrap().unwrap();
+    let after = store
+        .update_document_meta(
+            &home,
+            &graph_with_nodes(&home, &["n1", "n2"]),
+            &[],
+            before.revision,
+            None,
+            None,
+        )
+        .expect("keeping the cited/home node is allowed");
+    assert_eq!(after.revision, before.revision + 1);
+    let fact = store.get_fact(&wiki, "kept").expect("the fact is intact");
+    assert_eq!(fact.citations, vec![(home.clone(), nid("n2"))]);
+}
+
+/// **A2-R2 (H3)** — the gate mirrors `delete_document`'s scope: **every** committed
+/// fact, cross-wiki citations included. A fact in wiki `w2` citing a node of
+/// `w1`'s document still blocks that document's rewrite.
+#[test]
+fn a_rewrite_refuses_a_cross_wiki_fact_citation() {
+    let store = RelateStore::open_memory(2).expect("adapter");
+    let (w1, doc1) = seeded_wiki(&store, "w1");
+    let w2 = store.create_wiki("w2").expect("second wiki").wiki_id;
+    let home2 = store
+        .create_document(&w2, "home", &[], None)
+        .expect("second home")
+        .document_id;
+    let current = store.get_document(&home2).unwrap().unwrap();
+    store
+        .update_document_meta(
+            &home2,
+            &graph_with_nodes(&home2, &["m1"]),
+            &[],
+            current.revision,
+            None,
+            None,
+        )
+        .expect("second home graph");
+    store
+        .create_fact(
+            &w2,
+            &home2,
+            None,
+            "cross",
+            "cites w1 across the wiki",
+            &[(doc1.clone(), nid("n2"))],
+            &agent_authorship(),
+        )
+        .expect("cross-wiki citation create");
+
+    let before = store.get_document(&doc1).unwrap().unwrap();
+    let err = store
+        .update_document_meta(
+            &doc1,
+            &graph_with_nodes(&doc1, &["n1"]),
+            &[],
+            before.revision,
+            None,
+            None,
+        )
+        .expect_err("the cross-wiki citation blocks the rewrite");
+    assert!(matches!(store_error(err), StoreError::DocumentInUse));
+    let _ = w1;
+}
+
+/// **A2-R2 (H3)** — the wire refusal is the §11 `doc_in_use` code on `409` (no new
+/// route or code), and the fact/document remain intact.
+#[test]
+fn wire_rewrite_that_would_remove_a_cited_node_is_409_doc_in_use() {
+    let store = RelateStore::open_memory(2).expect("adapter");
+    let (wiki, home) = seeded_wiki(&store, "w1");
+    store
+        .create_fact(
+            &wiki,
+            &home,
+            None,
+            "wire-gate",
+            "cites n2",
+            &[(home.clone(), nid("n2"))],
+            &agent_authorship(),
+        )
+        .expect("createFact");
+    let current = store.get_document(&home).unwrap().unwrap();
+    let body = encode_crud_request(
+        CrudMethod::UpdateDocument,
+        CrudRequestArgs::UpdateDocument {
+            caller: "shell-1".into(),
+            document_id: home.clone(),
+            body: UpdateDocumentRequest {
+                base_revision: current.revision,
+                graph: graph_with_nodes(&home, &["n1"]),
+                title: None,
+                tags: None,
+            },
+        },
+    )
+    .to_json()
+    .expect("encode updateDocument");
+    let resp = wire_handle(&store, "POST", "/documents/:id/update", &body);
+    assert_eq!(resp.status, 409, "{}", resp.body);
+    assert_eq!(
+        parsed(&resp)["payload"]["error"]["code"],
+        "doc_in_use",
+        "the rewrite gate reuses the §11 code"
+    );
+    assert!(
+        store.get_document(&home).unwrap().is_some(),
+        "the document remains"
+    );
+    assert!(
+        store.get_fact(&wiki, "wire-gate").is_ok(),
+        "the fact remains"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // The live transport (the bin's own routes)
 // ---------------------------------------------------------------------------
 

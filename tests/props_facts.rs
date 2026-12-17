@@ -41,7 +41,8 @@ use std::sync::Arc;
 
 use gnosis::{
     CandidateFact, CreateDocumentRequest, DocState, DocumentId, Edge, EdgeKind, Graph,
-    ListFactsFilter, Node, NodeId, NodeKind, Store, StoreError, UpdateFactRequest, WikiId,
+    ListFactsFilter, Node, NodeId, NodeKind, Store, StoreError, UpdateDocumentRequest,
+    UpdateFactRequest, WikiId,
 };
 
 // ---------------------------------------------------------------------------
@@ -1059,6 +1060,87 @@ async fn p_sm4_del_cited() {
                 &mut cex,
                 "cited2 doc delete did not return DocumentInUse".to_string(),
             );
+        }
+    }
+
+    // **A2-R2 (H3) — the rewrite leg.** The same P-SM-4 predicate over
+    // `updateDocument`: a rewrite that drops a cited node is `DocumentInUse`,
+    // changes nothing, and keeping the node is allowed.
+    if cex.len() < 5 {
+        let rw = new_doc(&store, &w, "rewrite-leg").await;
+        seed_nodes(&store, &rw, &["n1", "n2"]).await;
+        store
+            .create_fact(
+                &w,
+                &rw.document_id,
+                None,
+                "rw-cite",
+                "v",
+                &[(rw.document_id.clone(), nid("n2"))],
+                &a1_authorship(),
+            )
+            .await
+            .unwrap();
+        let current = store.get_document(&rw.document_id).await.unwrap();
+        match store
+            .update_document(
+                &rw.document_id,
+                UpdateDocumentRequest {
+                    base_revision: current.revision,
+                    graph: content_only_graph(&rw.document_id, &["n1"]),
+                    title: None,
+                    tags: None,
+                },
+            )
+            .await
+        {
+            Err(StoreError::DocumentInUse) => {}
+            other => {
+                record(
+                    &mut cex,
+                    format!("rewrite dropping a cited node -> {other:?} (want DocumentInUse)"),
+                );
+            }
+        }
+        let f = store.get_fact(&w, "rw-cite").await;
+        if !matches!(
+            &f,
+            Ok(x) if x.citations.iter().any(|(d, n)| d == &rw.document_id && n == &nid("n2"))
+        ) {
+            record(
+                &mut cex,
+                format!("after blocked rewrite, fact = {f:?} loses the citation"),
+            );
+        }
+        let after = store.get_document(&rw.document_id).await.unwrap();
+        if after.revision != current.revision {
+            record(
+                &mut cex,
+                format!(
+                    "blocked rewrite bumped revision {} -> {}",
+                    current.revision, after.revision
+                ),
+            );
+        }
+        match store
+            .update_document(
+                &rw.document_id,
+                UpdateDocumentRequest {
+                    base_revision: current.revision,
+                    graph: content_only_graph(&rw.document_id, &["n1", "n2"]),
+                    title: None,
+                    tags: None,
+                },
+            )
+            .await
+        {
+            Ok(_) => {}
+            other => {
+                record(
+                    &mut cex,
+                    format!("rewrite keeping the cited node -> {other:?} (want Ok)"),
+                );
+            }
         }
     }
 

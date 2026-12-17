@@ -634,7 +634,7 @@ async fn live_ontology_constraint_round_trip() {
     assert_eq!(applied["payload"]["result"]["kind"], "unique");
     assert_eq!(
         applied["payload"]["result"]["name"],
-        "ont_person_email_unique"
+        "ont_node_person_email_unique"
     );
 
     // An identical redeclaration is the read-only no-op shape.

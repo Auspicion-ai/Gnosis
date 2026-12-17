@@ -741,7 +741,7 @@ fn constraint_declaration_envelopes_match_the_two_shapes() {
     assert_eq!(payload["resultVersion"], 2);
     assert_eq!(payload["commitToken"], token.to_string());
     assert_eq!(payload["result"]["kind"], "unique");
-    assert_eq!(payload["result"]["name"], "ont_person_email_unique");
+    assert_eq!(payload["result"]["name"], "ont_node_person_email_unique");
 
     let version = store.ontology_registry().version;
     let repeat = store
@@ -774,18 +774,18 @@ fn constraint_conflict_renders_conflict_code() {
     let store = Store::open_memory(4).expect("the in-memory adapter opens");
     declare_person_email(&store);
     store
-        .declare_ontology_type(OntologyEntity::Relationship, "Person")
-        .expect("relationship type");
+        .declare_ontology_type(OntologyEntity::Node, "PERSON")
+        .expect("upper-case type");
     store
         .declare_ontology_property(
-            OntologyEntity::Relationship,
-            "Person",
+            OntologyEntity::Node,
+            "PERSON",
             "email",
             OntologyValueType::String,
             false,
             None,
         )
-        .expect("relationship property");
+        .expect("upper-case property");
     store
         .declare_ontology_constraint(
             OntologyEntity::Node,
@@ -796,8 +796,8 @@ fn constraint_conflict_renders_conflict_code() {
         .expect("first constraint");
     let conflict = store
         .declare_ontology_constraint(
-            OntologyEntity::Relationship,
-            "Person",
+            OntologyEntity::Node,
+            "PERSON",
             "email",
             OntologyConstraintKind::Unique,
         )
