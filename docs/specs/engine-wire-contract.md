@@ -2272,6 +2272,32 @@ Unit `U5-INDEX-AVAILABILITY` appended one route — **`POST /engine/maintenance`
 
 **What this subsection does not do:** it moves no heading, paragraph or figure; it re-counts nothing (the route surface is **28** rows, `ENGINE_ENDPOINTS` **11**, the wire-code table **22** — stated in `ontology-surface-spec.md` and asserted by its tests, not re-derived here); and it creates no new consumer obligation beyond the adoption of the six routes, their shapes and the status key.
 
+### 14.8 Appendix — the fact **write** surface beside the ER-01 reads (`ER-01W`, W1, 2026-12-16)
+
+**Authority.** `docs/specs/er-01-fact-write-review.md` — **§3** (the recommended shape), **§4** (C-3), **§8** (the three decisions), **§10** (the landed record) — and `docs/specs/er-01-fact-read-surface-review.md` §11/§13 (the reads' projection, watermark and cross-wiki marking). This subsection is the consumer-facing half of the write route, placed beside the ER-01 read surface it feeds: the **read** rows are `GET /wikis/:id/facts` and `GET /wikis/:id/facts/:fact_key` (E1/E2), and the **write** row is `POST /graph/facts` (W1). Additive only: it adds no error code, no `StoreError` variant, no `ENGINE_ENDPOINTS` row, no `/changes` schema change and no clause of §14.1–§14.7 moves.
+
+**The wire shape, stated once.**
+
+```
+POST /graph/facts                       (route_bijection() row 31, POST-only)
+payload.method = "createFact"
+payload.args   = { caller, wikiId, documentId, factKey, value,
+                   citations: [{documentId, nodeId}],
+                   authorship: {source, authority} }
+→ 200 { method: "createFact", resultVersion: 2,
+        result: <the E1 FactView>, commitToken: "<decimal>" }
+```
+
+| # | clause | what the shell may rely on | cites |
+| --- | --- | --- | --- |
+| **1** | **THE ROUTE AND THE REQUIRED ARGUMENTS** | `POST /graph/facts` is the fact **create** route (row **31**, appended after the ER-01 read rows 29/30). `caller` and `authorship` (`{"source","authority"}`, the §14.3 token spellings) are **required**: a missing `caller`, a missing or malformed `authorship`, an unknown token or a wrongly-typed citation is **400 `invalid_envelope`**; an unknown method token is **422 `unknown_method`**. The **home `documentId` is required in v1** and must exist; the home node is derived (`fact-<factKey>`) and is not an input. `citations` is non-empty and every citation must resolve. | `er-01-fact-write-review.md` §3, §8 decisions 1/3, §10.1 |
+| **2** | **THE RESPONSE IS THE E1 VIEW** | an applied create returns `resultVersion: 2`, a decimal-string `commitToken`, and in `result` the **same item projection the two fact reads serve**: `{fact_key, document_id, node_id, value, citations:[{document_id, node_id, wiki_id, cross_wiki}], updated_at, authorship}`. The citation's `wiki_id` is the **cited document's** wiki and `cross_wiki` is `wiki_id != the scoped wiki`, so a cross-wiki citation is marked on the write's response exactly as on the read. | `er-01-fact-read-surface-review.md` §11/§13; `er-01-fact-write-review.md` §10.1 |
+| **3** | **THE TOKEN, THE CHANGE ROW, AND NO TOKEN ON A REFUSAL** | the response's `commitToken` is the `seq` of the `:Change` row the write commits **in the same transaction** (`kind: "create_fact"`, `wikiId` = the wiki, `nodeIds` = `["fact-<factKey>"]`, no edges): `token == :Change.seq == the feed cursor`, so `GET /changes?since=<prior>` frames this row with that cursor. The row is inside the existing closed `kind` vocabulary — **no `/changes` schema change**. **A duplicate `(wikiId, factKey)` is 409 `conflict` and carries NO token**; no refusal carries one (decision 2). | `er-01-fact-write-review.md` §4, §8 decision 2, §10.2; `engine-wire-contract.md` §11's growth clause (the closed `kind` set) |
+| **4** | **THE REFUSALS** | 404 `wiki_not_found`; 404 for an unknown home document via the landed `DocumentNotFound` row, whose code is **`not_found`** (the code table stays **24** rows — `fact_not_found` belongs to the exact-key **read** only); 400 `validation_error` (empty `factKey`/`value`, empty citations, an unresolved citation); 409 `conflict` (duplicate, or a relate commit conflict); 503 as the §11 map renders it. A `401` (`code == "unauthenticated"`) means the transport layer refused before routing, not a validation outcome. | `er-01-fact-write-review.md` §3, §10.1; `engine-wire-contract.md` §11, §14.5 |
+| **5** | **WHAT THE SHELL MUST NOT EXPECT (v1)** | no `updateFact`/`deleteFact` route and no `Cites` edge: `updateFact`/`proposeCandidateFact` stay **lib-only**, and this route adds no fact change rows for them. A fact create does not create a graph node for the fact's value — the home node stays the derived `fact-<factKey>` handle. The ER-01 read semantics (`watermark`, snapshot cursor, no `resync_required`, `ER-01-WATERMARK-CHURN`) are unchanged by the write. | `er-01-fact-write-review.md` §6, §10.6; `er-01-fact-read-surface-review.md` §11 |
+
+**Count and census (as moved by W1):** `route_bijection()` 30 → **31**; live `router()` 27 → **28**; distinct paths 26 → **27**; `ENGINE_ENDPOINTS` **11** (unmoved); wire-code table **24** (unmoved); `StoreError` variants **24** (unmoved); A2's `OverrideMethod`/`OVERRIDE_ENDPOINTS` **4 / 4** (unmoved — `createFact` is not an A2 row, it carries its own codec).
+
 ---
 
 ## 15. What the TestWriter derives (red-set readiness)

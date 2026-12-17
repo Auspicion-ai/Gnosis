@@ -224,6 +224,14 @@ const ONTOLOGY_CONSTRAINT_ROW_GROWTH: usize = 1;
 /// so the in-force count moves `28 ⇒ 30` and the path roster grows with it.
 /// `ENGINE_ENDPOINTS` stays 11.
 const FACT_READ_ROW_GROWTH: usize = 2;
+/// **ER-01W W1 (2026-12-16).** The fact **create** surface appends one POST row —
+/// `POST /graph/facts` — after ER-01 E1's two read rows, so the in-force count
+/// moves `30 ⇒ 31` and the path roster grows with it. It is **not** an
+/// `OverrideMethod`/`OVERRIDE_ENDPOINTS` row: `A2`'s family stays the four §2.2
+/// rows, and the route carries its own `createFact` decoder/encoder. The row is
+/// POST-only (the `405` wrong-verb class). `ENGINE_ENDPOINTS` stays 11 and the
+/// §11 code table stays 24.
+const FACT_WRITE_ROW_GROWTH: usize = 1;
 const IN_FORCE_ROWS: usize = LANDED_ROWS
     + A2_ROW_GROWTH
     + MAINTENANCE_ROW_GROWTH
@@ -232,7 +240,8 @@ const IN_FORCE_ROWS: usize = LANDED_ROWS
     + ONTOLOGY_PROPERTY_ROW_GROWTH
     + ONTOLOGY_CONSTRAINT_ROW_GROWTH
     + ONTOLOGY_INSTANCE_ROW_GROWTH
-    + FACT_READ_ROW_GROWTH; // 30
+    + FACT_READ_ROW_GROWTH
+    + FACT_WRITE_ROW_GROWTH; // 31
 
 /// The unit's appended row, in the table's own `(verb + path, handler)` spelling.
 const MAINTENANCE_ROWS: [(&str, &str); 1] =
@@ -268,6 +277,11 @@ const FACT_READ_ROWS: [(&str, &str); 2] = [
     ("GET /wikis/:id/facts", "list_facts_handler"),
     ("GET /wikis/:id/facts/:fact_key", "get_fact_handler"),
 ];
+
+/// **ER-01W W1**'s appended row (31), same spelling. It is a fifth `/graph/*`
+/// row but **not** one of §2.2's four override rows: the A2 family's own
+/// endpoint table stays at four.
+const FACT_WRITE_ROWS: [(&str, &str); 1] = [("POST /graph/facts", "create_fact_handler")];
 
 /// §2.3 / §3.1: `ENGINE_ENDPOINTS` stays **11** (A2 adds no `CrudMethod`).
 const ENGINE_ENDPOINT_ROWS: usize = 11;
@@ -726,7 +740,7 @@ fn override_endpoints_equal_the_route_bijections_graph_rows() {
         "§3.1 item 1: the constant's four paths are pairwise distinct"
     );
 
-    let routed: BTreeSet<&str> = route_bijection()
+    let routed_all: BTreeSet<&str> = route_bijection()
         .iter()
         .map(|(p, _)| *p)
         .filter(|p| {
@@ -736,15 +750,35 @@ fn override_endpoints_equal_the_route_bijections_graph_rows() {
                 .starts_with("/graph/")
         })
         .collect();
+    // **ER-01W W1** appends a **fifth** `/graph/*` row (`POST /graph/facts`,
+    // `createFact`) that is deliberately **not** an `OverrideMethod`: the A2
+    // family's own endpoint table stays the four §2.2 rows. The set equality
+    // below is therefore against the routed subset the family owns.
+    assert_eq!(
+        routed_all.len(),
+        A2_ROW_GROWTH + FACT_WRITE_ROW_GROWTH,
+        "§2.2 / ER-01W W1: the router carries §2.2's four `/graph/*` rows plus W1's \
+         appended `createFact` row — got {routed_all:?}"
+    );
+    let routed: BTreeSet<&str> = routed_all
+        .iter()
+        .copied()
+        .filter(|p| A2_ROWS.iter().any(|(vp, _)| vp == p))
+        .collect();
     assert_eq!(
         routed.len(),
         A2_ROW_GROWTH,
-        "§2.2: exactly four `/graph/*` rows are routed — got {routed:?}"
+        "§2.2: exactly four `/graph/*` rows belong to the A2 family — got {routed:?}"
     );
     assert_eq!(
         declared, routed,
         "§3.1 item 1 / §2.2: the family's own `OVERRIDE_ENDPOINTS` must be SET-EQUAL to the \
-         router's four `/graph/*` rows (no extra, no missing, no re-spelling on either side)"
+         router's four A2 `/graph/*` rows (no extra, no missing, no re-spelling on either side)"
+    );
+    assert!(
+        routed_all.contains("POST /graph/facts") && !declared.contains("POST /graph/facts"),
+        "ER-01W W1: `POST /graph/facts` is routed by its own `createFact` surface, not by \
+         an `OverrideMethod` variant"
     );
 
     for (path, method) in OVERRIDE_ENDPOINTS {
@@ -837,7 +871,7 @@ fn wrong_verb_expectation_is_the_three_way_split() {
         IN_FORCE_ROWS - A2_ROW_GROWTH - ENGINE_ENDPOINT_ROWS,
         "§13.1 P-IM-38(c): the retrieval trio + the 3 U4 rows + the unit's one \
          POST-only maintenance row + the ontology rows + ER-01 E1's two fact rows \
-         (30 − 4 − 11 = 15) answer 405"
+         + ER-01W W1's one create row (31 − 4 − 11 = 16) answer 405"
     );
     assert_eq!(
         override_rows + crud_rows + other_rows,
@@ -893,6 +927,8 @@ fn route_surface_is_closed_at_the_21_pinned_rows() {
     pinned.extend(ONTOLOGY_INSTANCE_ROWS.iter().map(|(vp, _)| *vp));
     // **ER-01 E1:** the two fact read rows are the appended 29th/30th paths.
     pinned.extend(FACT_READ_ROWS.iter().map(|(vp, _)| *vp));
+    // **ER-01W W1:** the fact create row is the appended 31st path.
+    pinned.extend(FACT_WRITE_ROWS.iter().map(|(vp, _)| *vp));
     assert_eq!(
         pinned.len(),
         IN_FORCE_ROWS,
@@ -904,7 +940,7 @@ fn route_surface_is_closed_at_the_21_pinned_rows() {
     actual_sorted.sort_unstable();
     assert_eq!(
         actual_sorted, pinned_sorted,
-        "§13.1 P-IM-43: the table's path set equals the pinned 22-path set exactly \
+        "§13.1 P-IM-43: the table's path set equals the pinned 31-path set exactly \
          (no extra, no missing)"
     );
 
@@ -919,7 +955,10 @@ fn route_surface_is_closed_at_the_21_pinned_rows() {
         "entity_canonical_authorship",
     ];
     let excluded_overrides = ["set_reference_state", "declare_segment", "add_triple"];
-    let excluded_fact_writes = ["create_fact", "update_fact", "propose_candidate_fact"];
+    // **ER-01W W1** removes `create_fact` from this family's named negatives: the
+    // canonical `createFact` is now a routed surface (row 31, the route's own
+    // handler). The remaining two fact writers stay excluded.
+    let excluded_fact_writes = ["update_fact", "propose_candidate_fact"];
     for (verb_path, handler) in table {
         for name in excluded_reads
             .iter()
@@ -937,18 +976,21 @@ fn route_surface_is_closed_at_the_21_pinned_rows() {
                 "§13.1 P-IM-43: no row's path contains {token} — got {verb_path}"
             );
         }
-        // §7.1: no `/communities`- or `/graph/`-prefixed READ route. The only
-        // `/graph/*` rows are §2.2's four, and every one of them is a POST.
+        // §7.1: no `/communities`- or `/graph/`-prefixed READ route. The
+        // `/graph/*` rows are §2.2's four (all POSTs) plus ER-01W W1's appended
+        // `createFact` row (also a POST).
         let path = verb_path.split_once(' ').expect("verb + path").1;
         if path.starts_with("/graph/") {
             assert!(
                 verb_path.starts_with("POST "),
                 "§7.1: the route surface is closed — the only /graph/* rows are §2.2's four \
-                 POSTs, got {verb_path}"
+                 POSTs and W1's createFact POST, got {verb_path}"
             );
             assert!(
-                A2_ROWS.iter().any(|(vp, _)| vp == verb_path),
-                "§7.1: {verb_path} is not one of the four pinned override rows"
+                A2_ROWS.iter().any(|(vp, _)| vp == verb_path)
+                    || FACT_WRITE_ROWS.iter().any(|(vp, _)| vp == verb_path),
+                "§7.1: {verb_path} is not one of the four pinned override rows or W1's \
+                 appended createFact row"
             );
         }
         // The traversal/community READ spellings never appear as a route path.
@@ -956,9 +998,10 @@ fn route_surface_is_closed_at_the_21_pinned_rows() {
             if path.contains(seg) {
                 assert!(
                     A2_ROWS.iter().any(|(vp, _)| vp == verb_path)
-                        || FACT_READ_ROWS.iter().any(|(vp, _)| vp == verb_path),
-                    "§7.1: a read-ish path {verb_path} is neither one of §2.2's four rows nor \
-                     ER-01 E1's two fact read rows"
+                        || FACT_READ_ROWS.iter().any(|(vp, _)| vp == verb_path)
+                        || FACT_WRITE_ROWS.iter().any(|(vp, _)| vp == verb_path),
+                    "§7.1: a read-ish path {verb_path} is neither one of §2.2's four rows, \
+                     ER-01 E1's two fact read rows, nor W1's fact create row"
                 );
             }
         }

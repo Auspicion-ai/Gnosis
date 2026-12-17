@@ -169,6 +169,23 @@ impl PortStore {
             .map_err(store_error)
     }
 
+    /// **ER-01W W1 (C-3)** — the served `createFact`: the fact and its own
+    /// `:Change` row commit in one transaction, and the returned `u64` is that
+    /// row's sequence (the route's `commitToken`, equal to the feed cursor).
+    pub async fn create_fact_changed(
+        &self,
+        wiki_id: &WikiId,
+        document_id: &DocumentId,
+        fact_key: &str,
+        value: &str,
+        citations: &[(DocumentId, crate::NodeId)],
+        authorship: &Authorship,
+    ) -> Result<(Fact, u64), StoreError> {
+        self.inner
+            .create_fact_changed(wiki_id, document_id, fact_key, value, citations, authorship)
+            .map_err(store_error)
+    }
+
     pub async fn get_fact(&self, wiki_id: &WikiId, fact_key: &str) -> Result<Fact, StoreError> {
         self.inner.get_fact(wiki_id, fact_key).map_err(store_error)
     }

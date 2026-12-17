@@ -209,5 +209,13 @@ pub fn route_bijection() -> &'static [(&'static str, &'static str)] {
         // change row, and `ENGINE_ENDPOINTS` stays **11**.
         ("GET /wikis/:id/facts", "list_facts_handler"),
         ("GET /wikis/:id/facts/:fact_key", "get_fact_handler"),
+        // **ER-01W W1 (2026-12-16)** — the fact **create** row, APPENDED as the
+        // **31st** row so rows 1–30 keep their positions and bytes. POST-only,
+        // its own distinct handler (`create_fact_handler`); `payload.method =
+        // "createFact"`. The fact and its `:Change` row (`kind: create_fact`)
+        // commit in one transaction, and that row's `seq` is the response's
+        // decimal `commitToken`. `ENGINE_ENDPOINTS` stays **11** and the §11
+        // code table stays **24**.
+        ("POST /graph/facts", "create_fact_handler"),
     ]
 }

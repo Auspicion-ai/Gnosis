@@ -5154,6 +5154,63 @@ impl RelateStore {
         citations: &[(DocumentId, NodeId)],
         authorship: &Authorship,
     ) -> SpikeResult<Fact> {
+        let (fact, _) = self.create_fact_inner(
+            wiki_id,
+            document_id,
+            fact_key,
+            value,
+            citations,
+            authorship,
+            None,
+        )?;
+        Ok(fact)
+    }
+
+    /// **ER-01W W1 (C-3)** — `createFact` with the `:Change` row inside the same
+    /// commit. The returned `u64` is that row's own `seq` (the token / feed
+    /// cursor), never a store-head re-read.
+    ///
+    /// The change row is the **`create_fact`** kind (already in the contract's
+    /// closed vocabulary), scoped to the wiki, with `nodeIds` = the derived home
+    /// node (`fact-<fact_key>`) and no edges.
+    pub fn create_fact_changed(
+        &self,
+        wiki_id: &WikiId,
+        document_id: &DocumentId,
+        fact_key: &str,
+        value: &str,
+        citations: &[(DocumentId, NodeId)],
+        authorship: &Authorship,
+    ) -> SpikeResult<(Fact, u64)> {
+        let _guard = self.change_lock.lock().unwrap();
+        let req = self.next_change_req(ChangeSpec {
+            kind: "create_fact".to_string(),
+            wiki_id: Some(wiki_id.0.clone()),
+            node_ids: vec![format!("fact-{fact_key}")],
+            edge_ids: Vec::new(),
+        });
+        self.create_fact_inner(
+            wiki_id,
+            document_id,
+            fact_key,
+            value,
+            citations,
+            authorship,
+            Some(req),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_fact_inner(
+        &self,
+        wiki_id: &WikiId,
+        document_id: &DocumentId,
+        fact_key: &str,
+        value: &str,
+        citations: &[(DocumentId, NodeId)],
+        authorship: &Authorship,
+        change: Option<ChangeReq>,
+    ) -> SpikeResult<(Fact, u64)> {
         self.require_wiki(wiki_id)?;
         if fact_key.trim().is_empty() || value.trim().is_empty() {
             return Err(SpikeError::Store(StoreError::ValidationError(
@@ -5172,72 +5229,104 @@ impl RelateStore {
                 )));
             }
         }
-        let mut c = self.engine.connection()?;
-        let mut p = BTreeMap::new();
-        p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
-        p.insert(
-            "key".to_string(),
-            Value::String(fact_key.to_string().as_str().into()),
-        );
-        let existing = self.engine.write(
-            &mut c,
-            "MATCH (f:Fact {wiki_id: $wiki, fact_key: $key}) RETURN f.fact_key AS k",
-            p,
-        )?;
-        if !existing.rows.is_empty() {
-            return Err(SpikeError::Store(StoreError::ConflictError));
+        // **ER-01W W1** — the **home document must exist**. Without this check a
+        // fact could be created with a dangling home, and the list join
+        // (`MATCH (d:Doc {doc_id: f.document_id})`) would then drop it silently.
+        // The check lives here, in the store, so the in-process and wire paths
+        // agree (the review §6 records it as the one new validation).
+        if self.doc_wiki_of(document_id)?.is_none() {
+            return Err(SpikeError::Store(StoreError::DocumentNotFound));
         }
         let deduped = dedup(citations);
         let now = now();
-        let mut p = BTreeMap::new();
-        p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
-        p.insert(
-            "key".to_string(),
-            Value::String(fact_key.to_string().as_str().into()),
-        );
-        p.insert(
-            "value".to_string(),
-            Value::String(value.to_string().as_str().into()),
-        );
-        p.insert(
-            "doc".to_string(),
-            Value::String(document_id.0.as_str().into()),
-        );
-        p.insert(
-            "node".to_string(),
-            Value::String(format!("fact-{fact_key}").as_str().into()),
-        );
-        p.insert(
-            "uid".to_string(),
-            Value::String(format!("{}\u{1f}{}", wiki_id.0, fact_key).as_str().into()),
-        );
-        p.insert("now".to_string(), Value::String(now.as_str().into()));
-        p.insert("cites".to_string(), citations_value(&deduped));
-        p.insert(
-            "auth_source".to_string(),
-            Value::String(authorship_source_str(authorship.source).into()),
-        );
-        p.insert(
-            "auth_authority".to_string(),
-            Value::String(authorship_authority_str(authorship.authority).into()),
-        );
-        let created = self.engine.write(
-            &mut c,
-            "CREATE (f:Fact {uid: $uid, wiki_id: $wiki, fact_key: $key, value: $value, \
-                             document_id: $doc, node_id: $node, updated_at: $now, \
-                             citations: $cites, auth_source: $auth_source, \
-                             auth_authority: $auth_authority})",
-            p,
-        );
-        if let Err(e) = created {
-            let conflicted = matches!(e, SpikeError::Relate(relate::Error::Conflict))
-                || e.to_string().to_lowercase().contains("constraint");
-            if conflicted {
+        let mut c = self.engine.connection()?;
+        c.begin()?;
+        let outcome = (|| -> SpikeResult<()> {
+            let mut p = BTreeMap::new();
+            p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
+            p.insert(
+                "key".to_string(),
+                Value::String(fact_key.to_string().as_str().into()),
+            );
+            let existing = self.engine.write(
+                &mut c,
+                "MATCH (f:Fact {wiki_id: $wiki, fact_key: $key}) RETURN f.fact_key AS k",
+                p,
+            )?;
+            if !existing.rows.is_empty() {
                 return Err(SpikeError::Store(StoreError::ConflictError));
             }
+            let mut p = BTreeMap::new();
+            p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
+            p.insert(
+                "key".to_string(),
+                Value::String(fact_key.to_string().as_str().into()),
+            );
+            p.insert(
+                "value".to_string(),
+                Value::String(value.to_string().as_str().into()),
+            );
+            p.insert(
+                "doc".to_string(),
+                Value::String(document_id.0.as_str().into()),
+            );
+            p.insert(
+                "node".to_string(),
+                Value::String(format!("fact-{fact_key}").as_str().into()),
+            );
+            p.insert(
+                "uid".to_string(),
+                Value::String(format!("{}\u{1f}{}", wiki_id.0, fact_key).as_str().into()),
+            );
+            p.insert("now".to_string(), Value::String(now.as_str().into()));
+            p.insert("cites".to_string(), citations_value(&deduped));
+            p.insert(
+                "auth_source".to_string(),
+                Value::String(authorship_source_str(authorship.source).into()),
+            );
+            p.insert(
+                "auth_authority".to_string(),
+                Value::String(authorship_authority_str(authorship.authority).into()),
+            );
+            let created = self.engine.write(
+                &mut c,
+                "CREATE (f:Fact {uid: $uid, wiki_id: $wiki, fact_key: $key, value: $value, \
+                                 document_id: $doc, node_id: $node, updated_at: $now, \
+                                 citations: $cites, auth_source: $auth_source, \
+                                 auth_authority: $auth_authority})",
+                p,
+            );
+            if let Err(e) = created {
+                let conflicted = matches!(e, SpikeError::Relate(relate::Error::Conflict))
+                    || e.to_string().to_lowercase().contains("constraint");
+                if conflicted {
+                    return Err(SpikeError::Store(StoreError::ConflictError));
+                }
+                return Err(e);
+            }
+            Ok(())
+        })();
+        if let Err(e) = outcome {
+            let _ = c.rollback();
             return Err(e);
         }
-        self.get_fact(wiki_id, fact_key)
+        if let Some(r) = change.as_ref() {
+            self.write_change_on(&mut c, r)?;
+        }
+        let cut = match change.as_ref() {
+            Some(r) => self.trim_changes_on(&mut c, r.predicted)?,
+            None => None,
+        };
+        let bookmark = self.commit(&mut c)?;
+        let seq = match change.as_ref() {
+            Some(r) => self.finish_change(r, bookmark, cut)?,
+            None => {
+                self.engine.record_bookmark(bookmark);
+                0
+            }
+        };
+        let fact = self.get_fact(wiki_id, fact_key)?;
+        Ok((fact, seq))
     }
 
     pub fn get_fact(&self, wiki_id: &WikiId, fact_key: &str) -> SpikeResult<Fact> {

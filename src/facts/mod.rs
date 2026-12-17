@@ -242,17 +242,24 @@ async fn cited_wikis(
     store: &PortStore,
     facts: &[Fact],
 ) -> Result<HashMap<DocumentId, WikiId>, StoreError> {
+    let documents = citation_documents(facts);
+    if documents.is_empty() {
+        return Ok(HashMap::new());
+    }
+    store.wiki_ids_for_documents(&documents).await
+}
+
+/// The **unique**, ordered cited documents of `facts` (the batched lookup's
+/// input). An empty citation set yields an empty list, so the caller issues no
+/// query at all.
+pub fn citation_documents(facts: &[Fact]) -> Vec<DocumentId> {
     let mut unique: BTreeSet<DocumentId> = BTreeSet::new();
     for fact in facts {
         for (document_id, _) in &fact.citations {
             unique.insert(document_id.clone());
         }
     }
-    if unique.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let documents: Vec<DocumentId> = unique.into_iter().collect();
-    store.wiki_ids_for_documents(&documents).await
+    unique.into_iter().collect()
 }
 
 /// The pure half of the citation projection: `wiki_id` is the cited document's
@@ -282,7 +289,10 @@ pub fn project_citations(
         .collect()
 }
 
-fn project_fact(
+/// The fact half of the projection: the stored fact's fields around the pure
+/// citation projection. **ER-01W W1** reuses this from the `createFact` route,
+/// so the write's `result` is byte-identical to the E1 read's item.
+pub fn project_fact(
     wiki_id: &WikiId,
     cited_wikis: &HashMap<DocumentId, WikiId>,
     fact: &Fact,

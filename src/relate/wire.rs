@@ -9,7 +9,10 @@ use crate::crud::{
     decode_crud_request, encode_crud_error, encode_crud_response_with_token, CrudRequestArgs,
     CrudResult,
 };
-use crate::wire::graph::{CommunityWireBody, FactWireBody, ResolutionResultWireBody};
+use crate::wire::graph::{
+    decode_create_fact_request, encode_create_fact_error, encode_create_fact_response_with_token,
+    CommunityWireBody, FactWireBody, ResolutionResultWireBody,
+};
 use crate::{
     decode_override_request, encode_override_error, encode_override_response_with_token,
     override_result_value, CrudMethod, DeclareCommunityOptions, DocState, DocumentId,
@@ -123,6 +126,10 @@ pub fn handle(store: &RelateStore, verb: &str, path_and_query: &str, body: &str)
         ("GET", "/changes") => changes_response(store, query.unwrap_or("")),
         ("GET", "/engine/status") => status_response(store),
         ("POST", "/engine/maintenance") => maintenance_response(store),
+        // **ER-01W W1** — the fact create route (`createFact`). Its own decoder
+        // and its own token-carrying response; it is not an `OverrideMethod`
+        // (the A2 family stays the four §2.2 rows).
+        ("POST", "/graph/facts") => create_fact_response(store, body),
         (
             "POST",
             "/graph/communities"
@@ -551,6 +558,57 @@ fn handle_override(store: &RelateStore, body: &str) -> WireResponse {
                 status,
                 content_type: JSON,
                 body: env.to_json().unwrap_or_default(),
+            }
+        }
+    }
+}
+
+/// **ER-01W W1** — the lib dispatcher's `POST /graph/facts` arm: the same
+/// decode, the same transactional store call, and the same E1 item projection
+/// the bin handler serves.
+fn create_fact_response(store: &RelateStore, body: &str) -> WireResponse {
+    let env = match Envelope::from_json(body) {
+        Ok(env) => env,
+        Err(e) => return decode_error(&e),
+    };
+    let args = match decode_create_fact_request(&env) {
+        Ok(args) => args,
+        Err(e) => return decode_error(&e),
+    };
+    let citations = args.citation_pairs();
+    let authorship = crate::Authorship::from(args.authorship);
+    match store.create_fact_changed(
+        &args.wiki_id,
+        &args.document_id,
+        &args.fact_key,
+        &args.value,
+        &citations,
+        &authorship,
+    ) {
+        Ok((fact, seq)) => {
+            let cited = crate::facts::citation_documents(std::slice::from_ref(&fact));
+            match store.wiki_ids_for_documents(&cited) {
+                Ok(cited_wikis) => {
+                    let view = crate::facts::project_fact(&args.wiki_id, &cited_wikis, &fact);
+                    let payload =
+                        encode_create_fact_response_with_token(override_result_value(&view), seq);
+                    WireResponse {
+                        status: 200,
+                        content_type: JSON,
+                        body: payload.to_json().unwrap_or_default(),
+                    }
+                }
+                Err(e) => store_error_response(&spike_store_error(e)),
+            }
+        }
+        Err(e) => {
+            let store_err = spike_store_error(e);
+            let (status, _) = crate::server_status(&store_err).unwrap_or((500, "engine_error"));
+            let payload = encode_create_fact_error(store_err);
+            WireResponse {
+                status,
+                content_type: JSON,
+                body: payload.to_json().unwrap_or_default(),
             }
         }
     }

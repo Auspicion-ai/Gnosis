@@ -99,8 +99,13 @@ const ONTOLOGY_CONSTRAINT_ROWS: [&str; 1] = ["POST /ontology/constraints"];
 const ONTOLOGY_INSTANCE_ROWS: [&str; 2] = ["GET /ontology/instances", "POST /ontology/instances"];
 
 /// **ER-01 E1 (2026-12-16)** — the two fact **read** rows, appended after the
-/// ontology family (29/30). No fact writer is a row.
+/// ontology family (29/30).
 const FACT_READ_ROWS: [&str; 2] = ["GET /wikis/:id/facts", "GET /wikis/:id/facts/:fact_key"];
+
+/// **ER-01W W1 (2026-12-16)** — the fact **create** row, appended after the two
+/// reads (31). It is a fifth `/graph/*` row but **not** an A2 `OverrideMethod`
+/// row (`OVERRIDE_ENDPOINTS` stays four).
+const FACT_WRITE_ROWS: [&str; 1] = ["POST /graph/facts"];
 
 fn a(source: AuthorshipSource, authority: Authority) -> Authorship {
     Authorship { source, authority }
@@ -223,9 +228,9 @@ fn a2g01_route_bijection_carries_the_21_pinned_rows_with_the_four_appended() {
     let table = route_bijection();
     assert_eq!(
         table.len(),
-        30,
-        "§2.3 / O4 / ER-01 E1: route_bijection() carries 17 + 4 + 1 + 1 + 1 + 1 + 1 + 2 + 2 = 30 \
-         rows (the pre-unit 27 is the dated record)"
+        31,
+        "§2.3 / O4 / ER-01 E1 / ER-01W W1: route_bijection() carries 17 + 4 + 1 + 1 + 1 + 1 + \
+         1 + 2 + 2 + 1 = 31 rows (the pre-unit 27 is the dated record)"
     );
 
     let rows: Vec<&str> = table.iter().map(|(p, _)| *p).collect();
@@ -260,8 +265,8 @@ fn a2g01_route_bijection_carries_the_21_pinned_rows_with_the_four_appended() {
     sorted_rows.dedup();
     assert_eq!(
         sorted_rows.len(),
-        30,
-        "§13.1 P-IM-38 / O4 / ER-01 E1: the table's rows stay pairwise distinct"
+        31,
+        "§13.1 P-IM-38 / O4 / ER-01 E1 / ER-01W W1: the table's rows stay pairwise distinct"
     );
 
     let mut sorted_handlers = handlers.clone();
@@ -269,7 +274,7 @@ fn a2g01_route_bijection_carries_the_21_pinned_rows_with_the_four_appended() {
     sorted_handlers.dedup();
     assert_eq!(
         sorted_handlers.len(),
-        30,
+        31,
         "§2.2 note 2: every handler is reachable by exactly one path — the handler bijection \
          (§2.2's four rows may not share one generic handler)"
     );
@@ -296,11 +301,13 @@ fn a2g02_route_surface_is_closed_at_the_pinned_paths() {
     expected.extend(ONTOLOGY_CONSTRAINT_ROWS.iter().map(|p| (*p).to_string()));
     expected.extend(ONTOLOGY_INSTANCE_ROWS.iter().map(|p| (*p).to_string()));
     expected.extend(FACT_READ_ROWS.iter().map(|p| (*p).to_string()));
+    expected.extend(FACT_WRITE_ROWS.iter().map(|p| (*p).to_string()));
     expected.sort();
     assert_eq!(
         expected.len(),
-        30,
-        "§2.3 / O4 / ER-01 E1: 11 + 3 + 3 + 4 + 1 + 1 + 1 + 1 + 1 + 2 + 2 = 30 pinned paths"
+        31,
+        "§2.3 / O4 / ER-01 E1 / ER-01W W1: 11 + 3 + 3 + 4 + 1 + 1 + 1 + 1 + 1 + 2 + 2 + 1 = 31 \
+         pinned paths"
     );
 
     let mut actual: Vec<String> = route_rows().iter().map(|p| (*p).to_string()).collect();
@@ -308,9 +315,9 @@ fn a2g02_route_surface_is_closed_at_the_pinned_paths() {
 
     assert_eq!(
         actual, expected,
-        "§13.1 P-IM-43: the table's path set equals the pinned 22-path set exactly — no extra, \
-         no missing (a read route, an excluded-override route or a fact-writing route would be an \
-         extra path)"
+        "§13.1 P-IM-43: the table's path set equals the pinned 31-path set exactly — no extra, \
+         no missing (a read route or an excluded-override route would be an extra path; \
+         ER-01W W1's createFact row is pinned)"
     );
 
     // §13.1 P-IM-43's named negatives: no pagination/snapshot/revision surface rides a row.

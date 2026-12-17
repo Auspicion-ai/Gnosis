@@ -50,9 +50,10 @@ use gnosis::ontology::{
     OntologyValueType,
 };
 use gnosis::wire::graph::{
-    decode_override_request, encode_override_error, encode_override_response_with_token,
-    override_result_value, CommunityWireBody, FactWireBody, OverrideMethod, OverrideRequestArgs,
-    ResolutionResultWireBody,
+    decode_create_fact_request, decode_override_request, encode_create_fact_error,
+    encode_create_fact_response_with_token, encode_override_error,
+    encode_override_response_with_token, override_result_value, CommunityWireBody, FactWireBody,
+    OverrideMethod, OverrideRequestArgs, ResolutionResultWireBody,
 };
 use gnosis::wire::ontology::{
     decode_ontology_request, encode_ontology_applied, encode_ontology_error, encode_ontology_noop,
@@ -1354,6 +1355,76 @@ async fn get_fact_handler(
     }
 }
 
+/// **ER-01W W1** — `POST /graph/facts`, the C-3-compliant fact **create**.
+///
+/// `payload.method = "createFact"`; `args = {caller, wikiId, documentId,
+/// factKey, value, citations:[{documentId,nodeId}], authorship:{source,
+/// authority}}`. `caller` and the A1 `authorship` are required (`400
+/// invalid_envelope` otherwise). The store call folds the fact and its
+/// `:Change` row (`kind: create_fact`) into **one** transaction; the returned
+/// sequence is the route's `commitToken`.
+///
+/// On success the `result` is the **E1 FactView** (the same projection both
+/// read routes serve), `resultVersion` is 2, and `commitToken` is the decimal
+/// `:Change.seq` (the feed cursor). A refusal — 404 `wiki_not_found`/
+/// `document_not_found`, 400 `validation_error`, 409 `conflict`, the mapped
+/// 503 — never carries a token (decision 2).
+async fn create_fact_handler(State(store): State<AppState>, body: String) -> Response {
+    let env = match Envelope::from_json(&body) {
+        Ok(env) => env,
+        Err(e) => return decode_error_response(&e),
+    };
+    let args = match decode_create_fact_request(&env) {
+        Ok(args) => args,
+        Err(e) => return decode_error_response(&e),
+    };
+    let citations = args.citation_pairs();
+    let authorship: gnosis::Authorship = args.authorship.into();
+    match store
+        .create_fact_changed(
+            &args.wiki_id,
+            &args.document_id,
+            &args.fact_key,
+            &args.value,
+            &citations,
+            &authorship,
+        )
+        .await
+    {
+        Ok((fact, seq)) => {
+            // The response body is the E1 read's item projection, built from the
+            // just-committed fact (never a second fact read): the same batched
+            // citation-wiki lookup and the same pure projection.
+            let cited = gnosis::facts::citation_documents(std::slice::from_ref(&fact));
+            match store.wiki_ids_for_documents(&cited).await {
+                Ok(cited_wikis) => {
+                    let view = gnosis::facts::project_fact(&args.wiki_id, &cited_wikis, &fact);
+                    let result = override_result_value(&view);
+                    (
+                        StatusCode::OK,
+                        Json(encode_create_fact_response_with_token(result, seq)),
+                    )
+                        .into_response()
+                }
+                Err(e) => create_fact_error_response(&e),
+            }
+        }
+        Err(e) => create_fact_error_response(&e),
+    }
+}
+
+/// The `createFact` refusal envelope: the same `{method, error: {code,
+/// message}}` payload the A2 family renders, with the §11 status. No token.
+fn create_fact_error_response(e: &StoreError) -> Response {
+    let (status, _) = server_status(e).unwrap_or((500, ""));
+    let env = encode_create_fact_error(e.clone());
+    (
+        StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+        Json(env),
+    )
+        .into_response()
+}
+
 fn router(store: Arc<Store>) -> Router {
     Router::new()
         .route("/rag/query", post(rag_query_handler))
@@ -1433,6 +1504,12 @@ fn router(store: Arc<Store>) -> Router {
         // rows 29/30). GET-only, each with its own distinct handler.
         .route("/wikis/:id/facts", get(list_facts_handler))
         .route("/wikis/:id/facts/:fact_key", get(get_fact_handler))
+        // ER-01W W1 — the fact **create** route, APPENDED as the 28th
+        // registration so no pre-growth registration moves (`route_bijection()`
+        // row 31). POST-only, its own distinct handler; the fact and its
+        // `:Change` row commit in one transaction and the row's `seq` is the
+        // response's decimal commit stamp.
+        .route("/graph/facts", post(create_fact_handler))
         .with_state(store)
 }
 

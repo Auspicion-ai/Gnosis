@@ -127,3 +127,150 @@ that the engine's write latency is implicated.
 **APPROVE-WITH-CONDITIONS.** The in-process capability is complete, the route is a
 thin, C-3-compliant wrapper, and the `create_fact` kind is already reserved. W1's
 acceptance criteria are §3–§5; **no unit's code is authorized by this record.**
+
+## 10. W1 landed (2026-12-16)
+
+**Status: LANDED-GREEN.** The user's go-ahead for W1 was given; §3–§5 are the
+acceptance criteria and §8's decisions are in force. This section is the landed
+shape, not a proposal: no decision moved.
+
+### 10.1 What landed
+
+- **Store (C-3).** `RelateStore::create_fact_changed` runs one explicit
+  transaction: `begin` → the duplicate `MATCH` → `CREATE (f:Fact …)` → the
+  `:Change` row (`kind: create_fact`, `wikiId` = the wiki, `nodeIds` =
+  `[fact-<factKey>]`, no edges, the ISO timestamp) → `commit`. It returns
+  `(Fact, u64)` where the `u64` is the row's own `seq`; the plain
+  `create_fact` keeps its single-commit shape and returns the `Fact` alone
+  (`create_fact_inner` is the shared body). **The home `documentId` is now
+  checked in the store** (`doc_wiki_of` → `DocumentNotFound`), so the
+  in-process and wire paths agree; the check is the one new validation (review
+  §6). Key/value non-empty, ≥ 1 citation, each citation resolving, and the
+  unique `(wikiId, factKey)` → `ConflictError` are unchanged.
+- **The route (row 31).** `POST /graph/facts` with
+  `payload.method = "createFact"` and
+  `args = {caller, wikiId, documentId, factKey, value,
+  citations:[{documentId,nodeId}], authorship:{source,authority}}`.
+  `caller` and `authorship` are required; a missing `caller`, a missing or
+  malformed `authorship`, an unknown `source`/`authority` token or a
+  wrongly-typed citation is transport **400 `invalid_envelope`** (the A2
+  decoder's rule, reused through the same `OverrideAuthorship` type); an
+  unknown method token is **422 `unknown_method`**. The route is its **own**
+  family member (`CREATE_FACT_METHOD` + its own args/response codec in
+  `src/wire/graph.rs`): `OverrideMethod`/`OVERRIDE_ENDPOINTS` stay the four
+  §2.2 rows, so the A2 family's closed cardinality is unmoved.
+- **The response.** On the applied create: `{"method":"createFact",
+  "resultVersion":2,"result":<the E1 FactView>,"commitToken":"<decimal>"}`.
+  The `result` is the **same projection both fact reads serve**
+  (`fact_key, document_id, node_id, value,
+  citations:[{document_id,node_id,wiki_id,cross_wiki}], updated_at,
+  authorship`), built from the just-committed fact through the same batched
+  citation-wiki lookup and the same pure projection — never a second fact read.
+  `commitToken` is the `:Change.seq` (== the feed cursor) and appears **only
+  on an applied create** (decision 2).
+- **Refusals, and what they carry.** 404 `wiki_not_found`; 404 for an unknown
+  home document via the landed `DocumentNotFound` row, whose wire code is
+  **`not_found`** (the §11 code table's 24 rows are unchanged; there is no
+  `document_not_found` code in it — the ER-01 `fact_not_found` row is the
+  distinct one); 400 `validation_error` (empty key/value, empty citations, an
+  unresolved citation); 409 `conflict` (duplicate `(wikiId, factKey)`, and a
+  relate commit conflict mapped through the shared adapter mapping); 503 as
+  mapped. **No refusal carries a `commitToken`.**
+- **The lib dispatcher.** `src/relate/wire.rs`'s `POST /graph/facts` arm is the
+  same decode → store call → projection, so the adapter's own transport and the
+  bin serve one shape.
+
+### 10.2 The C-3 evidence
+
+The new target asserts, and the implementation is, the following:
+
+- the token equals `store.change_cursor()` (`token == :Change.seq == the feed
+  cursor`), `changes_since(token - 1)` yields exactly the one `create_fact`
+  row, `changes_since(token)` is empty, and the row's `wikiId`/`nodeIds`/
+  `edgeIds` are the wiki, `["fact-<key>"]` and `[]`;
+- `store.fail_next_commit_for_test()` makes `create_fact_changed` refuse with
+  the fenced-handle `Storage` class, and **no fact and no change row remain**
+  (`get_fact` is `DocumentNotFound`; `changes_since(0)` is empty; the change
+  head did not move) — the row genuinely shares the create's transaction;
+- the live scenario reads the same row from `GET /changes?since=<prior>` and
+  finds its frame cursor equal to the response's token.
+
+### 10.3 Tests
+
+New target `tests/er01_fact_write_surface.rs` (8 cells):
+
+1. `create_fact_changed_commits_the_fact_and_its_change_row_together` — the
+   transaction, the row fields, `token == cursor`, the persisted fact.
+2. `forced_commit_failure_leaves_no_fact_and_no_change_row` — the rollback.
+3. `a_missing_home_document_is_document_not_found_on_both_store_paths` — the
+   in-process and change-aware paths agree.
+4. `wire_create_returns_the_e1_view_and_a_decimal_token` — the codec, the E1
+   view (citations with `wiki_id`/`cross_wiki`, authorship), the reverse/home
+   filters, and the `/changes` frame.
+5. `wire_duplicate_is_conflict_without_a_token`.
+6. `wire_create_refusals_are_the_pinned_statuses_and_never_carry_a_token` — the
+   eight refusal forms (400/404 matrix, `invalid_envelope` for the missing
+   `caller`/`authorship`/unknown token) and `change_cursor() == 0` after them.
+7. `token_less_create_is_401` — the live transport layer.
+8. `live_create_round_trips_through_both_reads_and_the_change_feed` — the
+   end-to-end live scenario: create over the route, both E1 read routes, the
+   home and both reverse filters, the `create_fact` frame with `cursor ==
+   token`, the token-less duplicate 409, and the two 404s.
+
+### 10.4 Count and census moves (same unit)
+
+| site | before | after |
+| --- | --- | --- |
+| `route_bijection()` | 30 | **31** |
+| live `router()` registrations | 27 | **28** |
+| distinct route paths | 26 | **27** |
+| non-exempt rows (AUTH/props-AUTH) | 29 | **30** |
+| §11 wire-code rows / `code_table()` / `StoreError` variants | 24 | **24** (unmoved) |
+| `ENGINE_ENDPOINTS` | 11 | **11** (unmoved) |
+| A2 `OVERRIDE_ENDPOINTS` / `OverrideMethod` | 4 / 4 | **4 / 4** (unmoved) |
+
+The moved census cells: `tests/a2_override_routes_conformance.rs` (the
+in-force total and pinned roster, the wrong-verb split 405 count 15 → 16, the
+`/graph/*` set — §2.2's four plus W1's row — and the removal of `create_fact`
+from the fact-writer negative while the two remaining writers stay excluded);
+`tests/props_a2.rs` (`IN_FORCE_ROWS`, P-IM-43's pinned roster and negatives,
+P-TP-9's row-count needles 30/`17 + 13` → 31/`17 + 14`);
+`tests/auth_transport_conformance.rs` (TOTAL_ROWS 30 → 31, NON_EXEMPT_ROWS
+29 → 30, ROUTER_ROUTE_CALLS 27 → 28, DISTINCT_PATHS 26 → 27, the tenth
+request-encoding class, P-IM-44 executed 67 → 69, P-IM-48 62 → 64, the fifth
+`/graph/*` wrong-verb row); `tests/props_auth.rs` (the same totals, the caps
+`67/62 ⇒ 69/64`, `Σ caps 384 ⇒ 388`, executed total `223 ⇒ 227`);
+`tests/blind_a2_override_routes_greens.rs` (g01/g02's 30 → 31 counts and the
+appended path); `tests/blind_auth_transport_greens.rs` (autg17/autg18's
+31 rows / 27 paths / 28 registrations / 30 non-exempt);
+`tests/blind_p2_gnosis_server_greens.rs`; `tests/gnosis_server_conformance.rs`;
+`tests/ontology_surface_conformance.rs` (the reserved 22 + 9 roster and the
+appended rows 29–31); `tests/ontology_live.rs` (28 registrations / 31 rows);
+`tests/props_gnosis_server.rs` (the reconciled census).
+
+### 10.5 Verification
+
+- Full suite: **982 passed / 0 failed / 3 ignored** on 66 result lines (was
+  **974 / 0 / 3** on 65; the delta is the **8** new cells in one new target) —
+  `CARGO_BUILD_JOBS=2`, `--test-threads=1`.
+- Moved targets (`scripts/test-relate.sh`'s 16): **304 / 0 / 1**, unchanged.
+- `cargo build`, `cargo clippy --all-targets`, `cargo fmt --check`: green (the
+  one `too_many_arguments` on the shared inner body is `#[allow]`ed, the
+  file-local precedent in `src/relate/port.rs`).
+- No leftover process: the live cells' `ServerGuard` kills and waits its child
+  on drop.
+
+### 10.6 What remains
+
+- **The other fact mutations stay lib-only.** No `updateFact`/`deleteFact`
+  route, no `Cites` edge, and no change row for `update_fact`/
+  `propose_candidate_fact`/the other fact methods — W1 adds none (item 6).
+- **E3** stays parked on its trigger: a reproducible crossing of the stated
+  reverse-scan ceiling or a consumer report; then the derived `Cites` edge
+  and/or fact change rows (option B).
+- **The canonical `createFact` amendment** is filed upstream in
+  `docs/HANDOFF.md` (the wire write shape, the required home, the `create_fact`
+  token, and the still-unrouted update/delete).
+- **Unchanged residuals:** `ER-01-WATERMARK-CHURN`, no `/changes` schema change
+  (the `create_fact` kind was already in the closed vocabulary), no second
+  writer, and the E1 read semantics are byte-unchanged.
