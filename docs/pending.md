@@ -294,3 +294,30 @@ user-authorized golden move landed (`"the configured embedding provider is
 unreachable"`), so all six items are now closed (1 by U10, 2 by U11, 3 by U9,
 4 by U8, 5–6 by U9). The `OPEN` word in the heading above is kept as the row's
 dated record. The cutover record is `docs/specs/relate-cutover-spec.md` §23.**)*
+
+## `A2-ADVERSARIAL-FOLLOWUPS` — DEFERRED to the batched-commits revisit (2026-12-17)
+
+The adversarial review of the ontology + fact surfaces
+(`docs/specs/ontology-facts-adversarial-report.md`) found 0 CRITICAL / 3 HIGH /
+4 MED / 9 LOW. The user took the two proposed rules as recommended and deferred
+their implementation to the batched-commits revisit:
+
+- **H2 = cascade** — annotations follow their home document on delete/rewrite,
+  with immediate status revalidation (no orphan window, no green `valid:false`).
+- **H3 = refuse** — `updateDocument` refuses (`DocumentInUse`/409) when a
+  committed fact's citation **or home** would be removed; the fact update route
+  re-points first.
+- **H1** (required-property declaration locking instance writes) — validate-first
+  + immediate status revalidation, scheduled with R1.
+
+Also deferred: **R3/A1b** (entity-scoped annotation labels, so a same-named node
+and relationship type have independent native constraints; the shared
+`Ont_<type>` label over-refuses cross-entity values and the owner's hard-remove
+drops the survivor's backstop), **R4** (fact home wiki must equal `wikiId`),
+**R5** (fact mutation responses do no post-commit fallible work), **R6** (wire
+casing/`doc_in_use`), **R7** (`precondition:"0"`, total page, N+1 benches), and
+**R8** (the blind set + property register over the 33 candidate invariants in the
+report's §3).
+
+**Trigger:** the batched-commits revisit; do not land R1/R2 piecemeal ahead of it.
+The A1 fix and the report are on `fix/ontology-constraint-entity` (`e34977e`).

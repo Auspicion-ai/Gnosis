@@ -857,3 +857,20 @@ percent-encoding works live — and is not a finding); H1 is the one **passing**
 cell among the findings, because its assertion deliberately pins the bug (it
 asserts the 503 lockout). The other two passing cells are the genuine held
 results (the rename refusal and the grammar-limit constraint).
+
+## 6. Decisions (2026-12-17) — chosen, deferred to the batched-commits revisit
+
+The user took both proposed rules **as recommended** and **deferred their
+implementation** to the batched-commits revisit (the document/registry commit
+paths are the same code the batching work will touch):
+
+| Finding | Decision | Status |
+| --- | --- | --- |
+| **H2** — annotations orphaned by a document delete/rewrite | **A. Cascade**: annotations follow their home document (delete/rewrite remove them), with immediate status revalidation | **DECIDED — DEFERRED** to the batched-commits revisit |
+| **H3** — a rewrite dangling a committed fact's citations/home | **A. Refuse**: `updateDocument` refuses (`DocumentInUse`/409) when a committed fact's citation **or home** is among the removed nodes; the fact update route is the remedy | **DECIDED — DEFERRED** to the batched-commits revisit |
+| **H1** — a required-property declaration locking the write path | validate-first (400 when existing instances cannot satisfy it) + immediate status revalidation (no choice was offered; it is the R1 rule) | **SCHEDULED with R1 — DEFERRED** to the batched-commits revisit |
+
+The rest of the order (R3 A1b entity-scoped labels; R4 fact home wiki; R5
+response atomicity; R6 wire conformance; R7 edge hardening; R8 blind+PBT) remains
+as recommended in §5, unscheduled until then. The findings are not withdrawn; the
+report stays the record and no code changed in this pass.
