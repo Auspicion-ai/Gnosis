@@ -295,12 +295,13 @@ unreachable"`), so all six items are now closed (1 by U10, 2 by U11, 3 by U9,
 4 by U8, 5–6 by U9). The `OPEN` word in the heading above is kept as the row's
 dated record. The cutover record is `docs/specs/relate-cutover-spec.md` §23.**)*
 
-## `A2-ADVERSARIAL-FOLLOWUPS` — DEFERRED to the batched-commits revisit (2026-12-17)
+## `A2-ADVERSARIAL-FOLLOWUPS` — R1/R2 IN FORCE (2026-12-17); the rest future
 
 The adversarial review of the ontology + fact surfaces
 (`docs/specs/ontology-facts-adversarial-report.md`) found 0 CRITICAL / 3 HIGH /
-4 MED / 9 LOW. The user took the two proposed rules as recommended and deferred
-their implementation to the batched-commits revisit:
+4 MED / 9 LOW. The user took the two proposed rules as recommended **as the
+current version** (the fixes land now; the batched-commits revisit is a future
+update):
 
 - **H2 = cascade** — annotations follow their home document on delete/rewrite,
   with immediate status revalidation (no orphan window, no green `valid:false`).
@@ -319,5 +320,8 @@ casing/`doc_in_use`), **R7** (`precondition:"0"`, total page, N+1 benches), and
 **R8** (the blind set + property register over the 33 candidate invariants in the
 report's §3).
 
-**Trigger:** the batched-commits revisit; do not land R1/R2 piecemeal ahead of it.
-The A1 fix and the report are on `fix/ontology-constraint-entity` (`e34977e`).
+**In force now:** H2 (cascade the annotations), H3 (refuse a rewrite that would
+dangle a committed fact), H1 (validate-first + immediate status revalidation) —
+implemented by R1/R2 on `fix/a2-integrity`. **Future:** R3–R8 and the
+batched-commits revisit. The A1 fix and the report are on
+`fix/ontology-constraint-entity` (`e34977e`).
