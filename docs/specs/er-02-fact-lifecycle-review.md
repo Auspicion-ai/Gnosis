@@ -108,7 +108,7 @@ POST /graph/facts/:fact_key/delete     (row 33) {caller, precondition?}
 | 2 | **Mark broken**: deleting a fact that a reference node targets is allowed; the consistency report marks the reference BROKEN (no refusal). |
 | 3 | **The stored `last_seq` precondition** (C4): the Fact carries its latest change sequence; update/delete accept an optional decimal `precondition`; a mismatch is 409 `conflict`. |
 | 5 | **The retired `FactView`** is the delete response (the last projection before removal). |
-| 4 | Elaborated in §7.1; the user's pick is still open. |
+| 4 | **Option A**: `delete_document(D)` refuses (`DocumentInUse`) when a committed fact's **home** is in D as well as on citations; `P-SM-4`'s text is amended to “cites **or homes**”, and the W4 fact delete is the mitigation. |
 
 ### 7.1 The home-document deletion question (4)
 
