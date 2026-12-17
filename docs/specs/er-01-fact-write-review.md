@@ -112,14 +112,15 @@ shell-side fix (a shorter window or a single retry inside the gate) belongs to
 the downstream project; this repo proposes no engine change absent a measurement
 that the engine's write latency is implicated.
 
-## 8. Open questions
+## 8. Open questions — RESOLVED (2026-12-16)
 
-1. Route naming: `POST /graph/facts` (sibling to `/graph/facts/merge`, recommended)
-   or a new `/facts` family?
-2. Does the response include the `commitToken` only on the applied write (the
-   create is never idempotent; a duplicate is 409) — confirm.
-3. Should the home `documentId` be optional (a wiki-level fact) in a later unit,
-   or required in v1 (recommended: required)?
+| # | Decision |
+| --- | --- |
+| 1 | **`POST /graph/facts`** (row 31, the sibling of `/graph/facts/merge`). |
+| 2 | **`commitToken` only on the applied create**; a duplicate is `409 conflict` and never carries a token. |
+| 3 | **The home `documentId` is required in v1** (404 `document_not_found` when absent/unknown); a wiki-level fact is a later unit at most. |
+
+**W1 is authorized by the user's go-ahead.** Its acceptance criteria are §3–§5.
 
 ## 9. Verdict
 
