@@ -284,11 +284,14 @@ const AUTHPTP10: u64 = 0x4155_5448_5054_5031; // "AUTHPTP1" + '0' = "AUTHPTP10" 
 /// (`P-IM-44`) and `46 ⇒ 48 ⇒ 50` (`P-IM-48`). The four unmoved terms stay
 /// `40, 45, 75, 40, 55`, and the layer's `Σ caps` is **`360`** (`≤ 400`, every
 /// executed `≤` its own cap). The superseded vectors are the dated record.
-const B_AUTH_IM44: u32 = 67;
+/// **ER-01W W1 (2026-12-16):** the fact create row adds `+2` to the same two
+/// matrix terms; the caps move `67 ⇒ 69` and `62 ⇒ 64` (the executed counts
+/// move with them).
+const B_AUTH_IM44: u32 = 69;
 const B_AUTH_IM45: u32 = 40;
 const B_AUTH_IM46: u32 = 45;
 const B_AUTH_IM47: u32 = 75;
-const B_AUTH_IM48: u32 = 62;
+const B_AUTH_IM48: u32 = 64;
 const B_AUTH_SM12: u32 = 40;
 const B_AUTH_TP10: u32 = 55;
 
@@ -314,11 +317,11 @@ const B_AUTH_TP10: u32 = 55;
 /// 50`), and the caps they are measured against move with them (see the cap
 /// constants above). The five other terms are unmoved, so the layer's executed
 /// total is `199` against `Σ caps = 360`.
-const AUTH_EXECUTED_IM44: u32 = 67;
+const AUTH_EXECUTED_IM44: u32 = 69;
 const AUTH_EXECUTED_IM45: u32 = 35;
 const AUTH_EXECUTED_IM46: u32 = 8;
 const AUTH_EXECUTED_IM47: u32 = 12;
-const AUTH_EXECUTED_IM48: u32 = 62;
+const AUTH_EXECUTED_IM48: u32 = 64;
 const AUTH_EXECUTED_SM12: u32 = 26;
 const AUTH_EXECUTED_TP10: u32 = 13;
 
@@ -332,13 +335,13 @@ const AUTH_EXECUTED_TP10: u32 = 13;
 /// (O2's `POST /ontology/types`) — so the total moves `191 ⇒ 195 ⇒ 199`
 /// (`+2 +2` each time). The superseded `53 + 35 + 8 + 12 + 48 + 26 + 13 = 195`
 /// reading is kept immediately above as the dated record.
-const AUTH_EXECUTED_TOTAL: u32 = 223;
+const AUTH_EXECUTED_TOTAL: u32 = 227;
 
 /// The layer's cap total (§13.2's own arithmetic):
 /// `55 + 40 + 45 + 75 + 50 + 40 + 55 = 360`, `≤ 400`, max `75 ≤ 100`.
 /// **O1/O2** move the two matrix rows' caps `+2` each landing
 /// (`352 ⇒ 356 ⇒ 360`); the previous values are kept as the dated record.
-const AUTH_CAP_TOTAL: u32 = 384;
+const AUTH_CAP_TOTAL: u32 = 388;
 
 /// The seven `strat:` ids, in the register table's row order (§13.3: pairwise
 /// distinct; §13.1: each sits in its own column cell).
@@ -437,19 +440,19 @@ const TOKEN_BYTES: usize = 32;
 /// §4.2 — total rows / non-exempt rows (`24 − 1 = 23`). **O1
 /// (`ONTOLOGY-SURFACE`, 2026-12-11)** appended `GET /ontology`; **O2** appended
 /// `POST /ontology/types`; the pre-unit `23 / 22` reading is the dated record.
-const TOTAL_ROWS: usize = 30;
-const NON_EXEMPT_ROWS: usize = 29;
+const TOTAL_ROWS: usize = 31;
+const NON_EXEMPT_ROWS: usize = 30;
 
 /// §2.1/§15 — the live `router()`'s `.route(` call count; **O1** appended the
 /// 20th registration (`GET /ontology`) and **O2** the 21st (`POST
 /// /ontology/types`).
-const ROUTER_ROUTE_CALLS: usize = 27;
+const ROUTER_ROUTE_CALLS: usize = 28;
 
 /// §2.2 — the **path-set** property of the 24-row table (`A-2`): the table's
 /// tuple is `("VERB /path", "handler")`, so the PATH must be bound out of the
 /// verb-path cell. **21 distinct paths** over the 24 rows, because three paths
 /// carry two verbs each.
-const DISTINCT_PATHS: usize = 26;
+const DISTINCT_PATHS: usize = 27;
 
 /// The **three** two-verb paths — the whole of the `24 − 21 = 3` difference.
 const TWO_VERB_PATHS: [&str; 4] = [
@@ -1174,10 +1177,10 @@ async fn p_im_44_layer_covers_every_row() {
             );
         }
     }
-    if cases != 58 {
+    if cases != 60 {
         push_cex!(
             cexes,
-            "§13.1 note 2: P-IM-44's matrix must be 58 cases (29 non-exempt rows × 2), \
+            "§13.1 note 2: P-IM-44's matrix must be 60 cases (30 non-exempt rows × 2), \
              measured {cases}"
         );
     }
@@ -1268,7 +1271,7 @@ async fn p_im_44_layer_covers_every_row() {
     if verbs_per_path.len() != DISTINCT_PATHS {
         push_cex!(
             cexes,
-            "§2.2: the 30 rows must carry {DISTINCT_PATHS} DISTINCT PATHS (four paths carry two \
+            "§2.2: the 31 rows must carry {DISTINCT_PATHS} DISTINCT PATHS (four paths carry two \
              verbs each), measured {}",
             verbs_per_path.len()
         );
@@ -3771,7 +3774,7 @@ fn auth_layer_budget_discipline() {
     // CAP AMENDMENT (2026-09-27): `[51, 40, 45, 75, 46, 40, 55]`, the two matrix
     // rows' caps moved `50 ⇒ 51` and `45 ⇒ 46` with their `+2` matrix cases each;
     // the superseded vector `[50, 40, 45, 75, 45, 40, 55]` is the dated record.
-    let pinned_caps: [u32; 7] = [67, 40, 45, 75, 62, 40, 55];
+    let pinned_caps: [u32; 7] = [69, 40, 45, 75, 64, 40, 55];
     for (i, (id, _tag, cap, _executed, _strat)) in rows.iter().enumerate() {
         if *cap != pinned_caps[i] {
             push_cex!(
@@ -3799,11 +3802,11 @@ fn auth_layer_budget_discipline() {
 
     let cap_total: u32 = rows.iter().map(|(_, _, b, _, _)| *b).sum();
     let executed_total: u32 = rows.iter().map(|(_, _, _, e, _)| *e).sum();
-    if cap_total != 384 {
+    if cap_total != 388 {
         push_cex!(
             cexes,
-            "§13.2: the AUTH layer's cap sum {cap_total} drifted from the pinned 384 \
-             (67/40/45/75/62/40/55)"
+            "§13.2: the AUTH layer's cap sum {cap_total} drifted from the pinned 388 \
+             (69/40/45/75/64/40/55)"
         );
     }
     if cap_total > 400 {
@@ -3959,12 +3962,12 @@ fn auth_layer_budget_discipline() {
     // D-D1's `400` plus the p2 side's four units (`400 + 127 + 355 + 310`, asserted
     // at `tests/props_dd1.rs:721-726`), and this layer is no term of it.
     assert_eq!(
-        AUTH_CAP_TOTAL, 384,
-        "§13.2: `AUTH`'s `Σ caps` is `384`, kept OUT of the `1592` binary ledger"
+        AUTH_CAP_TOTAL, 388,
+        "§13.2: `AUTH`'s `Σ caps` is `388`, kept OUT of the `1592` binary ledger"
     );
     assert_ne!(
         AUTH_CAP_TOTAL, 1592,
-        "§13.5 item 3: `AUTH`'s `384` must NOT join the `1592` binary ledger"
+        "§13.5 item 3: `AUTH`'s `388` must NOT join the `1592` binary ledger"
     );
 
     assert!(cexes.is_empty(), "[AUTH-layer] BROKEN: {cexes:?}");

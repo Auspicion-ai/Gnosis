@@ -202,6 +202,60 @@ pub struct MergeFactsArgs {
     pub wiki_id: WikiId,
 }
 
+// ---------------------------------------------------------------------------
+// ER-01W W1 — `createFact` (`POST /graph/facts`, route row 31)
+// ---------------------------------------------------------------------------
+
+/// **ER-01W W1** — the route's `payload.method` token. It is a **separate
+/// discriminator** from [`OverrideMethod`]: `A2`'s family stays the four §2.2
+/// rows (`OVERRIDE_ENDPOINTS`, 4), and this appended write carries its own
+/// token, its own args shape and its own response encoder. The response body
+/// reuses the landed token-carrying envelope shape (`resultVersion: 2`).
+pub const CREATE_FACT_METHOD: &str = "createFact";
+
+/// The route's path in `route_bijection()`'s spelling.
+pub const ENDPOINT_CREATE_FACT: &str = "POST /graph/facts";
+
+/// One citation in `createFact`'s args: the camelCase `{documentId, nodeId}`
+/// pair (the read projection spells the stored pair snake_case).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct CreateFactCitationArgs {
+    #[serde(rename = "documentId")]
+    pub document_id: DocumentId,
+    #[serde(rename = "nodeId")]
+    pub node_id: NodeId,
+}
+
+/// `createFact`'s args (ER-01W §3): `caller` and the A1 `authorship` are
+/// REQUIRED (the A1/A2 precedent); `wikiId` and the home `documentId` are
+/// required in v1; `citations` is the `{documentId, nodeId}` list the store's
+/// create takes.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct CreateFactArgs {
+    /// The shell's credential-shaped identity (decoded, then dropped).
+    pub caller: String,
+    /// The recorded provenance — REQUIRED, never defaulted (A1/A2 §3.2).
+    pub authorship: OverrideAuthorship,
+    #[serde(rename = "wikiId")]
+    pub wiki_id: WikiId,
+    #[serde(rename = "documentId")]
+    pub document_id: DocumentId,
+    #[serde(rename = "factKey")]
+    pub fact_key: String,
+    pub value: String,
+    pub citations: Vec<CreateFactCitationArgs>,
+}
+
+impl CreateFactArgs {
+    /// The store's `(DocumentId, NodeId)` citation pairs, in request order.
+    pub fn citation_pairs(&self) -> Vec<(DocumentId, NodeId)> {
+        self.citations
+            .iter()
+            .map(|c| (c.document_id.clone(), c.node_id.clone()))
+            .collect()
+    }
+}
+
 /// The typed per-method request-args surface (§3.1). `caller` is decoded and
 /// **dropped** here in the same shape the CRUD family uses (the engine takes no
 /// `caller` parameter; §3.5 item 2).
@@ -319,6 +373,43 @@ fn decode_override_args(
     }
 }
 
+/// **ER-01W W1** — decode the `POST /graph/facts` request envelope.
+///
+/// The transport checks are the override decoder's, in the same order
+/// (`schemaVersion`, then `idFormat`, both 400). The method token must be
+/// [`CREATE_FACT_METHOD`]; any other token is the family precedent's
+/// `UnknownMethod` (422), and a missing/non-string token is
+/// `InvalidEnvelope` (400). Every `args` failure — an absent `caller`, an
+/// absent or malformed `authorship`, an unknown `source`/`authority` token, a
+/// missing `wikiId`/`documentId`/`factKey`/`value`/`citations`, a wrongly-typed
+/// citation — is `InvalidEnvelope` (400 `invalid_envelope`). The authorship
+/// type is the **same** `OverrideAuthorship` the A2 family decodes, so the A1
+/// token table is not re-spelled.
+pub fn decode_create_fact_request(env: &Envelope) -> Result<CreateFactArgs, DecodeError> {
+    if env.schema_version != CURRENT_SCHEMA_VERSION {
+        return Err(DecodeError::UnsupportedSchemaVersion(env.schema_version));
+    }
+    if env.id_format != ID_FORMAT_OPAQUE_STRING_V1 {
+        return Err(DecodeError::UnknownIdFormat(env.id_format.clone()));
+    }
+    let payload = env.payload.as_object().ok_or_else(|| {
+        DecodeError::InvalidEnvelope("createFact request payload must be a JSON object".to_string())
+    })?;
+    let method_str = payload
+        .get("method")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| {
+            DecodeError::InvalidEnvelope("createFact request missing string \"method\"".to_string())
+        })?;
+    if method_str != CREATE_FACT_METHOD {
+        return Err(DecodeError::UnknownMethod(method_str.to_string()));
+    }
+    let args = payload.get("args").ok_or_else(|| {
+        DecodeError::InvalidEnvelope("createFact request missing \"args\"".to_string())
+    })?;
+    serde_json::from_value(args.clone()).map_err(|e| DecodeError::InvalidEnvelope(e.to_string()))
+}
+
 // ---------------------------------------------------------------------------
 // Response bodies (§3.4)
 // ---------------------------------------------------------------------------
@@ -423,13 +514,29 @@ pub fn encode_override_response_with_token(
     result: Value,
     token: u64,
 ) -> Envelope {
+    encode_token_response(method.method_str(), result, token)
+}
+
+/// The one payload shape the token-carrying mutating envelope has: the method
+/// token, `resultVersion: RESULT_VERSION_TOKENED`, the result body and the
+/// decimal-string token. Shared by the A2 family and ER-01W W1's `createFact`
+/// so the two cannot drift.
+fn encode_token_response(method: &str, result: Value, token: u64) -> Envelope {
     let payload = serde_json::json!({
-        "method": method.method_str(),
+        "method": method,
         "resultVersion": RESULT_VERSION_TOKENED,
         "result": result,
         "commitToken": token.to_string(),
     });
     Envelope::with_payload(payload)
+}
+
+/// **ER-01W W1** — the `createFact` success envelope: the same token-carrying
+/// shape with the route's own `"createFact"` method token. The token is the
+/// `seq` the store's `create_fact_changed` returned (the `:Change` row's own
+/// cursor), never a store-head re-read.
+pub fn encode_create_fact_response_with_token(result: Value, token: u64) -> Envelope {
+    encode_token_response(CREATE_FACT_METHOD, result, token)
 }
 
 /// Build a §3.4 body [`Value`] from a serializable wire body. Infallible for the
@@ -448,13 +555,26 @@ pub fn encode_override_error<T: Into<crate::store::StoreError>>(
     method: OverrideMethod,
     err: T,
 ) -> Envelope {
-    let err: crate::store::StoreError = err.into();
+    encode_method_error(method.method_str(), err.into())
+}
+
+/// The one `{method, error: {code, message}}` payload the two override-shaped
+/// families render; the code is always `StoreError::wire_code()` (§11), so no
+/// route invents one.
+fn encode_method_error(method: &str, err: crate::store::StoreError) -> Envelope {
     let payload = serde_json::json!({
-        "method": method.method_str(),
+        "method": method,
         "error": {
             "code": err.wire_code(),
             "message": format!("{}", err),
         },
     });
     Envelope::with_payload(payload)
+}
+
+/// **ER-01W W1** — the `createFact` refusal envelope: the same
+/// `{method, error}` payload with the route's own token. A refusal never
+/// carries a `commitToken`.
+pub fn encode_create_fact_error(err: crate::store::StoreError) -> Envelope {
+    encode_method_error(CREATE_FACT_METHOD, err)
 }
