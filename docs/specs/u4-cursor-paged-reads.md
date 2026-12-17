@@ -516,6 +516,16 @@ below**); `nodeIds` (array of strings, possibly empty); `edgeIds` (array of stri
 `propose_candidate_fact`, `re_sync_embed`, `re_derive_community`, `propagate_fact_staleness`,
 `propagate_archived_target`.
 
+***(ER-02 W4 CLOSED-SET AMENDMENT, 2026-12-17 — `20 ⇒ 21`.)*** The fact lifecycle's retire half
+appends one token, **`delete_fact`**: `POST /graph/facts/:fact_key/delete` commits the retired
+`:Fact` row's removal and this `:Change` row in **one** transaction (wiki-scoped, `nodeIds` = the
+retired home node, no edges, `seq` = that route's `commitToken`). The "20" above is that
+sentence's own dated record; in force the set carries **21** tokens. The consumer tolerance below (an
+unknown `kind` is an opaque change, never an error) makes the growth additive for an older
+consumer, and `engine-wire-contract.md` §11's closed set carries the same dated amendment in the
+same unit (`docs/specs/er-02-fact-lifecycle-review.md` §9.5). No other token, no frame field and no
+§11 code row moves.***
+
 - **`kind` is `JournalEntry.op`** — the **same** `&'static str` the append site passes. **No second
   vocabulary, no re-casing, no prefix.**
 - **A consumer MUST tolerate an unknown `kind`** (F11): an unrecognized token does **not** invalidate the

@@ -155,34 +155,57 @@ impl PortStore {
         self.inner.list_wikis().map_err(store_error)
     }
 
+    /// **ER-02 W2 (C1)** — `node_id` is the optional home node (it must resolve
+    /// inside `document_id`; `None` keeps `fact-<fact_key>`).
+    #[allow(clippy::too_many_arguments)]
     pub async fn create_fact(
         &self,
         wiki_id: &WikiId,
         document_id: &DocumentId,
+        node_id: Option<&crate::NodeId>,
         fact_key: &str,
         value: &str,
         citations: &[(DocumentId, crate::NodeId)],
         authorship: &Authorship,
     ) -> Result<Fact, StoreError> {
         self.inner
-            .create_fact(wiki_id, document_id, fact_key, value, citations, authorship)
+            .create_fact(
+                wiki_id,
+                document_id,
+                node_id,
+                fact_key,
+                value,
+                citations,
+                authorship,
+            )
             .map_err(store_error)
     }
 
     /// **ER-01W W1 (C-3)** — the served `createFact`: the fact and its own
     /// `:Change` row commit in one transaction, and the returned `u64` is that
     /// row's sequence (the route's `commitToken`, equal to the feed cursor).
+    /// **ER-02 W2** — the optional home node is the row's `nodeIds` entry.
+    #[allow(clippy::too_many_arguments)]
     pub async fn create_fact_changed(
         &self,
         wiki_id: &WikiId,
         document_id: &DocumentId,
+        node_id: Option<&crate::NodeId>,
         fact_key: &str,
         value: &str,
         citations: &[(DocumentId, crate::NodeId)],
         authorship: &Authorship,
     ) -> Result<(Fact, u64), StoreError> {
         self.inner
-            .create_fact_changed(wiki_id, document_id, fact_key, value, citations, authorship)
+            .create_fact_changed(
+                wiki_id,
+                document_id,
+                node_id,
+                fact_key,
+                value,
+                citations,
+                authorship,
+            )
             .map_err(store_error)
     }
 
@@ -219,6 +242,36 @@ impl PortStore {
     ) -> Result<Fact, StoreError> {
         self.inner
             .update_fact(wiki_id, fact_key, request, authorship)
+            .map_err(store_error)
+    }
+
+    /// **ER-02 W3 (C2/C4/C5)** — the served `updateFact`: the register's rules,
+    /// the stored `last_seq` write and the `update_fact` `:Change` row in one
+    /// transaction; the returned `u64` is the route's `commitToken`.
+    pub async fn update_fact_changed(
+        &self,
+        wiki_id: &WikiId,
+        fact_key: &str,
+        request: &UpdateFactRequest,
+        authorship: &Authorship,
+        precondition: Option<u64>,
+    ) -> Result<(Fact, u64), StoreError> {
+        self.inner
+            .update_fact_changed(wiki_id, fact_key, request, authorship, precondition)
+            .map_err(store_error)
+    }
+
+    /// **ER-02 W4 (C3/C5/C6)** — the served `deleteFact`: the retired fact row
+    /// and the `delete_fact` `:Change` row in one transaction. The `Fact` is the
+    /// retired projection; the `u64` is the route's `commitToken`.
+    pub async fn delete_fact(
+        &self,
+        wiki_id: &WikiId,
+        fact_key: &str,
+        precondition: Option<u64>,
+    ) -> Result<(Fact, u64), StoreError> {
+        self.inner
+            .delete_fact(wiki_id, fact_key, precondition)
             .map_err(store_error)
     }
 
@@ -1177,13 +1230,22 @@ impl RagStore for PortStore {
         &self,
         wiki_id: &WikiId,
         document_id: &DocumentId,
+        node_id: Option<&NodeId>,
         fact_key: &str,
         value: &str,
         citations: &[(DocumentId, NodeId)],
         authorship: &Authorship,
     ) -> Result<Fact, StoreError> {
-        self.create_fact(wiki_id, document_id, fact_key, value, citations, authorship)
-            .await
+        self.create_fact(
+            wiki_id,
+            document_id,
+            node_id,
+            fact_key,
+            value,
+            citations,
+            authorship,
+        )
+        .await
     }
 
     async fn list_facts(

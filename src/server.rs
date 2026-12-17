@@ -217,5 +217,18 @@ pub fn route_bijection() -> &'static [(&'static str, &'static str)] {
         // decimal `commitToken`. `ENGINE_ENDPOINTS` stays **11** and the §11
         // code table stays **24**.
         ("POST /graph/facts", "create_fact_handler"),
+        // **ER-02 W3/W4 (2026-12-17)** — the fact **lifecycle** rows, APPENDED
+        // as rows **32** and **33** so rows 1–31 keep their positions and bytes
+        // (`docs/specs/er-02-fact-lifecycle-review.md` §4, decisions 1/5). Both
+        // are POST-only action routes with their own distinct handlers; the key
+        // is the `:fact_key` path segment and is never a body field. The update
+        // writes its `update_fact` row (an existing kind) and the delete its
+        // **`delete_fact`** row (the closed set's 21st kind); each row's `seq` is
+        // that response's decimal `commitToken`, and a precondition mismatch is
+        // the landed 409 `conflict` with nothing written. `ENGINE_ENDPOINTS`
+        // stays **11**, the §11 code table stays **24**, and the create route's
+        // args gain only the optional `nodeId`.
+        ("POST /graph/facts/:fact_key/update", "update_fact_handler"),
+        ("POST /graph/facts/:fact_key/delete", "delete_fact_handler"),
     ]
 }

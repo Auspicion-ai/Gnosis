@@ -504,3 +504,31 @@ no fact writer, no `Cites` edge, no fact change row and no `/changes` frame; the
 `ENGINE_ENDPOINTS` count stays 11. The engine side is **landed** (the review's
 §12; decisions unchanged). **Layer (RCA-12):** lib + wire + live-HTTP, all
 landed; this ask is a canonical-contract documentation reconcile only.
+
+## Upstream ask — the canonical `createFact` / `updateFact` / `deleteFact` lifecycle (filed 2026-12-17, unit `ER-02` W2–W4)
+
+This section supersedes and extends the **ER-01W** `createFact` ask's row 117
+(kept above as its dated record: it said *"`updateFact`/`proposeCandidateFact`
+remain lib-only for now"*, which the lifecycle unit has since changed for
+`updateFact` and `deleteFact`). **Owner:** the canonical contract's owner (the
+Auspicion Suite top-level repo). **This repo must NOT edit the canonical copy** —
+`docs/specs/gnosis.md` is a copied contract; this is the ask. The engine-side
+pins are `docs/specs/er-02-fact-lifecycle-review.md` §9,
+`docs/specs/engine-wire-contract.md` §14.9 and §11's dated kind-set amendment.
+
+| # | item | owner | the ask |
+| --- | --- | --- | --- |
+| 1 | **`createFact` has no home node** | Auspicion Suite top-level `docs/specs/gnosis.md` | Add the **optional** `nodeId` to `createFact`'s arguments: when present it names the fact's **home node inside `documentId`** and must resolve there (`ValidationError` otherwise); absent, the derived `fact-<factKey>` home stands. State that the home is the fact's location for the impact question (`documentId` + `nodeId`), not a graph node the fact "owns". |
+| 2 | **`updateFact` is stated as an unqualified mutation** | the same | State the register's rules as the canonical contract: the key is the **identity and is never rewritten**; `citations` **replace** the stored array (a re-point is an overwrite, never an append); `value`/`citations` are non-empty and every citation must resolve; `updatedAt` is **non-decreasing** (`max(now, previous)`); the presented `authorship` is recorded verbatim. Add the **optional decimal `precondition`**: it compares to the fact's stored **last change sequence** (`lastSeq`), and a mismatch is the `conflict` refusal with nothing written. |
+| 3 | **`deleteFact` does not exist canonically** | the same | Add `deleteFact(wikiId, factKey, {precondition?})`: it retires the fact (the row and its `delete_fact` change record in one transaction) and returns the **retired projection**. State the reference semantics: deleting a fact that a `reference` node targets is **allowed**, and the consistency report marks the reference **BROKEN** (mark-broken, no refusal, no cascade). |
+| 4 | **The closed change-kind set** | the same | Record **`delete_fact`** as the 21st member of the `/changes` kind vocabulary (with `create_fact`/`update_fact` already members), so a consumer's unknown-kind tolerance has a canonical hook. |
+| 5 | **The home-document delete gate** | the same | Amend the `deleteDocument` precondition: a document is **not deletable** while a committed fact **cites a node in it or is homed in it** (`document_in_use`); `deleteFact` is the documented mitigation. |
+| 6 | **The wire shapes are stated engine-side** | the same | Adopt (or mirror) `docs/specs/engine-wire-contract.md` §14.9: `POST /graph/facts` (`createFact`, + `nodeId?`), `POST /graph/facts/:fact_key/update` (`updateFact`, `{caller, wikiId, value, citations, authorship, precondition?}`) and `POST /graph/facts/:fact_key/delete` (`deleteFact`, `{caller, wikiId, precondition?}`); each returns `resultVersion: 2`, the E1 FactView (the retired one on delete) and the decimal `commitToken` = the change row's `seq` = the feed cursor. |
+
+**What this ask does NOT do:** it moves no canonical line; it adds no engine route
+beyond the landed three (`POST /graph/facts` and the two lifecycle actions), no
+`Cites` edge, no cascade and no second writer; `ENGINE_ENDPOINTS` stays 11 and the
+§11 code table stays 24. The engine side is **landed** (the review's §9).
+**Layer (RCA-12):** lib + wire + live-HTTP, all landed; this ask is a
+canonical-contract documentation reconcile only.
+

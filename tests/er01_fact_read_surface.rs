@@ -127,6 +127,7 @@ async fn create_fact(
         .create_fact(
             wiki,
             &doc.document_id,
+            None,
             key,
             &format!("value of {key}"),
             citations,

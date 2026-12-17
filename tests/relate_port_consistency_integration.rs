@@ -240,6 +240,7 @@ async fn seed_fact(
         .create_fact(
             w,
             &src_doc.document_id,
+            None,
             fact_key,
             value,
             &[(src_doc.document_id.clone(), nid("cite"))],

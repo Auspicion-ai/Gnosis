@@ -180,8 +180,8 @@ const EXEMPT_PATH: &str = "/engine/status";
 /// `POST /ontology/properties` + the two `/ontology/instances` rows; **O4**
 /// inserted `POST /ontology/constraints` (the pre-unit `24 / 23` reading is the
 /// dated record).
-const TOTAL_ROWS: usize = 31;
-const NON_EXEMPT_ROWS: usize = 30;
+const TOTAL_ROWS: usize = 33;
+const NON_EXEMPT_ROWS: usize = 32;
 
 /// §2.1/§2.2/§15 — the live `router()`'s `.route(` call count, **unmoved** by this
 /// unit (the layer is not a route). **A needle pinned at the pre-`A2` `14` would
@@ -191,7 +191,7 @@ const NON_EXEMPT_ROWS: usize = 30;
 /// /ontology/types`); **O3** appends the 22nd–24th (`POST
 /// /ontology/properties`, `GET /ontology/instances`, `POST /ontology/instances`)
 /// so the in-force count is **25**.
-const ROUTER_ROUTE_CALLS: usize = 28;
+const ROUTER_ROUTE_CALLS: usize = 30;
 
 /// §2.2 — the **path-set** property of the 28-row table, spelled as its own
 /// constant because `route_bijection()`'s tuple is `("VERB /path", "handler")`:
@@ -201,7 +201,7 @@ const ROUTER_ROUTE_CALLS: usize = 28;
 /// distinctness and printed a false "21 distinct paths" message.)* **O1** added
 /// `GET /ontology`; **O2** added `POST /ontology/types`; **O3** adds
 /// `POST /ontology/properties` and the two-verb `/ontology/instances` path.
-const DISTINCT_PATHS: usize = 27;
+const DISTINCT_PATHS: usize = 29;
 
 /// The **four** paths that carry two verbs each — the whole of the
 /// `30 − 26 = 4` difference, pinned so the path-set property is checked rather
@@ -213,8 +213,7 @@ const TWO_VERB_PATHS: [&str; 4] = [
     "/wikis",
 ];
 
-/// The five **request-encoding** classes of §2.5, over the twenty-one non-exempt
-/// rows. Each class is covered by the matrix; **both** SSE paths and **both**
+/// The **request-encoding** classes of §2.5, over the non-exempt rows. Each class is covered by the matrix; **both** SSE paths and **both**
 /// paged reads are named here so neither can be dropped silently.
 const CLASS_CRUD_ENVELOPE: usize = 11;
 const CLASS_OVERRIDE_ENVELOPE: usize = 4;
@@ -245,9 +244,11 @@ const CLASS_ONTOLOGY_DECLARE: usize = 4;
 const CLASS_FACT_READ: usize = 2;
 /// **ER-01W W1 (2026-12-16):** the fact create row is a tenth request-encoding
 /// class — a mutating F2-envelope POST with the token-carrying `createFact`
-/// response. **The IDENTITY is:** `11 + 4 + 1 + 2 + 2 + 1 + 2 + 4 + 2 + 1
-/// = 30 == NON_EXEMPT_ROWS`.
-const CLASS_FACT_WRITE: usize = 1;
+/// response. **ER-02 W3/W4 (2026-12-17)** adds the two fact lifecycle POSTs
+/// (`/graph/facts/:fact_key/update|delete`) to it (the same F2-envelope shape),
+/// so **the IDENTITY is:** `11 + 4 + 1 + 2 + 2 + 1 + 2 + 4 + 2 + 3
+/// = 32 == NON_EXEMPT_ROWS`.
+const CLASS_FACT_WRITE: usize = 3;
 
 /// §3.3/§7.3 — the hand-over frame's fixed prefix. The token is the **only**
 /// variable part.
@@ -1154,9 +1155,9 @@ async fn layer_covers_every_non_exempt_row_and_the_boot_order_is_five_moves() {
         );
     }
     assert_eq!(
-        cases, 60,
-        "§13.1 note 2: P-IM-44's matrix is 60 cases (30 non-exempt rows × 2; ER-01W W1 moved \
-         the 29-row table to 30)"
+        cases, 64,
+        "§13.1 note 2: P-IM-44's matrix is 64 cases (32 non-exempt rows × 2; ER-01W W1 moved \
+         the 29-row table to 30, ER-02 W3/W4 to 32)"
     );
 
     // ---- the five classes are each covered, both SSE paths and both paged
@@ -1198,8 +1199,8 @@ async fn layer_covers_every_non_exempt_row_and_the_boot_order_is_five_moves() {
         NON_EXEMPT_ROWS,
         "§2.5 (N5(a)) (`U5-INDEX-AVAILABILITY` / O1 / O2 / O3 / O4 / ER-01 / ER-01W): the ten \
          request-encoding classes must sum to the non-exempt row count — `11 + 4 + 1 + 2 + 2 + 1 \
-         + 2 + 4 + 2 + 1 = 30` once the maintenance, all six ontology rows, ER-01 E1's two fact \
-         reads and ER-01W W1's fact write land"
+         + 2 + 4 + 2 + 3 = 32` once the maintenance, all six ontology rows, ER-01 E1's two fact \
+         reads, ER-01W W1's fact write and ER-02's two fact lifecycle rows land"
     );
 
     // ---- the near-miss spelling corpus (6 cases) --------------------------
@@ -1331,7 +1332,7 @@ async fn layer_covers_every_non_exempt_row_and_the_boot_order_is_five_moves() {
     assert_eq!(
         count_occurrences(router_region, ".route("),
         ROUTER_ROUTE_CALLS,
-        "§2.1/§2.2 (AUTH-R1 F-1): `fn router` declares 27 `.route(` calls for the 30 rows — a \
+        "§2.1/§2.2 (AUTH-R1 F-1): `fn router` declares 30 `.route(` calls for the 33 rows — a \
          needle pinned at the pre-`A2` 14 would pass on the pre-`A2` tree"
     );
     let router_lower = router_region.to_ascii_lowercase();
@@ -1430,11 +1431,12 @@ async fn layer_covers_every_non_exempt_row_and_the_boot_order_is_five_moves() {
         count_occurrences(&bin, "try_from_declared_bytes")
     );
     assert_eq!(
-        cases, 69,
-        "§13.1 note 2: P-IM-44's terms are 60 matrix cases + 1 route-table check + 1 bin source-text \
+        cases, 73,
+        "§13.1 note 2: P-IM-44's terms are 64 matrix cases + 1 route-table check + 1 bin source-text \
          sweep + 1 five-move textual-order check + 6 near-miss spelling cases (the AUTH PBT audit's \
-         owed generator) = 69 — the declared literal moves `55 ⇒ 63 ⇒ 67 ⇒ 69` with the 28 ⇒ 31-row \
-         table (ER-01 E1: `NON_EXEMPT_ROWS` 27 ⇒ 29; ER-01W W1: 29 ⇒ 30, so the matrix is 30 × 2)"
+         owed generator) = 73 — the declared literal moves `55 ⇒ 63 ⇒ 67 ⇒ 69 ⇒ 73` with the \
+         28 ⇒ 33-row table (ER-01 E1: `NON_EXEMPT_ROWS` 27 ⇒ 29; ER-01W W1: 29 ⇒ 30; ER-02 W3/W4: \
+         30 ⇒ 32, so the matrix is 32 × 2)"
     );
     assert_eq!(
         skipped_counter(),
@@ -2802,11 +2804,12 @@ async fn auth_hermetic_seam_default_off_and_one_wrapper() {
          minus 32), {unusable} of them `UnusableToken`"
     );
     assert_eq!(
-        cases, 64,
-        "§13.1 note 2: P-IM-48's terms are 30 OFF-default rows + 30 ON rows + 1 unusable-token arm \
+        cases, 68,
+        "§13.1 note 2: P-IM-48's terms are 32 OFF-default rows + 32 ON rows + 1 unusable-token arm \
          + 1 GENERATED length corpus (the AUTH PBT audit's owed generator) + 1 env-read sweep + \
-         1 signature assertion = 64 — the declared literal moves `50 ⇒ 58 ⇒ 62 ⇒ 64` with the \
-         28 ⇒ 31-row table (ER-01 E1: `NON_EXEMPT_ROWS` 27 ⇒ 29; ER-01W W1: 29 ⇒ 30)"
+         1 signature assertion = 68 — the declared literal moves `50 ⇒ 58 ⇒ 62 ⇒ 64 ⇒ 68` with \
+         the 28 ⇒ 33-row table (ER-01 E1: `NON_EXEMPT_ROWS` 27 ⇒ 29; ER-01W W1: 29 ⇒ 30; \
+         ER-02 W3/W4: 30 ⇒ 32)"
     );
     println!(
         "[P-IM-48] the OFF limb asserts the TEST-OWNED router only (AUTH-R2-5): the lib-level \
@@ -3629,8 +3632,9 @@ async fn wrong_verb_and_unpinned_path_probes_are_401_first() {
         }
     }
     assert_eq!(
-        checked, 5,
-        "§9.2 (vii): the four `POST /graph/…` A2 rows plus ER-01W W1's `POST /graph/facts`"
+        checked, 7,
+        "§9.2 (vii): the four `POST /graph/…` A2 rows, ER-01W W1's `POST /graph/facts` and \
+         ER-02 W3/W4's two fact lifecycle rows"
     );
 
     for path in ["/no-such-route", "/graph/nope"] {

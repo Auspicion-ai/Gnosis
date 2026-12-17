@@ -342,6 +342,7 @@ async fn p_sm1_wiki_cross() {
             .create_fact(
                 &a,
                 &d.document_id,
+                None,
                 &key,
                 value,
                 &[(d.document_id.clone(), nid(node))],
@@ -410,6 +411,7 @@ async fn p_sm1_wiki_cross() {
             .create_fact(
                 &a,
                 &doca.document_id,
+                None,
                 shared,
                 "fromA",
                 &[(doca.document_id.clone(), nid("n1"))],
@@ -421,6 +423,7 @@ async fn p_sm1_wiki_cross() {
             .create_fact(
                 &b,
                 &docb.document_id,
+                None,
                 shared,
                 "fromB",
                 &[(docb.document_id.clone(), nid("m1"))],
@@ -488,6 +491,7 @@ async fn p_sm2_dedup_keys() {
             .create_fact(
                 &w,
                 &doc.document_id,
+                None,
                 &key,
                 &initial,
                 &[(doc.document_id.clone(), nid("n1"))],
@@ -507,6 +511,7 @@ async fn p_sm2_dedup_keys() {
             .create_fact(
                 &w,
                 &doc.document_id,
+                None,
                 &key,
                 &other,
                 &[(doc.document_id.clone(), nid("n2"))],
@@ -601,6 +606,7 @@ async fn p_sm2_dedup_keys() {
             .create_fact(
                 &w,
                 &doc.document_id,
+                None,
                 k1,
                 "a",
                 &[(doc.document_id.clone(), nid("n1"))],
@@ -612,6 +618,7 @@ async fn p_sm2_dedup_keys() {
             .create_fact(
                 &w,
                 &doc.document_id,
+                None,
                 k2,
                 "b",
                 &[(doc.document_id.clone(), nid("n2"))],
@@ -685,7 +692,7 @@ async fn p_sm3_ground_cites() {
             // empty citations → create_fact ValidationError; propose → rejection
             // field "citations".
             match store
-                .create_fact(&w, &doc.document_id, &key, "v", &[], &a1_authorship())
+                .create_fact(&w, &doc.document_id, None, &key, "v", &[], &a1_authorship())
                 .await
             {
                 Err(StoreError::ValidationError(_)) => {}
@@ -739,7 +746,15 @@ async fn p_sm3_ground_cites() {
 
         // Valid create_fact → Ok, result citations.len() >= 1.
         let f = match store
-            .create_fact(&w, &doc.document_id, &key, "val", &cites, &a1_authorship())
+            .create_fact(
+                &w,
+                &doc.document_id,
+                None,
+                &key,
+                "val",
+                &cites,
+                &a1_authorship(),
+            )
             .await
         {
             Ok(f) => f,
@@ -824,6 +839,7 @@ async fn p_sm3_ground_cites() {
                 .create_fact(
                     &w,
                     &doc.document_id,
+                    None,
                     &format!("ghostnode-{key}"),
                     "v",
                     &[(doc.document_id.clone(), nid("no-such-node"))],
@@ -910,6 +926,7 @@ async fn p_sm4_del_cited() {
             .create_fact(
                 &w,
                 &cited.document_id,
+                None,
                 &key,
                 "v",
                 &[(cited.document_id.clone(), nid("n1"))],
@@ -979,6 +996,7 @@ async fn p_sm4_del_cited() {
             .create_fact(
                 &w,
                 &dbl.document_id,
+                None,
                 "fa",
                 "v",
                 &[(dbl.document_id.clone(), nid("x1"))],
@@ -990,6 +1008,7 @@ async fn p_sm4_del_cited() {
             .create_fact(
                 &w,
                 &dbl.document_id,
+                None,
                 "fb",
                 "v2",
                 &[(dbl.document_id.clone(), nid("x1"))],
@@ -1018,6 +1037,7 @@ async fn p_sm4_del_cited() {
             .create_fact(
                 &w,
                 &cited2.document_id,
+                None,
                 "only-cited",
                 "v",
                 &[(cited2.document_id.clone(), nid("y1"))],
@@ -1106,6 +1126,7 @@ async fn p_sm5_ghost_wiki() {
             .create_fact(
                 &ghost,
                 &doc.document_id,
+                None,
                 &key,
                 "v",
                 &[(doc.document_id.clone(), nid("n1"))],
@@ -1179,6 +1200,7 @@ async fn p_sm5_ghost_wiki() {
             .create_fact(
                 &g2,
                 &doc.document_id,
+                None,
                 "leak",
                 "v",
                 &[(doc.document_id.clone(), nid("n1"))],
@@ -1246,7 +1268,15 @@ async fn p_im1_blank_inputs() {
 
         // create_fact blank fact_key + non-blank value.
         match store
-            .create_fact(&w, &doc.document_id, b, "v", &good_cite(), &a1_authorship())
+            .create_fact(
+                &w,
+                &doc.document_id,
+                None,
+                b,
+                "v",
+                &good_cite(),
+                &a1_authorship(),
+            )
             .await
         {
             Err(StoreError::ValidationError(_)) => {}
@@ -1261,7 +1291,15 @@ async fn p_im1_blank_inputs() {
         }
         // create_fact blank value + valid citations.
         match store
-            .create_fact(&w, &doc.document_id, &k, b, &good_cite(), &a1_authorship())
+            .create_fact(
+                &w,
+                &doc.document_id,
+                None,
+                &k,
+                b,
+                &good_cite(),
+                &a1_authorship(),
+            )
             .await
         {
             Err(StoreError::ValidationError(_)) => {}
@@ -1281,6 +1319,7 @@ async fn p_im1_blank_inputs() {
                 .create_fact(
                     &w,
                     &doc.document_id,
+                    None,
                     &k,
                     "original",
                     &good_cite(),
@@ -1455,6 +1494,7 @@ async fn p_tp1_upd_idem() {
             .create_fact(
                 &w,
                 &doc.document_id,
+                None,
                 &key,
                 "seed",
                 &[(doc.document_id.clone(), nid("n1"))],
@@ -1639,6 +1679,7 @@ async fn p_tp2_page_walk() {
                 .create_fact(
                     &wk,
                     &dk.document_id,
+                    None,
                     &format!("fact-{budget}-{i}"),
                     "v",
                     &[(dk.document_id.clone(), nid(node))],
@@ -1796,6 +1837,7 @@ async fn audit_update_dangling_citation() {
         .create_fact(
             &w,
             &doc.document_id,
+            None,
             key,
             "original",
             &[(doc.document_id.clone(), nid("n1"))],
@@ -1852,6 +1894,7 @@ async fn audit_update_empty_citations() {
         .create_fact(
             &w,
             &doc.document_id,
+            None,
             key,
             "original",
             &[(doc.document_id.clone(), nid("n1"))],
@@ -1936,6 +1979,7 @@ async fn audit_non_blank_lossless_round_trip() {
         .create_fact(
             &w,
             &doc.document_id,
+            None,
             k,
             "  b  ",
             std::slice::from_ref(&n1),
@@ -1992,6 +2036,7 @@ async fn audit_unicode_distinctness_pin() {
         .create_fact(
             &w,
             &doc.document_id,
+            None,
             k1,
             "v1",
             std::slice::from_ref(&n1),
@@ -2003,6 +2048,7 @@ async fn audit_unicode_distinctness_pin() {
         .create_fact(
             &w,
             &doc.document_id,
+            None,
             k2,
             "v2",
             std::slice::from_ref(&n1),
@@ -2048,6 +2094,7 @@ async fn audit_state_filter_determinism() {
         .create_fact(
             &w,
             &draft.document_id,
+            None,
             "fd0",
             "v",
             &[(draft.document_id.clone(), nid("n1"))],
@@ -2059,6 +2106,7 @@ async fn audit_state_filter_determinism() {
         .create_fact(
             &w,
             &draft.document_id,
+            None,
             "fd1",
             "v",
             &[(draft.document_id.clone(), nid("n2"))],
@@ -2077,6 +2125,7 @@ async fn audit_state_filter_determinism() {
         .create_fact(
             &w,
             &published.document_id,
+            None,
             "fb",
             "v",
             &[(published.document_id.clone(), nid("m1"))],

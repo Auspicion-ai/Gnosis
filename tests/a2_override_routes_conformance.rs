@@ -232,6 +232,14 @@ const FACT_READ_ROW_GROWTH: usize = 2;
 /// POST-only (the `405` wrong-verb class). `ENGINE_ENDPOINTS` stays 11 and the
 /// §11 code table stays 24.
 const FACT_WRITE_ROW_GROWTH: usize = 1;
+/// **ER-02 W3/W4 (2026-12-17).** The fact **lifecycle** surface appends two POST
+/// rows — `POST /graph/facts/:fact_key/update` and
+/// `POST /graph/facts/:fact_key/delete` — after ER-01W W1's create row, so the
+/// in-force count moves `31 ⇒ 33` and the path roster grows with them. Like W1's
+/// row neither is an `OverrideMethod`/`OVERRIDE_ENDPOINTS` row (`A2`'s family
+/// stays the four §2.2 rows). Both are POST-only (the `405` wrong-verb class).
+/// `ENGINE_ENDPOINTS` stays 11 and the §11 code table stays 24.
+const FACT_LIFECYCLE_ROW_GROWTH: usize = 2;
 const IN_FORCE_ROWS: usize = LANDED_ROWS
     + A2_ROW_GROWTH
     + MAINTENANCE_ROW_GROWTH
@@ -241,7 +249,8 @@ const IN_FORCE_ROWS: usize = LANDED_ROWS
     + ONTOLOGY_CONSTRAINT_ROW_GROWTH
     + ONTOLOGY_INSTANCE_ROW_GROWTH
     + FACT_READ_ROW_GROWTH
-    + FACT_WRITE_ROW_GROWTH; // 31
+    + FACT_WRITE_ROW_GROWTH
+    + FACT_LIFECYCLE_ROW_GROWTH; // 33
 
 /// The unit's appended row, in the table's own `(verb + path, handler)` spelling.
 const MAINTENANCE_ROWS: [(&str, &str); 1] =
@@ -282,6 +291,14 @@ const FACT_READ_ROWS: [(&str, &str); 2] = [
 /// row but **not** one of §2.2's four override rows: the A2 family's own
 /// endpoint table stays at four.
 const FACT_WRITE_ROWS: [(&str, &str); 1] = [("POST /graph/facts", "create_fact_handler")];
+
+/// **ER-02 W3/W4**'s appended rows (32/33), same spelling. They are the sixth and
+/// seventh `/graph/*` rows but **not** §2.2 override rows: the A2 family's own
+/// endpoint table stays at four.
+const FACT_LIFECYCLE_ROWS: [(&str, &str); 2] = [
+    ("POST /graph/facts/:fact_key/update", "update_fact_handler"),
+    ("POST /graph/facts/:fact_key/delete", "delete_fact_handler"),
+];
 
 /// §2.3 / §3.1: `ENGINE_ENDPOINTS` stays **11** (A2 adds no `CrudMethod`).
 const ENGINE_ENDPOINT_ROWS: usize = 11;
@@ -751,14 +768,15 @@ fn override_endpoints_equal_the_route_bijections_graph_rows() {
         })
         .collect();
     // **ER-01W W1** appends a **fifth** `/graph/*` row (`POST /graph/facts`,
-    // `createFact`) that is deliberately **not** an `OverrideMethod`: the A2
-    // family's own endpoint table stays the four §2.2 rows. The set equality
-    // below is therefore against the routed subset the family owns.
+    // `createFact`) and **ER-02 W3/W4** append the sixth and seventh
+    // (`/graph/facts/:fact_key/update|delete`) — none of them an `OverrideMethod`:
+    // the A2 family's own endpoint table stays the four §2.2 rows. The set
+    // equality below is therefore against the routed subset the family owns.
     assert_eq!(
         routed_all.len(),
-        A2_ROW_GROWTH + FACT_WRITE_ROW_GROWTH,
-        "§2.2 / ER-01W W1: the router carries §2.2's four `/graph/*` rows plus W1's \
-         appended `createFact` row — got {routed_all:?}"
+        A2_ROW_GROWTH + FACT_WRITE_ROW_GROWTH + FACT_LIFECYCLE_ROW_GROWTH,
+        "§2.2 / ER-01W W1 / ER-02: the router carries §2.2's four `/graph/*` rows plus \
+         W1's `createFact` row and ER-02's two lifecycle rows — got {routed_all:?}"
     );
     let routed: BTreeSet<&str> = routed_all
         .iter()
@@ -871,7 +889,8 @@ fn wrong_verb_expectation_is_the_three_way_split() {
         IN_FORCE_ROWS - A2_ROW_GROWTH - ENGINE_ENDPOINT_ROWS,
         "§13.1 P-IM-38(c): the retrieval trio + the 3 U4 rows + the unit's one \
          POST-only maintenance row + the ontology rows + ER-01 E1's two fact rows \
-         + ER-01W W1's one create row (31 − 4 − 11 = 16) answer 405"
+         + ER-01W W1's one create row + ER-02's two lifecycle rows \
+         (33 − 4 − 11 = 18) answer 405"
     );
     assert_eq!(
         override_rows + crud_rows + other_rows,
@@ -929,6 +948,8 @@ fn route_surface_is_closed_at_the_21_pinned_rows() {
     pinned.extend(FACT_READ_ROWS.iter().map(|(vp, _)| *vp));
     // **ER-01W W1:** the fact create row is the appended 31st path.
     pinned.extend(FACT_WRITE_ROWS.iter().map(|(vp, _)| *vp));
+    // **ER-02 W3/W4:** the two lifecycle rows are the appended 32nd/33rd paths.
+    pinned.extend(FACT_LIFECYCLE_ROWS.iter().map(|(vp, _)| *vp));
     assert_eq!(
         pinned.len(),
         IN_FORCE_ROWS,
@@ -940,7 +961,7 @@ fn route_surface_is_closed_at_the_21_pinned_rows() {
     actual_sorted.sort_unstable();
     assert_eq!(
         actual_sorted, pinned_sorted,
-        "§13.1 P-IM-43: the table's path set equals the pinned 31-path set exactly \
+        "§13.1 P-IM-43: the table's path set equals the pinned 33-path set exactly \
          (no extra, no missing)"
     );
 
@@ -957,8 +978,9 @@ fn route_surface_is_closed_at_the_21_pinned_rows() {
     let excluded_overrides = ["set_reference_state", "declare_segment", "add_triple"];
     // **ER-01W W1** removes `create_fact` from this family's named negatives: the
     // canonical `createFact` is now a routed surface (row 31, the route's own
-    // handler). The remaining two fact writers stay excluded.
-    let excluded_fact_writes = ["update_fact", "propose_candidate_fact"];
+    // handler); **ER-02 W3/W4** route `update_fact` too (row 32, its own handler),
+    // so only the un-routed `propose_candidate_fact` stays in the negative set.
+    let excluded_fact_writes = ["propose_candidate_fact"];
     for (verb_path, handler) in table {
         for name in excluded_reads
             .iter()
@@ -988,7 +1010,8 @@ fn route_surface_is_closed_at_the_21_pinned_rows() {
             );
             assert!(
                 A2_ROWS.iter().any(|(vp, _)| vp == verb_path)
-                    || FACT_WRITE_ROWS.iter().any(|(vp, _)| vp == verb_path),
+                    || FACT_WRITE_ROWS.iter().any(|(vp, _)| vp == verb_path)
+                    || FACT_LIFECYCLE_ROWS.iter().any(|(vp, _)| vp == verb_path),
                 "§7.1: {verb_path} is not one of the four pinned override rows or W1's \
                  appended createFact row"
             );
@@ -999,7 +1022,8 @@ fn route_surface_is_closed_at_the_21_pinned_rows() {
                 assert!(
                     A2_ROWS.iter().any(|(vp, _)| vp == verb_path)
                         || FACT_READ_ROWS.iter().any(|(vp, _)| vp == verb_path)
-                        || FACT_WRITE_ROWS.iter().any(|(vp, _)| vp == verb_path),
+                        || FACT_WRITE_ROWS.iter().any(|(vp, _)| vp == verb_path)
+                        || FACT_LIFECYCLE_ROWS.iter().any(|(vp, _)| vp == verb_path),
                     "§7.1: a read-ish path {verb_path} is neither one of §2.2's four rows, \
                      ER-01 E1's two fact read rows, nor W1's fact create row"
                 );
@@ -1552,6 +1576,7 @@ async fn checked_merge_returns_fact_with_rc_max_and_own_seq() {
         .create_fact(
             &w,
             &doc,
+            None,
             &k1,
             "shared-value",
             &[members[0].clone()],
@@ -1563,6 +1588,7 @@ async fn checked_merge_returns_fact_with_rc_max_and_own_seq() {
         .create_fact(
             &w,
             &doc,
+            None,
             &k2,
             "shared-value",
             &[members[1].clone()],
@@ -2166,6 +2192,7 @@ async fn guard_order_refusals_precede_the_guard() {
         .create_fact(
             &w,
             &doc,
+            None,
             &k1,
             "value-a",
             &[members[0].clone()],
@@ -2177,6 +2204,7 @@ async fn guard_order_refusals_precede_the_guard() {
         .create_fact(
             &w,
             &doc,
+            None,
             &k2,
             "value-b",
             &[members[1].clone()],
@@ -2263,6 +2291,7 @@ async fn merge_retry_converges_and_is_not_suppressed() {
         .create_fact(
             &w,
             &doc,
+            None,
             &k1,
             "same-value",
             &[members[0].clone()],
@@ -2274,6 +2303,7 @@ async fn merge_retry_converges_and_is_not_suppressed() {
         .create_fact(
             &w,
             &doc,
+            None,
             &k2,
             "same-value",
             &[members[1].clone()],

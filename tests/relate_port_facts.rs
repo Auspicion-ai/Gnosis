@@ -262,6 +262,7 @@ async fn create_fact_stores_fact_with_citations_unique_per_wiki() {
         .create_fact(
             &w1,
             &doc1.document_id,
+            None,
             "license",
             "MIT",
             &[(doc1.document_id.clone(), nid("n1"))],
@@ -278,6 +279,7 @@ async fn create_fact_stores_fact_with_citations_unique_per_wiki() {
         .create_fact(
             &w2,
             &doc2.document_id,
+            None,
             "license",
             "MIT",
             &[(doc2.document_id.clone(), nid("m1"))],
@@ -305,6 +307,7 @@ async fn create_fact_empty_citations_is_validation_error() {
         .create_fact(
             &w,
             &doc.document_id,
+            None,
             "license",
             "MIT",
             &[],
@@ -330,6 +333,7 @@ async fn create_fact_duplicate_fact_key_in_wiki_is_conflict_error() {
         .create_fact(
             &w,
             &doc.document_id,
+            None,
             "license",
             "MIT",
             &[(doc.document_id.clone(), nid("n1"))],
@@ -341,6 +345,7 @@ async fn create_fact_duplicate_fact_key_in_wiki_is_conflict_error() {
         .create_fact(
             &w,
             &doc.document_id,
+            None,
             "license",
             "Apache",
             &[(doc.document_id.clone(), nid("n1"))],
@@ -362,6 +367,7 @@ async fn create_fact_dedups_citations_by_first_appearance() {
         .create_fact(
             &w,
             &doc.document_id,
+            None,
             "license",
             "MIT",
             &[
@@ -394,6 +400,7 @@ async fn get_fact_returns_stored_fact() {
         .create_fact(
             &w,
             &doc.document_id,
+            None,
             "license",
             "MIT",
             &[(doc.document_id.clone(), nid("n1"))],
@@ -444,6 +451,7 @@ async fn list_facts_paginates() {
             .create_fact(
                 &w,
                 &doc.document_id,
+                None,
                 k,
                 "v",
                 &[(doc.document_id.clone(), nid(format!("n{}", i + 1).as_str()))],
@@ -481,6 +489,7 @@ async fn list_facts_filters_by_document_state() {
         .create_fact(
             &w,
             &draft_doc.document_id,
+            None,
             "fa",
             "v1",
             &[(draft_doc.document_id.clone(), nid("n1"))],
@@ -497,6 +506,7 @@ async fn list_facts_filters_by_document_state() {
         .create_fact(
             &w,
             &pub_doc.document_id,
+            None,
             "fb",
             "v2",
             &[(pub_doc.document_id.clone(), nid("m1"))],
@@ -592,6 +602,7 @@ async fn update_fact_changes_value_and_citations() {
         .create_fact(
             &w,
             &doc.document_id,
+            None,
             "license",
             "MIT",
             &[(doc.document_id.clone(), nid("n1"))],
@@ -646,6 +657,7 @@ async fn update_fact_empty_citations_is_validation_error() {
         .create_fact(
             &w,
             &doc.document_id,
+            None,
             "license",
             "MIT",
             &[(doc.document_id.clone(), nid("n1"))],
@@ -891,6 +903,7 @@ async fn candidate_duplicate_fact_key_is_conflict_error_and_not_committed() {
         .create_fact(
             &w,
             &doc.document_id,
+            None,
             "license",
             "MIT",
             &[(doc.document_id.clone(), nid("n1"))],
@@ -945,6 +958,7 @@ async fn manual_fact_is_authoritative_and_not_overwritten_by_conflicting_candida
         .create_fact(
             &w,
             &doc.document_id,
+            None,
             "license",
             "MIT (manual)",
             &[(doc.document_id.clone(), nid("n1"))],
@@ -1047,6 +1061,7 @@ async fn concurrent_create_fact_unique_key_exactly_one_wins() {
                 s.create_fact(
                     &w,
                     &id,
+                    None,
                     "license",
                     "MIT",
                     &[(id.clone(), nid("n1"))],
@@ -1161,6 +1176,7 @@ async fn delete_document_is_document_in_use_when_committed_fact_cites_it() {
         .create_fact(
             &w,
             &doc.document_id,
+            None,
             "license",
             "MIT",
             &[(doc.document_id.clone(), nid("n1"))],
@@ -1197,6 +1213,7 @@ async fn update_fact_empty_value_is_validation_error() {
         .create_fact(
             &w,
             &doc.document_id,
+            None,
             "license",
             "MIT",
             &[(doc.document_id.clone(), nid("n1"))],
@@ -1234,6 +1251,7 @@ async fn update_fact_whitespace_value_is_validation_error() {
         .create_fact(
             &w,
             &doc.document_id,
+            None,
             "license",
             "MIT",
             &[(doc.document_id.clone(), nid("n1"))],
@@ -1283,6 +1301,7 @@ async fn create_fact_whitespace_value_is_validation_error() {
         .create_fact(
             &w,
             &doc.document_id,
+            None,
             "license",
             "   ", // schema: whitespace-only value
             &[(doc.document_id.clone(), nid("n1"))],
@@ -1309,6 +1328,7 @@ async fn create_fact_whitespace_fact_key_is_validation_error() {
         .create_fact(
             &w,
             &doc.document_id,
+            None,
             "   ", // schema: whitespace-only factKey
             "MIT",
             &[(doc.document_id.clone(), nid("n1"))],
@@ -1415,6 +1435,7 @@ async fn create_fact_unknown_wiki_is_wiki_not_found() {
         .create_fact(
             &wiki("ghost"),
             &doc.document_id,
+            None,
             "license",
             "MIT",
             &[(doc.document_id.clone(), nid("n1"))],

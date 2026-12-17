@@ -39,7 +39,7 @@ use serde_json::Value;
 
 use crate::store::{
     Authority, Authorship, AuthorshipSource, Community, CommunityId, DocumentId, Fact, NodeId,
-    ResolutionResult, WikiId,
+    ResolutionResult, StoreError, WikiId,
 };
 use crate::wire::crud::RESULT_VERSION_TOKENED;
 use crate::wire::decode::DecodeError;
@@ -229,7 +229,9 @@ pub struct CreateFactCitationArgs {
 /// `createFact`'s args (ER-01W §3): `caller` and the A1 `authorship` are
 /// REQUIRED (the A1/A2 precedent); `wikiId` and the home `documentId` are
 /// required in v1; `citations` is the `{documentId, nodeId}` list the store's
-/// create takes.
+/// create takes. **ER-02 W2** adds the optional `nodeId`: the fact's home node,
+/// which must resolve inside `documentId` (the citation-miss `validation_error`)
+/// — absent, the derived `fact-<factKey>` default stands.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct CreateFactArgs {
     /// The shell's credential-shaped identity (decoded, then dropped).
@@ -240,6 +242,9 @@ pub struct CreateFactArgs {
     pub wiki_id: WikiId,
     #[serde(rename = "documentId")]
     pub document_id: DocumentId,
+    /// **ER-02 W2 (C1)** — the optional home node inside `documentId`.
+    #[serde(rename = "nodeId", default)]
+    pub node_id: Option<NodeId>,
     #[serde(rename = "factKey")]
     pub fact_key: String,
     pub value: String,
@@ -253,6 +258,103 @@ impl CreateFactArgs {
             .iter()
             .map(|c| (c.document_id.clone(), c.node_id.clone()))
             .collect()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ER-02 W3/W4 — `updateFact` (row 32) and `deleteFact` (row 33)
+// ---------------------------------------------------------------------------
+
+/// **ER-02 W3** — the update route's `payload.method` token
+/// (`docs/specs/er-02-fact-lifecycle-review.md` §4 row 32). Like W1's
+/// `createFact` it is its own discriminator with its own args shape and response
+/// encoder; the A2 family (`OverrideMethod`, four rows) is unmoved.
+pub const UPDATE_FACT_METHOD: &str = "updateFact";
+
+/// The update route's path in `route_bijection()`'s spelling.
+pub const ENDPOINT_UPDATE_FACT: &str = "POST /graph/facts/:fact_key/update";
+
+/// **ER-02 W4** — the delete route's `payload.method` token (§4 row 33).
+pub const DELETE_FACT_METHOD: &str = "deleteFact";
+
+/// The delete route's path in `route_bijection()`'s spelling.
+pub const ENDPOINT_DELETE_FACT: &str = "POST /graph/facts/:fact_key/delete";
+
+/// `updateFact`'s args (C2/C4): the register's rules are the contract — the key
+/// is the **path** (never a body field, so it cannot be rewritten), `citations`
+/// **replace** the stored array, `value` is non-empty, and `authorship` is
+/// REQUIRED (A1/A2 §3.2). The optional decimal `precondition` is compared to the
+/// fact's stored `last_seq`; a mismatch is 409 `conflict`.
+///
+/// **The one argument §4's shape needed (ER-02 W3, dated).** `wikiId` is
+/// REQUIRED on this route and on the delete: the store's natural fact key is
+/// `(wiki_id, fact_key)` (`P-SM-1`/`P-SM-2` — facts are wiki-scoped and the key
+/// is unique **per wiki**), so a key-only route could not name one fact, and
+/// resolving "the one match" would silently cross wikis. The sibling fact writes
+/// (`createFact`, `mergeFacts`) carry `wikiId` for the same reason.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct UpdateFactArgs {
+    /// The shell's credential-shaped identity (decoded, then dropped).
+    pub caller: String,
+    /// The recorded provenance — REQUIRED, never defaulted.
+    pub authorship: OverrideAuthorship,
+    /// The fact's wiki (the pair's other half; see the type note).
+    #[serde(rename = "wikiId")]
+    pub wiki_id: WikiId,
+    pub value: String,
+    pub citations: Vec<CreateFactCitationArgs>,
+    /// **C4** — the decimal `commitToken` the caller last saw; absent, the write
+    /// is unconditional.
+    #[serde(default)]
+    pub precondition: Option<String>,
+}
+
+impl UpdateFactArgs {
+    /// The store's `(DocumentId, NodeId)` replacement citation list.
+    pub fn citation_pairs(&self) -> Vec<(DocumentId, NodeId)> {
+        self.citations
+            .iter()
+            .map(|c| (c.document_id.clone(), c.node_id.clone()))
+            .collect()
+    }
+
+    /// The parsed `precondition` (a non-decimal value is `validation_error`).
+    pub fn parsed_precondition(&self) -> Result<Option<u64>, StoreError> {
+        parse_precondition(self.precondition.as_deref())
+    }
+}
+
+/// `deleteFact`'s args (C3/C4): `caller` and the fact's `wikiId` are REQUIRED
+/// (the same pair argument the update carries); the optional decimal
+/// `precondition` is the same `last_seq` guard the update carries.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct DeleteFactArgs {
+    /// The shell's credential-shaped identity (decoded, then dropped).
+    pub caller: String,
+    /// The fact's wiki (the pair's other half; see [`UpdateFactArgs`]'s note).
+    #[serde(rename = "wikiId")]
+    pub wiki_id: WikiId,
+    /// **C4** — the optional decimal precondition.
+    #[serde(default)]
+    pub precondition: Option<String>,
+}
+
+impl DeleteFactArgs {
+    /// The parsed `precondition` (a non-decimal value is `validation_error`).
+    pub fn parsed_precondition(&self) -> Result<Option<u64>, StoreError> {
+        parse_precondition(self.precondition.as_deref())
+    }
+}
+
+/// **C4** — a decimal `precondition` (the response's `commitToken` spelling) or
+/// `None`. A non-decimal token is `validation_error` (400), never silently
+/// dropped: a guard the engine cannot evaluate must not be treated as absent.
+pub fn parse_precondition(raw: Option<&str>) -> Result<Option<u64>, StoreError> {
+    match raw {
+        None => Ok(None),
+        Some(text) => text.trim().parse::<u64>().map(Some).map_err(|_| {
+            StoreError::ValidationError("precondition must be a decimal commit token".to_string())
+        }),
     }
 }
 
@@ -386,6 +488,31 @@ fn decode_override_args(
 /// type is the **same** `OverrideAuthorship` the A2 family decodes, so the A1
 /// token table is not re-spelled.
 pub fn decode_create_fact_request(env: &Envelope) -> Result<CreateFactArgs, DecodeError> {
+    let args = decode_fact_action_args(env, CREATE_FACT_METHOD)?;
+    serde_json::from_value(args).map_err(|e| DecodeError::InvalidEnvelope(e.to_string()))
+}
+
+/// **ER-02 W3** — decode the `POST /graph/facts/:fact_key/update` request
+/// envelope: the same transport checks, the `updateFact` method token (any other
+/// is the family's 422 `unknown_method`), and every `args` failure as 400
+/// `invalid_envelope`. The fact key is **not** in the body: it is the path.
+pub fn decode_update_fact_request(env: &Envelope) -> Result<UpdateFactArgs, DecodeError> {
+    let args = decode_fact_action_args(env, UPDATE_FACT_METHOD)?;
+    serde_json::from_value(args).map_err(|e| DecodeError::InvalidEnvelope(e.to_string()))
+}
+
+/// **ER-02 W4** — decode the `POST /graph/facts/:fact_key/delete` request
+/// envelope (`deleteFact`): `caller` required, `precondition` optional.
+pub fn decode_delete_fact_request(env: &Envelope) -> Result<DeleteFactArgs, DecodeError> {
+    let args = decode_fact_action_args(env, DELETE_FACT_METHOD)?;
+    serde_json::from_value(args).map_err(|e| DecodeError::InvalidEnvelope(e.to_string()))
+}
+
+/// The three fact-action routes' shared envelope half (ER-01W W1's decoder body,
+/// generalised so the create/update/delete routes cannot drift): the CRUD
+/// transport checks in the CRUD order, the route's own method token, then the
+/// `args` value for the per-route serde decode.
+fn decode_fact_action_args(env: &Envelope, method: &str) -> Result<Value, DecodeError> {
     if env.schema_version != CURRENT_SCHEMA_VERSION {
         return Err(DecodeError::UnsupportedSchemaVersion(env.schema_version));
     }
@@ -393,21 +520,21 @@ pub fn decode_create_fact_request(env: &Envelope) -> Result<CreateFactArgs, Deco
         return Err(DecodeError::UnknownIdFormat(env.id_format.clone()));
     }
     let payload = env.payload.as_object().ok_or_else(|| {
-        DecodeError::InvalidEnvelope("createFact request payload must be a JSON object".to_string())
+        DecodeError::InvalidEnvelope(format!("{method} request payload must be a JSON object"))
     })?;
     let method_str = payload
         .get("method")
         .and_then(|v| v.as_str())
         .ok_or_else(|| {
-            DecodeError::InvalidEnvelope("createFact request missing string \"method\"".to_string())
+            DecodeError::InvalidEnvelope(format!("{method} request missing string \"method\""))
         })?;
-    if method_str != CREATE_FACT_METHOD {
+    if method_str != method {
         return Err(DecodeError::UnknownMethod(method_str.to_string()));
     }
-    let args = payload.get("args").ok_or_else(|| {
-        DecodeError::InvalidEnvelope("createFact request missing \"args\"".to_string())
-    })?;
-    serde_json::from_value(args.clone()).map_err(|e| DecodeError::InvalidEnvelope(e.to_string()))
+    payload
+        .get("args")
+        .cloned()
+        .ok_or_else(|| DecodeError::InvalidEnvelope(format!("{method} request missing \"args\"")))
 }
 
 // ---------------------------------------------------------------------------
@@ -537,6 +664,20 @@ fn encode_token_response(method: &str, result: Value, token: u64) -> Envelope {
 /// cursor), never a store-head re-read.
 pub fn encode_create_fact_response_with_token(result: Value, token: u64) -> Envelope {
     encode_token_response(CREATE_FACT_METHOD, result, token)
+}
+
+/// **ER-02 W3/W4** — the `updateFact`/`deleteFact` success envelope: the same
+/// token-carrying shape with the route's own method token. The token is the
+/// store's change-aware call's `seq` (the `:Change` row's own cursor).
+pub fn encode_fact_action_response_with_token(method: &str, result: Value, token: u64) -> Envelope {
+    encode_token_response(method, result, token)
+}
+
+/// **ER-02 W3/W4** — the `updateFact`/`deleteFact` refusal envelope: the same
+/// `{method, error}` payload with the route's own token. A refusal never carries
+/// a `commitToken`.
+pub fn encode_fact_action_error(method: &str, err: crate::store::StoreError) -> Envelope {
+    encode_method_error(method, err)
 }
 
 /// Build a §3.4 body [`Value`] from a serializable wire body. Infallible for the

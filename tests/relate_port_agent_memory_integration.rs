@@ -183,6 +183,7 @@ async fn get_profile_summary_returns_derived_doc_with_fact_count() {
         .create_fact(
             &w,
             &doc.document_id,
+            None,
             "license",
             "MIT",
             &[(doc.document_id.clone(), nid("n1"))],
@@ -194,6 +195,7 @@ async fn get_profile_summary_returns_derived_doc_with_fact_count() {
         .create_fact(
             &w,
             &doc.document_id,
+            None,
             "owner",
             "Auspicion",
             &[(doc.document_id.clone(), nid("n1"))],
@@ -246,6 +248,7 @@ async fn get_profile_summary_regenerates_when_facts_change() {
         .create_fact(
             &w,
             &doc.document_id,
+            None,
             "k1",
             "v1",
             &[(doc.document_id.clone(), nid("n1"))],
@@ -275,6 +278,7 @@ async fn profile_surfaces_a_fact_value_change_into_the_summary() {
         .create_fact(
             &w,
             &doc.document_id,
+            None,
             "license",
             "MIT",
             &[(doc.document_id.clone(), nid("n1"))],
@@ -328,6 +332,7 @@ async fn get_fact_returns_exact_fact_key_matches_only() {
         .create_fact(
             &w,
             &doc.document_id,
+            None,
             "license",
             "MIT",
             &[(doc.document_id.clone(), nid("n1"))],
@@ -361,6 +366,7 @@ async fn list_facts_returns_paginated_shape() {
             .create_fact(
                 &w,
                 &doc.document_id,
+                None,
                 k,
                 v,
                 &[(doc.document_id.clone(), nid("n1"))],

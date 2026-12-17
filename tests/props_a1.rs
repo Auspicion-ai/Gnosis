@@ -937,7 +937,7 @@ async fn p_im_34_provenance_corpus_round_trip() {
             // Carrier 2 — Fact.authorship.
             let key = format!("k{i}");
             let f = store
-                .create_fact(&w, &doc, &key, "v", &[members[0].clone()], a)
+                .create_fact(&w, &doc, None, &key, "v", &[members[0].clone()], a)
                 .await
                 .expect("P-IM-34: a committed write returns Ok");
             cases += 1;
@@ -1056,12 +1056,12 @@ async fn p_im_34_provenance_corpus_round_trip() {
         .expect("P-IM-34: `update_community_summary` commits");
     cases += 1;
     reopened
-        .create_fact(&uw, &udoc, "merge_c", "V", &ucite, &merge_source)
+        .create_fact(&uw, &udoc, None, "merge_c", "V", &ucite, &merge_source)
         .await
         .expect("P-IM-34: the merge canonical is created");
     cases += 1;
     let merge_member_fact = reopened
-        .create_fact(&uw, &udoc, "merge_n", "V", &ucite, &merge_member)
+        .create_fact(&uw, &udoc, None, "merge_n", "V", &ucite, &merge_member)
         .await
         .expect("P-IM-34: the merge member is created");
     cases += 1;
@@ -1318,15 +1318,15 @@ async fn p_im_35_merge_authority_max() {
         // `fact_keys` (the canonical included)"*), and its own `Authorship` value
         // is this set's — sets 7 and 8 give it a value that is itself the maximum.
         store
-            .create_fact(&w, &doc, "canonical", "V", &cite, canonical_au)
+            .create_fact(&w, &doc, None, "canonical", "V", &cite, canonical_au)
             .await
             .expect("P-IM-35: the canonical member is created");
         store
-            .create_fact(&w, &doc, "m1", "V", &cite, m1)
+            .create_fact(&w, &doc, None, "m1", "V", &cite, m1)
             .await
             .expect("P-IM-35: member 1 is created");
         store
-            .create_fact(&w, &doc, "m2", "V", &cite, m2)
+            .create_fact(&w, &doc, None, "m2", "V", &cite, m2)
             .await
             .expect("P-IM-35: member 2 is created");
 
@@ -1740,7 +1740,7 @@ async fn p_im_37_non_fabricability() {
         // #5 create_fact, verbatim at this rank.
         let key = format!("nf37-k{i}");
         let f = store
-            .create_fact(&w, &doc, &key, "v", &cite, &presented)
+            .create_fact(&w, &doc, None, &key, "v", &cite, &presented)
             .await
             .unwrap();
         cases += 1;
@@ -2652,7 +2652,7 @@ async fn authority_rank_behavioral_negative() -> Option<String> {
         }
         // #5 create_fact
         if let Err(e) = store
-            .create_fact(&w, &doc, &format!("tp8-k{i}"), "v", &cite, &presented)
+            .create_fact(&w, &doc, None, &format!("tp8-k{i}"), "v", &cite, &presented)
             .await
         {
             problem = problem.or_else(|| note(format!("#5 create_fact at {rank:?}"), &e));

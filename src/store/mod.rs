@@ -1609,10 +1609,21 @@ pub trait RagStore: Send + Sync {
     /// **A1** — `authorship: &Authorship` (§3 surface #5) is persisted
     /// **verbatim** on `Fact.authorship` (no clamping, no upgrade, no
     /// engine-chosen rank).
+    ///
+    /// **ER-02 W2 (dated amendment, 2026-12-17) — the optional home node.** The
+    /// signature gains `node_id: Option<&NodeId>` immediately after the home
+    /// `document_id` (`docs/specs/er-02-fact-lifecycle-review.md` C1, §9.1):
+    /// `Some(n)` makes the fact live in node `n` of `document_id`, which must
+    /// resolve there (`ValidationError` — the citation-miss class — otherwise);
+    /// `None` keeps the derived `fact-<fact_key>` default byte-for-byte. The
+    /// `Fact` value type itself is unchanged (the `last_seq` of C4 is a stored
+    /// `:Fact` property, not a struct field).
+    #[allow(clippy::too_many_arguments)]
     fn create_fact(
         &self,
         wiki_id: &WikiId,
         document_id: &DocumentId,
+        node_id: Option<&NodeId>,
         fact_key: &str,
         value: &str,
         citations: &[(DocumentId, NodeId)],
