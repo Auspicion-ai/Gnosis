@@ -100,18 +100,37 @@ POST /graph/facts/:fact_key/delete     (row 33) {caller, precondition?}
 - **No second writer:** the routes are the engine's writer; the shell must not
   bypass them (the A1 "recorded, never arbitrated" rule).
 
-## 7. Open questions (user-decidable)
+## 7. Decisions (2026-12-17)
 
-1. **Route verbs:** the POST-action shape above (the `/documents/:id/update`
-   precedent) or `PATCH`/`DELETE` on `/graph/facts/:fact_key`?
-2. **Deleting a referenced fact:** refuse with `409 conflict` (recommended) or
-   allow and let the consistency report mark the reference BROKEN?
-3. **Precondition mechanism:** the stored `last_seq` (recommended) vs
-   `updated_at` as the token (opaque, lexical) vs no precondition in v1?
-4. **Home-document deletion:** should a document delete be refused when a fact's
-   **home** is in it (extending `P-SM-4` beyond citations), or remain citations-
-   only with the fact delete as the mitigation?
-5. **Delete response:** the retired `FactView` or just `{fact_key, deleted:true}`?
+| # | Decision |
+| --- | --- |
+| 1 | **POST actions**: `/graph/facts/:fact_key/update` and `/graph/facts/:fact_key/delete` (the `/documents/:id/update` precedent). |
+| 2 | **Mark broken**: deleting a fact that a reference node targets is allowed; the consistency report marks the reference BROKEN (no refusal). |
+| 3 | **The stored `last_seq` precondition** (C4): the Fact carries its latest change sequence; update/delete accept an optional decimal `precondition`; a mismatch is 409 `conflict`. |
+| 5 | **The retired `FactView`** is the delete response (the last projection before removal). |
+| 4 | Elaborated in §7.1; the user's pick is still open. |
+
+### 7.1 The home-document deletion question (4)
+
+Today `P-SM-4` refuses `delete_document(D)` only when a committed fact **cites** a
+node in D (`DocumentInUse`). A fact whose **home** is in D but whose citations are
+elsewhere does not block the delete, leaving the fact with a dangling home: the
+E1 list uses `MATCH (d:Doc {doc_id: f.document_id})`, so the fact silently drops
+from the list while `get_fact` still returns it.
+
+| Option | Behaviour | Pros | Cons |
+| --- | --- | --- | --- |
+| **A. Extend P-SM-4 to homes** (recommended) | `delete_document(D)` refuses when a committed fact's **home** is in D, as well as on citations | no dangling home can be created; the single-source-of-truth and refuse-not-cascade rules stay; the fact delete (W4) is the mitigation | broadens a landed invariant (the register's P-SM-4 text) and makes a home-only fact block the document delete |
+| **B. Citations-only + a total read** | the document delete stays as-is; the fact list LEFT JOINs and reports the missing home (`null`/a marker), and the fact delete retires the orphan | no change to the delete gate; the read is total | the dangling home stays as data; the impact's home coordinate remains unresolved until someone deletes/repairs the fact |
+| **C. Cascade home facts on the document delete** | deleting D deletes the facts homed in it | no orphans | cascading data loss; against the register's refuse-not-cascade philosophy |
+
+**Recommendation: A.** It closes the dangling-home class at the same gate that
+already protects citations, and the W4 fact delete is the documented way to
+proceed. It costs a register-text amendment (`P-SM-4`: "cites **or homes**"), a
+home-fact query in the delete gate, and the tests (a home-only fact blocks the
+doc delete; delete the fact; the doc delete then succeeds). Optionally harden the
+read with a LEFT JOIN for hand-edited stores, but with A the normal paths cannot
+produce a dangling home.
 
 ## 8. Verdict
 
