@@ -866,9 +866,9 @@ will revisit the document/registry commit paths, not gate these rules):
 
 | Finding | Decision | Status |
 | --- | --- | --- |
-| **H2** — annotations orphaned by a document delete/rewrite | **A. Cascade**: annotations follow their home document (delete/rewrite remove them), with immediate status revalidation | **IN FORCE — implementing now** |
-| **H3** — a rewrite dangling a committed fact's citations/home | **A. Refuse**: `updateDocument` refuses (`DocumentInUse`/409) when a committed fact's citation **or home** is among the removed nodes; the fact update route is the remedy | **IN FORCE — implementing now** |
-| **H1** — a required-property declaration locking the write path | validate-first (400 when existing instances cannot satisfy it) + immediate status revalidation (no choice was offered; it is the R1 rule) | **IN FORCE — implementing now (R1)** |
+| **H2** — annotations orphaned by a document delete/rewrite | **A. Cascade**: annotations follow their home document (delete/rewrite remove them), with immediate status revalidation | **IN FORCE — landed by R1/R2** (`fix/a2-integrity`: the delete removes every annotation whose identity lives in `D` in the same transaction; the rewrite prunes exactly the vanished identities and keeps the survivors; a dirty flag revalidates on the next validity read) |
+| **H3** — a rewrite dangling a committed fact's citations/home | **A. Refuse**: `updateDocument` refuses (`DocumentInUse`/409) when a committed fact's citation **or home** is among the removed nodes; the fact update route is the remedy | **IN FORCE — landed by R1/R2** (`update_document` gates on every committed `:Fact`, cross-wiki citations included, before any deletion in its own transaction; the fact update re-points a citation first, and a home-vanishing fact is retired with the delete route) |
+| **H1** — a required-property declaration locking the write path | validate-first (400 when existing instances cannot satisfy it) + immediate status revalidation (no choice was offered; it is the R1 rule) | **IN FORCE — landed by R1/R2** (default-less `required:true` over existing instances is refused 400 with the identities and no version bump; a supplied default is materialized on those rows in the declaration transaction; property declarations and migrations revalidate inline, while type/constraint/tombstone declarations and data writes set the dirty flag) |
 
 The rest of the order (R3 A1b entity-scoped labels; R4 fact home wiki; R5
 response atomicity; R6 wire conformance; R7 edge hardening; R8 blind+PBT) remains

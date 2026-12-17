@@ -128,6 +128,14 @@ pub struct RelateStore {
     /// declaration can re-run validation and clear a repaired finding without
     /// losing the record's own error. `valid` is both lists empty.
     ontology_validation_errors: std::sync::Mutex<Vec<String>>,
+    /// **A2-R1b (H1b)** — a mutation that can change the §6.4 findings (an
+    /// instance write or a document delete/rewrite) sets this flag after its
+    /// commit. The next validity read (`GET /ontology`, the status producer, the
+    /// instance-write guard, the integrity read) recomputes once and clears it,
+    /// so `valid:false` can never keep reading `Ready` in a window without a
+    /// reopen. Declarations/migrations revalidate inline (they already hold
+    /// `ontology_lock`); the flag coalesces the higher-frequency data writes.
+    ontology_dirty: std::sync::atomic::AtomicBool,
     /// O2 — the accepted custom-type declarations, loaded from the registry's
     /// `types` JSON-text field at open and refreshed after each committed
     /// declaration. The read surface never scans the graph (spec §2.6/§3.1).
@@ -479,6 +487,7 @@ impl RelateStore {
             ),
             ontology_errors: std::sync::Mutex::new(Vec::new()),
             ontology_validation_errors: std::sync::Mutex::new(Vec::new()),
+            ontology_dirty: std::sync::atomic::AtomicBool::new(false),
             ontology_types: std::sync::Mutex::new(Vec::new()),
             ontology_properties: std::sync::Mutex::new(Vec::new()),
             ontology_constraints: std::sync::Mutex::new(Vec::new()),
@@ -514,6 +523,7 @@ impl RelateStore {
             ),
             ontology_errors: std::sync::Mutex::new(Vec::new()),
             ontology_validation_errors: std::sync::Mutex::new(Vec::new()),
+            ontology_dirty: std::sync::atomic::AtomicBool::new(false),
             ontology_types: std::sync::Mutex::new(Vec::new()),
             ontology_properties: std::sync::Mutex::new(Vec::new()),
             ontology_constraints: std::sync::Mutex::new(Vec::new()),
@@ -666,6 +676,10 @@ impl RelateStore {
     /// declarations. **No graph scan**: the version/errors/declarations were
     /// loaded at open and are refreshed by the declaration write path.
     pub fn ontology_registry(&self) -> crate::ontology::OntologyBody {
+        // **A2-R1b (H1b)** — a data mutation committed since the last read has
+        // already set the dirty flag; recompute here so the served `valid`/
+        // `errors` can never lag the store (no reopen needed).
+        self.revalidate_ontology_if_dirty();
         let errors = self.ontology_error_messages();
         let types = match self.ontology_types.lock() {
             Ok(guard) => guard.clone(),
@@ -774,9 +788,6 @@ impl RelateStore {
         name: &str,
         content_hash: &str,
     ) -> SpikeResult<OntologyDeclareOutcome> {
-        // O5: a type declaration is the repair step for a missing-type finding.
-        // Only an already-invalid registry needs the (graph-scanning) re-check.
-        let was_invalid = self.ontology_invalid();
         let _guard = match self.ontology_lock.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
@@ -927,9 +938,10 @@ impl RelateStore {
                     constraints,
                     versions,
                 );
-                if was_invalid {
-                    self.refresh_ontology_validation();
-                }
+                // **A2-R1b (H1b)** — a declaration may clear a missing-type
+                // finding (the repair step), so a pending revalidation is flagged
+                // before the read can serve the old state.
+                self.mark_ontology_dirty();
                 Ok(OntologyDeclareOutcome::Applied { declaration, token })
             }
             Err(e) => {
@@ -1084,6 +1096,48 @@ impl RelateStore {
                 } else {
                     Err(SpikeError::Store(StoreError::ConflictError))
                 };
+            }
+            // **A2-R1a (H1) — validate-first for a required property.** A
+            // `required:true` (and default-less) declaration is an implicit
+            // `exists`: if an existing instance of the type lacks it, refuse 400
+            // (the §5.6 precedent) and write nothing — otherwise the registry
+            // would commit `valid:false` and the instance-write guard would lock
+            // the only repair path. With a default, the declaration proceeds and
+            // materializes the default on those same rows **inside this
+            // transaction**, so "required means present" stays true.
+            if required {
+                let label = annotation_label(type_name);
+                match default.as_ref() {
+                    None => {
+                        let offenders = self
+                            .collect_annotations_missing_property(&mut c, &label, entity, name)?;
+                        if !offenders.is_empty() {
+                            return Err(SpikeError::Store(StoreError::ValidationError(format!(
+                                "required ontology property {type_name:?}.{name} would be absent \
+                                 on {} existing {} instance(s): {}",
+                                offenders.len(),
+                                entity.as_str(),
+                                offenders.join(", ")
+                            ))));
+                        }
+                    }
+                    Some(value) => {
+                        let mut params = BTreeMap::new();
+                        params.insert("entity".to_string(), Value::String(entity.as_str().into()));
+                        params.insert(
+                            "default".to_string(),
+                            json_to_stored_value(value_type, value),
+                        );
+                        self.engine.write(
+                            &mut c,
+                            &format!(
+                                "MATCH (v:{label}) WHERE v.entity = $entity AND v.{name} IS NULL \
+                                 SET v.{name} = $default"
+                            ),
+                            params,
+                        )?;
+                    }
+                }
             }
             let next = current_version.saturating_add(1);
             let at = now();
@@ -1467,6 +1521,8 @@ impl RelateStore {
                     constraints,
                     versions,
                 );
+                // **A2-R1b (H1b)** — revalidate on the next validity read.
+                self.mark_ontology_dirty();
                 Ok(OntologyConstraintDeclareOutcome::Applied { declaration, token })
             }
             Err(e) => {
@@ -1605,6 +1661,8 @@ impl RelateStore {
                     constraints,
                     versions,
                 );
+                // **A2-R1b (H1b)** — revalidate on the next validity read.
+                self.mark_ontology_dirty();
                 Ok(())
             }
             Err(e) => {
@@ -2503,6 +2561,33 @@ impl RelateStore {
             .max(0) as u64)
     }
 
+    /// **A2-R1a (H1)** — the §5.6 shape for a `required:true` property: every
+    /// existing annotation of the type (for this entity) that lacks the column,
+    /// rendered as an identity. The declaration path refuses 400 with this list
+    /// when there is no default; with a default it materializes the default on
+    /// the same rows in the declaration transaction instead.
+    fn collect_annotations_missing_property(
+        &self,
+        c: &mut relate::Connection,
+        label: &str,
+        entity: OntologyEntity,
+        property: &str,
+    ) -> SpikeResult<Vec<String>> {
+        let mut params = BTreeMap::new();
+        params.insert("entity".to_string(), Value::String(entity.as_str().into()));
+        let r = self.engine.write(
+            c,
+            &format!(
+                "MATCH (v:{label}) WHERE v.entity = $entity AND v.{property} IS NULL \
+                 RETURN v.entity AS entity, v.doc_id AS doc, v.node_id AS node, \
+                        v.src_doc AS sd, v.src_node AS sn, v.tgt_doc AS td, v.tgt_node AS tn, \
+                        v.kind AS kind, v.relation_type AS rt"
+            ),
+            params,
+        )?;
+        Ok(r.rows.iter().map(|row| render_identity_row(row)).collect())
+    }
+
     /// A1 — whether a native constraint with `name` is currently in the schema.
     /// Read-only (`SHOW CONSTRAINTS`), used by the declaration path's legacy
     /// reconciliation so a fresh store never issues a pointless DROP.
@@ -2838,6 +2923,10 @@ impl RelateStore {
             Ok(()) => {
                 let bookmark = self.commit(&mut c)?;
                 self.engine.record_bookmark(bookmark.clone());
+                // **A2-R1b (H1b)** — the instance set changed; revalidate on the
+                // next validity read (one scan per burst of writes, never on the
+                // write itself).
+                self.mark_ontology_dirty();
                 let token = bookmark
                     .as_deref()
                     .and_then(RelateEngine::commit_seq_of)
@@ -3015,6 +3104,7 @@ impl RelateStore {
     /// exists in the graph (a dropped node / a rewritten-away edge). It is
     /// reported, never silently deleted.
     pub fn ontology_integrity(&self) -> SpikeResult<OntologyIntegrityReport> {
+        self.revalidate_ontology_if_dirty();
         let errors = self.ontology_error_messages();
         let mut orphans = Vec::new();
         let mut seen: Vec<(OntologyEntity, String)> = Vec::new();
@@ -3058,9 +3148,9 @@ impl RelateStore {
                             "MATCH (v:{label}) WHERE v.entity = 'relationship' \
                              OPTIONAL MATCH (e:Edge {{src_doc: v.src_doc, src_node: v.src_node, \
                                 tgt_doc: v.tgt_doc, tgt_node: v.tgt_node, kind: v.kind}}) \
-                             WHERE e IS NULL OR NOT ( \
-                                (v.relation_type IS NULL AND e.relation_type IS NULL) OR \
-                                e.relation_type = v.relation_type) \
+                             WHERE (v.relation_type IS NULL AND e.relation_type IS NULL) OR \
+                                   e.relation_type = v.relation_type \
+                             WITH v, e WHERE e IS NULL \
                              RETURN v.src_doc AS sd, v.src_node AS sn, v.tgt_doc AS td, \
                                     v.tgt_node AS tn, v.kind AS kind, v.relation_type AS rt"
                         ),
@@ -3237,6 +3327,10 @@ impl RelateStore {
     }
 
     fn ontology_invalid(&self) -> bool {
+        // **A2-R1b (H1b)** — the status producer and the instance-write guard
+        // read through here, so a pending data mutation is revalidated before
+        // either can report `Ready`/accept a write.
+        self.revalidate_ontology_if_dirty();
         let record = match self.ontology_errors.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
@@ -3274,11 +3368,46 @@ impl RelateStore {
         Ok(())
     }
 
-    /// Re-run validation after a declaration (the repair path): a re-declared
-    /// type clears its finding, an unrelated finding stays. A validation query
-    /// failure is recorded as a finding rather than returned — the declaration
-    /// itself already committed and must not be reported as failed.
+    /// Re-run validation after an ontology **declaration** or **migration** (the
+    /// low-frequency, lock-holding repair paths): the registry has just committed
+    /// and the caller expects the read to agree immediately. The inline scan is
+    /// O(annotations) (the §6.4 sweep), so the higher-frequency data writes
+    /// ([`Self::mark_ontology_dirty`]) coalesce instead of paying it per write.
     fn refresh_ontology_validation(&self) {
+        self.ontology_dirty
+            .store(false, std::sync::atomic::Ordering::Release);
+        let errors = match self.collect_ontology_validation_errors() {
+            Ok(errors) => errors,
+            Err(error) => vec![format!(
+                "the ontology registry validation could not run: {error}"
+            )],
+        };
+        let mut slot = match self.ontology_validation_errors.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *slot = errors;
+    }
+
+    /// **A2-R1b (H1b)** — record that a committed data mutation may have changed
+    /// the §6.4 findings. The scan itself is deferred to the next validity read,
+    /// so the write path never pays it and several writes coalesce into one scan.
+    fn mark_ontology_dirty(&self) {
+        self.ontology_dirty
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// **A2-R1b (H1b)** — recompute the §6.4 findings exactly once after the last
+    /// dirtying mutation. A mutation that lands during the scan sets the flag
+    /// again and the next read recomputes, so the served validity never lags a
+    /// committed write.
+    fn revalidate_ontology_if_dirty(&self) {
+        if !self
+            .ontology_dirty
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            return;
+        }
         let errors = match self.collect_ontology_validation_errors() {
             Ok(errors) => errors,
             Err(error) => vec![format!(
@@ -4253,6 +4382,52 @@ impl RelateStore {
 
         c.begin()?;
         let outcome = (|| -> SpikeResult<()> {
+            // **A2-R2 (H3, decision A) — refuse a rewrite that would dangle a
+            // committed fact's citation or home.** The check runs before any
+            // deletion, inside the rewrite's own transaction, so a refusal writes
+            // nothing (the caller re-points a citation with the fact update route,
+            // or retires a home-vanishing fact with the delete route). Scope
+            // mirrors `delete_document`'s gate: every committed `:Fact`,
+            // cross-wiki citations included. Only nodes the current document
+            // actually has and the new graph drops are "removed"; a synthetic
+            // home that never resolved is not this rewrite's doing.
+            let new_node_ids: HashSet<&str> =
+                graph.nodes.iter().map(|n| n.node_id.0.as_str()).collect();
+            let current = self.engine.write(
+                &mut c,
+                "MATCH (n:N {doc_id: $doc}) RETURN n.node_id AS node_id",
+                p.clone(),
+            )?;
+            let removed: HashSet<String> = current
+                .rows
+                .iter()
+                .filter_map(|row| as_str(&row[0]))
+                .filter(|node| !new_node_ids.contains(node.as_str()))
+                .collect();
+            if !removed.is_empty() {
+                let facts = self.engine.write(
+                    &mut c,
+                    "MATCH (f:Fact) RETURN f.citations AS cites, f.document_id AS home_doc, \
+                            f.node_id AS home_node",
+                    BTreeMap::new(),
+                )?;
+                for row in &facts.rows {
+                    if as_str(&row[1]).as_deref() == Some(document_id.0.as_str())
+                        && as_str(&row[2])
+                            .as_deref()
+                            .is_some_and(|node| removed.contains(node))
+                    {
+                        return Err(SpikeError::Store(StoreError::DocumentInUse));
+                    }
+                    for citation in as_str_list(&row[0]) {
+                        if let Some((cited_doc, cited_node)) = citation.split_once('\u{1f}') {
+                            if cited_doc == document_id.0 && removed.contains(cited_node) {
+                                return Err(SpikeError::Store(StoreError::DocumentInUse));
+                            }
+                        }
+                    }
+                }
+            }
             self.engine
                 .write(&mut c, "MATCH (e:Edge {doc_id: $doc}) DELETE e", p.clone())?;
             self.engine.write(
@@ -4306,7 +4481,7 @@ impl RelateStore {
             c.query_with_params(
                 "UNWIND $nodes AS nid MERGE (k:Known {key: $doc + '\u{1f}' + nid}) \
                  SET k.doc_id = $doc, k.node_id = nid",
-                pk,
+                pk.clone(),
             )?;
             if !edge_rows.is_empty() {
                 let mut pe = p.clone();
@@ -4323,6 +4498,31 @@ impl RelateStore {
                     pe,
                 )?;
             }
+            // **A2-R1b (H2, decision A) — prune exactly the annotations whose
+            // identity no longer exists after this rewrite**, keeping the
+            // survivors (`annotation_survives_document_rewrite`). For nodes, the
+            // new node set is known; for edges, the validator's own existence
+            // predicate is reused, so the prune and the §6.4 check cannot
+            // disagree. Both run inside the rewrite's transaction.
+            self.engine.write(
+                &mut c,
+                "MATCH (v) WHERE any(l IN labels(v) WHERE l STARTS WITH 'Ont_') AND \
+                    v.entity = 'node' AND v.doc_id = $doc AND NOT v.node_id IN $nodes \
+                 DELETE v",
+                pk,
+            )?;
+            self.engine.write(
+                &mut c,
+                "MATCH (v) WHERE any(l IN labels(v) WHERE l STARTS WITH 'Ont_') AND \
+                    v.entity = 'relationship' AND (v.src_doc = $doc OR v.tgt_doc = $doc) \
+                 OPTIONAL MATCH (e:Edge {src_doc: v.src_doc, src_node: v.src_node, \
+                    tgt_doc: v.tgt_doc, tgt_node: v.tgt_node, kind: v.kind}) \
+                 WHERE (v.relation_type IS NULL AND e.relation_type IS NULL) OR \
+                       e.relation_type = v.relation_type \
+                 WITH v, e WHERE e IS NULL \
+                 DELETE v",
+                p.clone(),
+            )?;
             let mut pn = p.clone();
             pn.insert("now".to_string(), Value::String(now().as_str().into()));
             self.engine.write(
@@ -4381,6 +4581,10 @@ impl RelateStore {
                 None
             }
         };
+        // **A2-R1b (H1b/H2)** — the rewrite changed the identity set and pruned
+        // any vanished annotations; revalidate on the next validity read so the
+        // status cannot lag the committed graph.
+        self.mark_ontology_dirty();
 
         // The landed lexical leg indexes the document's title/tags as part of
         // every node's text (a doc is retrievable by its title).
@@ -5065,6 +5269,48 @@ impl RelateStore {
                     return Err(SpikeError::Store(StoreError::DocumentInUse));
                 }
             }
+            // **A2-R1b (H2, decision A) — cascade the annotations whose home is
+            // this document** in the same transaction. A node annotation lives at
+            // `(doc_id, node_id)` when `doc_id == D`; an edge annotation's identity
+            // references D through either endpoint document. Neither can survive
+            // the delete, and leaving them would orphan the registry (the next
+            // open would read `valid:false` and 503 every instance write). The
+            // delete is label-agnostic (`labels(v)`), so a hand-edited orphan label
+            // is swept too; the status is revalidated by the dirty flag below.
+            let mut pa = BTreeMap::new();
+            pa.insert(
+                "doc".to_string(),
+                Value::String(document_id.0.as_str().into()),
+            );
+            self.engine.write(
+                &mut c,
+                "MATCH (v) WHERE any(l IN labels(v) WHERE l STARTS WITH 'Ont_') AND \
+                    ((v.entity = 'node' AND v.doc_id = $doc) OR \
+                     (v.entity = 'relationship' AND (v.src_doc = $doc OR v.tgt_doc = $doc))) \
+                 DELETE v",
+                pa,
+            )?;
+            // An edge annotation whose identity is an edge **owned by** D must go
+            // too, even when both endpoints live in other documents (the edge row
+            // is deleted below, and the annotation carries no owning-document
+            // column). Match the six-term identity against D's `:Edge` rows before
+            // the delete, so no such annotation can survive as an orphan.
+            let mut pa = BTreeMap::new();
+            pa.insert(
+                "doc".to_string(),
+                Value::String(document_id.0.as_str().into()),
+            );
+            self.engine.write(
+                &mut c,
+                "MATCH (v) WHERE any(l IN labels(v) WHERE l STARTS WITH 'Ont_') AND \
+                    v.entity = 'relationship' \
+                 MATCH (e:Edge {doc_id: $doc, src_doc: v.src_doc, src_node: v.src_node, \
+                    tgt_doc: v.tgt_doc, tgt_node: v.tgt_node, kind: v.kind}) \
+                 WHERE (v.relation_type IS NULL AND e.relation_type IS NULL) OR \
+                       e.relation_type = v.relation_type \
+                 DELETE v",
+                pa,
+            )?;
             self.engine
                 .write(&mut c, "MATCH (e:Edge {doc_id: $doc}) DELETE e", p.clone())?;
             self.engine.write(
@@ -5097,6 +5343,9 @@ impl RelateStore {
                 None
             }
         };
+        // **A2-R1b (H1b/H2)** — the cascade changed the annotation set; the next
+        // validity read recomputes before it can report `Ready`.
+        self.mark_ontology_dirty();
         self.engine.replace_lexical_doc("", &document_id.0, &[])?;
         Ok(seq)
     }

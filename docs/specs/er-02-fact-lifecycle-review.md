@@ -133,6 +133,20 @@ doc delete; delete the fact; the doc delete then succeeds). Optionally harden th
 read with a LEFT JOIN for hand-edited stores, but with A the normal paths cannot
 produce a dangling home.
 
+**A2-R2 amendment (2026-12-17) — the same gate on `updateDocument`.** The A2
+adversarial report's H3 found the remaining normal-path hole: a document rewrite
+deletes and recreates the document's `:N`/`:Edge` rows without any fact gate, so
+a committed fact could be left citing (or homed at) a node the rewrite dropped.
+The chosen fix is **option A again** (`docs/pending.md`
+`A2-ADVERSARIAL-FOLLOWUPS`): `update_document` refuses `DocumentInUse` (409
+`doc_in_use`) **before any deletion, inside the rewrite's own transaction**, when
+a committed fact's citation or home node is one the current document has and the
+new graph drops. The scope mirrors the delete gate — every committed `:Fact`,
+cross-wiki citations included. The fact update route re-points a citation first;
+a fact whose home node would vanish is retired with the delete route (the home
+cannot be re-pointed yet — A3 is future). `P-SM-4`'s text is extended to the
+rewrite in the register (§4.3).
+
 ## 8. Verdict
 
 **APPROVE-WITH-CONDITIONS.** The home node is additive; update is a projection;

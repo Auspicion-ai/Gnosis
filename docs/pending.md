@@ -322,6 +322,15 @@ report's §3).
 
 **In force now:** H2 (cascade the annotations), H3 (refuse a rewrite that would
 dangle a committed fact), H1 (validate-first + immediate status revalidation) —
-implemented by R1/R2 on `fix/a2-integrity`. **Future:** R3–R8 and the
-batched-commits revisit. The A1 fix and the report are on
-`fix/ontology-constraint-entity` (`e34977e`).
+implemented by R1/R2 on `fix/a2-integrity`. **Landed by R1/R2 (2026-12-17):**
+`declare_ontology_property` refuses a default-less `required:true` over existing
+instances (400, no version bump) and materializes a supplied default on them in
+the declaration transaction; `delete_document` cascades the annotations whose
+identity lives in the document and `update_document` prunes only the vanished
+identities; a dirty flag revalidates the §6.4 findings on the next validity read
+(property declarations and migrations revalidate inline, while
+type/constraint/tombstone declarations and data writes set the dirty flag);
+`update_document` refuses
+(`DocumentInUse`/409 `doc_in_use`) when a committed fact's citation or home node
+would be removed. **Future:** R3–R8 and the batched-commits revisit. The A1 fix
+and the report are on `fix/ontology-constraint-entity` (`e34977e`).

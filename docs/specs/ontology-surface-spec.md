@@ -591,6 +591,23 @@ On an instance write, for each declared property of the instance's type:
 value when the caller omits it". No implicit `null`-vs-absent ambiguity is
 created: the read shape always carries every declared key, `null` for absent.
 
+**A2-R1a amendment (2026-12-17) — a required declaration is validate-first.** A
+`required:true` property is an implicit `exists`, so the declaration runs the
+same §5.6 gate **before it commits** (the existing-instance check the constraint
+path already had):
+
+1. **Default-less `required:true`:** if any existing annotation of the type
+   (for the declaration's entity) lacks the property, the declaration is refused
+   `400 validation_error`, naming the offender count and identities; nothing is
+   written and no version is bumped. This is the deliberate alternative to
+   committing an invalid registry that would 503-lock the only repair path.
+2. **`required:true` with `default`:** the declaration proceeds and the default is
+   **materialized on those same rows inside the declaration transaction**, so
+   the §6.4 "required means present" finding cannot appear.
+
+The declaration lock never blocks the instance-write path: a refused declaration
+is simply not in force, and a defaulted one lands the data it requires.
+
 ### 4.4 Write-time validation
 
 One boundary: `assign_ontology_instance`. It validates, in order: the type exists
@@ -734,7 +751,10 @@ An `exists` constraint is created **before** instances or after validating
 existing ones: creating `IS NOT NULL` on a type that already has an instance
 without the property would fail at create time. O4 validates the existing instance
 set first and returns `400 validation_error` listing the offending identities,
-rather than surfacing a raw relate error.
+rather than surfacing a raw relate error. **A2-R1a (2026-12-17):** a
+`required:true` property declaration uses the same gate — an implicit `exists` —
+refusing when the existing set cannot satisfy it, or materializing the supplied
+default on those rows (§4.3).
 
 ---
 
@@ -907,6 +927,28 @@ that cannot be read at all is **corruption**: the open refuses (fail closed), th
 durable-store precedent. Orphans are reported by `GET /ontology` and may be pruned
 by a later maintenance unit, not silently deleted.
 
+**A2-R1b amendment (2026-12-17) — the cascade and immediate revalidation.** The
+normal document paths can no longer create an orphan:
+
+- `delete_document(D)` removes, **in the same transaction as the document
+  delete**, every `:Ont_*` annotation whose identity lives in `D` (a node
+  annotation with `doc_id == D`, or an edge annotation whose identity references
+  `D` through either endpoint document). No orphan survives the delete.
+- `update_document(D)` prunes, **in the rewrite's transaction**, exactly the
+  annotations whose identity no longer exists after the rewrite (a node id absent
+  from the new graph, or an edge identity with no matching `:Edge` row); an
+  annotation whose identity survives is kept. The prune uses the validator's own
+  edge-existence predicate, so the two cannot disagree.
+- Validity is revalidated **immediately**: the property-declaration and migration
+  paths re-scan inline (they already hold the declaration lock), while
+  type/constraint/tombstone declarations and instance writes and document
+  delete/rewrite set a dirty flag that the next validity read — `GET /ontology`,
+  the status producer, the instance-write guard, or the integrity read —
+  recomputes before serving. A committed mutation therefore cannot keep reading
+  `valid:true`/`Ready` until a reopen. The cost is one O(annotations) §6.4 sweep
+  per property declaration/migration, and one per burst of other writes on the
+  next validity read (coalesced, never on the write itself).
+
 ### 6.5 Status projection
 
 `GET /engine/status` remains the **single** status surface (`engine-wire-contract.md:1439`).
@@ -941,7 +983,9 @@ It gains **one additive camelCase key** on `HealthReport`, the D-D1 precedent
   the producer, not in `health` (the projection stays faithful). `GET /ontology`
   carries `valid:false` + `errors`; **instance writes** refuse 503, while
   declarations remain allowed so an operator can re-declare a missing type and
-  repair (§6.4).
+  repair (§6.4). **A2-R1b (2026-12-17):** the producer reads the validity through
+  the same dirty-flag revalidation as `GET /ontology`, so a committed instance
+  write or document delete/rewrite cannot leave a green `valid:false` window.
 - `EngineSubsystems` gains **no** seventh flag (it is frozen; adding one breaks
   ~23 literals, `engine-wire-contract.md:1365-1382`).
 
@@ -990,11 +1034,20 @@ A seventh, **M1**, is the Q4 migration the six units left as a named residual
   `::nested_list_is_validation_error_not_engine_error`;
   `::required_without_default_is_refused`;
   `::default_is_applied_on_instance_write`;
+  `::required_property_over_existing_instances_without_default_is_refused`
+  (A2-R1a); `::required_property_with_default_materializes_existing_instances`
+  (A2-R1a);
   `::undeclared_property_is_refused_on_write_and_ignored_on_read`;
   `::annotation_survives_document_rewrite`;
-  `::custom_type_is_never_written_to_kind`.
-- **Does not change:** `updateDocument`'s write behavior (the annotation is
-  separate), the U4 page shape, the document body, the 7 constraints.
+  `::document_rewrite_prunes_only_the_dropped_annotations_and_stays_valid`
+  (A2-R1b/H2);
+  `::document_delete_cascades_node_and_edge_annotations_and_stays_valid_after_reopen`
+  (A2-R1b/H2); `::custom_type_is_never_written_to_kind`.
+- **Does not change:** the document body bytes, the annotation storage (still a
+  separate labelled record), the U4 page shape, the 7 constraints. **A2-R1b
+  amendment:** `updateDocument`/`deleteDocument` now prune the annotations whose
+  identity they remove (same transaction) and mark the registry for immediate
+  revalidation; the graph rewrite itself is otherwise untouched.
 
 ### O4 — constraints
 
