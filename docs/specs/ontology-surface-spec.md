@@ -466,7 +466,7 @@ present decimal `commitToken` (§3.2/§3.4).
 | 23 | `GET /ontology` | none (no body) | the plain-JSON registry (`version`, `registrySchemaVersion`, `valid`, `errors`, `builtins`, the four declaration arrays, `counts`, `versions`) |
 | 24 | `POST /ontology/types` | F2 envelope, `method:"declareOntologyType"`, args `{caller, entity:"node"\|"relationship", name}` | envelope + `resultVersion:2` + `commitToken`; result `{entity, name, version, contentHash, deprecated, …}`; an identical redeclaration is the token-less `{applied:false}` read shape |
 | 25 | `POST /ontology/properties` | envelope, `method:"declareOntologyProperty"`, args `{caller, entity, type, name, valueType, required, default}` | envelope + token; result `{entity, type, name, valueType, required, default, contentHash, …}` |
-| 26 | `POST /ontology/constraints` | envelope, `method:"declareOntologyConstraint"`, args `{caller, entity, type, property, kind:"unique"\|"exists"\|"key"}` | envelope + token; result `{entity, type, property, kind, name, contentHash, …}` (`name` is the compiled `ont_<type>_<property>_<kind>`) |
+| 26 | `POST /ontology/constraints` | envelope, `method:"declareOntologyConstraint"`, args `{caller, entity, type, property, kind:"unique"\|"exists"\|"key"}` | envelope + token; result `{entity, type, property, kind, name, contentHash, …}` (`name` is the compiled `ont_<entity>_<type>_<property>_<kind>`, A1 2026-12-17) |
 | 27 | `GET /ontology/instances?type=…&page=…&pageSize=…` | query params; `type` required, `page`/`pageSize` bounded `1..=100`; optional `documentId`/`nodeId`; unknown params ignored | plain JSON `{items,total,page,pageSize}`; each item `{identity,type,properties}` |
 | 28 | `POST /ontology/instances` | envelope, `method:"assignOntologyInstance"`, args `{caller, entity, type, documentId, nodeId? \| edgeKey?, properties:{…}}` | envelope + token; result `{identity,type,properties}` — every declared property present, `null` when absent |
 
@@ -653,7 +653,7 @@ A declaration compiles to a **label-scoped** relate constraint on the type's
 annotation label, with a deterministic, reserved-prefix name:
 
 ```cypher
-CREATE CONSTRAINT ont_person_email_unique IF NOT EXISTS
+CREATE CONSTRAINT ont_node_person_email_unique IF NOT EXISTS
 FOR (v:Ont_Person) REQUIRE v.email IS UNIQUE
 ```
 
@@ -664,6 +664,43 @@ the shared `:N` label would apply to **every** structural node, and an
 `IS NOT NULL` there would reject every existing node that lacks the column — the
 hard reason existence cannot be compiled onto `:N` (measured shape:
 `src/relate/store.rs:951-970`).
+
+**A1 amendment (2026-12-17) — the name is entity-scoped.** The compiled name is
+`ont_<entity>_<type>_<property>_<kind>`, where `<entity>` is the lower-case
+compiled token `node` / `rel` (`OntologyEntity::constraint_token`; the **wire**
+token stays `node` / `relationship`, and both compiled terms are fixed
+vocabulary, never raw input). A node `Person` and a relationship `Person` now
+declare two registry constraints with distinct names —
+`ont_node_person_email_unique` and `ont_rel_person_email_unique` — instead of
+colliding on the pre-A1 `ont_person_email_unique`; the natural key stays
+`(entity, type, property, kind)`, and a same-entity case collision (`Person` /
+`PERSON`) is still a `409 conflict`.
+
+**The native catalog is schema-addressed, and that is stated, not papered over.**
+Relate's create gate compares a constraint's **name-free** schema, and the two
+entity kinds share the `Ont_<type>` annotation label, so the second,
+schema-equivalent declaration is coalesced by `IF NOT EXISTS` onto the first
+native constraint rather than creating a second physical constraint. The
+registry keeps **two entity-scoped declarations** (the collision is gone), the
+declaration-time check is entity-scoped, and the one label-scoped native
+constraint is the atomic backstop that enforces the same rule for both entity
+kinds. A test measures both declarations and both entity kinds' duplicate/missing
+refusals; it does not claim two native rows for one schema.
+
+**Legacy stores (pre-A1).** A store created before this amendment may carry the
+type-scoped name in its registry and in the native schema. The declaration path
+reconciles it **inside the declaration's transaction**: when the legacy name is
+present in `SHOW CONSTRAINTS`, it is dropped through M1's measured
+`DROP CONSTRAINT <name> IF EXISTS` (`RelateStore::drop_compiled_constraint` —
+still the only DDL drop site), and the schema is recreated under an entity-scoped
+name (the existing declaration's own name where one owns the legacy name,
+otherwise the new declaration's). The registry declaration that owned the
+legacy name is updated to its entity-scoped name. The enforced rule (label,
+property, kind) is unchanged, so no `registrySchemaVersion` bump and no migration
+record is owed; the declaration's `add` version entry records the new name. A
+relate *policy* refusal to drop leaves the legacy name owning the schema, and the
+declaration is refused as **`409 conflict`** — never a silent skip. A fresh store
+needs no reconciliation and emits no legacy name.
 
 ### 5.4 Idempotency, conflict, drop
 
@@ -1209,7 +1246,7 @@ each unit passed in its own pass; O6 is the conformance-and-close-out pass.
 | **O1** | `6727473` | the registry (metadata declarations + `registrySchemaVersion`), the reserved-set data table, boot load/validation, `GET /ontology` (§3.1 row 23); tests `reserved_set_matches_the_tree`, `ontology_read_empty_registry_is_version_zero`, `ontology_read_lists_every_reserved_builtin`, `registry_survives_reopen` |
 | **O2** | `a02f31d` | the custom node/relationship types + `POST /ontology/types` (row 24); reserved-name refusal, content-hash idempotency, 409 conflicts, the byte-identical builtin tokens (§3.1/§3.4/§3.5) |
 | **O3** | `a697598` | the §4 value-type set, per-type properties + `POST /ontology/properties` (row 25), the instance read/write rows (27/28), required/default semantics, write-time validation, read projection, rewrite survival, orphan detection |
-| **O4** | `a9bd785` | `unique`/`exists`/`key` constraints + `POST /ontology/constraints` (row 26), label-scoped `ont_<type>_<property>_<kind>` compilation, `IF NOT EXISTS` idempotency, 409 conflicts, the reserved seven untouchable, no drop route (§5) |
+| **O4** | `a9bd785` | `unique`/`exists`/`key` constraints + `POST /ontology/constraints` (row 26), label-scoped `ont_<type>_<property>_<kind>` compilation, `IF NOT EXISTS` idempotency, 409 conflicts, the reserved seven untouchable, no drop route (§5). **AMENDED 2026-12-17 (A1):** the compiled name is now **entity-scoped** (`ont_<entity>_<type>_<property>_<kind>`), closing the node/relationship same-name collision M2 found; see §5.3's A1 amendment and §12.3. |
 | **O5** | `dc2efda` | `ontologyVersion` + the bounded version log, tombstone vs hard remove, the §6.4 boot validation, the additive `ontology` status key, the Degraded-on-invalid rule, and the V-8/live-key-set golden moves (§6) |
 | **O6** | this commit (`O6:`) | the route bijection/goldens/census close-out, the consumer appendix (§3.7), the C-9 upstream ask, the tracker/DONE rows and this close-out |
 
@@ -1306,3 +1343,16 @@ artifact. The branch `ontology/o6` carries the close-out commit and
 | **Totals** | full suite **937 → 946 / 0 / 1** (+9 M2 tests); moved targets **303 / 0 / 1** (unchanged); `cargo build`, `cargo fmt --check`, `cargo clippy --all-targets` clean |
 | **Residuals** | a conflicting target identity is a `409`, never a merge (the model holds one annotation per identity); `from`'s property declarations stay as tombstoned metadata (its constraint declarations do not — the record keeps those); there is still **no wire route** for a rename (§5.4), so the operator path is the store method, and no `/changes` frame is emitted (the ontology is global, Q2) |
 
+
+### 12.3 A1 — the entity-scoped constraint name (2026-12-17)
+
+| Gate | Result |
+| --- | --- |
+| **Contract** | §5.3's A1 amendment (the grammar, the schema-addressed native catalog, the legacy reconciliation), §5.4 (the one measured DDL drop site), this §12.3 |
+| **Gap closed** | The compiled name was type-name-scoped (`ont_<type>_<property>_<kind>`), so a node type and a relationship type sharing a name and a property collided on one name and the second declaration was a `409`. M2 found it while landing the rename migration. A1 makes the name entity-scoped. |
+| **Surface** | `constraint_name(entity, type, property, kind)` and `compile_constraint_cypher(entity, …)` now take the entity; `OntologyEntity::constraint_token()` is the fixed compiled token (`node` / `rel`, distinct from the unchanged wire token `node` / `relationship`). The registry declaration and its `add` version entry carry `ont_<entity>_<type>_<property>_<kind>`; `Person.email.unique` is `ont_node_person_email_unique` / `ont_rel_person_email_unique`. |
+| **Legacy handling** | Inside the declaration's transaction, a legacy type-scoped name that is actually present in `SHOW CONSTRAINTS` is dropped through the one M1-measured `DROP CONSTRAINT … IF EXISTS` site, the schema is recreated under an entity-scoped name (the existing owner's own name where one owns the legacy name, otherwise the new declaration's), and the owning registry declaration's `name` is reconciled. A relate policy refusal to drop is an honest `409`, never a silent skip. The enforced rule is unchanged, so no `registrySchemaVersion` bump and no migration record is written; the declaration's `add` entry records the new name. A fresh store emits no legacy name. A same-natural-key redeclaration of a legacy declaration remains the read-only no-op (the collision only arises when the entity-scoped declaration is actually made). |
+| **Named tests** | `node_and_relationship_same_name_unique_constraints_coexist` (two declarations, distinct entity-scoped registry names, both entity kinds' duplicates refused) · `node_and_relationship_same_name_exists_constraints_coexist` · `node_and_relationship_same_name_key_constraints_coexist` · `legacy_type_scoped_constraint_is_reconciled_on_declaration` (legacy native name gone, entity-scoped name present and enforcing, both registry names reconciled). The reachable same-name conflict is re-pinned on the same-entity case collision (`Person` / `PERSON`) in `constraint_conflict_is_409` and `constraint_conflict_renders_conflict_code`. |
+| **Wire** | no route, no wire code, no `StoreError` variant, no `ENGINE_ENDPOINTS` entry, no reserved-seven change: `route_bijection()` **28**, live router **25**, `ENGINE_ENDPOINTS` **11**, wire codes **22**, `StoreError` **22**. Only the served/declared `name` value changes, by the contract above. |
+| **Totals** | full suite **998 → 1002 / 0 / 3** (+4 A1 tests; the conflict tests are assertion-retargeted, not added); moved targets **304 / 0 / 1** (unchanged — `tests/ontology_surface_conformance.rs` is not a moved target); `cargo build`, `cargo fmt --check`, `cargo clippy --all-targets` clean |
+| **Residuals** | Relate's native catalog compares the **name-free** schema and both entity kinds share the `Ont_<type>` annotation label, so the two entity-scoped registry declarations are served by **one** schema-equivalent native constraint (the second `CREATE … IF NOT EXISTS` is coalesced, not a second physical row). The shared label also means a **cross-entity** duplicate value is refused by the native backstop even though the declaration-time check is entity-scoped; changing that would be a label migration, not this unit. Both are stated, not hidden, and the tests assert the two declarations plus both entity kinds' enforcement. |

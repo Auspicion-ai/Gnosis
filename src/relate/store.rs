@@ -12,11 +12,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::ontology::{
     annotation_label, compile_constraint_cypher, constraint_content_hash, constraint_name,
-    is_reserved_property_name, is_reserved_type_name, normalize_property_value,
-    property_content_hash, validate_property_name, OntologyConstraintDeclaration,
-    OntologyConstraintDrop, OntologyConstraintDropOutcome, OntologyConstraintKind, OntologyEntity,
-    OntologyIdentity, OntologyInstance, OntologyIntegrityReport, OntologyMigrationKind,
-    OntologyMigrationRecord, OntologyMigrationRemovals, OntologyMigrationRename, OntologyOrphan,
+    is_reserved_property_name, is_reserved_type_name, legacy_constraint_name,
+    normalize_property_value, property_content_hash, validate_property_name,
+    OntologyConstraintDeclaration, OntologyConstraintDrop, OntologyConstraintDropOutcome,
+    OntologyConstraintKind, OntologyEntity, OntologyIdentity, OntologyInstance,
+    OntologyIntegrityReport, OntologyMigrationKind, OntologyMigrationRecord,
+    OntologyMigrationRemovals, OntologyMigrationRename, OntologyOrphan,
     OntologyPropertyDeclaration, OntologyStatus, OntologyTypeDeclaration, OntologyValueType,
     OntologyVersionEntry, REGISTRY_CONSTRAINTS_FIELD, REGISTRY_MIGRATIONS_FIELD,
     REGISTRY_PROPERTIES_FIELD, REGISTRY_SCHEMA_VERSION, REGISTRY_SCHEMA_VERSION_MIGRATED,
@@ -1294,7 +1295,10 @@ impl RelateStore {
                 parse_registry_json_array(as_str(&row[3]).as_deref(), REGISTRY_CONSTRAINTS_FIELD)?;
             let mut versions: Vec<OntologyVersionEntry> =
                 parse_registry_json_array(as_str(&row[4]).as_deref(), REGISTRY_VERSIONS_FIELD)?;
-            let compiled_name = constraint_name(type_name, property, kind);
+            // A1: the compiled name carries the entity, so a node type and a
+            // relationship type of the same name occupy two distinct names.
+            let compiled_name = constraint_name(entity, type_name, property, kind);
+            let legacy_name = legacy_constraint_name(type_name, property, kind);
             if let Some(existing) = constraints
                 .iter()
                 .find(|d| {
@@ -1315,13 +1319,58 @@ impl RelateStore {
             }
             // The compiled name is deterministic; an existing declaration that
             // owns the same name with a different natural key is a conflict
-            // (§5.4). This is reachable when a node and relationship type share
-            // a name, or when two type spellings lower-case to the same name.
+            // (§5.4). With the entity in the name this is now only the
+            // same-entity lower-case collision (e.g. `Person` vs `PERSON`).
             if constraints.iter().any(|d| d.name == compiled_name) {
                 return Err(SpikeError::Store(StoreError::ConflictError));
             }
+            // A1 legacy reconciliation (spec §5.3's A1 amendment). A store
+            // created before A1 may carry the type-scoped name
+            // `ont_<type>_<property>_<kind>` and its native constraint. Relate
+            // treats a schema-equivalent declaration as a *skip*, so leaving
+            // the legacy name in place would silently prevent the entity-scoped
+            // name from being created. Inside this declaration's transaction we
+            // therefore drop the legacy native constraint first (M1's measured
+            // `DROP CONSTRAINT … IF EXISTS`) and recreate the schema under an
+            // entity-scoped name — the existing declaration's own name where
+            // one owns the legacy name, otherwise this declaration's. The
+            // enforced rule (label, property, kind) is unchanged, so no format
+            // bump and no migration record is owed; the declaration's `add`
+            // version entry records the new name.
+            if legacy_name != compiled_name
+                && self.native_constraint_present(&mut c, &legacy_name)?
+            {
+                let owner = constraints.iter().position(|d| d.name == legacy_name);
+                match self.drop_compiled_constraint(&mut c, &legacy_name)?.outcome {
+                    OntologyConstraintDropOutcome::Dropped => {}
+                    // A documented relate policy refusal means the legacy name
+                    // still owns the schema; the entity-scoped declaration
+                    // cannot be established, so this is an honest 409, never a
+                    // silent skip.
+                    OntologyConstraintDropOutcome::Inert => {
+                        return Err(SpikeError::Store(StoreError::ConflictError))
+                    }
+                }
+                if let Some(index) = owner {
+                    let reconciled_name = constraint_name(
+                        constraints[index].entity,
+                        constraints[index].type_name.as_str(),
+                        constraints[index].property.as_str(),
+                        constraints[index].kind,
+                    );
+                    let reconciled_cypher = compile_constraint_cypher(
+                        constraints[index].entity,
+                        constraints[index].type_name.as_str(),
+                        constraints[index].property.as_str(),
+                        constraints[index].kind,
+                    );
+                    c.query(&reconciled_cypher)
+                        .map_err(map_constraint_declaration_error)?;
+                    constraints[index].name = reconciled_name;
+                }
+            }
             self.validate_constraint_against_existing(&mut c, type_name, property, kind)?;
-            let cypher = compile_constraint_cypher(type_name, property, kind);
+            let cypher = compile_constraint_cypher(entity, type_name, property, kind);
             c.query(&cypher).map_err(map_constraint_declaration_error)?;
             let next = current_version.saturating_add(1);
             let at = now();
@@ -1330,7 +1379,7 @@ impl RelateStore {
                 type_name: type_name.to_string(),
                 property: property.to_string(),
                 kind,
-                name: compiled_name,
+                name: compiled_name.clone(),
                 content_hash: content_hash.clone(),
                 version: next,
                 at: at.clone(),
@@ -1340,7 +1389,7 @@ impl RelateStore {
                 version: next,
                 op: "add".to_string(),
                 entity,
-                name: constraint_name(type_name, property, kind),
+                name: compiled_name.clone(),
                 at,
                 content_hash,
             });
@@ -2452,6 +2501,30 @@ impl RelateStore {
             .and_then(|row| as_i64(&row[0]))
             .unwrap_or(0)
             .max(0) as u64)
+    }
+
+    /// A1 — whether a native constraint with `name` is currently in the schema.
+    /// Read-only (`SHOW CONSTRAINTS`), used by the declaration path's legacy
+    /// reconciliation so a fresh store never issues a pointless DROP.
+    fn native_constraint_present(
+        &self,
+        c: &mut relate::Connection,
+        name: &str,
+    ) -> SpikeResult<bool> {
+        let result = self.engine.write(c, "SHOW CONSTRAINTS", BTreeMap::new())?;
+        let Some(index) = result
+            .header
+            .columns
+            .iter()
+            .position(|column| column == "name")
+        else {
+            return Ok(false);
+        };
+        Ok(result
+            .rows
+            .iter()
+            .filter_map(|row| row[index].as_string())
+            .any(|existing| existing == name))
     }
 
     /// §6.3 step (b) — drop one compiled `ont_*` constraint on the caller's

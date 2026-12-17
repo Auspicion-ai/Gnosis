@@ -136,6 +136,19 @@ impl OntologyEntity {
             _ => None,
         }
     }
+
+    /// The compiled **constraint-name** entity token (A1, 2026-12-17):
+    /// `node` / `rel`. This is deliberately distinct from the wire token
+    /// (`node` / `relationship`): a relate constraint name is a compact DDL
+    /// identifier, and the relationship form is the documented short `rel`
+    /// so the name grammar stays `ont_<entity>_<type>_<property>_<kind>`.
+    /// Both terms are fixed vocabulary, never raw input.
+    pub fn constraint_token(&self) -> &'static str {
+        match self {
+            Self::Node => "node",
+            Self::Relationship => "rel",
+        }
+    }
 }
 
 /// One accepted custom type declaration, as stored in the registry's `types`
@@ -581,7 +594,9 @@ impl OntologyConstraintKind {
 /// `constraints` JSON-text field and served in `GET /ontology`'s `constraints`
 /// array (spec §3.1/§5.3). The natural key is
 /// `(entity, type, property, kind)`; `name` is the deterministic compiled
-/// relate constraint name (`ont_<type>_<property>_<kind>`).
+/// relate constraint name (`ont_<entity>_<type>_<property>_<kind>`, A1
+/// 2026-12-17 — the entity token keeps a node type and a relationship type of
+/// the same name from colliding on one compiled name).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OntologyConstraintDeclaration {
@@ -669,7 +684,9 @@ pub enum OntologyConstraintDropOutcome {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OntologyConstraintDrop {
-    /// The compiled relate constraint name (`ont_<type>_<property>_<kind>`).
+    /// The compiled relate constraint name
+    /// (`ont_<entity>_<type>_<property>_<kind>`, A1; a pre-A1 store's legacy
+    /// `ont_<type>_<property>_<kind>` when reconciling).
     pub name: String,
     pub outcome: OntologyConstraintDropOutcome,
     /// The relate refusal's own text when `outcome` is `inert`; `None` on a
@@ -821,11 +838,38 @@ pub fn property_content_hash(
     fnv1a(text.bytes())
 }
 
-/// The deterministic compiled constraint name (spec §5.3):
-/// `ont_<type>_<property>_<kind>`. The type is lower-cased so the name matches
-/// the documented `ont_person_email_unique` example; every term is a validated
-/// identifier (never raw input).
-pub fn constraint_name(type_name: &str, property: &str, kind: OntologyConstraintKind) -> String {
+/// The deterministic compiled constraint name (spec §5.3, amended by A1
+/// 2026-12-17): `ont_<entity>_<type>_<property>_<kind>`, where `<entity>` is
+/// the lower-case [`OntologyEntity::constraint_token`] (`node` / `rel`). The
+/// type is lower-cased so the name matches the documented
+/// `ont_node_person_email_unique` example; every term is a validated identifier
+/// (never raw input). The entity term is what keeps a node type and a
+/// relationship type of the same name from occupying one name.
+pub fn constraint_name(
+    entity: OntologyEntity,
+    type_name: &str,
+    property: &str,
+    kind: OntologyConstraintKind,
+) -> String {
+    format!(
+        "ont_{}_{}_{}_{}",
+        entity.constraint_token(),
+        type_name.to_ascii_lowercase(),
+        property,
+        kind.as_str()
+    )
+}
+
+/// The **pre-A1** compiled name: `ont_<type>_<property>_<kind>`. A store
+/// created before A1 may still carry one of these in its registry and in the
+/// native schema; the declaration path uses this only to recognise and
+/// reconcile that legacy name (spec §5.3's A1 amendment). It is never emitted
+/// for a new declaration.
+pub fn legacy_constraint_name(
+    type_name: &str,
+    property: &str,
+    kind: OntologyConstraintKind,
+) -> String {
     format!(
         "ont_{}_{}_{}",
         type_name.to_ascii_lowercase(),
@@ -859,14 +903,15 @@ pub fn constraint_content_hash(
 /// The compiled `CREATE CONSTRAINT` statement for a declaration (spec §5.3).
 /// The label and property are interpolated only after the §9 Q1 grammar checks
 /// (safe identifiers); values are always parameters (this DDL has none). The
-/// name is the deterministic [`constraint_name`] and `IF NOT EXISTS` is the
-/// equivalence short-circuit.
+/// name is the deterministic entity-scoped [`constraint_name`] and `IF NOT
+/// EXISTS` is the equivalence short-circuit.
 pub fn compile_constraint_cypher(
+    entity: OntologyEntity,
     type_name: &str,
     property: &str,
     kind: OntologyConstraintKind,
 ) -> String {
-    let name = constraint_name(type_name, property, kind);
+    let name = constraint_name(entity, type_name, property, kind);
     let label = annotation_label(type_name);
     let requirement = match kind {
         OntologyConstraintKind::Unique => "IS UNIQUE",

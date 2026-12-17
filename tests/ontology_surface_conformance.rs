@@ -15,11 +15,12 @@
 
 use gnosis::ontology::{
     compile_constraint_cypher, constraint_name, constraint_names, is_reserved_type_name,
-    reserved_type_names, type_content_hash, OntologyBody, OntologyBuiltins, OntologyConstraintDrop,
-    OntologyConstraintDropOutcome, OntologyConstraintKind, OntologyCounts, OntologyEntity,
-    OntologyIdentity, OntologyMigrationKind, OntologyStatus, OntologyValueType,
-    MAX_VERSION_ENTRIES, REGISTRY_SCHEMA_VERSION, REGISTRY_SCHEMA_VERSION_MIGRATED,
-    RESERVED_EDGE_KINDS, RESERVED_NODE_KINDS, RESERVED_ROUTE_COUNT, RESERVED_WIRE_CODE_COUNT,
+    reserved_type_names, type_content_hash, OntologyBody, OntologyBuiltins,
+    OntologyConstraintDeclaration, OntologyConstraintDrop, OntologyConstraintDropOutcome,
+    OntologyConstraintKind, OntologyCounts, OntologyEntity, OntologyIdentity,
+    OntologyMigrationKind, OntologyStatus, OntologyValueType, MAX_VERSION_ENTRIES,
+    REGISTRY_SCHEMA_VERSION, REGISTRY_SCHEMA_VERSION_MIGRATED, RESERVED_EDGE_KINDS,
+    RESERVED_NODE_KINDS, RESERVED_ROUTE_COUNT, RESERVED_WIRE_CODE_COUNT,
 };
 use gnosis::relate::{
     OntologyConstraintDeclareOutcome, OntologyDeclareOutcome, OntologyPropertyDeclareOutcome,
@@ -1405,14 +1406,24 @@ fn unique_constraint_rejects_duplicate_value() {
     declare_person_email(&store);
 
     assert_eq!(
-        compile_constraint_cypher("Person", "email", OntologyConstraintKind::Unique),
-        "CREATE CONSTRAINT ont_person_email_unique IF NOT EXISTS FOR (v:Ont_Person) \
+        compile_constraint_cypher(
+            OntologyEntity::Node,
+            "Person",
+            "email",
+            OntologyConstraintKind::Unique
+        ),
+        "CREATE CONSTRAINT ont_node_person_email_unique IF NOT EXISTS FOR (v:Ont_Person) \
          REQUIRE v.email IS UNIQUE",
         "§5.3: the compiled statement is the deterministic label-scoped form"
     );
     assert_eq!(
-        constraint_name("Person", "email", OntologyConstraintKind::Unique),
-        "ont_person_email_unique"
+        constraint_name(
+            OntologyEntity::Node,
+            "Person",
+            "email",
+            OntologyConstraintKind::Unique
+        ),
+        "ont_node_person_email_unique"
     );
 
     let outcome = store
@@ -1436,7 +1447,7 @@ fn unique_constraint_rejects_duplicate_value() {
     assert_eq!(body.constraints[0]["kind"], "unique");
     assert_eq!(body.constraints[0]["type"], "Person");
     assert_eq!(body.constraints[0]["property"], "email");
-    assert_eq!(body.constraints[0]["name"], "ont_person_email_unique");
+    assert_eq!(body.constraints[0]["name"], "ont_node_person_email_unique");
 
     store
         .assign_ontology_instance(
@@ -1679,25 +1690,26 @@ fn equivalent_constraint_is_idempotent() {
 
 /// §7 O4 `constraint_conflict_is_409` — a second declaration that owns the same
 /// deterministic compiled name but a different natural key is `409 conflict`.
-/// A node and relationship type with the same name share the annotation label,
-/// so their same-property constraints collide by name.
+/// A1 keeps the entity in the name, so the reachable collision is two type
+/// spellings that lower-case to one compiled name (`Person` / `PERSON`), not a
+/// node/relationship pair (those now have distinct names).
 #[test]
 fn constraint_conflict_is_409() {
     let store = RelateStore::open_memory(4).expect("the in-memory adapter opens");
     declare_person_email(&store);
     store
-        .declare_ontology_type(OntologyEntity::Relationship, "Person")
-        .expect("the relationship type is declared");
+        .declare_ontology_type(OntologyEntity::Node, "PERSON")
+        .expect("the upper-case type is declared");
     store
         .declare_ontology_property(
-            OntologyEntity::Relationship,
-            "Person",
+            OntologyEntity::Node,
+            "PERSON",
             "email",
             OntologyValueType::String,
             false,
             None,
         )
-        .expect("the relationship property is declared");
+        .expect("the upper-case property is declared");
 
     store
         .declare_ontology_constraint(
@@ -1709,8 +1721,8 @@ fn constraint_conflict_is_409() {
         .expect("the first constraint lands");
     let conflict = store
         .declare_ontology_constraint(
-            OntologyEntity::Relationship,
-            "Person",
+            OntologyEntity::Node,
+            "PERSON",
             "email",
             OntologyConstraintKind::Unique,
         )
@@ -1727,6 +1739,481 @@ fn constraint_conflict_is_409() {
         1,
         "a conflict lands nothing"
     );
+}
+
+/// A1 — a fixture with three content nodes and two `Link` edges, so a node
+/// type and a relationship type of the same name each have instances to
+/// annotate.
+fn fixture_with_two_links() -> (RelateStore, DocumentId, Edge, Edge) {
+    let (store, _wiki, doc) = fixture(&["n1", "n2", "n3"]);
+    let first = link_edge(
+        (doc.clone(), NodeId("n1".into())),
+        (doc.clone(), NodeId("n2".into())),
+    );
+    let second = link_edge(
+        (doc.clone(), NodeId("n2".into())),
+        (doc.clone(), NodeId("n3".into())),
+    );
+    let current = store.get_document(&doc).unwrap().unwrap();
+    let graph = graph_with(
+        &doc,
+        vec![
+            content_node(&doc, "n1", "v"),
+            content_node(&doc, "n2", "v"),
+            content_node(&doc, "n3", "v"),
+        ],
+        vec![first.clone(), second.clone()],
+    );
+    store
+        .update_document(&doc, &graph, &[], current.revision)
+        .expect("the graph with two Link edges lands");
+    (store, doc, first, second)
+}
+
+/// Declare `Person.email` on both entity kinds.
+fn declare_person_email_both(store: &RelateStore) {
+    for entity in [OntologyEntity::Node, OntologyEntity::Relationship] {
+        store
+            .declare_ontology_type(entity, "Person")
+            .expect("the Person type is declared for the entity");
+        store
+            .declare_ontology_property(
+                entity,
+                "Person",
+                "email",
+                OntologyValueType::String,
+                false,
+                None,
+            )
+            .expect("the email property is declared for the entity");
+    }
+}
+
+fn relationship_identity(edge: &Edge) -> OntologyIdentity {
+    OntologyIdentity::Relationship(gnosis::EdgeIdRef::of(edge))
+}
+
+/// The A1 grammar, measured from `SHOW CONSTRAINTS`: every custom `ont_` name
+/// carries the entity token, so a node type and a relationship type of the
+/// same name cannot collide.
+fn assert_entity_scoped_native_names(store: &RelateStore) {
+    for name in native_constraint_names(store)
+        .into_iter()
+        .filter(|name| name.starts_with("ont_"))
+    {
+        assert!(
+            name.starts_with("ont_node_") || name.starts_with("ont_rel_"),
+            "§5.3 (A1): every compiled name is entity-scoped, found {name:?}"
+        );
+    }
+}
+
+/// A1 — a node `Person` and a relationship `Person` may both declare
+/// `email` `unique`: two registry declarations with distinct entity-scoped
+/// names, and the rule is enforced for both entity kinds. (The native catalog
+/// is schema-addressed, so relate coalesces the schema-equivalent pair onto one
+/// label-scoped constraint; the duplicate refusal is what proves it enforces.)
+#[test]
+fn node_and_relationship_same_name_unique_constraints_coexist() {
+    let (store, doc, first, second) = fixture_with_two_links();
+    declare_person_email_both(&store);
+
+    let node = store
+        .declare_ontology_constraint(
+            OntologyEntity::Node,
+            "Person",
+            "email",
+            OntologyConstraintKind::Unique,
+        )
+        .expect("the node constraint lands");
+    assert!(matches!(
+        node,
+        OntologyConstraintDeclareOutcome::Applied { .. }
+    ));
+    let relationship = store
+        .declare_ontology_constraint(
+            OntologyEntity::Relationship,
+            "Person",
+            "email",
+            OntologyConstraintKind::Unique,
+        )
+        .expect("the relationship constraint lands, not a 409");
+    assert!(matches!(
+        relationship,
+        OntologyConstraintDeclareOutcome::Applied { .. }
+    ));
+
+    // The equivalent redeclaration of either entity-scoped declaration is the
+    // read-only no-op shape (§3.4), not a second entry or a version bump.
+    let version = store.ontology_registry().version;
+    let repeat = store
+        .declare_ontology_constraint(
+            OntologyEntity::Relationship,
+            "Person",
+            "email",
+            OntologyConstraintKind::Unique,
+        )
+        .expect("the identical relationship redeclaration is a no-op");
+    assert!(matches!(
+        repeat,
+        OntologyConstraintDeclareOutcome::Unchanged { .. }
+    ));
+    assert_eq!(
+        store.ontology_registry().version,
+        version,
+        "§3.4: a no-op does not bump the version"
+    );
+
+    let body = store.ontology_registry();
+    assert_eq!(body.counts.constraints, 2);
+    let names: Vec<&str> = body
+        .constraints
+        .iter()
+        .filter_map(|constraint| constraint["name"].as_str())
+        .collect();
+    assert!(names.contains(&"ont_node_person_email_unique"), "{names:?}");
+    assert!(names.contains(&"ont_rel_person_email_unique"), "{names:?}");
+    assert_ne!(
+        constraint_name(
+            OntologyEntity::Node,
+            "Person",
+            "email",
+            OntologyConstraintKind::Unique
+        ),
+        constraint_name(
+            OntologyEntity::Relationship,
+            "Person",
+            "email",
+            OntologyConstraintKind::Unique
+        ),
+        "A1: the entity term keeps the two compiled names distinct"
+    );
+    assert_entity_scoped_native_names(&store);
+    let native = native_constraint_names(&store);
+    assert!(
+        native
+            .iter()
+            .any(|name| name == "ont_node_person_email_unique"),
+        "the first declaration's entity-scoped name is measured in SHOW CONSTRAINTS: {native:?}"
+    );
+    assert!(
+        !native.iter().any(|name| name == "ont_person_email_unique"),
+        "A1: the legacy type-scoped name is never emitted: {native:?}"
+    );
+
+    // Each entity's own instance set enforces: a duplicate within the node
+    // type is refused and a duplicate within the relationship type is refused,
+    // while each type's first distinct value is accepted.
+    store
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &node_identity(&doc, "n1"),
+            &with_email("node@example"),
+        )
+        .expect("the node's first value lands");
+    let duplicate_node = store
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &node_identity(&doc, "n2"),
+            &with_email("node@example"),
+        )
+        .expect_err("a duplicate within the node type is refused");
+    assert!(
+        matches!(
+            duplicate_node,
+            gnosis::relate::SpikeError::Store(StoreError::ValidationError(_))
+        ),
+        "the node unique rule enforces: {duplicate_node:?}"
+    );
+    store
+        .assign_ontology_instance(
+            OntologyEntity::Relationship,
+            "Person",
+            &relationship_identity(&first),
+            &with_email("rel@example"),
+        )
+        .expect("the relationship's first distinct value lands");
+    let duplicate_relationship = store
+        .assign_ontology_instance(
+            OntologyEntity::Relationship,
+            "Person",
+            &relationship_identity(&second),
+            &with_email("rel@example"),
+        )
+        .expect_err("a duplicate within the relationship type is refused");
+    assert!(
+        matches!(
+            duplicate_relationship,
+            gnosis::relate::SpikeError::Store(StoreError::ValidationError(_))
+        ),
+        "the relationship unique rule enforces: {duplicate_relationship:?}"
+    );
+}
+
+/// A1 — the `exists` kind has the same entity-scoped pair: both declarations
+/// land with distinct names and each entity kind's missing value is refused.
+#[test]
+fn node_and_relationship_same_name_exists_constraints_coexist() {
+    let (store, doc, first, _second) = fixture_with_two_links();
+    declare_person_email_both(&store);
+
+    for entity in [OntologyEntity::Node, OntologyEntity::Relationship] {
+        let outcome = store
+            .declare_ontology_constraint(entity, "Person", "email", OntologyConstraintKind::Exists)
+            .expect("the exists constraint lands for the entity");
+        assert!(matches!(
+            outcome,
+            OntologyConstraintDeclareOutcome::Applied { .. }
+        ));
+    }
+    let body = store.ontology_registry();
+    assert_eq!(body.counts.constraints, 2);
+    assert_entity_scoped_native_names(&store);
+
+    let empty = std::collections::BTreeMap::new();
+    let missing_node = store
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &node_identity(&doc, "n1"),
+            &empty,
+        )
+        .expect_err("the node exists rule refuses an absent value");
+    assert!(matches!(
+        missing_node,
+        gnosis::relate::SpikeError::Store(StoreError::ValidationError(_))
+    ));
+    store
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &node_identity(&doc, "n1"),
+            &with_email("node@example"),
+        )
+        .expect("the node value satisfies exists");
+    let missing_relationship = store
+        .assign_ontology_instance(
+            OntologyEntity::Relationship,
+            "Person",
+            &relationship_identity(&first),
+            &empty,
+        )
+        .expect_err("the relationship exists rule refuses an absent value");
+    assert!(matches!(
+        missing_relationship,
+        gnosis::relate::SpikeError::Store(StoreError::ValidationError(_))
+    ));
+    store
+        .assign_ontology_instance(
+            OntologyEntity::Relationship,
+            "Person",
+            &relationship_identity(&first),
+            &with_email("rel@example"),
+        )
+        .expect("the relationship value satisfies exists");
+}
+
+/// A1 — the `key` kind (unique + exists) coexists on both entity kinds and is
+/// enforced per entity.
+#[test]
+fn node_and_relationship_same_name_key_constraints_coexist() {
+    let (store, doc, first, second) = fixture_with_two_links();
+    declare_person_email_both(&store);
+
+    for entity in [OntologyEntity::Node, OntologyEntity::Relationship] {
+        store
+            .declare_ontology_constraint(entity, "Person", "email", OntologyConstraintKind::Key)
+            .expect("the key constraint lands for the entity");
+    }
+    let body = store.ontology_registry();
+    assert_eq!(body.counts.constraints, 2);
+    assert_entity_scoped_native_names(&store);
+
+    store
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &node_identity(&doc, "n1"),
+            &with_email("node@example"),
+        )
+        .expect("the node key value lands");
+    let duplicate_node = store
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &node_identity(&doc, "n2"),
+            &with_email("node@example"),
+        )
+        .expect_err("the node key refuses a duplicate");
+    assert!(matches!(
+        duplicate_node,
+        gnosis::relate::SpikeError::Store(StoreError::ValidationError(_))
+    ));
+    let missing_relationship = store
+        .assign_ontology_instance(
+            OntologyEntity::Relationship,
+            "Person",
+            &relationship_identity(&first),
+            &std::collections::BTreeMap::new(),
+        )
+        .expect_err("the relationship key refuses an absent value");
+    assert!(matches!(
+        missing_relationship,
+        gnosis::relate::SpikeError::Store(StoreError::ValidationError(_))
+    ));
+    store
+        .assign_ontology_instance(
+            OntologyEntity::Relationship,
+            "Person",
+            &relationship_identity(&first),
+            &with_email("rel@example"),
+        )
+        .expect("the relationship key value lands");
+    let duplicate_relationship = store
+        .assign_ontology_instance(
+            OntologyEntity::Relationship,
+            "Person",
+            &relationship_identity(&second),
+            &with_email("rel@example"),
+        )
+        .expect_err("the relationship key refuses a duplicate");
+    assert!(matches!(
+        duplicate_relationship,
+        gnosis::relate::SpikeError::Store(StoreError::ValidationError(_))
+    ));
+}
+
+/// A1 — a pre-A1 store carries the type-scoped name. Declaring the same schema
+/// for the other entity reconciles it inside the declaration's transaction:
+/// the legacy native constraint leaves `SHOW CONSTRAINTS`, an entity-scoped
+/// constraint is created and enforces, and both registry declarations carry
+/// entity-scoped names.
+#[test]
+fn legacy_type_scoped_constraint_is_reconciled_on_declaration() {
+    let (store, doc, first, second) = fixture_with_two_links();
+    declare_person_email_both(&store);
+    store
+        .declare_ontology_constraint(
+            OntologyEntity::Node,
+            "Person",
+            "email",
+            OntologyConstraintKind::Unique,
+        )
+        .expect("the node constraint lands");
+
+    // Simulate a store created before A1: the native constraint and the
+    // registry declaration both carry the old type-scoped name.
+    {
+        let mut c = store.engine().connection().expect("a connection");
+        c.query("DROP CONSTRAINT ont_node_person_email_unique IF EXISTS")
+            .expect("the new-name constraint drops");
+        c.query(
+            "CREATE CONSTRAINT ont_person_email_unique IF NOT EXISTS FOR (v:Ont_Person) \
+             REQUIRE v.email IS UNIQUE",
+        )
+        .expect("the legacy-name constraint is created");
+        let r = c
+            .query("MATCH (m:Meta {name: 'ontology_registry'}) RETURN m.constraints AS constraints")
+            .expect("the registry read succeeds");
+        let mut constraints: Vec<OntologyConstraintDeclaration> =
+            serde_json::from_str(r.rows[0][0].as_string().expect("the JSON text"))
+                .expect("the registry parses");
+        assert_eq!(constraints[0].name, "ont_node_person_email_unique");
+        constraints[0].name = "ont_person_email_unique".to_string();
+        let json = serde_json::to_string(&constraints).expect("the registry serializes");
+        let mut params = std::collections::BTreeMap::new();
+        params.insert(
+            "constraints".to_string(),
+            relate::Value::String(json.into()),
+        );
+        c.query_with_params(
+            "MATCH (m:Meta {name: 'ontology_registry'}) SET m.constraints = $constraints",
+            params,
+        )
+        .expect("the legacy declaration is written");
+    }
+    assert!(native_constraint_names(&store)
+        .iter()
+        .any(|name| name == "ont_person_email_unique"));
+
+    let outcome = store
+        .declare_ontology_constraint(
+            OntologyEntity::Relationship,
+            "Person",
+            "email",
+            OntologyConstraintKind::Unique,
+        )
+        .expect("the entity-scoped declaration lands and reconciles the legacy name");
+    assert!(matches!(
+        outcome,
+        OntologyConstraintDeclareOutcome::Applied { .. }
+    ));
+
+    let native = native_constraint_names(&store);
+    assert!(
+        !native.iter().any(|name| name == "ont_person_email_unique"),
+        "A1: the legacy name is dropped inside the declaration: {native:?}"
+    );
+    assert!(
+        native
+            .iter()
+            .any(|name| name == "ont_node_person_email_unique"),
+        "A1: an entity-scoped constraint is created: {native:?}"
+    );
+    assert_entity_scoped_native_names(&store);
+    let body = store.ontology_registry();
+    assert_eq!(body.counts.constraints, 2);
+    for constraint in &body.constraints {
+        let name = constraint["name"].as_str().expect("a name");
+        assert!(
+            name == "ont_node_person_email_unique" || name == "ont_rel_person_email_unique",
+            "A1: the reconciled registry names are entity-scoped, found {name:?}"
+        );
+    }
+
+    // The reconciled schema still enforces for both entity kinds.
+    store
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &node_identity(&doc, "n1"),
+            &with_email("node@example"),
+        )
+        .expect("the node's first value lands");
+    let duplicate_node = store
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &node_identity(&doc, "n2"),
+            &with_email("node@example"),
+        )
+        .expect_err("the reconciled native constraint still refuses a node duplicate");
+    assert!(matches!(
+        duplicate_node,
+        gnosis::relate::SpikeError::Store(StoreError::ValidationError(_))
+    ));
+    store
+        .assign_ontology_instance(
+            OntologyEntity::Relationship,
+            "Person",
+            &relationship_identity(&first),
+            &with_email("rel@example"),
+        )
+        .expect("the relationship's first distinct value lands");
+    let duplicate_relationship = store
+        .assign_ontology_instance(
+            OntologyEntity::Relationship,
+            "Person",
+            &relationship_identity(&second),
+            &with_email("rel@example"),
+        )
+        .expect_err("the reconciled native constraint still refuses a relationship duplicate");
+    assert!(matches!(
+        duplicate_relationship,
+        gnosis::relate::SpikeError::Store(StoreError::ValidationError(_))
+    ));
 }
 
 /// §7 O4 `reserved_seven_are_never_droppable` — there is no drop route, the
@@ -1810,8 +2297,13 @@ fn key_constraint_enforces_uniqueness_and_presence() {
     let (store, _wiki, doc) = fixture(&["n1", "n2", "n3"]);
     declare_person_email(&store);
     assert_eq!(
-        compile_constraint_cypher("Person", "email", OntologyConstraintKind::Key),
-        "CREATE CONSTRAINT ont_person_email_key IF NOT EXISTS FOR (v:Ont_Person) \
+        compile_constraint_cypher(
+            OntologyEntity::Node,
+            "Person",
+            "email",
+            OntologyConstraintKind::Key
+        ),
+        "CREATE CONSTRAINT ont_node_person_email_key IF NOT EXISTS FOR (v:Ont_Person) \
          REQUIRE v.email IS KEY",
         "§5.3: the key kind compiles to the IS KEY form"
     );
@@ -2247,7 +2739,12 @@ fn hard_remove_with_zero_instances_drops_the_constraint_and_bumps_schema() {
             OntologyConstraintKind::Unique,
         )
         .expect("the unique constraint lands");
-    let compiled = constraint_name("Person", "email", OntologyConstraintKind::Unique);
+    let compiled = constraint_name(
+        OntologyEntity::Node,
+        "Person",
+        "email",
+        OntologyConstraintKind::Unique,
+    );
     assert!(
         native_constraint_names(&store).contains(&compiled),
         "§5.3: the declaration compiled the native constraint {compiled:?}"
@@ -2380,7 +2877,12 @@ fn hard_remove_migration_record_is_durable() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let path = tmp.path().join("store");
     let path = path.to_str().expect("utf8 path");
-    let compiled = constraint_name("Person", "email", OntologyConstraintKind::Unique);
+    let compiled = constraint_name(
+        OntologyEntity::Node,
+        "Person",
+        "email",
+        OntologyConstraintKind::Unique,
+    );
     let record;
     let body_version;
     {
@@ -3293,8 +3795,18 @@ fn rename_moves_the_compiled_constraint_to_the_new_type() {
             OntologyConstraintKind::Unique,
         )
         .expect("the new constraint lands");
-    let old = constraint_name("Person", "email", OntologyConstraintKind::Unique);
-    let new = constraint_name("Human", "email", OntologyConstraintKind::Unique);
+    let old = constraint_name(
+        OntologyEntity::Node,
+        "Person",
+        "email",
+        OntologyConstraintKind::Unique,
+    );
+    let new = constraint_name(
+        OntologyEntity::Node,
+        "Human",
+        "email",
+        OntologyConstraintKind::Unique,
+    );
     assert!(native_constraint_names(&store).contains(&old));
     assert!(native_constraint_names(&store).contains(&new));
     store
