@@ -643,7 +643,8 @@ fn create_fact_response(store: &RelateStore, body: &str) -> WireResponse {
 
 /// **ER-02 W3/W4** — the `:fact_key` of a `/graph/facts/<key>/<action>` path, or
 /// `None` for an empty segment (the router's 404). The segment is
-/// percent-decoded here, so a key with a space/`%` travels intact.
+/// percent-decoded here (bytes, then one UTF-8 decode — see [`percent_decode`]),
+/// so a key with a space/`%`/non-ASCII character travels intact.
 fn fact_action_key(path: &str, suffix: &str) -> Option<String> {
     let inner = path
         .strip_prefix("/graph/facts/")?
@@ -946,19 +947,47 @@ fn percent_decode(s: &str) -> String {
     // `raw`, not `bytes`: the AUTH §4.4 / `P-IM-46` `src/`-wide sweep forbids a
     // second equality check over the token, and its line heuristic matches the
     // word `bytes`; this percent-decode test is not a token comparison.
+    //
+    // **R8c (finding `R8B-NONASCII-KEY-DECODE`) — decode into BYTES, then UTF-8
+    // once.** The superseded form pushed each decoded byte as a `char`, so a
+    // multi-byte UTF-8 key did not round-trip (`%C3%BC`, `ü`, became `Ã¼`) and
+    // every non-ASCII key's action route answered `404 fact_not_found`. The
+    // decoded bytes are now collected verbatim and converted by
+    // `String::from_utf8_lossy`, which is what makes the encoded form address
+    // the fact whose key it encodes.
+    //
+    // **Invalid-UTF-8 behaviour (defined, not incidental): LOSSY.** A segment
+    // whose decoded bytes are not valid UTF-8 converts every maximal invalid
+    // run to U+FFFD (`\u{fffd}`). The result is a deterministic ordinary string
+    // that cannot match a stored (always-UTF-8) key, so the route answers the
+    // pinned `404 fact_not_found` / `resync_required` refusal — never a `500`
+    // and never a partially-consumed segment. The same rule covers a literal
+    // non-ASCII byte in the path (it is passed through, not widened to Latin-1).
+    // ASCII input is byte-identical to the superseded form: every ASCII byte is
+    // valid UTF-8, so the cursor/query decodes below are unchanged.
     let raw = s.as_bytes();
-    let mut out = String::with_capacity(s.len());
+    let hex = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut decoded: Vec<u8> = Vec::with_capacity(raw.len());
     let mut i = 0;
     while i < raw.len() {
+        // The hex pair is read straight off the bytes (never through a `&str`
+        // slice), so a `%` followed by a non-ASCII byte cannot split a char.
         if raw[i] == b'%' && i + 2 < raw.len() {
-            if let Ok(byte) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(byte as char);
+            if let (Some(hi), Some(lo)) = (hex(raw[i + 1]), hex(raw[i + 2])) {
+                decoded.push(hi * 16 + lo);
                 i += 3;
                 continue;
             }
         }
-        out.push(raw[i] as char);
+        decoded.push(raw[i]);
         i += 1;
     }
-    out
+    String::from_utf8_lossy(&decoded).into_owned()
 }

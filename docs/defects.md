@@ -26,33 +26,55 @@ is tests/docs only — a failing row is the finding, never a weakened test). Nei
 is a regression of the R8b layers' own scope: the sequential gates both hold, and
 the generated corpora are green.
 
-- **`R8B-CREATE-DELETE-DANGLE` (MEDIUM, OPEN — the item-17/33 concurrency
-  hole).** `create_fact_changed` validates the home document **before** its
-  transaction (`doc_wiki_of`, `src/relate/store.rs`'s create path) and never
-  re-checks it inside; `delete_document` scans the committed `:Fact` rows in its
-  own transaction. Interleaved, **both land**: the fact names a deleted document,
-  its `create_fact` `:Change` row is committed, `get_fact` returns it, and the E1
-  list's `Doc` join silently drops it (the ER-02 §7.1 dangling-home shape the W4
-  option-A gate was meant to close). Evidence: `tests/props_er01.rs::p_er01_tp17_leg_create_document_delete_race`
-  retains 5/5 deterministic iterations (`both landed — the fact r<i>/fact-r<i>'s
-  home document exists: false, its change row committed: true`). The sequential
-  gates hold (delete-then-create ⇒ `DocumentNotFound`; create-then-delete ⇒
-  `DocumentInUse`), so the fix is an in-transaction home-existence re-check (or a
-  create/delete ordering lock). **Precedent for the fix shape:** the retired
-  legacy store closed the same class by taking a shared reference lock on the
-  fact commit and **re-verifying the grounding inside the fact-store write**
-  (this file's FIXED row "§4.3 `delete_document` left dangling fact citations …
-  + a commit-time grounding TOCTOU"). **Owner:** a fact-integrity unit (the
-  R2/R5 class). **Trigger:** the next fact write-path or delete-path change.
-- **`R8B-NONASCII-KEY-DECODE` (LOW, OPEN — the wire decoder is byte-as-char).**
-  The lib dispatcher's `percent_decode` (`src/relate/wire.rs`) pushes each decoded
-  byte as a `char`, so a multi-byte UTF-8 fact key does not round-trip through its
-  percent-encoded path form: `%C3%BC` (for `ü`) decodes to `Ã¼`, and
-  `POST /graph/facts/%C3%BC/update|delete` answers `404 fact_not_found` for a
-  fact whose key is `ü`. ASCII keys (`a/b`, `a b`, `a%20b`) round-trip. Evidence:
-  `tests/props_er01.rs::p_er01_im63_leg_percent_encoded_path` (one retained
-  counterexample). **Owner:** a wire-decoder pass. **Trigger:** the next
-  dispatcher/codec change.
+**BOTH ROWS ARE NOW CLOSED (2026-12-18, unit `R8c`, `feat/a2-pbt`) — the dated
+markers are inside each row, the landed evidence is in §FIXED.** The `R8c` pass
+changed only `src/relate/store.rs` (the fact/home serialization lock + the
+create's in-transaction home re-check), `src/relate/wire.rs` (the byte-then-UTF-8
+percent decode) and `tests/props_a2.rs`'s census scope; the property assertions
+themselves were not touched.
+
+- **`R8B-CREATE-DELETE-DANGLE` (MEDIUM, **CLOSED** 2026-12-18 by `R8c` — the
+  item-17/33 concurrency hole).** `create_fact_changed` validates the home
+  document **before** its transaction (`doc_wiki_of`, `src/relate/store.rs`'s
+  create path) and never re-checks it inside; `delete_document` scans the
+  committed `:Fact` rows in its own transaction. Interleaved, **both land**: the
+  fact names a deleted document, its `create_fact` `:Change` row is committed,
+  `get_fact` returns it, and the E1 list's `Doc` join silently drops it (the
+  ER-02 §7.1 dangling-home shape the W4 option-A gate was meant to close).
+  Evidence: `tests/props_er01.rs::p_er01_tp17_leg_create_document_delete_race`
+  retained 5/5 deterministic iterations before the fix (`both landed — the fact
+  r<i>/fact-r<i>'s home document exists: false, its change row committed: true`).
+  The sequential gates held (delete-then-create ⇒ `DocumentNotFound`;
+  create-then-delete ⇒ `DocumentInUse`), so the fix was an in-transaction
+  home-existence re-check plus a create/delete ordering lock. **Precedent for the
+  fix shape:** the retired legacy store closed the same class by taking a shared
+  reference lock on the fact commit and **re-verifying the grounding inside the
+  fact-store write** (this file's FIXED row "§4.3 `delete_document` left dangling
+  fact citations … + a commit-time grounding TOCTOU"). **Owner:** a
+  fact-integrity unit (the R2/R5 class). **Trigger:** the next fact write-path or
+  delete-path change. **CLOSED (2026-12-18, `R8c`):** the store-level
+  `fact_home_lock` serializes the fact write paths (`create_fact_inner`,
+  `try_update_fact`, `update_fact_changed`) against the two document paths that
+  can remove a home or a cited node (`delete_document_inner`'s committed-fact
+  gate, `try_update_document_meta`'s rewrite gate) across each whole transaction
+  **including its commit**, and the create re-runs its home check **inside** its
+  transaction (`verify_fact_home_on`). The race leg is green over 20/20 rounds;
+  the sequential gates are unchanged and still green. See §FIXED.
+- **`R8B-NONASCII-KEY-DECODE` (LOW, **CLOSED** 2026-12-18 by `R8c` — the wire
+  decoder was byte-as-char).** The lib dispatcher's `percent_decode`
+  (`src/relate/wire.rs`) pushed each decoded byte as a `char`, so a multi-byte
+  UTF-8 fact key did not round-trip through its percent-encoded path form:
+  `%C3%BC` (for `ü`) decoded to `Ã¼`, and
+  `POST /graph/facts/%C3%BC/update|delete` answered `404 fact_not_found` for a
+  fact whose key is `ü`. ASCII keys (`a/b`, `a b`, `a%20b`) round-tripped.
+  Evidence: `tests/props_er01.rs::p_er01_im63_leg_percent_encoded_path` (one
+  retained counterexample). **Owner:** a wire-decoder pass. **Trigger:** the next
+  dispatcher/codec change. **CLOSED (2026-12-18, `R8c`):** the decoder now
+  collects **bytes** and converts once with `String::from_utf8_lossy` (defined
+  invalid-UTF-8 behaviour: every invalid run becomes U+FFFD, i.e. an ordinary
+  string that matches no stored key and answers the pinned 404, never a 500);
+  ASCII/cursor/query decoding is byte-identical to before. The leg is green. See
+  §FIXED.
 
 **From U2's adversarial pass (2026-09-16).** The rows `P-1`/`P-2`/`P-3`/`P-4` below were filed by the
 U2 (query POST contract) adversarial gate. **From the U2 proofread pass (2026-09-17):** `P-5` (the SSE
@@ -151,6 +173,8 @@ transport-rendering change that must land through its own unit. The row below is
 
 | Defect | Where fixed | How |
 | --- | --- | --- |
+| **`R8B-CREATE-DELETE-DANGLE`** — `createFact` × `deleteDocument` both landed, leaving a dangling fact home (MEDIUM; filed by the `R8b` PBT pass) | `src/relate/store.rs`: the new `fact_home_lock` field + `lock_fact_home()`, the `verify_fact_home_on` in-transaction re-check called from `create_fact_inner`, the lock taken by `create_fact_inner` / `try_update_fact` / `update_fact_changed` and by `delete_document_inner` / `try_update_document_meta`; `tests/props_er01.rs` (the leg's dated history note only — no assertion moved) | **FIXED (2026-12-18, unit `R8c`).** One store-level serialization point (`fact_home_lock`, the `ontology_lock` pattern, poison-tolerant) is held across each participating **whole** transaction including its commit: the fact create/update paths on one side, the document delete's committed-fact gate and the rewrite's fact gate on the other. Order under `change_lock` is fixed (`change_lock` → `fact_home_lock`, never the reverse), so no cycle exists. The create additionally re-runs its home check **inside** its own transaction (`verify_fact_home_on`: document exists + belongs to the fact's wiki + a presented node still resolves), which is the legacy store's `reference_lock` + in-write-re-verify shape. Outcomes are exactly the two defined winners: a create that wins is seen by the delete's scan (`DocumentInUse`), a delete that wins makes the create's in-transaction check answer `DocumentNotFound` with no fact and no `create_fact` row. **Measured:** `p_er01_tp17_leg_create_document_delete_race` green over 20/20 rounds, re-run 5× (once at the target level and five times standalone) — 0 both-landed outcomes where `R8b` retained 5/5; the sequential gates (`DocumentNotFound` / `DocumentInUse`) and `P-SM-19`/`P-TP-17`'s generated corpora unchanged and green. |
+| **`R8B-NONASCII-KEY-DECODE`** — a non-ASCII percent-encoded fact key answered `404` (LOW; filed by the `R8b` PBT pass) | `src/relate/wire.rs`: `percent_decode` (byte buffer + `String::from_utf8_lossy`), its doc comment (the defined invalid-UTF-8 rule), `fact_action_key`'s doc comment; `tests/props_er01.rs` (the leg's dated history note only — no assertion moved) | **FIXED (2026-12-18, unit `R8c`).** The decoder collects the decoded **bytes** into a `Vec<u8>` and converts **once** with `String::from_utf8_lossy`, so `%C3%BC` (`ü`) addresses the fact whose key is `ü` and `POST /graph/facts/%C3%BC/update\|delete` is `200` with `result.fact_key == "ü"`. The hex pair is now read off the bytes (never a `&str` slice), so a `%` followed by a non-ASCII byte can no longer panic on a char boundary — a latent fault the old form carried. **Defined invalid-UTF-8 behaviour:** lossy — every maximal invalid run becomes U+FFFD, an ordinary string that matches no stored (UTF-8) key, so the route answers the pinned `404 fact_not_found` / `resync_required` refusal, never a `500` and never a partially-consumed segment; a literal non-ASCII path byte is passed through unchanged (not widened to Latin-1). ASCII input is byte-identical to the old form, so the cursor/query decodes are unchanged. **Measured:** `p_er01_im63_leg_percent_encoded_path` green (ASCII keys `a/b`, `a b`, `a%20b` still round-trip; `ü` now round-trips; the empty segment stays `404`). |
 | **`D-43` — the transport-token handshake was BLOCKED by the boot's provider calls** (consumer report: Provident-Demo's spawn handshake; engine-side liveness) | `src/bin/gnosis_server.rs` (`main`'s boot order; the store-open refusal extracted to `open_store_or_exit`); `src/auth.rs` (module contract note); `docs/specs/engine-transport-auth-spec.md` §4.4, §8.1, §8.2, §8.3, §13.1 `P-IM-44`, §15; `tests/d43_handshake_order.rs` (new); `tests/props_auth.rs`, `tests/auth_transport_conformance.rs`, `tests/blind_auth_transport_greens.rs` (order limbs re-pinned) | **FIXED (2026-12-14).** The boot now emits the transport token **first** — `generate → construct/validate → hand-over (write + flush) → provider probe / width measurement / R-3 two-embed probe → store open → boot wiring + D-41 comparison → layer installation (wrap) → bind` — so the spawn-channel handshake can never be blocked by provider work. The token's single generation site, the layer's single installation site and the single encode site are unchanged; the wrap's token is re-derived from the same declared bytes after the hand-over (the type is not `Clone`), so the constructor still appears twice in the bin (first before the hand-over, second after it and before the wrap). **Measured table:** no provider env ⇒ token immediate/`Ready`; Ollama configured and reachable, no token in 25 s before the fix; `…_TIMEOUT_MS=2000` ⇒ token immediate but the engine settled `Degraded` (D-41's real width mismatch, not the handshake); `…_TIMEOUT_MS=15000` ⇒ no token in the consumer's window. After the fix the live witness `d43g01` reads the token in **~35 ms against a stub whose `/api/tags` is delayed 4 s**, with `tags_seen=1`/`embeds=0` at token-read time — i.e. the provider work is under way and **no embed was requested before the token**. **Failure semantics:** the auth-stage refusals (generation, construction/validation, hand-over write) still emit no token line; a **post-hand-over** refusal (a **store-open** refusal) still prints exactly one `gnosis-server: ` stderr line and exits `1` before the bind, and the already-emitted token is the documented consequence (the consumer discards it) — `d43g03` exercises a legacy-artifact refusal (token emitted, exit 1, one-line diagnostic). A provider that is unreachable or unusable is **not** a boot refusal and still settles `Degraded`/serves, as before. **Bound:** the provider work keeps its per-request timeout (default 30 s, band 1..=600 000 ms), so it cannot hang indefinitely; it can delay the **status** (never the token), which settles when the probe completes. D-41's mismatch comparison still runs only on a measured provider width. `d43g02` pins the no-provider boot's immediate token. Full suite **939 → 942 passed / 0 failed / 1 ignored** (the new target's three cells), moved targets **304 → 305 / 0 / 1** (the new `d43_handshake_order` target); no existing test was removed, and the order-amendment edits are assertion-only in `props_auth`/`auth_transport_conformance`/`blind_auth_transport_greens`. |
 | **`D-41` — a persisted-vector DIMENSION MISMATCH reads as "provider unreachable"** (consumer report: Provident-Demo's engine requests, catalogue D-41; engine-side, diagnosability) | `src/store/mod.rs` (`StoreError::EmbeddingDimensionMismatch`, `Display`, the message authority); `src/wire/error.rs` (code + reverse lookup + the 23rd row); `src/server.rs` (503); `src/relate/mod.rs` (`persisted_vector_dim` from `SHOW INDEXES`); `src/relate/store.rs` (`check_provider_vector`, `ensure_usable_embedding`, `embed_query`, `status_incompatible`, `status_last_error`); `src/relate/port.rs` (`set_status_incompatible`, `vector_dim`); `src/bin/gnosis_server.rs` (boot detection) | **FIXED (2026-12-14).** A width mismatch is now the named **`503 embedding_dimension_mismatch`** with both widths in the message (`embedding dimension mismatch: stored vector width 16, provider width 768`); `EmbeddingUnavailable` stays the genuinely unreachable/refusing provider (and R-2's unusable class). The status gains a **fourth** additive `Degraded` cause (`the store's vector width does not match the provider's`, `vector:false`, `embedding:true`; precedence invalid ontology > mismatch > unusable > unreachable) and `embed_with_latch` never flips the unreachable latch for it. **Boot detection:** the durable open reads the **persisted** vector index width from relate's catalog (`SHOW INDEXES … options.indexConfig.vector.dimensions` — no second width record), adopts it as the store width, and the boot compares it with the provider's measured width; on a mismatch the server is **served `Degraded`** (not refused: the non-vector surface is intact and the status/error is the diagnosable surface the consumer asked for) and the vector leg refuses with the named 503. §11's map grew **22 → 23**, `code_table()` **22 → 23**, the enum **22 → 23** variants and the fixed status-literal set **3 → 4**; V-8's body keys did not move. Witnesses: four `d41_*` cells in `tests/provider_capability.rs`, `tests/relate_wire.rs::d41_a_width_mismatch_is_the_named_503_and_not_unreachable`, the live `tests/blind_provider_capability_greens.rs::l_d41_persisted_width_mismatch_is_named_not_unreachable` (persisted 16 vs provider 768 + a durable reopen), and the moved conformance/PBT counts. |
 | **`RAG-STREAM-SUCCESS-NO-CONTENT-TYPE`** — `GET /rag/stream`'s SUCCESS arm sent no `Content-Type` at all | `src/bin/gnosis_server.rs:492-502` (the success arm's pinned builder chain, header at `:498`) + `:114-124` (the `[[bin]]`-private helper `sse_frame_response`, literal `:120`); unit `SSE-RESPONSE-SURFACE` | the media type is now `Content-Type: text/event-stream` exactly (no `charset`) on **every** `/rag/stream` response, with the frame bytes/sequence, statuses, route set, §11 map and configuration reads frozen; **closed 2026-09-27** — pinned by `P-IM-49` (8 cases), the gate-5 blind set (18/18) and the gate-6 live run (18 PASS / 0 FAIL), with the row's own `:76` `OPEN` word kept verbatim as its dated record |

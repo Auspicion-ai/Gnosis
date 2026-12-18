@@ -896,7 +896,7 @@ unit with its own ≤ 400 cap sum:
 | register | rows | executed layer | caps | executed | status |
 | --- | --- | --- | --- | --- | --- |
 | `docs/specs/ontology-property-register.md` | 8 (`P-IM-55`…`P-IM-59`, `P-SM-17`, `P-SM-18`, `P-TP-15`) | `tests/props_ontology.rs` | 400 | 391 | **8/8 HELD** |
-| `docs/specs/er-01-property-register.md` | 8 (`P-SM-19`, `P-SM-20`, `P-IM-60`…`P-IM-63`, `P-TP-16`, `P-TP-17`) | `tests/props_er01.rs` | 325 | 325 | **6 HELD, 2 BROKEN** |
+| `docs/specs/er-01-property-register.md` | 8 (`P-SM-19`, `P-SM-20`, `P-IM-60`…`P-IM-63`, `P-TP-16`, `P-TP-17`) | `tests/props_er01.rs` | 325 | 325 | **6 HELD, 2 BROKEN** → **8/8 HELD** (`R8c`, 2026-12-18) |
 | `docs/specs/er-02-property-register.md` | 7 (`P-TP-18`, `P-TP-19`, `P-SM-21`…`P-SM-23`, `P-IM-64`, `P-IM-65`) | `tests/props_er02.rs` | 290 | 290 | **7/7 HELD** |
 
 Pinned seeds: `0x0A17_0A17_0A17_5EED`, `0xE201_5EED_0BAD_F00D`,
@@ -909,9 +909,9 @@ case count; stop-after-5; caps ≤ 100/row and 400/register.
 | --- | --- | --- |
 | the 256-entry version-log truncation | `props_ontology.rs::p_ont_im55_leg_version_log_truncation` | **covered** — 260 accepted declarations ⇒ 256 served entries, window `T5..T260`, version 260 |
 | the pre-A1 legacy durable fixture | `props_ontology.rs::p_ont_im59_leg_pre_a1_durable_reconciliation` | **covered** — a hand-built format-1 durable store (legacy type-scoped name + legacy native constraint) reopens into the entity-scoped name, drops the legacy native constraint, logs the rename, moves `1 → 3`, and a second open is idempotent |
-| the percent-encoded path segment | `props_er01.rs::p_er01_im63_leg_percent_encoded_path` | **covered and RED** — ASCII keys round-trip; a non-ASCII key does not (finding **R8b-2**) |
+| the percent-encoded path segment | `props_er01.rs::p_er01_im63_leg_percent_encoded_path` | **covered** — ASCII keys round-trip; a non-ASCII key did not (**finding R8b-2**), **fixed by `R8c`**: the leg is green (`%C3%BC` addresses the key `ü`) |
 | the census / kind-set internals | `props_ontology.rs::p_ont_im56_leg_census_and_kind_sets` (4 node kinds · 9 edge kinds · 7 init constraints · the entity-scoped label grammar · no DELETE/drop/rename ontology route) + `props_er01.rs::p_er01_tp16_leg_change_kind_census` (the closed 21-kind set; the lifecycle emits exactly `create_fact`/`update_fact`/`delete_fact` in three consecutive commits) | **covered** — the route/count census itself stays with `P-TP-9` + `props_gnosis_server.rs` (its tripwire fails on a new count site by design) |
-| the two undriven races | declaration × instance write (`props_ontology.rs::p_ont_sm17_leg_declaration_instance_race`, 20 rounds) and fact create × document delete (`props_er01.rs::p_er01_tp17_leg_create_document_delete_race`, 20 rounds) | declaration × instance write **green**; create × document delete **RED** — both land (finding **R8b-1**) |
+| the two undriven races | declaration × instance write (`props_ontology.rs::p_ont_sm17_leg_declaration_instance_race`, 20 rounds) and fact create × document delete (`props_er01.rs::p_er01_tp17_leg_create_document_delete_race`, 20 rounds) | declaration × instance write **green**; create × document delete **RED** in `R8b` — both landed (**finding R8b-1**), **fixed by `R8c`**: green over 20/20 rounds, re-run 5× |
 
 The update × delete race (the third item-33 race) is also driven
 (`props_er02.rs::p_er02_tp19_leg_update_delete_race`, 10 rounds) and holds.
@@ -930,14 +930,22 @@ The update × delete race (the third item-33 race) is also driven
   ⇒ `DocumentNotFound`; create-then-delete ⇒ `DocumentInUse`), so the hole is the
   missing in-transaction home re-check — the item-17/33 pair is not closed under
   concurrency. Owned by a fact-integrity unit (the R2/R5 class); filed in
-  `docs/defects.md`.
+  `docs/defects.md`. **CLOSED (2026-12-18, `R8c`):** the store-level
+  `fact_home_lock` serializes the fact create/update paths against the document
+  delete/rewrite fact gates across each whole transaction (the legacy
+  `reference_lock` precedent), and the create re-runs its home check inside its
+  own transaction (`verify_fact_home_on`); the leg is green over 20/20 rounds.
 - **R8b-2 (LOW) — a non-ASCII percent-encoded fact key does not round-trip.**
   The lib dispatcher's `percent_decode` pushes each decoded byte as a `char`, so
   `%C3%BC` (for `ü`) decodes to `Ã¼` and the update/delete action routes answer
   `404 fact_not_found`. ASCII keys (`/`, space, `%20`) round-trip. Owned by a
-  wire-decoder pass; filed in `docs/defects.md`.
+  wire-decoder pass; filed in `docs/defects.md`. **CLOSED (2026-12-18, `R8c`):**
+  the decoder collects bytes and converts once with `String::from_utf8_lossy`
+  (defined invalid-UTF-8 behaviour: U+FFFD ⇒ no stored-key match ⇒ the pinned
+  404, never a 500); ASCII/cursor decoding is byte-identical to before and the
+  leg is green.
 
-### 5.4 A pre-existing red on the branch (not R8b's)
+### 5.4 A pre-existing red on the branch (not R8b's) — RESOLVED by `R8c`
 
 `tests/props_a2.rs::p_tp_9_count_census_and_reservation_probe` **fails on the
 pristine tree** (measured with the three new layers removed): the sweep finds
@@ -946,7 +954,17 @@ pristine tree** (measured with the three new layers removed): the sweep finds
 this pass's — the three new layers contribute **zero** count sites (the census
 half is deliberately mapped to `P-TP-9`, per §5.2). The probe's in-force
 expectation is stale; it is reported here rather than patched (existing tests are
-out of this pass's write scope).
+out of this pass's write scope). **RESOLVED (2026-12-18, `R8c`): re-derived on the
+current tree — the `13` was correct arithmetic over the wrong scope, not a
+double-count and not a stale pin.** Both extra sites are in
+`tests/blind_ontology_facts_greens.rs` (class-1 `rows.len(), 33` at `:4121`,
+class-2 `ENGINE_ENDPOINTS.len(), 11` at `:4134`), a file the `R8a` pass **added**
+(it does not exist on `main` or on the blind base `987312a`), i.e. a post-`A2`
+file rather than a member of the pre-`A2` corpus the census documents. The file
+now joins the probe's `EXCLUDED` scope definition by name (the `AUTH`/O1/U5
+precedent) with a dated `R8c` note; the pinned figures stay `11 = 4 + 7` and the
+row is green (`13 raw − 2 new-file sites = 11`). No source change added a site
+and no file is counted twice, so nothing else in the census moved.
 
 ## 6. Decisions (2026-12-17) — chosen, IN FORCE; the batched-commits revisit is a future update
 
@@ -972,3 +990,19 @@ landed on `feat/a2-pbt` — see **§5.1–§5.4**, which also records the five R
 skipped sub-legs' coverage, the two findings the property layer filed
 (`R8b-1`/`R8b-2`, now in `docs/defects.md`), and the pre-existing
 `props_a2::p_tp_9` census red. R4–R7 remain future work.
+
+**Dated update (2026-12-18): `R8c` closes the `R8b` findings — the property layer
+is fully green.** On `feat/a2-pbt` (off `845f479`), `R8c` landed the two host-side
+fixes and the census re-derivation, with **no property row weakened** (no
+invariant, strategy, observable, cap or assertion changed):
+
+| item | fix | evidence |
+| --- | --- | --- |
+| **R8b-1** (`P-TP-17`, MEDIUM) | `src/relate/store.rs`: the store-level `fact_home_lock` — the `ontology_lock` pattern, poison-tolerant — held across each participating **whole** transaction (commit included) by the fact create/update paths (`create_fact_inner`, `try_update_fact`, `update_fact_changed`) and by the document delete/rewrite fact gates (`delete_document_inner`, `try_update_document_meta`); fixed order `change_lock` → `fact_home_lock`. The create additionally re-runs its home check **inside** its own transaction (`verify_fact_home_on`: exists + right wiki + a presented node still resolves) — the legacy `reference_lock` + in-write-re-verify precedent | `p_er01_tp17_leg_create_document_delete_race` **green over 20/20 rounds, re-run 5×** (was 5/5 both-landed); `P-SM-19`/`P-TP-17` corpora green; the sequential gates unchanged |
+| **R8b-2** (`P-IM-63`, LOW) | `src/relate/wire.rs`: `percent_decode` collects **bytes** and converts once with `String::from_utf8_lossy`; the hex pair is read off the bytes, so `%` + a non-ASCII byte can no longer split a char (a latent panic in the old form). **Invalid UTF-8 is LOSSY by definition**: every invalid run ⇒ U+FFFD ⇒ an ordinary string matching no stored key ⇒ the pinned 404, never a 500. ASCII/cursor/query decoding is byte-identical | `p_er01_im63_leg_percent_encoded_path` **green** (`%C3%BC` addresses `ü`; `a/b`, `a b`, `a%20b` unchanged; the empty segment stays 404) |
+| the census red (§5.4) | `tests/props_a2.rs`: `EXCLUDED` gains `blind_ontology_facts_greens.rs` by name (the `AUTH`/O1/U5 precedent) with a dated `R8c` note; the pinned figures stay `11 = 4 + 7` | `p_tp_9_count_census_and_reservation_probe` **green**: `11 = 4 + 7` over 59 files (the `13 = 5 + 8` reading was correct arithmetic over the wrong scope — two sites from a file added *after* `A2`, not a double-count, not a stale pin) |
+
+**Property-layer result:** `props_ontology` **13/13**, `props_er01` **12/12** (8
+rows + 4 explicit legs), `props_er02` **8/8**; full suite green with **0 failed**
+(the three pre-existing reds — R8b-1's leg, R8b-2's leg, and `p_tp_9` — are the
+zeros). `docs/defects.md` carries both closures in §FIXED.

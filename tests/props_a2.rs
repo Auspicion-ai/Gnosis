@@ -680,7 +680,7 @@ fn scoped_test_files() -> Vec<PathBuf> {
     // falsifiability — a *second* such site appearing inside a pre-`A2` file still
     // fails it — is untouched. `AUTH` asserts the same two invariants in its own
     // register (`P-IM-44`'s route-table check, `P-TP-10`'s closed-set limb).
-    const EXCLUDED: [&str; 8] = [
+    const EXCLUDED: [&str; 9] = [
         "a2_override_routes_conformance.rs",
         "props_a2.rs",
         "blind_a2_override_routes_greens.rs",
@@ -703,6 +703,24 @@ fn scoped_test_files() -> Vec<PathBuf> {
         // contributes no site).
         "props_u5_index_availability.rs",
         "blind_u5_index_availability_greens.rs",
+        // **R8c (2026-12-18) — the `R8a` blind target joins the exclusion by NAME,
+        // and the in-force figure does NOT move.** This file is **new** (it does not
+        // exist on `main` or on the blind base `987312a`; it was added by the `R8a`
+        // pass, `e19259b`), so it is a post-`A2` file, not a member of the pre-`A2`
+        // corpus this census documents. Unregistered it contributes exactly two
+        // sites — one class-1 (`bo32_route_and_code_censuses_are_the_specs`'s
+        // `rows.len(), 33`) and one class-2 (its `ENGINE_ENDPOINTS.len(), 11`) —
+        // and the sweep reads `13 = 5 + 8` against the pinned `11 = 4 + 7`. The
+        // **13 is therefore correct arithmetic over the wrong scope, not a stale
+        // pin and not a double-count**: the pinned figures were re-derived on this
+        // tree (13 raw − 2 new-file sites = 11 over the pre-`A2` set), and the
+        // O6/O1 sites it was pinned for are all still present. Registering the new
+        // target is the `AUTH`/O1/U5 precedent, and it **weakens nothing**: no
+        // count over the pre-`A2` set moves, and a *second* site inside a pre-`A2`
+        // file still fails this probe. (`blind_p1a_crud_wire_greens.rs`,
+        // `blind_p2_gnosis_server_greens.rs` and `blind_*`'s other targets predate
+        // this unit and stay in scope.)
+        "blind_ontology_facts_greens.rs",
     ];
     let dir = repo_root().join("tests");
     let mut files: Vec<PathBuf> = fs::read_dir(&dir)
@@ -3322,9 +3340,11 @@ async fn p_sm_11_override_exclusions_unmoved() {
 /// **The needle rule, in this row's own words (§13.1's `P-TP-9`, N7):** the
 /// probe's needle literals are built **AT RUNTIME** from their parts, so the
 /// probe's own source text cannot match itself; the sweep's scope is the pre-`A2`
-/// file set (every file under `tests/` **minus** the seven names `EXCLUDED` carries —
-/// this unit's three targets, `AUTH`'s two, and `U5-INDEX-AVAILABILITY`'s two, all
-/// excluded BY NAME) and the sweeping file is excluded from its own match count.
+/// file set (every file under `tests/` **minus** the nine names `EXCLUDED` carries —
+/// this unit's three targets, `AUTH`'s two, `U5-INDEX-AVAILABILITY`'s two (retired,
+/// kept as the dated record), `ONTOLOGY-SURFACE`'s one, and `R8a`'s one (added by
+/// `R8c`, 2026-12-18) — all excluded BY NAME) and the sweeping file is excluded
+/// from its own match count.
 ///
 /// **The declared expectation, and why both terms are stated:** §4.1's scope
 /// marker pins the **scope** (the pre-`A2` file set) and the census pins the
@@ -3527,6 +3547,14 @@ fn p_tp_9_count_census_and_reservation_probe() {
     // surviving set is `11 = 4 + 7` (`docs/specs/a2-override-routes-spec.md` §4.1's
     // O6 marker). The `22 = 13 + 9` / `20 = 12 + 8` / `9 = 3 + 6` readings stand as
     // the row's dated records.
+    // **R8c (2026-12-18) — the census was re-derived on this tree and the figures
+    // are UNCHANGED (`11 = 4 + 7`).** The branch read `13 = 5 + 8`; the two extra
+    // sites are the `R8a` blind target's own (`tests/blind_ontology_facts_greens.rs`,
+    // a file added after `A2`), which now joins the scope definition by name — see
+    // `scoped_test_files`'s R8c note. The `13` was correct arithmetic over the wrong
+    // scope, not a double-count (no file is counted twice and no source change added
+    // a site), so no pinned figure moves: `13 raw − 2 new-file sites = 11` over the
+    // pre-`A2` set.
     let expected_class1 = 4usize;
     let expected_class2 = 7usize;
     if class1.len() != expected_class1 {

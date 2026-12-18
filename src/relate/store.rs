@@ -172,6 +172,19 @@ pub struct RelateStore {
     /// after a commit is ordered; the read-modify-write itself is one relate
     /// transaction, which is what maps a cross-thread race to `409 conflict`.
     ontology_lock: std::sync::Mutex<()>,
+    /// **R8c — the fact/home serialization point** (finding
+    /// `R8B-CREATE-DELETE-DANGLE`, `P-TP-17`). The fact write paths
+    /// (`create_fact_inner`, `try_update_fact`, `update_fact_changed`) take this
+    /// lock across the whole transaction **including its commit**, and so do the
+    /// two document paths that can remove a fact's home or a cited node
+    /// (`delete_document_inner`'s committed-fact gate and
+    /// `try_update_document_meta`'s rewrite gate). The pre-transaction home check
+    /// and the delete's fact scan can therefore no longer straddle one another:
+    /// whichever wins, the loser sees the committed winner. The create
+    /// additionally re-checks the home **inside** its own transaction (the
+    /// legacy `reference_lock` + in-write re-verify shape). Order under
+    /// `change_lock`: `change_lock` → `fact_home_lock`, never the reverse.
+    fact_home_lock: std::sync::Mutex<()>,
 }
 
 /// The metadata a `:Change` row carries (the landed frame's fields).
@@ -543,6 +556,7 @@ impl RelateStore {
             ontology_schema_version: std::sync::atomic::AtomicU32::new(REGISTRY_SCHEMA_VERSION),
             ontology_migrations: std::sync::Mutex::new(Vec::new()),
             ontology_lock: std::sync::Mutex::new(()),
+            fact_home_lock: std::sync::Mutex::new(()),
         };
         // Learn the live write epoch (schema-init commits have already consumed
         // relate sequences) before any change-aware mutation predicts one.
@@ -580,6 +594,7 @@ impl RelateStore {
             ontology_schema_version: std::sync::atomic::AtomicU32::new(REGISTRY_SCHEMA_VERSION),
             ontology_migrations: std::sync::Mutex::new(Vec::new()),
             ontology_lock: std::sync::Mutex::new(()),
+            fact_home_lock: std::sync::Mutex::new(()),
         };
         // Learn the live write epoch before predicting the first change seq.
         store.engine.probe_sequence()?;
@@ -4494,6 +4509,17 @@ impl RelateStore {
         Ok(seq)
     }
 
+    /// **R8c** — take the fact/home serialization point (`fact_home_lock`).
+    /// Poison-tolerant, like the ontology lock: a panicked holder must not wedge
+    /// every later fact/document write; the transaction's own rollback is what
+    /// makes a panic safe here.
+    fn lock_fact_home(&self) -> std::sync::MutexGuard<'_, ()> {
+        match self.fact_home_lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
     /// The wiki that owns a document, if it exists (a read; commits nothing).
     fn doc_wiki_of(&self, doc: &DocumentId) -> SpikeResult<Option<String>> {
         let mut c = self.engine.connection()?;
@@ -4817,6 +4843,12 @@ impl RelateStore {
         tags: Option<&[String]>,
         change: Option<ChangeReq>,
     ) -> SpikeResult<(Document, Option<u64>)> {
+        // **R8c** — the rewrite's fact gate (A2-R2/H3) is the delete gate's
+        // sibling: it too scans committed `:Fact` rows and then removes nodes,
+        // so it takes the fact/home serialization point for the whole
+        // transaction. A create homed (or citing) into the removed set can no
+        // longer land between the scan and the commit.
+        let _guard = self.lock_fact_home();
         let mut c = self.engine.connection()?;
         let mut p = BTreeMap::new();
         p.insert(
@@ -5871,6 +5903,15 @@ impl RelateStore {
         document_id: &DocumentId,
         change: Option<ChangeReq>,
     ) -> SpikeResult<Option<u64>> {
+        // **R8c — the other half of the serialization point**
+        // (`R8B-CREATE-DELETE-DANGLE`): the committed-fact gate below (which now
+        // covers a fact's **home**, not only its citations) and the delete it
+        // guards run under the same lock a concurrent `create_fact` /
+        // `update_fact` holds across its own transaction, so the scan cannot
+        // straddle a fact commit. A create that wins is seen by the scan and
+        // refuses the delete (`DocumentInUse`); a delete that wins makes the
+        // create's in-transaction re-check answer `DocumentNotFound`.
+        let _guard = self.lock_fact_home();
         let mut c = self.engine.connection()?;
         c.begin()?;
         let outcome = (|| -> SpikeResult<()> {
@@ -6226,6 +6267,66 @@ impl RelateStore {
         }
     }
 
+    /// **R8c — the home re-check INSIDE the create's transaction**
+    /// (`R8B-CREATE-DELETE-DANGLE`, `P-TP-17`). The pre-transaction check in
+    /// [`Self::create_fact_inner`] is not enough on its own: a `delete_document`
+    /// (or a rewrite that drops the home node) could commit between it and this
+    /// transaction's commit. Called under `fact_home_lock`, so the delete/rewrite
+    /// gate cannot straddle the create; this re-verification inside the same
+    /// transaction closes the remaining window (the legacy store's
+    /// `reference_lock` + in-write re-verify shape).
+    ///
+    /// A vanished home document stays the landed `DocumentNotFound`, a
+    /// same-named-but-foreign home the pinned `ValidationError`, and a vanished
+    /// presented home node its own `ValidationError` — the same errors the
+    /// pre-transaction checks raise.
+    fn verify_fact_home_on(
+        &self,
+        c: &mut relate::Connection,
+        wiki_id: &WikiId,
+        document_id: &DocumentId,
+        node_id: Option<&NodeId>,
+    ) -> SpikeResult<()> {
+        let mut p = BTreeMap::new();
+        p.insert(
+            "doc".to_string(),
+            Value::String(document_id.0.as_str().into()),
+        );
+        let r = self.engine.write(
+            c,
+            "MATCH (d:Doc {doc_id: $doc}) RETURN d.wiki_id AS wiki",
+            p,
+        )?;
+        match r.rows.first().and_then(|row| as_str(&row[0])) {
+            None => return Err(SpikeError::Store(StoreError::DocumentNotFound)),
+            Some(wiki) if wiki != wiki_id.0 => {
+                return Err(SpikeError::Store(StoreError::ValidationError(
+                    "fact home document does not belong to the fact's wiki".into(),
+                )));
+            }
+            Some(_) => {}
+        }
+        if let Some(node) = node_id {
+            let mut p = BTreeMap::new();
+            p.insert(
+                "doc".to_string(),
+                Value::String(document_id.0.as_str().into()),
+            );
+            p.insert("node".to_string(), Value::String(node.0.as_str().into()));
+            let r = self.engine.write(
+                c,
+                "MATCH (n:N {doc_id: $doc, node_id: $node}) RETURN 1 AS ok",
+                p,
+            )?;
+            if r.rows.is_empty() {
+                return Err(SpikeError::Store(StoreError::ValidationError(
+                    "fact home node does not resolve in the home document".into(),
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// **A3 (B2)** — the update's home re-point: the presented node must resolve
     /// inside the fact's **existing home document** (and therefore its wiki), or
     /// the stored home is kept. A node of another document is the citation-miss
@@ -6321,6 +6422,10 @@ impl RelateStore {
         authorship: &Authorship,
         change: Option<ChangeReq>,
     ) -> SpikeResult<(Fact, u64)> {
+        // **R8c** — the fact/home serialization point, held across the whole
+        // transaction (the commit included), so a concurrent delete/rewrite of
+        // the home cannot interleave with the checks below.
+        let _guard = self.lock_fact_home();
         self.require_wiki(wiki_id)?;
         if fact_key.trim().is_empty() || value.trim().is_empty() {
             return Err(SpikeError::Store(StoreError::ValidationError(
@@ -6361,6 +6466,14 @@ impl RelateStore {
         let mut c = self.engine.connection()?;
         c.begin()?;
         let outcome = (|| -> SpikeResult<()> {
+            // **R8c — the home re-check inside the transaction.** The
+            // pre-transaction checks above (`doc_wiki_of` + `resolve_fact_home`)
+            // are now backed by two things: `fact_home_lock`, which keeps the
+            // document delete/rewrite gates out of this window, and this
+            // re-verification in the create's own transaction, which closes it
+            // even for a path that does not take the lock. A home that vanished
+            // in between is `DocumentNotFound`, never a committed dangling home.
+            self.verify_fact_home_on(&mut c, wiki_id, document_id, node_id)?;
             let mut p = BTreeMap::new();
             p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
             p.insert(
@@ -6606,6 +6719,10 @@ impl RelateStore {
         precondition: Option<u64>,
     ) -> SpikeResult<(Fact, u64)> {
         let _guard = self.change_lock.lock().unwrap();
+        // **R8c** — the update is a fact write path too: it can store citations
+        // into a document a concurrent delete is about to remove, so it takes
+        // the same serialization point as the create and the delete gate.
+        let _home_guard = self.lock_fact_home();
         self.require_wiki(wiki_id)?;
         // **L1 (B2)** — `0` is the lib-only-write sentinel, never a wire token.
         // Refusing it here keeps the in-process and wire paths identical.
@@ -6742,6 +6859,10 @@ impl RelateStore {
         request: &UpdateFactRequest,
         authorship: &Authorship,
     ) -> SpikeResult<Fact> {
+        // **R8c** — the plain update path shares the fact/home serialization
+        // point (see `create_fact_inner`); `retry_on_conflict` re-acquires it on
+        // each attempt, which is harmless because nothing nests it.
+        let _guard = self.lock_fact_home();
         self.require_wiki(wiki_id)?;
         let deduped = self.validate_fact_update(request)?;
         let existing = self.get_fact(wiki_id, fact_key)?;

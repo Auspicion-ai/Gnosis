@@ -368,3 +368,43 @@ home) and **`R8B-NONASCII-KEY-DECODE`** (LOW — a non-ASCII percent-encoded fac
 key answers 404). A **pre-existing** red is disclosed with them:
 `props_a2::p_tp_9` pins 11 census sites against the tree's 13 (it fails on the
 pristine base; the new layers add none).
+
+**Landed by `R8c` (2026-12-18, `feat/a2-pbt` off `845f479`) — the two `R8b`
+findings are CLOSED and the property layer is fully green.** `R8c` is the
+host-side fix pass the `R8b` findings were filed for, and it changes **no**
+property row, invariant, strategy, cap or assertion:
+
+- **`R8B-CREATE-DELETE-DANGLE` (MEDIUM, `P-TP-17`) — CLOSED.** `src/relate/store.rs`
+  gains the store-level **`fact_home_lock`** (the `ontology_lock` pattern,
+  poison-tolerant), held across each participating **whole** transaction
+  including its commit by the fact create/update paths (`create_fact_inner`,
+  `try_update_fact`, `update_fact_changed`) and by the document paths that can
+  remove a fact home or a cited node (`delete_document_inner`'s committed-fact
+  gate, `try_update_document_meta`'s rewrite fact gate); order under
+  `change_lock` is fixed (`change_lock` → `fact_home_lock`). The create also
+  re-runs its home check **inside** its transaction (`verify_fact_home_on`:
+  document exists, belongs to the fact's wiki, a presented node still resolves)
+  — the legacy store's `reference_lock` + in-write-re-verify precedent.
+  `p_er01_tp17_leg_create_document_delete_race` is green over **20/20 rounds**
+  (re-run 5×); the sequential gates (`DocumentNotFound` / `DocumentInUse`) and
+  the `P-SM-19`/`P-TP-17` corpora are unchanged.
+- **`R8B-NONASCII-KEY-DECODE` (LOW, `P-IM-63`) — CLOSED.** `src/relate/wire.rs`'s
+  `percent_decode` now collects the decoded **bytes** and converts once with
+  `String::from_utf8_lossy`; the hex pair is read off the bytes, so a `%` before
+  a non-ASCII byte cannot split a char (a latent panic in the old form).
+  **Defined invalid-UTF-8 behaviour: lossy** — every invalid run becomes U+FFFD,
+  i.e. an ordinary string that matches no stored key and answers the pinned
+  `404 fact_not_found` (never a 500). ASCII/cursor/query decoding is
+  byte-identical. `p_er01_im63_leg_percent_encoded_path` is green (`%C3%BC`
+  addresses `ü`).
+- **The `p_tp_9` census red — RESOLVED.** Re-derived on this tree: `13 = 5 + 8`
+  was correct arithmetic over the **wrong scope**, not a double-count and not a
+  stale pin — both extra sites live in `tests/blind_ontology_facts_greens.rs`, a
+  file the `R8a` pass **added** (absent on `main` and on `987312a`), i.e. a
+  post-A2 file. It now joins the probe's `EXCLUDED` scope definition by name (the
+  `AUTH`/O1/U5 precedent) with a dated `R8c` note; the pinned figures stay
+  `11 = 4 + 7` (`13 raw − 2 new-file sites = 11`) and the row is green.
+- **Green state:** `props_ontology` 13/13, `props_er01` 12/12 (8 rows + 4 legs),
+  `props_er02` 8/8; the full suite is green with **0 failed** (R8b base: 1095 / 3
+  / 3, the three reds now zero). `docs/defects.md` §FIXED carries both closures
+  with the evidence; the report's §5/§6 records them.

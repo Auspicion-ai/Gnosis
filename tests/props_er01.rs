@@ -26,10 +26,17 @@
 //! **EXECUTED (2026-12-18): 325 generated cases; 6 rows HELD, 2 rows BROKEN** —
 //! `P-TP-17` (finding **R8b-1**: the create × document-delete race leaves a
 //! dangling home) and `P-IM-63` (finding **R8b-2**: a non-ASCII percent-encoded
-//! key answers 404). Both are red **explicit legs**; the rows' generated corpora
+//! key answers 404). Both were red **explicit legs**; the rows' generated corpora
 //! held. A failing row is the finding, never a weakened test.
 //!
-//! No `src/` file, existing test file or spec is modified by this pass.
+//! **RE-EXECUTED (2026-12-18, `R8c`): 8/8 rows HELD.** The two findings above are
+//! closed by the `R8c` fixes — `P-TP-17` by the store's fact/home serialization
+//! lock plus the create's in-transaction home re-check, and `P-IM-63` by the
+//! dispatcher's byte-then-UTF-8 percent decode (`src/relate/wire.rs`). No
+//! assertion in this file moved; only the two legs' outcomes changed (red → green)
+//! and the `R8b` records above stand as the dated history.
+//!
+//! The `R8b` pass itself modified no `src/` file, existing test file or spec.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Barrier};
@@ -1439,9 +1446,11 @@ fn p_er01_im63_key_grammar() {
 /// **P-IM-63 explicit leg (not budgeted): the key as a percent-encoded URL path
 /// segment.** A key containing `/`, a space and a non-ASCII char is legal; the
 /// action routes decode its percent-encoded form and address the same fact.
-/// **This leg is P-IM-63's red cell:** the ASCII keys round-trip, the non-ASCII
-/// key does not (the dispatcher's percent-decode pushes each byte as a `char`,
-/// so a multi-byte UTF-8 key becomes mojibake and the route answers 404).
+/// **This leg was P-IM-63's red cell in `R8b`** (finding **R8b-2**: the
+/// dispatcher's percent-decode pushed each byte as a `char`, so a multi-byte
+/// UTF-8 key became mojibake and the route answered 404). **Green since `R8c`:
+/// the decode collects bytes and converts once (`String::from_utf8_lossy`), so
+/// `%C3%BC` addresses the fact whose key is `ü`; the assertion is unchanged.**
 #[test]
 fn p_er01_im63_leg_percent_encoded_path() {
     let store = RelateStore::open_memory(4).expect("adapter");
@@ -1916,7 +1925,11 @@ fn p_er01_tp17_home_node() {
 /// a delete of that document together, and checks the two defined winners. A
 /// third outcome — **both land** — is a counterexample: the fact then carries a
 /// home document that no longer exists (the dangling-home shape the R8a pass
-/// could not drive).
+/// could not drive). **This leg was P-TP-17's red cell in `R8b`** (finding
+/// **R8b-1**, 5/5 retained iterations); **green since `R8c`** — the store's
+/// `fact_home_lock` serializes the create/update write paths against the
+/// delete/rewrite fact gates, and the create re-checks its home inside its own
+/// transaction. The assertion is unchanged.
 #[test]
 fn p_er01_tp17_leg_create_document_delete_race() {
     let store = Arc::new(RelateStore::open_memory(4).expect("adapter"));

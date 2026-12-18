@@ -202,6 +202,13 @@ have been run; §5's five skipped sub-legs are covered or mapped (the
 The mapping table and the evidence are in
 `docs/specs/ontology-facts-adversarial-report.md` §5.1–§5.4.
 
+**Dated update (2026-12-18, unit `R8c`) — both `R8b` findings are CLOSED, so this
+record's red cells are green.** The percent-encoded path leg now round-trips a
+non-ASCII key (`%C3%BC` ⇒ `ü`; the dispatcher decodes bytes then UTF-8, lossy on
+invalid input) and the create × document-delete race has exactly one winner (the
+store's `fact_home_lock` + the create's in-transaction home re-check); see
+`docs/defects.md` §FIXED and the report's §6 dated `R8c` update.
+
 ## 7. Exact commands
 
 ```text
