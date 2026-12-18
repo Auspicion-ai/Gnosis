@@ -2751,6 +2751,17 @@ impl RelateStore {
         identity: &OntologyIdentity,
         supplied: &BTreeMap<String, serde_json::Value>,
     ) -> SpikeResult<OntologyInstanceWriteOutcome> {
+        // **L7 (B3, 2026-12-18)** — the instance write is serialized with the
+        // declaration/migration writers. Without the lock the type/property
+        // snapshot and the existence pre-check run outside the MERGE's
+        // transaction, so a concurrent declaration or a duplicate concurrent
+        // write could race the commit (the report's L7). The lock changes no
+        // single-writer behaviour: the same pre-check, the same MERGE, the same
+        // token.
+        let _guard = match self.ontology_lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
         if self.ontology_invalid() {
             return Err(SpikeError::Store(StoreError::EngineUnavailable));
         }
@@ -3055,10 +3066,19 @@ impl RelateStore {
             .and_then(|row| as_i64(&row[0]))
             .unwrap_or(0)
             .max(0) as u64;
+        // **L2 (B3, 2026-12-18)** — the offset is computed in Rust and never
+        // cast through a signed boundary. A page past the set (including
+        // `u64::MAX`, where the product overflows) is the total/empty page, the
+        // `list_documents` precedent, not a negative `SKIP` the engine refuses
+        // as a 502.
+        let start = (page - 1).saturating_mul(page_size);
+        if start >= total {
+            return Ok((Vec::new(), total));
+        }
         let mut page_params = params;
         page_params.insert(
             "skip".to_string(),
-            Value::Int(((page - 1).saturating_mul(page_size)) as i64),
+            Value::Int(i64::try_from(start).unwrap_or(i64::MAX)),
         );
         page_params.insert("limit".to_string(), Value::Int(page_size as i64));
         let query = format!(
@@ -3483,6 +3503,122 @@ impl RelateStore {
                 &format!("MATCH (v:{label}) RETURN {}", projection.join(", ")),
                 BTreeMap::new(),
             )?;
+            // **L8 (B3, 2026-12-18)** — batched identity existence. The old
+            // scan opened one connection and ran one query per annotation
+            // (`node_exists`/`edge_identity_exists`), which is O(n) round-trips
+            // and measured ~16 s at 1k / ~18.5 min at 10k annotations on the
+            // reference debug box. One `IN $docs` lookup per label builds the
+            // existing-identity set; the per-row error text and order are
+            // unchanged.
+            let node_pairs: Vec<(String, String)> = rows
+                .rows
+                .iter()
+                .filter(|row| as_str(&row[0]).as_deref() == Some("node"))
+                .map(|row| {
+                    (
+                        as_str(&row[1]).unwrap_or_default(),
+                        as_str(&row[2]).unwrap_or_default(),
+                    )
+                })
+                .collect();
+            let missing_nodes: HashSet<(String, String)> = if node_pairs.is_empty() {
+                HashSet::new()
+            } else {
+                let mut docs: Vec<String> = node_pairs.iter().map(|(d, _)| d.clone()).collect();
+                docs.sort();
+                docs.dedup();
+                let mut p = BTreeMap::new();
+                p.insert(
+                    "docs".to_string(),
+                    Value::List(
+                        docs.iter()
+                            .map(|d| Value::String(d.as_str().into()))
+                            .collect::<Vec<_>>()
+                            .into(),
+                    ),
+                );
+                let r = self.engine.write(
+                    &mut c,
+                    "MATCH (n:N) WHERE n.doc_id IN $docs \
+                     RETURN n.doc_id AS doc, n.node_id AS node",
+                    p,
+                )?;
+                let existing: HashSet<(String, String)> = r
+                    .rows
+                    .iter()
+                    .map(|row| {
+                        (
+                            as_str(&row[0]).unwrap_or_default(),
+                            as_str(&row[1]).unwrap_or_default(),
+                        )
+                    })
+                    .collect();
+                node_pairs
+                    .into_iter()
+                    .filter(|pair| !existing.contains(pair))
+                    .collect()
+            };
+            let edge_identities: Vec<EdgeIdRef> = rows
+                .rows
+                .iter()
+                .filter(|row| as_str(&row[0]).as_deref() == Some("relationship"))
+                .map(|row| EdgeIdRef {
+                    source_document_id: DocumentId(as_str(&row[3]).unwrap_or_default()),
+                    source_node_id: NodeId(as_str(&row[4]).unwrap_or_default()),
+                    target_document_id: DocumentId(as_str(&row[5]).unwrap_or_default()),
+                    target_node_id: NodeId(as_str(&row[6]).unwrap_or_default()),
+                    kind: parse_edge_kind(&as_str(&row[7]).unwrap_or_default()),
+                    relation_type: as_str(&row[8]),
+                })
+                .collect();
+            let missing_edges: HashSet<String> = if edge_identities.is_empty() {
+                HashSet::new()
+            } else {
+                let mut docs: Vec<String> = Vec::new();
+                for edge in &edge_identities {
+                    docs.push(edge.source_document_id.0.clone());
+                    docs.push(edge.target_document_id.0.clone());
+                }
+                docs.sort();
+                docs.dedup();
+                let mut p = BTreeMap::new();
+                p.insert(
+                    "docs".to_string(),
+                    Value::List(
+                        docs.iter()
+                            .map(|d| Value::String(d.as_str().into()))
+                            .collect::<Vec<_>>()
+                            .into(),
+                    ),
+                );
+                let r = self.engine.write(
+                    &mut c,
+                    "MATCH (e:Edge) WHERE e.src_doc IN $docs AND e.tgt_doc IN $docs \
+                     RETURN e.src_doc AS sd, e.src_node AS sn, e.tgt_doc AS td, \
+                            e.tgt_node AS tn, e.kind AS kind, e.relation_type AS rt",
+                    p,
+                )?;
+                let existing: HashSet<String> = r
+                    .rows
+                    .iter()
+                    .map(|row| {
+                        EdgeIdRef {
+                            source_document_id: DocumentId(as_str(&row[0]).unwrap_or_default()),
+                            source_node_id: NodeId(as_str(&row[1]).unwrap_or_default()),
+                            target_document_id: DocumentId(as_str(&row[2]).unwrap_or_default()),
+                            target_node_id: NodeId(as_str(&row[3]).unwrap_or_default()),
+                            kind: parse_edge_kind(&as_str(&row[4]).unwrap_or_default()),
+                            relation_type: as_str(&row[5]),
+                        }
+                        .encode()
+                    })
+                    .collect();
+                edge_identities
+                    .iter()
+                    .filter(|edge| !existing.contains(&edge.encode()))
+                    .map(|edge| edge.encode())
+                    .collect()
+            };
             for row in &rows.rows {
                 let entity_token = as_str(&row[0]).unwrap_or_default();
                 let Some(entity) = OntologyEntity::from_wire(&entity_token) else {
@@ -3524,7 +3660,7 @@ impl RelateStore {
                     OntologyEntity::Node => {
                         let document_id = DocumentId(as_str(&row[1]).unwrap_or_default());
                         let node_id = NodeId(as_str(&row[2]).unwrap_or_default());
-                        if !self.node_exists(&document_id, &node_id)? {
+                        if missing_nodes.contains(&(document_id.0.clone(), node_id.0.clone())) {
                             errors.push(format!(
                                 "annotation {label:?} at node {}/{} is orphaned: the node no \
                                  longer exists",
@@ -3541,7 +3677,7 @@ impl RelateStore {
                             kind: parse_edge_kind(&as_str(&row[7]).unwrap_or_default()),
                             relation_type: as_str(&row[8]),
                         };
-                        if !self.edge_identity_exists(&edge)? {
+                        if missing_edges.contains(&edge.encode()) {
                             errors.push(format!(
                                 "annotation {label:?} at relationship {} is orphaned: the edge no \
                                  longer exists",

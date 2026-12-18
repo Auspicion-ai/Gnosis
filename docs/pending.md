@@ -295,7 +295,7 @@ unreachable"`), so all six items are now closed (1 by U10, 2 by U11, 3 by U9,
 4 by U8, 5–6 by U9). The `OPEN` word in the heading above is kept as the row's
 dated record. The cutover record is `docs/specs/relate-cutover-spec.md` §23.**)*
 
-## `A2-ADVERSARIAL-FOLLOWUPS` — R1/R2 IN FORCE (2026-12-17); B2 closes R4/R5 + L1/L9 (2026-12-18); R3/R6/R7-residual/R8 future
+## `A2-ADVERSARIAL-FOLLOWUPS` — R1/R2 IN FORCE (2026-12-17); B1/B2/B3 close R3–R7 (2026-12-18); R8 future
 
 The adversarial review of the ontology + fact surfaces
 (`docs/specs/ontology-facts-adversarial-report.md`) found 0 CRITICAL / 3 HIGH /
@@ -311,7 +311,8 @@ update):
 - **H1** (required-property declaration locking instance writes) — validate-first
   + immediate status revalidation, scheduled with R1.
 
-Also deferred: **R3/A1b** (entity-scoped annotation labels, so a same-named node
+Also deferred **(at the B2 pass; R3–R7 are closed by B1/B3 — see the close-out
+below)**: **R3/A1b** (entity-scoped annotation labels, so a same-named node
 and relationship type have independent native constraints; the shared
 `Ont_<type>` label over-refuses cross-entity values and the owner's hard-remove
 drops the survivor's backstop), **R6** (wire casing/`doc_in_use`), **R7**'s
@@ -345,5 +346,21 @@ identities; a dirty flag revalidates the §6.4 findings on the next validity rea
 type/constraint/tombstone declarations and data writes set the dirty flag);
 `update_document` refuses
 (`DocumentInUse`/409 `doc_in_use`) when a committed fact's citation or home node
-would be removed. **Future:** R3–R8 and the batched-commits revisit. The A1 fix
-and the report are on `fix/ontology-constraint-entity` (`e34977e`).
+would be removed.
+
+**R3–R7 are CLOSED by B1/B2/B3 (2026-12-18).** **B1** (`c01bf55`,
+`feat/ontology-entity-labels`) closed **R3/A1b** (entity-scoped `Ont_<entity>_<type>`
+labels + the label-scope migration) and **R6's L5/L6 halves** (the legacy-name
+reconcile and the typed version log). **B2** closed **R4/R5** and **R7's L1/L9**
+(below). **B3/B4** (`feat/a2-low-sweep`) closed **R6's docs half** (**L3**
+`doc_in_use` in §14.9, **L4** the ER-01W `not_found` correction) and **R7's
+remaining halves**: **L2** (`GET /ontology/instances?page=u64::MAX` is the total
+empty page, 200; `listDocuments`/`listFacts`/`listWikiNodes`/`listWikiEdges` pinned
+at the same boundary), **L7** (the instance write takes `ontology_lock`; four
+concurrency cells; §3.4 corrected to the idempotent 200/`applied:false` outcome),
+and **L8** (the boot validator batched after a measured 18.5-minute 10k boot;
+1k/10k deltas now 0.17 s / 2.17 s against a stated 250 ms / 5 s budget). Only
+**R8** (the blind set + property register over the 33 candidates in the report's
+§3) and the batched-commits revisit remain future. The A1 fix and the report are
+on `fix/ontology-constraint-entity` (`e34977e`); the report's §6 carries the
+dated B3–B4 closure block.

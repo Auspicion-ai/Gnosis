@@ -68,10 +68,14 @@ args = { caller, wikiId, documentId, factKey, value,
   authorship`) — the same view the reads serve.
 - `caller` and `authorship` are required (the A1/A2 precedent); `wikiId` must
   exist (404 `wiki_not_found`); the **home `documentId` must exist** (404
-  `document_not_found` — new check, so a fact cannot be created invisible to the
-  list join); `factKey`/`value` non-empty and citations non-empty/resolvable
-  (400 `validation_error`); a duplicate `(wikiId, factKey)` is **409 `conflict`**;
-  the derived home node stays `fact-<factKey>`.
+  **`not_found`** — the landed `DocumentNotFound` §11 mapping; **L4 correction,
+  2026-12-18**: this record originally read `document_not_found`, which the
+  contract and the code have never emitted — see §10.1 and
+  `engine-wire-contract.md` §14.8 clause 1; the ER-01 read's missing fact is the
+  distinct 404 `fact_not_found`) — new check, so a fact cannot be created
+  invisible to the list join; `factKey`/`value` non-empty and citations
+  non-empty/resolvable (400 `validation_error`); a duplicate `(wikiId, factKey)`
+  is **409 `conflict`**; the derived home node stays `fact-<factKey>`.
 
 ## 4. C-3 is the load-bearing condition
 
@@ -128,7 +132,7 @@ that the engine's write latency is implicated.
 | --- | --- |
 | 1 | **`POST /graph/facts`** (row 31, the sibling of `/graph/facts/merge`). |
 | 2 | **`commitToken` only on the applied create**; a duplicate is `409 conflict` and never carries a token. |
-| 3 | **The home `documentId` is required in v1** (404 `document_not_found` when absent/unknown); a wiki-level fact is a later unit at most. |
+| 3 | **The home `documentId` is required in v1** (404 **`not_found`** — the landed `DocumentNotFound` mapping, not a `document_not_found` code; **L4 correction, 2026-12-18**: this row read `document_not_found`; see §10.1 and `engine-wire-contract.md` §14.8 clause 1. The ER-01 read's missing fact remains the distinct 404 `fact_not_found`). A wiki-level fact is a later unit at most. |
 
 **W1 is authorized by the user's go-ahead.** Its acceptance criteria are §3–§5.
 

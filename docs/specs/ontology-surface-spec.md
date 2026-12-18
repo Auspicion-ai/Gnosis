@@ -402,6 +402,16 @@ decode-layer presence check only and is never compared to anything
 - Concurrent declarations of the same key: relate's write-write conflict maps to
   `409 conflict` (`docs/specs/relate-cutover-spec.md:814-828`); one wins, the
   other is refused, and the loser's retry resolves to the idempotent branch.
+  ***(L7 correction, 2026-12-18 — the in-force rule under the landed
+  `ontology_lock`:** two **identical** declarations released concurrently are
+  serialized by that lock, so the second observes the same content hash and takes
+  the **`Unchanged`** branch — **200, `applied:false`**, no commit and no version
+  bump. That is the idempotency rule, not a 409. **Same key + different content is
+  not reachable from the wire** (the content hash is derived from the key), so the
+  409 branch is reachable only through the test seed; the loser's re-send is the
+  no-op. Pinned by
+  `concurrent_identical_declarations_are_one_apply_and_one_noop`
+  (`tests/a2_fact_hardening.rs`).)***
 - **No `/changes` frame is emitted for an ontology declaration.** The change
   feed's `kind` vocabulary is part of the reserved wire surface
   (`src/relate/store.rs:4263-4270`; `docs/specs/engine-wire-contract.md:754-800`),
@@ -948,6 +958,20 @@ normal document paths can no longer create an orphan:
   `valid:true`/`Ready` until a reopen. The cost is one O(annotations) §6.4 sweep
   per property declaration/migration, and one per burst of other writes on the
   next validity read (coalesced, never on the write itself).
+
+**L8 amendment (2026-12-18) — the §6.4 sweep is batched, and its cost is
+bounded.** The per-row identity check was an N+1 (one new connection + one
+`MATCH` per annotation) and measured **15.67 s at 1k / 1109.75 s at 10k**
+annotations on the reference debug box (`debug = 1`, 7 GiB, `--test-threads=1`).
+It is now **one** `MATCH (n:N) WHERE n.doc_id IN $docs` and **one**
+`MATCH (e:Edge) WHERE e.src_doc IN $docs AND e.tgt_doc IN $docs` lookup per
+label, with the per-row membership checked in memory; the error set, wording and
+order are unchanged. Re-measured: **0.17 s at 1k / 2.17 s at 10k** (validation
+delta over a same-node, zero-annotation control). **Budget:** ≤ **250 ms** at 1k
+and ≤ **5 s** at 10k annotations on the reference box; crossing it is the
+trigger for a further join/`UNWIND`-batch change, not a silent slow boot. Bench:
+`ontology_boot_validation_bench_1k_and_10k` (ignored by default); the report's L8
+closure carries the full table.
 
 ### 6.5 Status projection
 

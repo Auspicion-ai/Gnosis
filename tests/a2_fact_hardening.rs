@@ -20,10 +20,12 @@
 //!   ("precondition must be a positive commit token"), never the lib-only
 //!   sentinel match.
 
+use std::sync::Barrier;
 use std::time::Instant;
 
 use serde_json::{json, Value};
 
+use gnosis::ontology::{OntologyEntity, OntologyValueType};
 use gnosis::relate::{wire_handle, RelateStore, SpikeError};
 use gnosis::{
     Authority, Authorship, AuthorshipSource, CandidateFact, DocumentId, Edge, EdgeKind, Graph,
@@ -705,4 +707,317 @@ fn precondition_zero_is_a_positive_token_validation_error() {
     // sentinel `0` no longer matches a presented precondition.)
     assert_eq!(store.get_fact(&wiki, "license").expect("fact").value, "MIT");
     assert_eq!(store.change_cursor().unwrap(), before);
+}
+
+// ---------------------------------------------------------------------------
+// L7 (B3, 2026-12-18) — the concurrency claims, pinned
+// ---------------------------------------------------------------------------
+
+/// **L7** — two *identical* declarations released together are **one applied
+/// mutation and one idempotent no-op** (spec §3.4 as corrected: the
+/// `ontology_lock` serializes them, so the second sees the same content hash
+/// and returns `200 applied:false`), never two applied versions. The store
+/// serves exactly one declaration.
+#[test]
+fn concurrent_identical_declarations_are_one_apply_and_one_noop() {
+    let store = RelateStore::open_memory(2).expect("adapter");
+    let barrier = Barrier::new(2);
+    let store_ref = &store;
+    let barrier_ref = &barrier;
+    let outcomes = std::thread::scope(|s| {
+        let a = s.spawn(move || {
+            barrier_ref.wait();
+            store_ref.declare_ontology_type(OntologyEntity::Node, "Person")
+        });
+        let b = s.spawn(move || {
+            barrier_ref.wait();
+            store_ref.declare_ontology_type(OntologyEntity::Node, "Person")
+        });
+        [
+            a.join().expect("declaration thread"),
+            b.join().expect("declaration thread"),
+        ]
+    });
+
+    let mut applied = 0usize;
+    let mut unchanged = 0usize;
+    let mut conflicted = 0usize;
+    for outcome in outcomes {
+        match outcome {
+            Ok(gnosis::relate::OntologyDeclareOutcome::Applied { .. }) => applied += 1,
+            Ok(gnosis::relate::OntologyDeclareOutcome::Unchanged { .. }) => unchanged += 1,
+            Err(SpikeError::Store(StoreError::ConflictError)) => conflicted += 1,
+            Err(other) => panic!("an unexpected declaration error: {other:?}"),
+        }
+    }
+    assert_eq!(applied, 1, "exactly one identical declaration applies");
+    assert_eq!(
+        unchanged + conflicted,
+        1,
+        "the loser is the idempotent no-op (the landed rule) or a documented 409"
+    );
+    assert_eq!(
+        store.ontology_registry().version,
+        1,
+        "one declaration, one version bump"
+    );
+    assert_eq!(store.ontology_registry().counts.node_types, 1);
+    assert_eq!(
+        store
+            .ontology_registry()
+            .node_types
+            .iter()
+            .filter(|d| d["name"] == "Person")
+            .count(),
+        1,
+        "exactly one declaration is served"
+    );
+}
+
+/// **L7** — two instance writes for the same identity released together each
+/// commit their own token; the annotation set converges to **one row** whose
+/// value is one of the two writes, and the tokens are distinct (no duplicate
+/// commit token). The `MERGE` is the identity guard.
+#[test]
+fn concurrent_instance_writes_leave_one_row_with_distinct_tokens() {
+    let store = RelateStore::open_memory(2).expect("adapter");
+    let (wiki, home) = seeded_wiki(&store, "w1");
+    store
+        .declare_ontology_type(OntologyEntity::Node, "Person")
+        .expect("type");
+    store
+        .declare_ontology_property(
+            OntologyEntity::Node,
+            "Person",
+            "email",
+            OntologyValueType::String,
+            false,
+            None,
+        )
+        .expect("property");
+    let identity = gnosis::ontology::OntologyIdentity::Node {
+        document_id: home.0.clone(),
+        node_id: "n1".to_string(),
+    };
+    let barrier = Barrier::new(2);
+    let store_ref = &store;
+    let identity_ref = &identity;
+    let barrier_ref = &barrier;
+    let outcomes = std::thread::scope(|s| {
+        let a = s.spawn(move || {
+            let mut supplied = std::collections::BTreeMap::new();
+            supplied.insert("email".to_string(), serde_json::json!("a@b"));
+            barrier_ref.wait();
+            store_ref.assign_ontology_instance(
+                OntologyEntity::Node,
+                "Person",
+                identity_ref,
+                &supplied,
+            )
+        });
+        let b = s.spawn(move || {
+            let mut supplied = std::collections::BTreeMap::new();
+            supplied.insert("email".to_string(), serde_json::json!("c@d"));
+            barrier_ref.wait();
+            store_ref.assign_ontology_instance(
+                OntologyEntity::Node,
+                "Person",
+                identity_ref,
+                &supplied,
+            )
+        });
+        [
+            a.join().expect("instance thread"),
+            b.join().expect("instance thread"),
+        ]
+    });
+    let outcomes: Vec<_> = outcomes
+        .into_iter()
+        .map(|o| o.expect("both serialized instance MERGEs commit"))
+        .collect();
+    assert_ne!(
+        outcomes[0].token, outcomes[1].token,
+        "each instance write carries its own commit token"
+    );
+    let (items, total) = store
+        .list_ontology_instances("Person", 1, 100, Some(&home.0), Some("n1"))
+        .expect("the instance read");
+    assert_eq!(total, 1, "one identity, one annotation row");
+    assert_eq!(items.len(), 1);
+    let value = items[0].properties["email"]
+        .as_str()
+        .expect("the stored email");
+    assert!(
+        value == "a@b" || value == "c@d",
+        "the surviving value is one writer's, never a torn row: {value:?}"
+    );
+    let _ = wiki;
+}
+
+/// **L7** — two `updateFact`s carrying the **same** precondition (one of them
+/// also re-homes the fact) race: exactly one wins, the loser is `409 conflict`,
+/// the winner's value **and** home are the stored ones, and the change cursor
+/// moved exactly one row (no lost update, no second token).
+#[test]
+fn concurrent_updates_same_precondition_one_winner_and_no_lost_update() {
+    let store = RelateStore::open_memory(2).expect("adapter");
+    let (wiki, home) = seeded_wiki(&store, "w1");
+    let (_, token) = store
+        .create_fact_changed(
+            &wiki,
+            &home,
+            None,
+            "license",
+            "MIT",
+            &[(home.clone(), nid("n1"))],
+            &agent_authorship(),
+        )
+        .expect("the create");
+
+    let mut rehome = request("BSD", &[(&home, "n1")]);
+    rehome.node_id = Some(nid("n2"));
+    let keep_home = request("Apache", &[(&home, "n1")]);
+
+    let barrier = Barrier::new(2);
+    let store_ref = &store;
+    let wiki_ref = &wiki;
+    let barrier_ref = &barrier;
+    let outcomes = std::thread::scope(|s| {
+        let a = s.spawn(move || {
+            barrier_ref.wait();
+            store_ref.update_fact_changed(
+                wiki_ref,
+                "license",
+                &keep_home,
+                &agent_authorship(),
+                Some(token),
+            )
+        });
+        let b = s.spawn(move || {
+            barrier_ref.wait();
+            store_ref.update_fact_changed(
+                wiki_ref,
+                "license",
+                &rehome,
+                &agent_authorship(),
+                Some(token),
+            )
+        });
+        [
+            a.join().expect("update thread"),
+            b.join().expect("update thread"),
+        ]
+    });
+
+    let mut winners = Vec::new();
+    let mut conflicts = 0usize;
+    for outcome in outcomes {
+        match outcome {
+            Ok((fact, seq)) => winners.push((fact, seq)),
+            Err(SpikeError::Store(StoreError::ConflictError)) => conflicts += 1,
+            Err(other) => panic!("an unexpected update error: {other:?}"),
+        }
+    }
+    assert_eq!(winners.len(), 1, "exactly one update wins the stale base");
+    assert_eq!(conflicts, 1, "the loser is the landed 409 conflict");
+    let (winner, seq) = &winners[0];
+    assert_ne!(*seq, token, "the winning update has its own token");
+    let stored = store.get_fact(&wiki, "license").expect("the fact");
+    assert_eq!(stored.value, winner.value, "the winner's value is stored");
+    assert_eq!(
+        stored.node_id, winner.node_id,
+        "the winner's home is stored"
+    );
+    assert!(
+        stored.value == "BSD" && stored.node_id == nid("n2")
+            || stored.value == "Apache" && stored.node_id == nid("n1"),
+        "value and home move together, never a mixed row"
+    );
+    assert_eq!(
+        store.change_cursor().expect("cursor"),
+        token + 1,
+        "exactly one update row landed"
+    );
+}
+
+/// **L7** — an `updateFact` and a `deleteFact` carrying the **same**
+/// precondition race: exactly one wins, the loser is a refusal (409, or the
+/// delete's transaction read of the updated fact), and the final fact is either
+/// the winner's updated row or absent. One change row, one token, no lost
+/// update.
+#[test]
+fn concurrent_update_and_delete_same_precondition_one_winner() {
+    let store = RelateStore::open_memory(2).expect("adapter");
+    let (wiki, home) = seeded_wiki(&store, "w1");
+    let (_, token) = store
+        .create_fact_changed(
+            &wiki,
+            &home,
+            None,
+            "license",
+            "MIT",
+            &[(home.clone(), nid("n1"))],
+            &agent_authorship(),
+        )
+        .expect("the create");
+    let update = request("Apache", &[(&home, "n1")]);
+
+    let barrier = Barrier::new(2);
+    let store_ref = &store;
+    let wiki_ref = &wiki;
+    let barrier_ref = &barrier;
+    let outcomes = std::thread::scope(|s| {
+        let a = s.spawn(move || {
+            barrier_ref.wait();
+            store_ref.update_fact_changed(
+                wiki_ref,
+                "license",
+                &update,
+                &agent_authorship(),
+                Some(token),
+            )
+        });
+        let b = s.spawn(move || {
+            barrier_ref.wait();
+            store_ref.delete_fact(wiki_ref, "license", Some(token))
+        });
+        [
+            a.join().expect("update thread"),
+            b.join().expect("delete thread"),
+        ]
+    });
+
+    let mut update_won = false;
+    let mut delete_won = false;
+    let mut successes = 0usize;
+    let mut refusals = 0usize;
+    for outcome in outcomes {
+        match outcome {
+            Ok(_) => successes += 1,
+            Err(SpikeError::Store(StoreError::ConflictError))
+            | Err(SpikeError::Store(StoreError::FactNotFound))
+            | Err(SpikeError::Store(StoreError::DocumentNotFound)) => refusals += 1,
+            Err(other) => panic!("an unexpected race error: {other:?}"),
+        }
+    }
+    assert_eq!(successes, 1, "exactly one mutation wins the stale base");
+    assert_eq!(refusals, 1);
+
+    match store.get_fact(&wiki, "license") {
+        Ok(fact) => {
+            update_won = true;
+            assert_eq!(fact.value, "Apache", "the update's value is stored");
+        }
+        Err(SpikeError::Store(StoreError::FactNotFound))
+        | Err(SpikeError::Store(StoreError::DocumentNotFound)) => {
+            delete_won = true;
+        }
+        Err(other) => panic!("an unexpected final read: {other:?}"),
+    }
+    assert!(update_won ^ delete_won, "exactly one final state");
+    assert_eq!(
+        store.change_cursor().expect("cursor"),
+        token + 1,
+        "exactly one lifecycle row landed (no duplicate change row)"
+    );
 }

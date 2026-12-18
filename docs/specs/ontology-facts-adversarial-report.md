@@ -474,6 +474,18 @@ layers, nothing written, no token). Contract: §14.9 clause 4.
   `list_documents` does, or clamp/reject the page before the query; add the
   boundary cell.
 
+**CLOSED — B3 (2026-12-18, `feat/a2-low-sweep`).** `list_ontology_instances`
+computes the offset in Rust (`(page - 1).saturating_mul(page_size)`) and returns
+the **empty page with the real `total`** when it is past the set; the in-range
+`SKIP` is `i64::try_from(start)` and can never be negative. The `page >= 1` /
+`page_size 1..=100` validation is unchanged and no wire byte moves. Tests:
+`instance_page_at_u64_max_is_the_empty_page_not_an_engine_error`
+(`tests/ontology_surface_conformance.rs`, also exercises `listDocuments`,
+`listFacts`, `listWikiNodes` and `listWikiEdges` at `u64::MAX`) and the live route
+`live_instance_page_at_u64_max_is_200_and_empty`
+(`tests/ontology_live.rs`: **200**, `total:1`, `items:[]`). Before: a 502
+`NegativeIntegerArgument: SKIP/LIMIT must be non-negative`.
+
 ### L3 — The new §14.9 appendix names the wrong delete-gate code: `document_in_use` vs the landed `doc_in_use`
 
 - **Claim.** `engine-wire-contract.md:2356` (ER-02 W4 clause 5) says
@@ -492,6 +504,15 @@ layers, nothing written, no token). Contract: §14.9 clause 4.
   (a dated amendment), and add a contract test that the rendered code is the
   §11 code, not the prose spelling.
 
+**CLOSED — B3 (2026-12-18, `feat/a2-low-sweep`).** §14.9 clause 5 now reads
+**`doc_in_use`** with a dated correction that keeps the old word as the record.
+The landed spelling is the §11 row (`src/wire/error.rs:31`,
+`code_table()`/`from_wire` at `:78`/`:139`) and `src/server.rs:55` renders
+`e.wire_code()`, so the wire code is `doc_in_use`; no path emitted
+`document_in_use`. The existing rendered-code cells already pin it
+(`tests/wire_conformance.rs`, `tests/gnosis_server_conformance.rs`,
+`tests/er02_fact_lifecycle.rs`).
+
 ### L4 — The ER-01W decision record still names `document_not_found`, which the landed contract does not have
 
 - **Claim.** `er-01-fact-write-review.md:59-64` and `:121` (decision 3) say the
@@ -507,6 +528,13 @@ layers, nothing written, no token). Contract: §14.9 clause 4.
   code that will never appear.
 - **Fix shape (unit, no code).** `A2-R6`: a dated amendment in the review's
   decision table pointing at §10.1/§14.8.
+
+**CLOSED — B3 (2026-12-18, `feat/a2-low-sweep`).** The decision table and the
+recommended shape now read **404 `not_found`** for a missing home document, with
+a dated **L4 correction** that keeps the old `document_not_found` word as the
+record; they point at §10.1 and `engine-wire-contract.md` §14.8 clause 1. The
+ER-01 read's missing fact stays the distinct **`fact_not_found`**. No code or
+contract byte moved.
 
 ### L5 — A pre-A1 single-entity declaration never reconciles its legacy name (the served name stays type-scoped)
 
@@ -585,6 +613,21 @@ layers, nothing written, no token). Contract: §14.9 clause 4.
   and amend §3.4's concurrent-declaration sentence to the idempotent outcome.
   **UNVERIFIED** as a live race (no deterministic interleaving was driven).
 
+**CLOSED — B3 (2026-12-18, `feat/a2-low-sweep`).** `assign_ontology_instance`
+now takes the same `ontology_lock` as the declaration/migration writers, so its
+type/property snapshot, pre-check and `MERGE` cannot race a declaration (and two
+concurrent writes for one identity converge to one row). This changes no
+single-writer behaviour, route shape or token. Four tests in
+`tests/a2_fact_hardening.rs`: `concurrent_identical_declarations_are_one_apply_and_one_noop`
+(one applied + one `Unchanged`/409, one version), `concurrent_instance_writes_leave_one_row_with_distinct_tokens`
+(one annotation row, distinct tokens, one writer's value),
+`concurrent_updates_same_precondition_one_winner_and_no_lost_update` (one 200,
+one 409; the winner's value **and** re-homed `nodeId` land together; exactly one
+change row) and `concurrent_update_and_delete_same_precondition_one_winner`
+(one lifecycle row; the loser is 409/not-found; the final fact is the winner's
+or absent). §3.4's concurrent-declaration sentence is corrected in place: under
+the lock two identical declarations are **200 `applied:false`**, not 409.
+
 ### L8 — Boot validation is an O(annotations) per-row scan; the cost is unmeasured
 
 - **Claim.** `collect_ontology_validation_errors` iterates every `Ont_*` label
@@ -602,6 +645,38 @@ layers, nothing written, no token). Contract: §14.9 clause 4.
 - **Fix shape (unit, no code).** `A2-R7`: measure a 1k/10k annotation boot (the
   E1 bench discipline), set a ceiling, and batch the identity existence check
   (`IN $ids` / a join) if it is material. **UNVERIFIED** (not measured).
+
+**CLOSED — B3 (2026-12-18, `feat/a2-low-sweep`).** Bench
+`ontology_boot_validation_bench_1k_and_10k`
+(`tests/ontology_surface_conformance.rs`, `#[ignore]`; durable `open_path`,
+`debug = 1`, 7 GiB box, `CARGO_BUILD_JOBS=2`, `--test-threads=1`). A same-node,
+zero-annotation control is opened the same way, so the printed delta is the
+§6.4 validation leg:
+
+| Annotations | Control boot | Annotated boot | Validation delta |
+| --- | --- | --- | --- |
+| ~1,000 | 291.7 ms | 15.96 s | **15.67 s** |
+| ~10,000 | 2.45 s | 1112.19 s | **1109.75 s (18.5 min)** |
+
+**The measurement was pathological** (a pre-bind N+1: one new connection and one
+query per annotation), so the fix shape's conditional batching landed:
+`collect_ontology_validation_errors` collects each label's identity keys and runs
+**one** `MATCH (n:N) WHERE n.doc_id IN $docs` / **one** `MATCH (e:Edge) WHERE
+e.src_doc IN $docs AND e.tgt_doc IN $docs` lookup, checking the per-row membership
+in memory. The error set, its wording and its order are unchanged (same rows,
+same `errors` strings). Re-measured on the same fixture/profile:
+
+| Annotations | Control boot | Annotated boot | Validation delta |
+| --- | --- | --- | --- |
+| ~1,000 | 317.0 ms | 486.8 ms | **169.8 ms** |
+| ~10,000 | 2.87 s | 5.04 s | **2.17 s** |
+
+**Stated budget (reference box, `debug = 1`):** the validation delta is
+**≤ 250 ms at 1k** and **≤ 5 s at 10k** annotations; the measured values sit
+inside both (0.17 s / 2.17 s). A store whose 10k delta exceeds 5 s is the trigger
+for a further join/`UNWIND`-batch change, not a silent slow boot. No behaviour
+change: `ontology_boot_validation_bench_1k_and_10k` is ignored by default; the
+existing orphan/validity cells are the correctness pins.
 
 ### L9 — The fact write path resolves each citation with its own `node_exists` connection/query, before dedup
 
@@ -942,3 +1017,14 @@ withdrawn; the report stays the record.
 closure block; R7's remaining halves (**L2** the `u64::MAX` page and **L8** the
 annotator bench) and **R3/R6/R8** stay as recommended. No new route, error code
 or census row moved.
+
+**B3–B4 LANDING (2026-12-18, `feat/a2-low-sweep`).** The remaining LOW findings
+are **CLOSED**: **L2** (the total `u64::MAX` instance page, with the sibling
+paged reads pinned), **L3** (`doc_in_use` in §14.9, dated), **L4** (the ER-01W
+`not_found` correction, dated), **L7** (the instance-write lock, four concurrency
+cells, §3.4 corrected to the idempotent outcome) and **L8** (the boot validator
+batched after an 18.5-minute 10k measurement; 1k/10k deltas now 0.17 s / 2.17 s,
+against a stated 250 ms / 5 s budget). **R3/A1b + L5 + L6 are landed by B1**
+(`c01bf55`, `feat/ontology-entity-labels`, unmerged here) and **R6's remaining
+docs half is the B3 corrections**; **R8** (the blind set + property register over
+§3.2) stays future. No new route, error code, wire byte or census row moved.

@@ -31,10 +31,12 @@ use gnosis::wire::crud::{
 };
 use gnosis::wire::error::code_table;
 use gnosis::{
-    route_bijection, DocState, Document, DocumentId, EdgeKind, Graph, NodeKind, Store, StoreError,
-    WikiId,
+    route_bijection, DocState, Document, DocumentId, EdgeKind, Graph, ListDocumentsFilter,
+    ListFactsFilter, NodeKind, Store, StoreError, WikiId,
 };
 use gnosis::{Edge, Node, NodeId};
+
+use std::time::Instant;
 
 /// A unit variant's own serde token, measured through its `Serialize` impl.
 fn token<T: serde::Serialize>(value: &T) -> String {
@@ -4994,4 +4996,207 @@ fn rename_refuses_values_that_violate_the_new_constraint() {
         2,
         "§6.3: the rows did not move"
     );
+}
+
+/// **L2 (B3, 2026-12-18) — a page past the set is the total/empty page, never
+/// an engine error.** `GET /ontology/instances?page=<u64::MAX>` must not wrap
+/// the offset into a negative `SKIP` (which relate refuses, surfacing as a
+/// 502). The offset is computed in Rust like `list_documents`; the sibling
+/// paged reads use the same shape, so their `u64::MAX` page is asserted too.
+#[test]
+fn instance_page_at_u64_max_is_the_empty_page_not_an_engine_error() {
+    let (store, wiki, doc) = fixture(&["n1"]);
+    declare_type_property(&store, "email", OntologyValueType::String, false, None);
+    let mut properties = std::collections::BTreeMap::new();
+    properties.insert("email".to_string(), serde_json::json!("a@b"));
+    store
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &node_identity(&doc, "n1"),
+            &properties,
+        )
+        .expect("the instance lands");
+
+    // The overflowed page is the empty page, with the real total.
+    let (items, total) = store
+        .list_ontology_instances("Person", u64::MAX, 20, None, None)
+        .expect("§3.4/L2: an overflowed page is not an engine error");
+    assert!(items.is_empty(), "the page past the set is empty");
+    assert_eq!(total, 1, "the total is the whole set, not the page");
+
+    // The first page is unchanged.
+    let (items, total) = store
+        .list_ontology_instances("Person", 1, 20, None, None)
+        .expect("the first page");
+    assert_eq!(items.len(), 1);
+    assert_eq!(total, 1);
+
+    // Sibling paged reads: the same Rust-side offset math must be total.
+    let documents = store
+        .list_documents(
+            &wiki,
+            &ListDocumentsFilter {
+                page: Some(u64::MAX),
+                page_size: Some(20),
+                ..Default::default()
+            },
+        )
+        .expect("listDocuments at u64::MAX");
+    assert!(documents.items.is_empty());
+    assert_eq!(documents.total, 1);
+
+    let facts = store
+        .list_facts(
+            &wiki,
+            &ListFactsFilter {
+                page: Some(u64::MAX),
+                page_size: Some(20),
+                ..Default::default()
+            },
+        )
+        .expect("listFacts at u64::MAX");
+    assert!(facts.items.is_empty());
+    assert_eq!(facts.total, 0);
+
+    let (nodes, total) = store
+        .list_wiki_nodes(&wiki, u64::MAX, 20)
+        .expect("listWikiNodes at u64::MAX");
+    assert!(nodes.is_empty());
+    assert_eq!(total, 1, "the document's single Content node");
+
+    let (edges, total) = store
+        .list_wiki_edges(&wiki, u64::MAX, 20)
+        .expect("listWikiEdges at u64::MAX");
+    assert!(edges.is_empty());
+    assert_eq!(total, 2, "the doc-head and doc-end edges");
+}
+
+/// **L8 (B3, 2026-12-18) — the §6.4 boot-validation cost, measured.** A
+/// durable store with ~1k and ~10k annotations is reopened; the measured leg is
+/// the whole boot. A same-node-count, zero-annotation control is opened the same
+/// way so the validation delta (the per-row identity existence scan) is visible.
+///
+/// Ignored by default: a cost probe, not a conformance cell. Run with
+/// `cargo test --test ontology_surface_conformance ontology_boot_validation_bench_1k_and_10k -- --ignored --nocapture --test-threads=1`.
+#[test]
+#[ignore = "measured boot-validation bench (cost probe); run with --ignored"]
+fn ontology_boot_validation_bench_1k_and_10k() {
+    use std::collections::BTreeMap;
+
+    for count in [1_000usize, 10_000usize] {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let base_path = tmp.path().join(format!("base-{count}"));
+        let annotated_path = tmp.path().join(format!("annotated-{count}"));
+
+        // The control: the same number of graph nodes, no annotation rows.
+        {
+            let store =
+                RelateStore::open_path(base_path.to_str().expect("utf8"), 4).expect("open base");
+            let wiki = store.create_wiki("bench").expect("wiki").wiki_id;
+            let doc = store
+                .create_document(&wiki, "base", &[], None)
+                .expect("document")
+                .document_id;
+            let mut c = store.engine().connection().expect("connection");
+            c.begin().expect("begin");
+            let mut p = BTreeMap::new();
+            p.insert("n".to_string(), relate::Value::Int(count as i64));
+            p.insert(
+                "doc".to_string(),
+                relate::Value::String(doc.0.as_str().into()),
+            );
+            p.insert(
+                "wiki".to_string(),
+                relate::Value::String(wiki.0.as_str().into()),
+            );
+            c.query_with_params(
+                "UNWIND range(0, $n - 1) AS i \
+                 CREATE (v:N {wiki_id: $wiki, doc_id: $doc, node_id: toString(i), \
+                              kind: 'Content', value: 'v'})",
+                p,
+            )
+            .expect("seed the control nodes");
+            c.commit().expect("commit the control");
+        }
+        let started = Instant::now();
+        let base = RelateStore::open_path(base_path.to_str().expect("utf8"), 4)
+            .expect("reopen the control");
+        let base_elapsed = started.elapsed();
+        assert!(
+            base.ontology_registry().valid,
+            "the control has no ontology errors"
+        );
+        drop(base);
+
+        // The measured store: one declared type + one property, `count`
+        // annotations over the same `count` existing nodes.
+        {
+            let store = RelateStore::open_path(annotated_path.to_str().expect("utf8"), 4)
+                .expect("open annotated");
+            let wiki = store.create_wiki("bench").expect("wiki").wiki_id;
+            let doc = store
+                .create_document(&wiki, "annotated", &[], None)
+                .expect("document")
+                .document_id;
+            store
+                .declare_ontology_type(OntologyEntity::Node, "Person")
+                .expect("declare the type");
+            store
+                .declare_ontology_property(
+                    OntologyEntity::Node,
+                    "Person",
+                    "email",
+                    OntologyValueType::String,
+                    false,
+                    None,
+                )
+                .expect("declare the property");
+            let mut c = store.engine().connection().expect("connection");
+            c.begin().expect("begin");
+            let mut p = BTreeMap::new();
+            p.insert("n".to_string(), relate::Value::Int(count as i64));
+            p.insert(
+                "doc".to_string(),
+                relate::Value::String(doc.0.as_str().into()),
+            );
+            p.insert(
+                "wiki".to_string(),
+                relate::Value::String(wiki.0.as_str().into()),
+            );
+            c.query_with_params(
+                "UNWIND range(0, $n - 1) AS i \
+                 CREATE (v:N {wiki_id: $wiki, doc_id: $doc, node_id: toString(i), \
+                              kind: 'Content', value: 'v'})",
+                p.clone(),
+            )
+            .expect("seed the annotated nodes");
+            c.query_with_params(
+                "UNWIND range(0, $n - 1) AS i \
+                 CREATE (v:Ont_Person {entity: 'node', doc_id: $doc, \
+                                       node_id: toString(i), email: 'x'})",
+                p,
+            )
+            .expect("seed the annotations");
+            c.commit().expect("commit the annotated store");
+        }
+        let started = Instant::now();
+        let annotated = RelateStore::open_path(annotated_path.to_str().expect("utf8"), 4)
+            .expect("reopen the annotated store");
+        let annotated_elapsed = started.elapsed();
+        let registry = annotated.ontology_registry();
+        assert!(registry.valid, "the seeded annotations validate cleanly");
+        assert_eq!(
+            registry.counts.node_types, 1,
+            "the registry survived the reopen"
+        );
+
+        println!(
+            "[L8 boot] {count} annotations: control {:?}; annotated {:?}; \
+             validation delta {:?}",
+            base_elapsed,
+            annotated_elapsed,
+            annotated_elapsed.saturating_sub(base_elapsed)
+        );
+    }
 }
