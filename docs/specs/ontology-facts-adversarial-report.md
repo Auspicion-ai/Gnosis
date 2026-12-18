@@ -887,6 +887,67 @@ cell among the findings, because its assertion deliberately pins the bug (it
 asserts the 503 lockout). The other two passing cells are the genuine held
 results (the rename refusal and the grammar-limit constraint).
 
+### 5.1 `R8b` landed (2026-12-18) — the property registers and their executed layers
+
+`R8`'s property half is landed on `feat/a2-pbt` (off the R8a blind base at
+`bd86bb2`). Three registers + three executed layers, each a separate PBT-gate
+unit with its own ≤ 400 cap sum:
+
+| register | rows | executed layer | caps | executed | status |
+| --- | --- | --- | --- | --- | --- |
+| `docs/specs/ontology-property-register.md` | 8 (`P-IM-55`…`P-IM-59`, `P-SM-17`, `P-SM-18`, `P-TP-15`) | `tests/props_ontology.rs` | 400 | 391 | **8/8 HELD** |
+| `docs/specs/er-01-property-register.md` | 8 (`P-SM-19`, `P-SM-20`, `P-IM-60`…`P-IM-63`, `P-TP-16`, `P-TP-17`) | `tests/props_er01.rs` | 325 | 325 | **6 HELD, 2 BROKEN** |
+| `docs/specs/er-02-property-register.md` | 7 (`P-TP-18`, `P-TP-19`, `P-SM-21`…`P-SM-23`, `P-IM-64`, `P-IM-65`) | `tests/props_er02.rs` | 290 | 290 | **7/7 HELD** |
+
+Pinned seeds: `0x0A17_0A17_0A17_5EED`, `0xE201_5EED_0BAD_F00D`,
+`0xDE1E_7E1E_1A5E_5EED`. Every row reports `HELD=true` + its strategy id + its
+case count; stop-after-5; caps ≤ 100/row and 400/register.
+
+### 5.2 The `R8a` skipped sub-legs are now covered (or mapped)
+
+| R8a skip (blind report §5) | R8b home | result |
+| --- | --- | --- |
+| the 256-entry version-log truncation | `props_ontology.rs::p_ont_im55_leg_version_log_truncation` | **covered** — 260 accepted declarations ⇒ 256 served entries, window `T5..T260`, version 260 |
+| the pre-A1 legacy durable fixture | `props_ontology.rs::p_ont_im59_leg_pre_a1_durable_reconciliation` | **covered** — a hand-built format-1 durable store (legacy type-scoped name + legacy native constraint) reopens into the entity-scoped name, drops the legacy native constraint, logs the rename, moves `1 → 3`, and a second open is idempotent |
+| the percent-encoded path segment | `props_er01.rs::p_er01_im63_leg_percent_encoded_path` | **covered and RED** — ASCII keys round-trip; a non-ASCII key does not (finding **R8b-2**) |
+| the census / kind-set internals | `props_ontology.rs::p_ont_im56_leg_census_and_kind_sets` (4 node kinds · 9 edge kinds · 7 init constraints · the entity-scoped label grammar · no DELETE/drop/rename ontology route) + `props_er01.rs::p_er01_tp16_leg_change_kind_census` (the closed 21-kind set; the lifecycle emits exactly `create_fact`/`update_fact`/`delete_fact` in three consecutive commits) | **covered** — the route/count census itself stays with `P-TP-9` + `props_gnosis_server.rs` (its tripwire fails on a new count site by design) |
+| the two undriven races | declaration × instance write (`props_ontology.rs::p_ont_sm17_leg_declaration_instance_race`, 20 rounds) and fact create × document delete (`props_er01.rs::p_er01_tp17_leg_create_document_delete_race`, 20 rounds) | declaration × instance write **green**; create × document delete **RED** — both land (finding **R8b-1**) |
+
+The update × delete race (the third item-33 race) is also driven
+(`props_er02.rs::p_er02_tp19_leg_update_delete_race`, 10 rounds) and holds.
+
+### 5.3 Findings from `R8b`
+
+- **R8b-1 (MEDIUM) — `createFact` × `deleteDocument`: both land, leaving a
+  dangling fact home.** `create_fact_changed` checks the home document
+  **before** its transaction (`doc_wiki_of`) and never re-checks it inside;
+  `delete_document` scans the committed `:Fact` rows in its own transaction. A
+  create that validates before the delete's scan and commits after it succeeds
+  while the delete also succeeds: the fact names a deleted document, its
+  `create_fact` change row exists, `get_fact` returns it, and the E1 list's
+  `Doc` join silently drops it (the ER-02 §7.1 dangling-home shape). Retained
+  5/5 deterministic iterations. The sequential gates both hold (delete-then-create
+  ⇒ `DocumentNotFound`; create-then-delete ⇒ `DocumentInUse`), so the hole is the
+  missing in-transaction home re-check — the item-17/33 pair is not closed under
+  concurrency. Owned by a fact-integrity unit (the R2/R5 class); filed in
+  `docs/defects.md`.
+- **R8b-2 (LOW) — a non-ASCII percent-encoded fact key does not round-trip.**
+  The lib dispatcher's `percent_decode` pushes each decoded byte as a `char`, so
+  `%C3%BC` (for `ü`) decodes to `Ã¼` and the update/delete action routes answer
+  `404 fact_not_found`. ASCII keys (`/`, space, `%20`) round-trip. Owned by a
+  wire-decoder pass; filed in `docs/defects.md`.
+
+### 5.4 A pre-existing red on the branch (not R8b's)
+
+`tests/props_a2.rs::p_tp_9_count_census_and_reservation_probe` **fails on the
+pristine tree** (measured with the three new layers removed): the sweep finds
+**13** route/`ENGINE_ENDPOINTS` count sites (5 + 8) against its pinned **11**
+(4 + 7). The extra sites are the post-A2 units' own (O1/O6-era) census rows, not
+this pass's — the three new layers contribute **zero** count sites (the census
+half is deliberately mapped to `P-TP-9`, per §5.2). The probe's in-force
+expectation is stale; it is reported here rather than patched (existing tests are
+out of this pass's write scope).
+
 ## 6. Decisions (2026-12-17) — chosen, IN FORCE; the batched-commits revisit is a future update
 
 The user took both proposed rules **as recommended** and **as the current version**:
@@ -904,3 +965,10 @@ The rest of the order (R4 fact home wiki; R5 response atomicity; R6 wire
 conformance; R7 edge hardening; R8 blind+PBT) remains as recommended in §5,
 scheduled as future updates. The findings are not withdrawn; the report stays the
 record.
+
+**Dated update (2026-12-18): `R8` is CLOSED.** `R8a` (the blind set) landed on
+`feat/a2-blind`; `R8b` (the three property registers + their executed layers)
+landed on `feat/a2-pbt` — see **§5.1–§5.4**, which also records the five R8a
+skipped sub-legs' coverage, the two findings the property layer filed
+(`R8b-1`/`R8b-2`, now in `docs/defects.md`), and the pre-existing
+`props_a2::p_tp_9` census red. R4–R7 remain future work.

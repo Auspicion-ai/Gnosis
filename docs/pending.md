@@ -295,7 +295,7 @@ unreachable"`), so all six items are now closed (1 by U10, 2 by U11, 3 by U9,
 4 by U8, 5–6 by U9). The `OPEN` word in the heading above is kept as the row's
 dated record. The cutover record is `docs/specs/relate-cutover-spec.md` §23.**)*
 
-## `A2-ADVERSARIAL-FOLLOWUPS` — R1/R2/B1 IN FORCE (2026-12-17/18); R4–R8 future
+## `A2-ADVERSARIAL-FOLLOWUPS` — R1/R2/B1 IN FORCE (2026-12-17/18); R8 CLOSED (2026-12-18); R4–R7 future
 
 The adversarial review of the ontology + fact surfaces
 (`docs/specs/ontology-facts-adversarial-report.md`) found 0 CRITICAL / 3 HIGH /
@@ -346,5 +346,25 @@ name (**L5**) and logs it with the type (**L6**), bumping `registrySchemaVersion
 2 → 3 with a dated `labelScope` record (idempotent, fail-closed, after the load
 and before the boot validator). M1/M2/L5/L6 are closed; the four-cell matrix, the
 survivor-enforcement and the migration tests are in
-`tests/ontology_surface_conformance.rs`. **Still owed:** R4–R8 and the
+`tests/ontology_surface_conformance.rs`. **Still owed:** R4–R7 and the
 batched-commits revisit.
+
+**Landed by `R8` (2026-12-18) — the blind set + the property gate; the R8 row is
+CLOSED.** **`R8a`** (blind, `feat/a2-blind` at `987312a`): `tests/blind_ontology_facts_greens.rs`,
+35 cells over report §3.2 items 1–33, 34 green / 1 red (the supplied-null
+instance write; fixed in `bd86bb2`), with five sub-legs skipped as unreachable
+from the wire. **`R8b`** (PBT, `feat/a2-pbt` off `bd86bb2`): the three typed
+registers and their executed layers —
+`docs/specs/ontology-property-register.md` + `tests/props_ontology.rs` (8 rows,
+Σ caps 400, 8/8 HELD), `docs/specs/er-01-property-register.md` +
+`tests/props_er01.rs` (8 rows, Σ 325, 6 HELD / 2 BROKEN), and
+`docs/specs/er-02-property-register.md` + `tests/props_er02.rs` (7 rows, Σ 290,
+7/7 HELD). The R8a skips are covered or mapped (the 256-entry truncation, the
+pre-A1 legacy durable fixture, the percent-encoded key, the kind-set census, and
+the two undriven races; the route-count census stays with `P-TP-9`). **Two
+findings, filed not fixed** (`docs/defects.md`): **`R8B-CREATE-DELETE-DANGLE`**
+(MEDIUM — `createFact` × `deleteDocument` both land, leaving a dangling fact
+home) and **`R8B-NONASCII-KEY-DECODE`** (LOW — a non-ASCII percent-encoded fact
+key answers 404). A **pre-existing** red is disclosed with them:
+`props_a2::p_tp_9` pins 11 census sites against the tree's 13 (it fails on the
+pristine base; the new layers add none).

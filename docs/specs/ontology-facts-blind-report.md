@@ -191,6 +191,17 @@ half only. `R8b` scope:
    the property layer's natural home (a seeded durable fixture and a raw-SQL/HTTP
    harness can reach them where a blind cell should not).
 
+**Dated update (2026-12-18) — `R8b` LANDED, so this residual is closed.** The
+three registers (`docs/specs/ontology-property-register.md`,
+`er-01-property-register.md`, `er-02-property-register.md`) and their executed
+layers (`tests/props_ontology.rs`, `props_er01.rs`, `props_er02.rs`) exist and
+have been run; §5's five skipped sub-legs are covered or mapped (the
+**percent-encoded path** leg is red — `%C3%BC` for `ü` answers 404, finding
+**R8b-2**; the create × document-delete race is red — both land, finding
+**R8b-1**), and the route-count census half stays with `props_a2`'s `P-TP-9`.
+The mapping table and the evidence are in
+`docs/specs/ontology-facts-adversarial-report.md` §5.1–§5.4.
+
 ## 7. Exact commands
 
 ```text

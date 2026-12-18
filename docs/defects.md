@@ -20,6 +20,40 @@ is fixed here.
 > **No row below is held by an authorization gap, and no row below is this unit's.** A fresh supervisor picking work up from
 > this file should read the rows' own triggers rather than treat the table as a priority list.
 
+**From the `R8b` PBT pass (2026-12-18, `feat/a2-pbt`).** Two property rows broke;
+both are **host-side findings of this repo** and are filed here unfixed (the pass
+is tests/docs only — a failing row is the finding, never a weakened test). Neither
+is a regression of the R8b layers' own scope: the sequential gates both hold, and
+the generated corpora are green.
+
+- **`R8B-CREATE-DELETE-DANGLE` (MEDIUM, OPEN — the item-17/33 concurrency
+  hole).** `create_fact_changed` validates the home document **before** its
+  transaction (`doc_wiki_of`, `src/relate/store.rs`'s create path) and never
+  re-checks it inside; `delete_document` scans the committed `:Fact` rows in its
+  own transaction. Interleaved, **both land**: the fact names a deleted document,
+  its `create_fact` `:Change` row is committed, `get_fact` returns it, and the E1
+  list's `Doc` join silently drops it (the ER-02 §7.1 dangling-home shape the W4
+  option-A gate was meant to close). Evidence: `tests/props_er01.rs::p_er01_tp17_leg_create_document_delete_race`
+  retains 5/5 deterministic iterations (`both landed — the fact r<i>/fact-r<i>'s
+  home document exists: false, its change row committed: true`). The sequential
+  gates hold (delete-then-create ⇒ `DocumentNotFound`; create-then-delete ⇒
+  `DocumentInUse`), so the fix is an in-transaction home-existence re-check (or a
+  create/delete ordering lock). **Precedent for the fix shape:** the retired
+  legacy store closed the same class by taking a shared reference lock on the
+  fact commit and **re-verifying the grounding inside the fact-store write**
+  (this file's FIXED row "§4.3 `delete_document` left dangling fact citations …
+  + a commit-time grounding TOCTOU"). **Owner:** a fact-integrity unit (the
+  R2/R5 class). **Trigger:** the next fact write-path or delete-path change.
+- **`R8B-NONASCII-KEY-DECODE` (LOW, OPEN — the wire decoder is byte-as-char).**
+  The lib dispatcher's `percent_decode` (`src/relate/wire.rs`) pushes each decoded
+  byte as a `char`, so a multi-byte UTF-8 fact key does not round-trip through its
+  percent-encoded path form: `%C3%BC` (for `ü`) decodes to `Ã¼`, and
+  `POST /graph/facts/%C3%BC/update|delete` answers `404 fact_not_found` for a
+  fact whose key is `ü`. ASCII keys (`a/b`, `a b`, `a%20b`) round-trip. Evidence:
+  `tests/props_er01.rs::p_er01_im63_leg_percent_encoded_path` (one retained
+  counterexample). **Owner:** a wire-decoder pass. **Trigger:** the next
+  dispatcher/codec change.
+
 **From U2's adversarial pass (2026-09-16).** The rows `P-1`/`P-2`/`P-3`/`P-4` below were filed by the
 U2 (query POST contract) adversarial gate. **From the U2 proofread pass (2026-09-17):** `P-5` (the SSE
 error-frame media-type divergence found by the live battery's F-2 finding) and `P-6` (the reported
