@@ -3269,8 +3269,20 @@ impl RelateStore {
         let mut materialized: Vec<(&OntologyPropertyDeclaration, serde_json::Value)> = Vec::new();
         let mut absent: Vec<&OntologyPropertyDeclaration> = Vec::new();
         for declaration in &declarations {
+            // R8a blind red (2026-12-18): a *present* null is not "absent" — the
+            // closed value-type set has no null (§4.1) and §4.3 forbids an
+            // implicit null-vs-absent ambiguity. Omit the key to mean absent.
+            if supplied
+                .get(&declaration.name)
+                .is_some_and(|value| value.is_null())
+            {
+                return Err(SpikeError::Store(StoreError::ValidationError(format!(
+                    "ontology property {:?} must not be null; omit it to mean absent",
+                    declaration.name
+                ))));
+            }
             match supplied.get(&declaration.name) {
-                Some(value) if !value.is_null() => {
+                Some(value) => {
                     let normalized = normalize_property_value(declaration.value_type, value)
                         .map_err(|message| {
                             SpikeError::Store(StoreError::ValidationError(format!(
