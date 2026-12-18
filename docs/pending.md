@@ -295,7 +295,7 @@ unreachable"`), so all six items are now closed (1 by U10, 2 by U11, 3 by U9,
 4 by U8, 5–6 by U9). The `OPEN` word in the heading above is kept as the row's
 dated record. The cutover record is `docs/specs/relate-cutover-spec.md` §23.**)*
 
-## `A2-ADVERSARIAL-FOLLOWUPS` — R1/R2 IN FORCE (2026-12-17); the rest future
+## `A2-ADVERSARIAL-FOLLOWUPS` — R1/R2/B1 IN FORCE (2026-12-17/18); R4–R8 future
 
 The adversarial review of the ontology + fact surfaces
 (`docs/specs/ontology-facts-adversarial-report.md`) found 0 CRITICAL / 3 HIGH /
@@ -314,7 +314,8 @@ update):
 Also deferred: **R3/A1b** (entity-scoped annotation labels, so a same-named node
 and relationship type have independent native constraints; the shared
 `Ont_<type>` label over-refuses cross-entity values and the owner's hard-remove
-drops the survivor's backstop), **R4** (fact home wiki must equal `wikiId`),
+drops the survivor's backstop) — **LANDED by B1 (2026-12-18; see the landing
+note below)** — **R4** (fact home wiki must equal `wikiId`),
 **R5** (fact mutation responses do no post-commit fallible work), **R6** (wire
 casing/`doc_in_use`), **R7** (`precondition:"0"`, total page, N+1 benches), and
 **R8** (the blind set + property register over the 33 candidate invariants in the
@@ -332,5 +333,18 @@ identities; a dirty flag revalidates the §6.4 findings on the next validity rea
 type/constraint/tombstone declarations and data writes set the dirty flag);
 `update_document` refuses
 (`DocumentInUse`/409 `doc_in_use`) when a committed fact's citation or home node
-would be removed. **Future:** R3–R8 and the batched-commits revisit. The A1 fix
+would be removed. **Future:** R4–R8 and the batched-commits revisit. The A1 fix
 and the report are on `fix/ontology-constraint-entity` (`e34977e`).
+
+**Landed by B1 (2026-12-18, `feat/ontology-entity-labels`):** **R3/A1b** —
+the annotation label is entity-scoped (`Ont_node_<type>` / `Ont_rel_<type>`,
+the A1 `node`/`rel` token; the wire token is unchanged), so a same-named node
+and relationship type have **independent** native constraints; the open-time
+**label-scope migration** re-labels a pre-B1 store's shared `:Ont_<type>` rows,
+drops/recreates the constraints on the scoped labels, reconciles a pre-A1 served
+name (**L5**) and logs it with the type (**L6**), bumping `registrySchemaVersion`
+2 → 3 with a dated `labelScope` record (idempotent, fail-closed, after the load
+and before the boot validator). M1/M2/L5/L6 are closed; the four-cell matrix, the
+survivor-enforcement and the migration tests are in
+`tests/ontology_surface_conformance.rs`. **Still owed:** R4–R8 and the
+batched-commits revisit.

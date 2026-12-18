@@ -205,10 +205,14 @@ constraint's "drop" (§5.4).
   (`src/relate/store.rs:934-970`); a `DETACH DELETE` on `:N` cannot reach a node
   that is not labelled `:N`, the annotation is untouched, and identity is
   re-joined by `(doc, node)`.
-- Because each custom type gets its own annotation label (e.g. `:Ont_Person`),
-  relate's constraints become **label-scoped** and per-type (§5.2-5.3). Whether a
-  shared marker label (`:OntologyValue:Ont_Person`) can be created in one
-  statement is **UNVERIFIED**; the type-scoped label alone is sufficient.
+- Because each custom `(entity, type)` gets its own annotation label (e.g.
+  `:Ont_node_Person`, `:Ont_rel_Person`; **B1**, §5.3), relate's constraints
+  become **label-scoped** and per-type **and per-entity**: a node type and a
+  relationship type of the same name occupy two independent labels, so neither
+  can enforce on the other's rows. The internal entity token is the A1
+  constraint token `node` / `rel`; the **wire** token stays `node` /
+  `relationship`. Whether a shared marker label can be created in one statement
+  is **UNVERIFIED**; the entity-scoped label alone is sufficient.
 - **`relation_type` is not this surface's carrier.** A `Relation` edge's
   `relation_type` is the triple's semantic verb (`gnosis.md:341-354`) and stays
   free-form and untouched; a custom relationship type is an annotation on the
@@ -329,9 +333,10 @@ amendment rule (`docs/specs/p2-gnosis-server.md:936-960`;
 
 The `counts` are **custom entries only**; the seven built-ins are always in
 `builtins.constraints` and are never counted as custom. `registrySchemaVersion`
-above is the **store's** recorded format (M1, §6.1): **1** on a fresh or
-never-migrated store, **2** after a hard-remove migration — the literal block is
-the fresh store's body.
+above is the **store's** recorded format (M1/B1, §6.1): **1** on a fresh
+in-memory store, **3** after a durable open's label-scope migration (or any
+breaking migration this build performs) — the literal block is the fresh
+in-memory store's body.
 
 `GET /ontology/instances` page shape: `{items,total,page,pageSize}` — the
 `DocumentList` four fields (`src/store/mod.rs:965-970`) in the ontology family's
@@ -471,16 +476,17 @@ present decimal `commitToken` (§3.2/§3.4).
 | 28 | `POST /ontology/instances` | envelope, `method:"assignOntologyInstance"`, args `{caller, entity, type, documentId, nodeId? \| edgeKey?, properties:{…}}` | envelope + token; result `{identity,type,properties}` — every declared property present, `null` when absent |
 
 **The read shape (route 23), camelCase.** `version` (`u64`, 0 for an empty
-registry), `registrySchemaVersion` (`u32`, **1** on a fresh store, **2** after a
-breaking migration — the store's own recorded format, §6.1: the range is
-`1..=2`), `valid` (bool), `errors`
+registry), `registrySchemaVersion` (`u32`, **1** on a fresh store, **3** after
+the open-time label-scope migration — the store's own recorded format, §6.1: the
+range is `1..=3`), `valid` (bool), `errors`
 (array of strings), `builtins: {nodeKinds, edgeKinds, constraints}` (the four node
 kinds, nine edge kinds and the seven init-time constraint names, verbatim), the
 four declaration arrays (`nodeTypes`, `relationshipTypes`, `properties`,
 `constraints`), `counts: {nodeTypes, relationshipTypes, properties, constraints}`
 (**custom entries only** — the seven built-ins are never counted), and `versions`
 (the append-only log, most recent 256): `{version, op:"add"|"tombstone", entity,
-name, at, contentHash}`.
+type?, name, property?, kind?, at, contentHash}` (the optional L6 fields are
+absent on a pre-L6 entry).
 
 **The write shape (routes 24–26).** The envelope is the landed F2 shape
 (`schemaVersion:1`, `idFormat:"opaque-string-v1"`, `payload:{method,args}`); the
@@ -671,7 +677,7 @@ annotation label, with a deterministic, reserved-prefix name:
 
 ```cypher
 CREATE CONSTRAINT ont_node_person_email_unique IF NOT EXISTS
-FOR (v:Ont_Person) REQUIRE v.email IS UNIQUE
+FOR (v:Ont_node_Person) REQUIRE v.email IS UNIQUE
 ```
 
 Existence uses `REQUIRE v.email IS NOT NULL`. The name and identifiers are built
@@ -693,31 +699,40 @@ colliding on the pre-A1 `ont_person_email_unique`; the natural key stays
 `(entity, type, property, kind)`, and a same-entity case collision (`Person` /
 `PERSON`) is still a `409 conflict`.
 
-**The native catalog is schema-addressed, and that is stated, not papered over.**
-Relate's create gate compares a constraint's **name-free** schema, and the two
-entity kinds share the `Ont_<type>` annotation label, so the second,
-schema-equivalent declaration is coalesced by `IF NOT EXISTS` onto the first
-native constraint rather than creating a second physical constraint. The
-registry keeps **two entity-scoped declarations** (the collision is gone), the
-declaration-time check is entity-scoped, and the one label-scoped native
-constraint is the atomic backstop that enforces the same rule for both entity
-kinds. A test measures both declarations and both entity kinds' duplicate/missing
-refusals; it does not claim two native rows for one schema.
+**B1 amendment (2026-12-18) — the label is entity-scoped too (M1/M2 closed).**
+The A1 amendment fixed the *name* collision but left both entity kinds sharing
+the `:Ont_<type>` label; relate's create gate compares a constraint's
+**name-free schema**, so the second declaration was coalesced onto the first
+native constraint and the node rule governed relationship rows that declared
+nothing (M1), while a hard remove/rename of the owner dropped the survivor's
+physical backstop (M2). The label is now `Ont_<entity>_<type>` with the **same**
+`node` / `rel` token as the constraint name. A node `Person` and a relationship
+`Person` therefore have two labels — `:Ont_node_Person` and `:Ont_rel_Person` —
+and two independent native constraints; the declaration-time check and the
+pre-write duplicate query are entity-scoped as well. The four-cell matrix
+(node-only, relationship-only, both, neither) is measured in
+`node_only_unique_does_not_govern_relationship_instances`, and the survivor
+legs in `hard_remove_of_node_owner_keeps_the_relationship_backstop_enforced`
+and `renaming_the_node_owner_keeps_the_relationship_backstop_enforced` (a raw
+write proves the native form, not merely the pre-check).
 
-**Legacy stores (pre-A1).** A store created before this amendment may carry the
-type-scoped name in its registry and in the native schema. The declaration path
-reconciles it **inside the declaration's transaction**: when the legacy name is
-present in `SHOW CONSTRAINTS`, it is dropped through M1's measured
+**Legacy stores (pre-A1 / pre-B1).** A store created before A1 may carry the
+type-scoped *name*; a store created before B1 may also carry the shared
+`:Ont_<type>` *label* and a native constraint compiled on it. The open-time
+**label-scope migration** (§6.3) runs after the registry load and before the boot
+validator: it re-labels every shared-label row by its `entity` discriminator,
+drops the shared-label native constraint through M1's measured
 `DROP CONSTRAINT <name> IF EXISTS` (`RelateStore::drop_compiled_constraint` —
-still the only DDL drop site), and the schema is recreated under an entity-scoped
-name (the existing declaration's own name where one owns the legacy name,
-otherwise the new declaration's). The registry declaration that owned the
-legacy name is updated to its entity-scoped name. The enforced rule (label,
-property, kind) is unchanged, so no `registrySchemaVersion` bump and no migration
-record is owed; the declaration's `add` version entry records the new name. A
+still the only DDL drop site), recreates the entity-scoped constraints with
+`CREATE CONSTRAINT … IF NOT EXISTS`, and reconciles every served declaration name
+to the entity-scoped form (L5), logging each reconciled name as an `add` entry
+whose `type`/`property`/`kind` identify it (L6). The declaration path still
+reconciles a legacy **name** inside a declaration transaction (including an
+identical redeclaration, which is no longer an early-return dead end) and logs
+the owner rename; the enforced rule (label, property, kind) is unchanged. A
 relate *policy* refusal to drop leaves the legacy name owning the schema, and the
 declaration is refused as **`409 conflict`** — never a silent skip. A fresh store
-needs no reconciliation and emits no legacy name.
+needs no reconciliation and emits no legacy name or shared label.
 
 ### 5.4 Idempotency, conflict, drop
 
@@ -765,24 +780,40 @@ default on those rows (§4.3).
 - `ontologyVersion: u64`, starting at **0** (no custom entries; the built-ins are
   always present and are not versioned).
 - `registrySchemaVersion: u32` — the record format; migrations are additive.
-  A fresh store is created at **1**; the **readable range** is `1..=2`, where 2
-  is the record format after the breaking migrations this build performs
-  (M1's hard remove, M2's rename; §6.3: the migration log and its typed
-  `hardRemove`/`rename` payloads). A store's served `registrySchemaVersion` is
-  the highest format that has **written** it — 1 until its first breaking
-  migration, 2 after — so `GET /ontology` reflects the store, not the build. A
-  value above the range is the §6.4 data inconsistency (`valid:false`, the error
-  naming the range), never a silent accept. The `schemaVersion` constants are one
-  pair (`REGISTRY_SCHEMA_VERSION = 1`, `REGISTRY_SCHEMA_VERSION_MIGRATED = 2`),
-  and a later breaking migration on a store already at 2 records `2 → 2`: the
-  record format it already carries is the one that migration writes, so there is
-  no format to mint. Minting a format above what the build reads would make the
-  store unreadable on the next open — the trap the range rule exists to prevent.
+  A fresh store is created at **1**; the **readable range** is `1..=3`, where 2
+  is the record format after the pre-B1 breaking migrations (M1's hard remove,
+  M2's rename; §6.3: the migration log and its typed `hardRemove`/`rename`
+  payloads) and **3** is the B1 format (the entity-scoped annotation-label
+  scheme plus the dated `labelScope` migration payload). A durable open below 3
+  runs the label-scope migration **after** the registry load and **before** the
+  boot validator; it advances the store to 3 once and appends one `labelScope`
+  record (zero counts when there was nothing legacy to move — the format move is
+  stated, not hidden), and a reopen at 3 is a no-op. A store's served
+  `registrySchemaVersion` is the highest format that has **written** it — 1 until
+  its first breaking/label migration, 3 after (a pre-B1 hard remove/rename on a
+  format-2 store also lands at 3). A value above the range is the §6.4 data
+  inconsistency (`valid:false`, the error naming the range), never a silent
+  accept. The constants are one pair (`REGISTRY_SCHEMA_VERSION = 1`,
+  `REGISTRY_SCHEMA_VERSION_MIGRATED = 3`), and a later migration on a store
+  already at 3 records `3 → 3`: the record shape it already carries is the one
+  that migration writes, so there is no format to mint. Minting a format above
+  what the build reads would make the store unreadable on the next open — the
+  trap the range rule exists to prevent.
 - Each **accepted new declaration** (type/property/constraint) bumps
-  `ontologyVersion` by 1. A content-identical repeat does **not** (§3.4).
+  `ontologyVersion` by 1. A content-identical repeat does **not** (§3.4), except
+  the one-time L5 repair: an identical redeclaration whose served name is still
+  the pre-A1 type-scoped form reconciles that name, commits, and bumps once.
 - The `versions` array of the `GET /ontology` body (§3.1) is the append-only log:
-  `{version, op:"add"|"tombstone", entity, name, at, contentHash}`. The read
-  returns at most the **most recent 256** entries (the change-retention default,
+  `{version, op:"add"|"tombstone", entity, type?, name, property?, kind?, at,
+  contentHash}`. **L6 (2026-12-18):** a property/constraint entry carries its
+  owning `type` (a constraint entry also `property` and `kind`), so a consumer
+  polling `versions` can invalidate the right type and map a compiled constraint
+  name without the current declaration. The fields are additive/optional: a
+  pre-L6 entry parses with them absent, and the original key set is unchanged.
+  The open-time label-scope migration logs each reconciled declaration name as an
+  `add` entry under its new entity-scoped name (the A1 owner rename is logged as
+  well), so the log and the registry never diverge. The read returns at most the
+  **most recent 256** entries (the change-retention default,
   `src/relate/store.rs:117`), so the read is bounded. The `op` vocabulary is
   **closed** at `add`/`tombstone`: a breaking migration's own record is the
   separate, durable **migration log** (§6.3), not a third `op`.
@@ -802,8 +833,10 @@ means for custom entries too: no in-place redefine.
   `RelateStore::hard_remove_ontology_type` (**no wire route**, §5.4), which in one
   relate transaction: **(a)** refuses if any instance of the type exists
   (unchanged); **(b)** drops each compiled `ont_*` constraint for the type
-  **first**; **(c)** moves `registrySchemaVersion` to the migration format
-  (§6.1); **(d)** appends a dated migration record to the registry's durable
+  **first** — only the removed entity's entity-scoped label constraints, so a
+  same-named other entity's native backstop is untouched (M2); **(c)** moves
+  `registrySchemaVersion` to this build's format (§6.1: `1/2 → 3`, `3 → 3`);
+  **(d)** appends a dated migration record to the registry's durable
   migration log; **(e)** removes the declaration plus its per-type
   properties/constraints (and deletes **no** graph data — the zero-instance gate
   is what makes that true); **(f)** leaves `GET /ontology` serving the new
@@ -812,11 +845,17 @@ means for custom entries too: no in-place redefine.
   restores a dropped constraint.
 - **The migration record** (`REGISTRY_MIGRATIONS_FIELD`, `m.migrations`, a
   JSON-text field beside `m.versions`, bounded by the same 256-entry retention):
-  `{kind:"hardRemove", at, version, schemaVersionFrom, schemaVersionTo,
-  removed:{type, properties[], constraints[], nativeConstraints[]}}`, where each
-  `nativeConstraints` entry is `{name, outcome:"dropped"|"inert", detail}`. It is
-  the **operator** record — read by `RelateStore::ontology_migrations()`; it adds
-  **no** `GET /ontology` key and **no** route.
+  `{kind:"hardRemove"|"rename"|"labelScope", at, version, schemaVersionFrom,
+  schemaVersionTo, removed?|renamed?|labelScope?}`: a hard remove carries
+  `removed:{type, properties[], constraints[], nativeConstraints[]}`, a rename
+  carries `renamed:{from, to, moved, nativeConstraints[]}`, and **B1**'s
+  label-scope migration carries
+  `labelScope:{legacyLabels[], moved, nativeConstraints[],
+  recreated[], reconciled[]}`, where each `nativeConstraints` entry is
+  `{name, outcome:"dropped"|"inert", detail}` and each `reconciled` entry is
+  `{from, to, entity, type, property, kind}`. It is the **operator** record —
+  read by `RelateStore::ontology_migrations()`; it adds **no** `GET /ontology`
+  key and **no** route.
 - **What relate's `DROP CONSTRAINT` actually does (M1, measured on the vendored
   relate).** The statement exists — `DROP CONSTRAINT <name> [IF EXISTS]`,
   parsed at `relate/relate/relate-parser/src/parser/clauses.rs:394-412`,
@@ -861,7 +900,7 @@ means for custom entries too: no in-place redefine.
      named otherwise): `from == to`; `to` one of the reserved names (the seven
      never are, and no rename may mint one); either declaration absent; `from`
      already tombstoned (except the exact recorded repeat below); `to`
-     tombstoned; a stored column of `:Ont_<from>` that `to` does not declare, one
+     tombstoned; a stored column of `:Ont_<entity>_<from>` that `to` does not declare, one
      that `from` itself never declares (so its value type cannot be proven), or
      a shared column whose **value type differs** (the offender is named); a
      required `to` property that is neither present on the moved rows nor
@@ -877,7 +916,7 @@ means for custom entries too: no in-place redefine.
      **not** dropped and **not** re-created (`IF NOT EXISTS` would be a no-op),
      so a rename never duplicates a constraint.
   3. **Move** — one statement re-labels the type's annotation rows
-     (`SET v:Ont_<to>, … REMOVE v:Ont_<from>`), preserving the graph identity,
+     (`SET v:Ont_<entity>_<to>, … REMOVE v:Ont_<entity>_<from>`), preserving the graph identity,
      the node/edge ids and every stored value: this is a **re-label, not a copy
      and not a delete/re-create**, and a required `to` property's default is
      materialized in the same `SET` so the new label is validated against
@@ -893,9 +932,9 @@ means for custom entries too: no in-place redefine.
      dropped would claim enforcement that no longer exists), while its property
      declarations stay (the type still exists, deprecated; §6.3's tombstone keeps
      the declaration).
-  5. **Format + record** — `registrySchemaVersion` moves to the migration format
-     (§6.1: `1 → 2` on an un-migrated store, `2 → 2` on one already there; no new
-     format is minted) and a dated record joins the durable migration log:
+  5. **Format + record** — `registrySchemaVersion` moves to this build's format
+     (§6.1: `1/2 → 3` below it, `3 → 3` on one already there; no new format is
+     minted) and a dated record joins the durable migration log:
      `{kind:"rename", at, version, schemaVersionFrom, schemaVersionTo,
      renamed:{from, to, moved, nativeConstraints:[{name, outcome, detail}]}}`.
      The rename payload is additive beside M1's `removed` payload; a record
@@ -910,13 +949,39 @@ means for custom entries too: no in-place redefine.
   is never an ontology "edit". The data it touches is exactly the type's
   annotation rows (plus the materialized defaults) — the migration never rewrites
   a document, a node, an edge or a stored value it was not given a default for.
+- **Label scope (B1, 2026-12-18)** — the **open-time** migration
+  `RelateStore::migrate_legacy_annotation_labels` (no wire route, no caller) runs
+  on a durable open **after** the registry load and **before** the §6.4 boot
+  validator, when the recorded format is below 3. In one relate transaction it:
+  1. finds every remaining shared `:Ont_<type>` label and re-labels its rows by
+     the row's own `entity` discriminator to `:Ont_node_<type>` /
+     `:Ont_rel_<type>` (`SET v:<scoped> REMOVE v:<shared>`, a re-label — identity
+     and values preserved);
+  2. drops each native constraint compiled on the old shared label through the
+     one `DROP CONSTRAINT … IF EXISTS` site (recorded `dropped`/`inert`), and
+     ensures every constraint declaration's entity-scoped native form with
+     `CREATE CONSTRAINT … IF NOT EXISTS`;
+  3. reconciles every served declaration name from the pre-A1 type-scoped form to
+     the entity-scoped form (**L5**) even when the declaration was never
+     re-declared, logging each with an `add` entry under the new name and its
+     `type`/`property`/`kind` (**L6**);
+  4. advances `registrySchemaVersion` to 3 and appends one dated
+     `{kind:"labelScope", …, labelScope:{legacyLabels, moved, nativeConstraints,
+     recreated, reconciled}}` record — with zero counts when there was nothing
+     legacy to move.
+  It is **idempotent** (a format-3 store is a no-op, and the statement/`CREATE …
+  IF NOT EXISTS` forms tolerate a re-run) and **fail-closed** (any non-inert
+  fault rolls back and refuses the open). A registry the loader could not read
+  (the §6.4 data inconsistency) is never migrated.
 
 ### 6.4 Existing-data validation
 
-On the durable open (`src/relate/mod.rs:136-155`), the registry validates:
+On the durable open, after the label-scope migration, the registry validates:
 
-1. every annotation's `type` exists and is not hard-removed;
-2. every stored column is declared for its type;
+1. every annotation label is entity-scoped (`Ont_node_<type>` /
+   `Ont_rel_<type>`), its `type` exists for that **same** entity and is not
+   hard-removed, and each row's `entity` discriminator matches the label;
+2. every stored column is declared for that `(entity, type)`;
 3. every required property is present (or has a materialized default);
 4. every annotation's identity exists in the graph (no orphan).
 
@@ -1116,7 +1181,8 @@ reserved-name test is green.
   native drop measured through `SHOW CONSTRAINTS` + a fresh duplicate write
   accepted afterwards); `::hard_remove_migration_record_is_durable` (the bumped
   format, the record and the drop survive a reopen; a second migration records
-  `2 → 2` and stays readable); `::a_migration_never_touches_the_reserved_seven`;
+  `3 → 3` and stays readable — B1's label-scope record precedes it);
+  `::a_migration_never_touches_the_reserved_seven`;
   `::a_format_beyond_this_build_is_data_inconsistency` (the range guard).
 - **Does not change:** `route_bijection()` (28), the router, `ENGINE_ENDPOINTS`
   (11), the wire codes (22), `StoreError` (22), the reserved seven, the
@@ -1141,7 +1207,8 @@ reserved-name test is green.
   `SHOW CONSTRAINTS`, the new one rejects a duplicate, a raw write to the old
   label is accepted); `::rename_materializes_a_required_default`;
   `::rename_record_is_durable` (the bumped format, the record and the moved rows
-  survive a reopen; a second rename records `2 → 2`);
+  survive a reopen; a second rename records `3 → 3` after B1's label-scope
+  record);
   `::rename_refuses_a_target_that_cannot_hold_the_instances`;
   `::rename_refuses_values_that_violate_the_new_constraint`;
   `::rename_refuses_a_target_identity_conflict` (the `409`);
@@ -1275,7 +1342,7 @@ The user accepted all six recommendations; they are now the contract:
 
 | Q | Decision (in force) |
 |---|---|
-| Q1 | Types match `^[A-Z][A-Za-z0-9]{0,63}$`, case-sensitive; properties match `^[a-z][a-z0-9_]{0,62}$`; the annotation label derives from the type (`Ont_<type>`). Immutable once data exists. |
+| Q1 | Types match `^[A-Z][A-Za-z0-9]{0,63}$`, case-sensitive; properties match `^[a-z][a-z0-9_]{0,62}$`; the annotation label derives from the `(entity, type)` pair — `Ont_<entity>_<type>` with the internal entity token `node`/`rel` (B1) — and the wire entity token stays `node`/`relationship`. Immutable once data exists. |
 | Q2 | **One global registry per engine store** (schema, not content); no per-wiki scope key, no second version axis. |
 | Q3 | **Per-type properties only**; a type with no properties is legal; a global property layer is deferred. |
 | Q4 | **Tombstone-first** deletion; a hard remove is a separate breaking migration and only after zero instances. |
@@ -1337,8 +1404,8 @@ recorded in `a2-override-routes-spec.md` §4.1's O6 call-out.
    (`DROP CONSTRAINT <name> IF EXISTS`, measured: name-addressed, no empty-label
    requirement, transactional, backing index dropped with it, and *not*
    graph-type-dependent for our constraints), bumps `registrySchemaVersion`
-   1 → 2 (the readable range becomes `1..=2`; a store already at 2 records
-   `2 → 2`), appends the dated durable migration record (removed declaration,
+   to this build's format (`1/2 → 3`; a store already at 3 records `3 → 3`),
+   appends the dated durable migration record (removed declaration,
    properties, constraint declarations, per-constraint `dropped`/`inert` fate),
    and removes the declaration + its per-type entries. `GET /ontology` serves the
    new `registrySchemaVersion`, counts and `op:"tombstone"` log entry; there is
@@ -1388,7 +1455,7 @@ artifact. The branch `ontology/o6` carries the close-out commit and
 | --- | --- |
 | **Contract** | §6.1 (one format, two typed record kinds), §6.3 (the rename path, its refusal set, the drop→move→tombstone→bump→record order, the record shape), §5.4 (no route), this §12.2 |
 | **Surface** | `RelateStore::migrate_rename_ontology_type(entity, from, to)` — store-level, **no wire route**, the caller supplies the add-new half (`to` + its properties/constraints) |
-| **Named tests** (9, `tests/ontology_surface_conformance.rs`) | `rename_with_instances_moves_the_values` (values + identity read under `to`, `from` reads 0, a document rewrite leaves the moved annotation intact) · `rename_moves_the_compiled_constraint_to_the_new_type` (measured: the old name leaves `SHOW CONSTRAINTS`, the new one rejects a duplicate, a raw write to the old label is accepted) · `rename_materializes_a_required_default` · `rename_record_is_durable` (bumped format, record and rows survive a reopen; a second rename records `2 → 2`) · `rename_refuses_a_target_that_cannot_hold_the_instances` (absent type, undeclared column, incompatible value type, unsatisfiable required property, self-rename, reserved target — each names the offender and writes nothing) · `rename_refuses_values_that_violate_the_new_constraint` · `rename_refuses_a_target_identity_conflict` (the `409`) · `repeated_rename_is_a_no_op` (no double move, no bump, no second record; a foreign tombstone is a `400`) · `a_rename_never_touches_the_reserved_seven` (seven byte-identical; every reserved name refused as a target; no rename route) |
+| **Named tests** (9, `tests/ontology_surface_conformance.rs`) | `rename_with_instances_moves_the_values` (values + identity read under `to`, `from` reads 0, a document rewrite leaves the moved annotation intact) · `rename_moves_the_compiled_constraint_to_the_new_type` (measured: the old name leaves `SHOW CONSTRAINTS`, the new one rejects a duplicate, a raw write to the old label is accepted) · `rename_materializes_a_required_default` · `rename_record_is_durable` (bumped format, record and rows survive a reopen; a second rename records `3 → 3` after B1's label-scope record) · `rename_refuses_a_target_that_cannot_hold_the_instances` (absent type, undeclared column, incompatible value type, unsatisfiable required property, self-rename, reserved target — each names the offender and writes nothing) · `rename_refuses_values_that_violate_the_new_constraint` · `rename_refuses_a_target_identity_conflict` (the `409`) · `repeated_rename_is_a_no_op` (no double move, no bump, no second record; a foreign tombstone is a `400`) · `a_rename_never_touches_the_reserved_seven` (seven byte-identical; every reserved name refused as a target; no rename route) |
 | **Measured, not recorded-only** | the relabel is real (a read under `to` shows the moved values/identities and `from` reads 0; a document rewrite does not disturb it); the old type's compiled constraint is **gone from `SHOW CONSTRAINTS`** and the new type's rejects a duplicate; the `moved` count is the statement's own `count(v)`; the record survives a close/reopen byte-identically |
 | **Order** | refusals (writes nothing) → **drop `from`'s compiled `ont_*` constraints** → **move** (one `SET`/`REMOVE` statement, required defaults materialized in it) → **tombstone `from`** (one version bump, its constraint declarations leave the registry) → **format bump** (`1→2`/`2→2`) → **dated record**; all inside one relate transaction, so a fault rolls back the drop and the data move together |
 | **Record** | `{kind:"rename", at, version, schemaVersionFrom, schemaVersionTo, renamed:{from, to, moved, nativeConstraints:[{name, outcome:"dropped"\|"inert", detail}]}}` in `m.migrations`, read by `ontology_migrations()`; the `removed` payload is absent on a rename and `renamed` is absent on a hard remove, so a record claims exactly the change it made |
@@ -1408,4 +1475,4 @@ artifact. The branch `ontology/o6` carries the close-out commit and
 | **Named tests** | `node_and_relationship_same_name_unique_constraints_coexist` (two declarations, distinct entity-scoped registry names, both entity kinds' duplicates refused) · `node_and_relationship_same_name_exists_constraints_coexist` · `node_and_relationship_same_name_key_constraints_coexist` · `legacy_type_scoped_constraint_is_reconciled_on_declaration` (legacy native name gone, entity-scoped name present and enforcing, both registry names reconciled). The reachable same-name conflict is re-pinned on the same-entity case collision (`Person` / `PERSON`) in `constraint_conflict_is_409` and `constraint_conflict_renders_conflict_code`. |
 | **Wire** | no route, no wire code, no `StoreError` variant, no `ENGINE_ENDPOINTS` entry, no reserved-seven change: `route_bijection()` **28**, live router **25**, `ENGINE_ENDPOINTS` **11**, wire codes **22**, `StoreError` **22**. Only the served/declared `name` value changes, by the contract above. |
 | **Totals** | full suite **998 → 1002 / 0 / 3** (+4 A1 tests; the conflict tests are assertion-retargeted, not added); moved targets **304 / 0 / 1** (unchanged — `tests/ontology_surface_conformance.rs` is not a moved target); `cargo build`, `cargo fmt --check`, `cargo clippy --all-targets` clean |
-| **Residuals** | Relate's native catalog compares the **name-free** schema and both entity kinds share the `Ont_<type>` annotation label, so the two entity-scoped registry declarations are served by **one** schema-equivalent native constraint (the second `CREATE … IF NOT EXISTS` is coalesced, not a second physical row). The shared label also means a **cross-entity** duplicate value is refused by the native backstop even though the declaration-time check is entity-scoped; changing that would be a label migration, not this unit. Both are stated, not hidden, and the tests assert the two declarations plus both entity kinds' enforcement. |
+| **Residuals** | **CLOSED by B1 (2026-12-18).** A1's residual — both entity kinds sharing the `Ont_<type>` label, so two entity-scoped declarations were served by one schema-equivalent native constraint and an owner hard-remove/rename dropped the survivor's backstop — is gone: the label is `Ont_<entity>_<type>`, each entity has its own native constraint, and the open-time label-scope migration moves a pre-B1 store (§6.3). The M1 over-refusal and M2 survivor loss are asserted closed in `node_only_unique_does_not_govern_relationship_instances` and the two `*_keeps_the_relationship_backstop_enforced` tests. |

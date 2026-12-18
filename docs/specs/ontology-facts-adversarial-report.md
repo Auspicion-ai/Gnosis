@@ -230,6 +230,14 @@ hand-over line. Everything not reproduced is marked **UNVERIFIED**.
 
 ### M1 — The A1 shared `Ont_<type>` label over-enforces: a node-only constraint refuses relationship instances that declare no constraint (and the pre-write check crosses entities)
 
+> **Status (2026-12-18): CLOSED by `B1`** (`feat/ontology-entity-labels`). The
+> annotation label is now entity-scoped (`Ont_node_<type>` / `Ont_rel_<type>`),
+> so a node-only `unique` has no native form on the relationship label, and the
+> pre-write duplicate query filters both the label and `v.entity`. Measured by
+> `node_only_unique_does_not_govern_relationship_instances` (relationship rows
+> with the same value are accepted; a duplicate inside the node type is still
+> refused; the node pre-check does not see a relationship-only value).
+
 - **Claim.** The declaration-level collision is fixed (two entity-scoped
   registry names), but the native constraint is still one physical,
   schema-equivalent constraint on the shared label. Measured: declare `unique`
@@ -279,6 +287,14 @@ hand-over line. Everything not reproduced is marked **UNVERIFIED**.
   relationship-only, both, neither) to the conformance/blind sets.
 
 ### M2 — Hard remove (M1) and rename (M2) of the entity that owns the one shared native constraint silently drop the *other* entity's native backstop, while its declaration remains served
+
+> **Status (2026-12-18): CLOSED by `B1`** (`feat/ontology-entity-labels`). Each
+> entity's constraint is compiled on its own label, and hard-remove/rename drop
+> only the removed entity's declarations. Measured by
+> `hard_remove_of_node_owner_keeps_the_relationship_backstop_enforced` and
+> `renaming_the_node_owner_keeps_the_relationship_backstop_enforced`: the
+> survivor stays in `SHOW CONSTRAINTS` and a raw write (bypassing the pre-check)
+> is refused after the owner's removal/rename.
 
 - **Claim.** Because both entity kinds share `Ont_<type>`, relate creates one
   physical constraint for the schema-equivalent pair (the A1 residual). The
@@ -472,6 +488,13 @@ hand-over line. Everything not reproduced is marked **UNVERIFIED**.
 
 ### L5 — A pre-A1 single-entity declaration never reconciles its legacy name (the served name stays type-scoped)
 
+> **Status (2026-12-18): CLOSED by `B1`** (`feat/ontology-entity-labels`). The
+> open-time label-scope migration reconciles every served constraint name to the
+> entity-scoped form (whether or not it was re-declared), and the identical
+> redeclaration path reconciles too instead of returning early. Measured by
+> `legacy_shared_label_annotations_are_migrated_at_open` and
+> `identical_redeclaration_reconciles_a_legacy_name`.
+
 - **Claim.** A pre-A1 store with only a node `Person.email.unique` keeps
   `ont_person_email_unique` in its registry natively and in `GET /ontology`. A
   same-natural-key redeclaration hits the `Unchanged` early return before the
@@ -493,6 +516,14 @@ hand-over line. Everything not reproduced is marked **UNVERIFIED**.
   residual explicitly in the consumer appendix.
 
 ### L6 — The wire version log does not identify the type for property/constraint entries, and the A1 owner rename is not logged
+
+> **Status (2026-12-18): CLOSED by `B1`** (`feat/ontology-entity-labels`). A
+> property/constraint entry now carries `type` (and a constraint entry
+> `property`/`kind`) as optional additive fields; the A1 owner rename is logged
+> during a declaration, and the open-time label-scope migration logs each
+> reconciled name as an `add` entry under the new entity-scoped name. Measured by
+> `version_log_entries_identify_the_type` and the reconcile assertions in
+> `legacy_shared_label_annotations_are_migrated_at_open`.
 
 - **Claim.** A property entry is `{version, op:"add", entity:"node", name:"email",
   ...}` and a constraint entry's `name` is the compiled constraint name
@@ -816,14 +847,12 @@ These adversarial attempts did **not** break the surface:
    to `updateDocument` (or reconcile the citations/home whose node disappeared
    and surface it), amend the register's P-SM-4 text to "cites, homes, or is
    dropped by a rewrite", and add the rewrite leg to the lifecycle cell.
-3. **A2-R3 — `ONTOLOGY-A1b` (MED, M1+M2).** Entity-scope the annotation label
-   (`Ont_node_<type>` / `Ont_rel_<type>`) and migrate, or at minimum reconcile
-   the surviving entity's native constraint after a hard remove/rename and add
-   `AND v.entity = $entity` to the pre-write query. Record the cross-entity
-   over-refusal in the consumer appendix if A1b is deferred; **the over-refusal
-   is acceptable as a documented v1 limitation only, and A1b is recommended
-   before the shell exposes a same-named pair.** Add the four-cell matrix and
-   the measured `SHOW CONSTRAINTS` survivor assertions.
+3. **A2-R3 — `ONTOLOGY-A1b` (MED, M1+M2). — LANDED as `B1` (2026-12-18).**
+   The annotation label is entity-scoped (`Ont_node_<type>` /
+   `Ont_rel_<type>`) with the open-time label-scope migration, the pre-write
+   query filters `v.entity`, and the L5/L6 reconciliations landed. The four-cell
+   matrix and the measured `SHOW CONSTRAINTS` survivor assertions are in
+   `tests/ontology_surface_conformance.rs`.
 4. **A2-R4 — `FACT-HOME-WIKI` (MED, M3).** Require the home document's wiki to
    equal `wikiId`; update the ER-01W/§14.8 contract; test same-wiki accept and
    cross-wiki refusal.
@@ -869,8 +898,9 @@ will revisit the document/registry commit paths, not gate these rules):
 | **H2** — annotations orphaned by a document delete/rewrite | **A. Cascade**: annotations follow their home document (delete/rewrite remove them), with immediate status revalidation | **IN FORCE — landed by R1/R2** (`fix/a2-integrity`: the delete removes every annotation whose identity lives in `D` in the same transaction; the rewrite prunes exactly the vanished identities and keeps the survivors; a dirty flag revalidates on the next validity read) |
 | **H3** — a rewrite dangling a committed fact's citations/home | **A. Refuse**: `updateDocument` refuses (`DocumentInUse`/409) when a committed fact's citation **or home** is among the removed nodes; the fact update route is the remedy | **IN FORCE — landed by R1/R2** (`update_document` gates on every committed `:Fact`, cross-wiki citations included, before any deletion in its own transaction; the fact update re-points a citation first, and a home-vanishing fact is retired with the delete route) |
 | **H1** — a required-property declaration locking the write path | validate-first (400 when existing instances cannot satisfy it) + immediate status revalidation (no choice was offered; it is the R1 rule) | **IN FORCE — landed by R1/R2** (default-less `required:true` over existing instances is refused 400 with the identities and no version bump; a supplied default is materialized on those rows in the declaration transaction; property declarations and migrations revalidate inline, while type/constraint/tombstone declarations and data writes set the dirty flag) |
+| **M1/M2/L5/L6** — the shared-label residual, the survivor backstop, the legacy-name dead end and the untyped log | **A1b**: entity-scope the annotation label and migrate; reconcile the surviving entity's native constraint; reconcile a pre-A1 name at open and on an identical redeclaration; identify the type in the version log and log the owner rename | **IN FORCE — landed by B1** (`feat/ontology-entity-labels`, 2026-12-18: `Ont_node_<type>`/`Ont_rel_<type>`, the open-time `labelScope` migration (2 → 3), the L5/L6 reconciliations; the four-cell and survivor tests are in `tests/ontology_surface_conformance.rs`) |
 
-The rest of the order (R3 A1b entity-scoped labels; R4 fact home wiki; R5
-response atomicity; R6 wire conformance; R7 edge hardening; R8 blind+PBT) remains
-as recommended in §5, scheduled as future updates. The findings are not
-withdrawn; the report stays the record.
+The rest of the order (R4 fact home wiki; R5 response atomicity; R6 wire
+conformance; R7 edge hardening; R8 blind+PBT) remains as recommended in §5,
+scheduled as future updates. The findings are not withdrawn; the report stays the
+record.

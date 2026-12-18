@@ -47,19 +47,22 @@ pub const MAX_VERSION_ENTRIES: usize = 256;
 /// the fresh-registry golden keep reading `registrySchemaVersion: 1`.
 pub const REGISTRY_SCHEMA_VERSION: u32 = 1;
 
-/// M1 — the record format **after** the one breaking migration this build can
-/// perform and read (§6.3): the hard remove of a zero-instance custom type.
-/// The delta from format 1 is additive — the registry gains the
-/// [`REGISTRY_MIGRATIONS_FIELD`] array, absent in a format-1 record and
-/// `serde(default)`-readable, the `deprecated` precedent — so the reader
-/// accepts `REGISTRY_SCHEMA_VERSION..=REGISTRY_SCHEMA_VERSION_MIGRATED` and a
-/// store's recorded version is the highest format that has **written** it: 1
-/// until its first hard-remove migration, 2 after. A later hard remove on a
-/// store already at 2 records `2 → 2`: the format carries the migration record
-/// already, so no new record shape exists to version. A value above this
-/// constant is a format this build cannot read and stays the §6.4 data
-/// inconsistency (`valid:false`), never a silent accept.
-pub const REGISTRY_SCHEMA_VERSION_MIGRATED: u32 = 2;
+/// M1/B1 — the record format **after** the breaking migrations this build can
+/// perform and read (§6.3): format 2 added the migration log with the hard
+/// remove/rename payloads (M1/M2); format 3 (**B1, 2026-12-18**) adds the
+/// entity-scoped annotation-label scheme and the dated `labelScope` migration
+/// payload. The deltas are additive — the registry gains
+/// [`REGISTRY_MIGRATIONS_FIELD`] at 2 and an entity-scoped label/record shape
+/// at 3, both `serde(default)`-readable — so the reader accepts
+/// `REGISTRY_SCHEMA_VERSION..=REGISTRY_SCHEMA_VERSION_MIGRATED`. A store's
+/// recorded version is the highest format that has **written** it: 1 until its
+/// first breaking migration, 2 after a pre-B1 hard remove/rename, 3 after the
+/// open-time label-scope migration or any breaking migration this build
+/// performs. A later breaking migration on a store already at 3 records `3 → 3`:
+/// the format carries the record shape already, so no new format is minted. A
+/// value above this constant is a format this build cannot read and stays the
+/// §6.4 data inconsistency (`valid:false`), never a silent accept.
+pub const REGISTRY_SCHEMA_VERSION_MIGRATED: u32 = 3;
 
 /// A fresh registry's `ontologyVersion` (spec §6.1: no custom entries yet; the
 /// built-ins are always present and are not versioned).
@@ -171,7 +174,15 @@ pub struct OntologyTypeDeclaration {
 }
 
 /// One append-only version-log entry (spec §6.1):
-/// `{version, op, entity, name, at, contentHash}`.
+/// `{version, op, entity, type?, name, property?, kind?, at, contentHash}`.
+///
+/// **L6 (2026-12-18) — the entry identifies the type.** `type` names the custom
+/// type the entry concerns (for a type declaration, the type itself; for a
+/// property/constraint, its owning type), and a constraint entry also carries
+/// its `property` and `kind`. The fields are **additive**: every one is
+/// `Option`/`serde(default)`, so a pre-L6 log (which has only the original
+/// `{version, op, entity, name, at, contentHash}` keys) keeps parsing and a
+/// consumer that only reads `name` is unaffected.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OntologyVersionEntry {
@@ -179,6 +190,15 @@ pub struct OntologyVersionEntry {
     pub op: String,
     pub entity: OntologyEntity,
     pub name: String,
+    /// L6 — the custom type the entry concerns (`"type"` on the wire).
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    pub type_name: Option<String>,
+    /// L6 — a constraint entry's property.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub property: Option<String>,
+    /// L6 — a constraint entry's kind (`unique`/`exists`/`key`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
     pub at: String,
     pub content_hash: String,
 }
@@ -648,22 +668,27 @@ pub const REGISTRY_PROPERTIES_FIELD: &str = "properties";
 /// `op` vocabulary stays the closed `add`/`tombstone` pair.
 pub const REGISTRY_MIGRATIONS_FIELD: &str = "migrations";
 
-/// The migration kinds v1 knows (§6.3): a hard remove of a custom type and,
-/// from M2, a **rename** (add-new + tombstone-old + move the instances).
-/// Typed, never a stringly tag; the wire spellings are `hardRemove`/`rename`.
+/// The migration kinds v1 knows (§6.3): a hard remove of a custom type, from M2
+/// a **rename** (add-new + tombstone-old + move the instances), and from B1 the
+/// open-time **label-scope** migration (re-label the shared pre-A1
+/// `:Ont_<type>` annotations and recreate their native constraints on the
+/// entity-scoped labels). Typed, never a stringly tag; the wire spellings are
+/// `hardRemove`/`rename`/`labelScope`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum OntologyMigrationKind {
     HardRemove,
     Rename,
+    LabelScope,
 }
 
 impl OntologyMigrationKind {
-    /// The stored/wire token (`"hardRemove"` / `"rename"`).
+    /// The stored/wire token (`"hardRemove"` / `"rename"` / `"labelScope"`).
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::HardRemove => "hardRemove",
             Self::Rename => "rename",
+            Self::LabelScope => "labelScope",
         }
     }
 }
@@ -724,16 +749,55 @@ pub struct OntologyMigrationRename {
     pub native_constraints: Vec<OntologyConstraintDrop>,
 }
 
-/// M1/M2 — one durable, dated breaking-migration record (§6.3). Stored in the
-/// registry's [`REGISTRY_MIGRATIONS_FIELD`] array, read back by
+/// B1 — one registry declaration whose served compiled name was reconciled from
+/// the pre-A1 type-scoped form to the entity-scoped form during the open-time
+/// label-scope migration (the L5 reconcile, recorded so the log is complete).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OntologyConstraintRename {
+    pub from: String,
+    pub to: String,
+    pub entity: OntologyEntity,
+    #[serde(rename = "type")]
+    pub type_name: String,
+    pub property: String,
+    pub kind: OntologyConstraintKind,
+}
+
+/// B1 — the label-scope migration's payload (§6.3): the pre-A1 shared labels it
+/// found, the measured number of annotation rows it re-labelled, the legacy
+/// native constraints it dropped, the entity-scoped native constraints it
+/// ensured, and the registry names it reconciled. Zero counts are meaningful:
+/// a store with no legacy data still records the migration (the format moved
+/// once), so the record states that nothing was moved rather than hiding it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OntologyMigrationLabelScope {
+    /// The shared pre-A1 labels found (`Ont_<type>`), sorted.
+    pub legacy_labels: Vec<String>,
+    /// The measured number of annotation rows re-labelled.
+    pub moved: u64,
+    /// The legacy shared-label native constraints dropped (or `inert` with
+    /// relate's own refusal text — never claimed as dropped).
+    pub native_constraints: Vec<OntologyConstraintDrop>,
+    /// The entity-scoped native constraints ensured with
+    /// `CREATE CONSTRAINT … IF NOT EXISTS` (idempotent on a re-run).
+    pub recreated: Vec<String>,
+    /// The registry declaration names reconciled to the entity-scoped form.
+    pub reconciled: Vec<OntologyConstraintRename>,
+}
+
+/// M1/M2/B1 — one durable, dated breaking-migration record (§6.3). Stored in
+/// the registry's [`REGISTRY_MIGRATIONS_FIELD`] array, read back by
 /// [`crate::relate::RelateStore::ontology_migrations`]; the shape states the
 /// old/new record format so a migration can never be inferred, only read.
 ///
 /// The payload is the one that matches [`Self::kind`]: `removed` on a hard
-/// remove, `renamed` on a rename. The other is **absent** (`None`) and is not
-/// serialized, so a record never claims a change it did not make — and a
-/// hard-remove record's payload stays byte-identical to M1's, so a store whose
-/// only migrations are hard removes reads the same as before M2.
+/// remove, `renamed` on a rename, `labelScope` on B1's open-time label
+/// migration. The others are **absent** (`None`) and are not serialized, so a
+/// record never claims a change it did not make — and a hard-remove or rename
+/// record's payload stays byte-identical to M1/M2's, so a store whose migrations
+/// are only those reads the same as before B1.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OntologyMigrationRecord {
@@ -749,6 +813,8 @@ pub struct OntologyMigrationRecord {
     pub removed: Option<OntologyMigrationRemovals>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub renamed: Option<OntologyMigrationRename>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_scope: Option<OntologyMigrationLabelScope>,
 }
 
 /// The §4.2 property-name grammar (Q1, in force): a lower-case letter followed
@@ -912,7 +978,7 @@ pub fn compile_constraint_cypher(
     kind: OntologyConstraintKind,
 ) -> String {
     let name = constraint_name(entity, type_name, property, kind);
-    let label = annotation_label(type_name);
+    let label = annotation_label(entity, type_name);
     let requirement = match kind {
         OntologyConstraintKind::Unique => "IS UNIQUE",
         OntologyConstraintKind::Exists => "IS NOT NULL",
@@ -988,11 +1054,48 @@ fn normalize_list(
     Ok(serde_json::Value::Array(normalized))
 }
 
-/// The annotation record's Cypher label for a custom type (Q1: `Ont_<type>`).
-/// The type name is grammar-validated before this is ever interpolated; the
-/// same rule makes the property-name interpolation in the store safe.
-pub fn annotation_label(type_name: &str) -> String {
+/// The annotation record's Cypher label for one `(entity, type)` (Q1, amended
+/// by B1 2026-12-18): `Ont_<entity>_<type>`, where `<entity>` is the lowercase
+/// **compiled** token `node` / `rel` — the same token the A1 constraint name
+/// carries (`OntologyEntity::constraint_token`), deliberately distinct from the
+/// wire token (`node` / `relationship`). Examples: `Ont_node_Person`,
+/// `Ont_rel_Person`.
+///
+/// The entity term is what gives a same-named node type and relationship type
+/// **independent** native constraints (M1/M2): relate's native catalog is
+/// label-scoped, so a constraint compiled for one entity's label cannot govern
+/// the other's rows. The type name is grammar-validated before this is ever
+/// interpolated; the same rule makes the property-name interpolation in the
+/// store safe.
+pub fn annotation_label(entity: OntologyEntity, type_name: &str) -> String {
+    format!("Ont_{}_{}", entity.constraint_token(), type_name)
+}
+
+/// The **pre-B1** annotation label `Ont_<type>`, which both entity kinds shared.
+/// A store created before B1 may still carry it; the open-time label-scope
+/// migration recognises it as an `Ont_*` label [`parse_annotation_label`]
+/// rejects and re-labels its rows under [`annotation_label`]. It is never
+/// emitted for a new annotation.
+pub fn legacy_annotation_label(type_name: &str) -> String {
     format!("Ont_{type_name}")
+}
+
+/// Parse an entity-scoped annotation label (`Ont_node_<type>` /
+/// `Ont_rel_<type>`) back to its declaration surface and type name. Type names
+/// cannot contain `_` (§9 Q1), so the first `_` after the entity token is
+/// unambiguous. A legacy shared label (`Ont_<type>`) returns `None`: it is not
+/// an entity-scoped annotation label.
+pub fn parse_annotation_label(label: &str) -> Option<(OntologyEntity, String)> {
+    let rest = label.strip_prefix("Ont_")?;
+    let (entity, type_name) = if let Some(rest) = rest.strip_prefix("node_") {
+        (OntologyEntity::Node, rest)
+    } else {
+        (OntologyEntity::Relationship, rest.strip_prefix("rel_")?)
+    };
+    if type_name.is_empty() {
+        return None;
+    }
+    Some((entity, type_name.to_string()))
 }
 
 /// A graph identity an annotation is keyed by (spec §2.3): a node's
