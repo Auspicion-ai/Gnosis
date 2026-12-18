@@ -8,7 +8,7 @@
 //! Not here yet (phase 2): facts/citations, communities, entity resolution,
 //! authorship, triples, `resolve_references`, the wire layer, durability modes.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::ontology::{
     annotation_label, compile_constraint_cypher, constraint_content_hash, constraint_name,
@@ -97,6 +97,11 @@ pub struct RelateStore {
     /// `Error::Storage`, so the fenced-handle / 503 path is reachable
     /// deterministically without a filesystem race.
     fail_next_commit: std::sync::atomic::AtomicBool,
+    /// **M4 (B2)** — one-shot test seam: make the next citation-wiki lookup
+    /// return an **empty map** (the degraded "projection input absent" shape),
+    /// so a committed mutation's response can be proven to carry its token even
+    /// when the citation wikis cannot be resolved.
+    force_empty_citation_wikis: std::sync::atomic::AtomicBool,
     /// The transport sets this when a NON-CORE subsystem (the embedding
     /// provider) is configured but unreachable: the landed `Degraded` state,
     /// distinct from `Unavailable` (nothing configured).
@@ -479,6 +484,7 @@ impl RelateStore {
             change_lock: std::sync::Mutex::new(()),
             change_uid: std::sync::atomic::AtomicU64::new(1),
             fail_next_commit: std::sync::atomic::AtomicBool::new(false),
+            force_empty_citation_wikis: std::sync::atomic::AtomicBool::new(false),
             status_degraded: std::sync::atomic::AtomicBool::new(false),
             status_unusable: std::sync::atomic::AtomicBool::new(false),
             status_incompatible: std::sync::atomic::AtomicBool::new(false),
@@ -515,6 +521,7 @@ impl RelateStore {
             change_lock: std::sync::Mutex::new(()),
             change_uid: std::sync::atomic::AtomicU64::new(1),
             fail_next_commit: std::sync::atomic::AtomicBool::new(false),
+            force_empty_citation_wikis: std::sync::atomic::AtomicBool::new(false),
             status_degraded: std::sync::atomic::AtomicBool::new(false),
             status_unusable: std::sync::atomic::AtomicBool::new(false),
             status_incompatible: std::sync::atomic::AtomicBool::new(false),
@@ -3695,6 +3702,15 @@ impl RelateStore {
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
+    /// **M4 (B2)** — one-shot seam: the next citation-wiki lookup returns an
+    /// empty map. The mutation still commits; its projection degrades to
+    /// `wiki_id: null` instead of refusing a landed write.
+    #[doc(hidden)]
+    pub fn force_empty_citation_wikis_for_test(&self) {
+        self.force_empty_citation_wikis
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
     fn next_change_req(&self, spec: ChangeSpec) -> ChangeReq {
         // U1c parity: the change cursor is a **journal-entry counter**, stepping
         // by exactly one per recorded change (the wire contract's `(floor, head]`
@@ -4706,6 +4722,15 @@ impl RelateStore {
         if document_ids.is_empty() {
             return Ok(HashMap::new());
         }
+        // **M4 (B2)** — the one-shot degraded-projection seam. Its *only* caller
+        // in production is the pre-commit response projection; an empty map
+        // projects every citation with `wiki_id: null`, never a refusal.
+        if self
+            .force_empty_citation_wikis
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            return Ok(HashMap::new());
+        }
         let mut c = self.engine.connection()?;
         let mut p = BTreeMap::new();
         p.insert(
@@ -5570,6 +5595,89 @@ impl RelateStore {
         }
     }
 
+    /// **A3 (B2)** — the update's home re-point: the presented node must resolve
+    /// inside the fact's **existing home document** (and therefore its wiki), or
+    /// the stored home is kept. A node of another document is the citation-miss
+    /// `ValidationError`; the document itself never moves.
+    fn resolve_rehome(
+        &self,
+        document_id: &DocumentId,
+        node_id: Option<&NodeId>,
+        current: &NodeId,
+    ) -> SpikeResult<NodeId> {
+        match node_id {
+            Some(node) => {
+                if !self.node_exists(document_id, node)? {
+                    return Err(SpikeError::Store(StoreError::ValidationError(
+                        "fact home node does not resolve in the home document".into(),
+                    )));
+                }
+                Ok(node.clone())
+            }
+            None => Ok(current.clone()),
+        }
+    }
+
+    /// **L9 (B2)** — deduplicate first, then resolve every unique citation in
+    /// **one** connection/query. Shape:
+    ///
+    /// ```text
+    /// MATCH (n:N) WHERE n.doc_id IN $docs
+    /// RETURN n.doc_id AS doc, n.node_id AS node
+    /// ```
+    ///
+    /// `$docs` is the deduped set's documents; the unique `(doc, node)` pairs are
+    /// filtered against that one result set in memory. The deduped list is the
+    /// write's stored citation array; no per-citation `node_exists` round-trip
+    /// remains on the fact write path. A citation absent from the result set is
+    /// the `validation_error` "citation does not resolve".
+    fn resolve_citations(
+        &self,
+        citations: &[(DocumentId, NodeId)],
+    ) -> SpikeResult<Vec<(DocumentId, NodeId)>> {
+        let deduped = dedup(citations);
+        if deduped.is_empty() {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "fact requires at least one citation".into(),
+            )));
+        }
+        // One query, the E2 read's `IN $docs` shape: fetch the nodes of every
+        // cited document, then filter the unique (doc, node) pairs in one pass.
+        let docs: Vec<Value> = deduped
+            .iter()
+            .map(|(document_id, _)| document_id)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(|document_id| Value::String(document_id.0.as_str().into()))
+            .collect();
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert("docs".to_string(), Value::List(docs.into()));
+        let r = self.engine.write(
+            &mut c,
+            "MATCH (n:N) WHERE n.doc_id IN $docs \
+             RETURN n.doc_id AS doc, n.node_id AS node",
+            p,
+        )?;
+        let resolved: HashSet<String> = r
+            .rows
+            .iter()
+            .filter_map(|row| match (as_str(&row[0]), as_str(&row[1])) {
+                (Some(doc), Some(node)) => Some(format!("{doc}\u{1f}{node}")),
+                _ => None,
+            })
+            .collect();
+        if deduped
+            .iter()
+            .any(|(doc, node)| !resolved.contains(&loc_key(doc, node)))
+        {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "citation does not resolve".into(),
+            )));
+        }
+        Ok(deduped)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn create_fact_inner(
         &self,
@@ -5593,20 +5701,24 @@ impl RelateStore {
                 "fact requires at least one citation".into(),
             )));
         }
-        for (cdoc, cnode) in citations {
-            if !self.node_exists(cdoc, cnode)? {
+        // **L9 (B2)** — dedup before resolution and resolve the unique set in
+        // one batched query (not one `node_exists` connection per citation).
+        let deduped = self.resolve_citations(citations)?;
+        // **ER-01W W1 + M3 (B2)** — the home document must exist **and belong to
+        // the fact's wiki**. Without the existence check a fact could be created
+        // with a dangling home, and the list join (`MATCH (d:Doc {doc_id:
+        // f.document_id})`) would then drop it silently. Without the wiki check a
+        // fact under wiki A could be homed in a document of wiki B (P-SM-1: facts
+        // are wiki-scoped). A missing document stays the landed
+        // `DocumentNotFound`; a foreign-wiki home is `validation_error`.
+        match self.doc_wiki_of(document_id)? {
+            None => return Err(SpikeError::Store(StoreError::DocumentNotFound)),
+            Some(wiki) if wiki != wiki_id.0 => {
                 return Err(SpikeError::Store(StoreError::ValidationError(
-                    "citation does not resolve".into(),
+                    "fact home document does not belong to the fact's wiki".into(),
                 )));
             }
-        }
-        // **ER-01W W1** — the **home document must exist**. Without this check a
-        // fact could be created with a dangling home, and the list join
-        // (`MATCH (d:Doc {doc_id: f.document_id})`) would then drop it silently.
-        // The check lives here, in the store, so the in-process and wire paths
-        // agree (the review §6 records it as the one new validation).
-        if self.doc_wiki_of(document_id)?.is_none() {
-            return Err(SpikeError::Store(StoreError::DocumentNotFound));
+            Some(_) => {}
         }
         // **ER-02 W2 (C1)** — the presented home node must resolve *inside* the
         // home document (the citation-miss validation class).
@@ -5614,7 +5726,6 @@ impl RelateStore {
         // **ER-02 W3 (C4)** — the fact's latest change sequence: the row this
         // transaction writes, or `0` when the caller records no change row.
         let last_seq = change.as_ref().map(|r| r.predicted).unwrap_or(0);
-        let deduped = dedup(citations);
         let now = now();
         let mut c = self.engine.connection()?;
         c.begin()?;
@@ -5700,7 +5811,18 @@ impl RelateStore {
                 0
             }
         };
-        let fact = self.get_fact(wiki_id, fact_key)?;
+        // **M4 (B2)** — the response is built from the just-committed values, not
+        // a post-commit store read: a read fault can no longer turn a committed
+        // create into a token-less refusal.
+        let fact = Fact {
+            fact_key: fact_key.to_string(),
+            value: value.to_string(),
+            document_id: document_id.clone(),
+            node_id: NodeId(home),
+            updated_at: now,
+            citations: deduped,
+            authorship: *authorship,
+        };
         Ok((fact, seq))
     }
 
@@ -5854,17 +5976,27 @@ impl RelateStore {
     ) -> SpikeResult<(Fact, u64)> {
         let _guard = self.change_lock.lock().unwrap();
         self.require_wiki(wiki_id)?;
-        self.validate_fact_update(request)?;
+        // **L1 (B2)** — `0` is the lib-only-write sentinel, never a wire token.
+        // Refusing it here keeps the in-process and wire paths identical.
+        if precondition == Some(0) {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "precondition must be a positive commit token".into(),
+            )));
+        }
+        let deduped = self.validate_fact_update(request)?;
+        // The row's home and the re-home target must be known before the change
+        // row is numbered. This read is pre-commit (nothing has landed yet).
+        let pre = self.get_fact(wiki_id, fact_key)?;
+        let home = self.resolve_rehome(&pre.document_id, request.node_id.as_ref(), &pre.node_id)?;
         let req = self.next_change_req(ChangeSpec {
             kind: "update_fact".to_string(),
             wiki_id: Some(wiki_id.0.clone()),
-            node_ids: Vec::new(),
+            node_ids: vec![home.0.clone()],
             edge_ids: Vec::new(),
         });
-        let deduped = dedup(&request.citations);
         let mut c = self.engine.connection()?;
         c.begin()?;
-        let existing = {
+        let updated = {
             let outcome = (|| -> SpikeResult<Fact> {
                 let existing = self.get_fact_on(&mut c, wiki_id, fact_key)?;
                 let stored = self.fact_last_seq_on(&mut c, wiki_id, fact_key)?;
@@ -5874,6 +6006,13 @@ impl RelateStore {
                         return Err(SpikeError::Store(StoreError::ConflictError));
                     }
                 }
+                // **A3 (B2)** — re-point the home *inside the fact's existing home
+                // document*; the document itself never moves.
+                let home = self.resolve_rehome(
+                    &existing.document_id,
+                    request.node_id.as_ref(),
+                    &existing.node_id,
+                )?;
                 // The register's non-decreasing rule: `max(now, previous)`.
                 let updated_at = std::cmp::max(now(), existing.updated_at.clone());
                 let mut p = BTreeMap::new();
@@ -5888,6 +6027,7 @@ impl RelateStore {
                 );
                 p.insert("cites".to_string(), citations_value(&deduped));
                 p.insert("now".to_string(), Value::String(updated_at.as_str().into()));
+                p.insert("node".to_string(), Value::String(home.0.as_str().into()));
                 p.insert("last_seq".to_string(), Value::Int(req.predicted as i64));
                 p.insert(
                     "auth_source".to_string(),
@@ -5901,14 +6041,34 @@ impl RelateStore {
                     &mut c,
                     "MATCH (f:Fact {wiki_id: $wiki, fact_key: $key}) \
                      SET f.value = $value, f.citations = $cites, f.updated_at = $now, \
-                         f.last_seq = $last_seq, \
+                         f.node_id = $node, f.last_seq = $last_seq, \
                          f.auth_source = $auth_source, f.auth_authority = $auth_authority",
                     p,
                 )?;
-                Ok(existing)
+                // **M4 (B2)** — the staleness/community propagation runs **inside**
+                // the mutation's transaction, not after the commit: a propagation
+                // fault rolls the whole update back instead of leaving a committed
+                // write whose response is refused. A re-home marks both the old
+                // and the new location.
+                self.propagate_fact_staleness_on(&mut c, &existing.document_id, &existing.node_id)?;
+                let mut locs = vec![loc_key(&existing.document_id, &existing.node_id)];
+                if home != existing.node_id {
+                    self.propagate_fact_staleness_on(&mut c, &existing.document_id, &home)?;
+                    locs.push(loc_key(&existing.document_id, &home));
+                }
+                self.mark_communities_stale_on(&mut c, &locs)?;
+                Ok(Fact {
+                    fact_key: fact_key.to_string(),
+                    value: request.value.clone(),
+                    document_id: existing.document_id,
+                    node_id: home,
+                    updated_at,
+                    citations: deduped.clone(),
+                    authorship: *authorship,
+                })
             })();
             match outcome {
-                Ok(existing) => existing,
+                Ok(updated) => updated,
                 Err(e) => {
                     let _ = c.rollback();
                     return Err(e);
@@ -5919,17 +6079,18 @@ impl RelateStore {
         let cut = self.trim_changes_on(&mut c, req.predicted)?;
         let bookmark = self.commit(&mut c)?;
         let seq = self.finish_change(&req, bookmark, cut)?;
-        // §4.4.3 on-fact-update: every snapshot embed to the changed fact's
-        // location is STALE; each referencing document's revision bumps.
-        self.propagate_fact_staleness(&existing.document_id, &existing.node_id)?;
-        // §4.4.1a: a community incorporating the fact location flips STALE.
-        self.mark_communities_stale(&[loc_key(&existing.document_id, &existing.node_id)])?;
-        Ok((self.get_fact(wiki_id, fact_key)?, seq))
+        // **M4 (B2)** — no post-commit read or propagation: the response is the
+        // constructed just-committed projection.
+        Ok((updated, seq))
     }
 
     /// The register's C2 rules, shared by both update paths: a non-empty value, a
-    /// non-empty citation list, every citation resolving.
-    fn validate_fact_update(&self, request: &UpdateFactRequest) -> SpikeResult<()> {
+    /// non-empty citation list, every citation resolving. Returns the **deduped**
+    /// citation array (**L9** — dedup before the one batched resolution).
+    fn validate_fact_update(
+        &self,
+        request: &UpdateFactRequest,
+    ) -> SpikeResult<Vec<(DocumentId, NodeId)>> {
         if request.value.trim().is_empty() {
             return Err(SpikeError::Store(StoreError::ValidationError(
                 "fact value must be non-empty".into(),
@@ -5940,14 +6101,7 @@ impl RelateStore {
                 "fact requires at least one citation".into(),
             )));
         }
-        for (cdoc, cnode) in &request.citations {
-            if !self.node_exists(cdoc, cnode)? {
-                return Err(SpikeError::Store(StoreError::ValidationError(
-                    "citation does not resolve".into(),
-                )));
-            }
-        }
-        Ok(())
+        self.resolve_citations(&request.citations)
     }
 
     fn try_update_fact(
@@ -5958,50 +6112,90 @@ impl RelateStore {
         authorship: &Authorship,
     ) -> SpikeResult<Fact> {
         self.require_wiki(wiki_id)?;
-        self.validate_fact_update(request)?;
+        let deduped = self.validate_fact_update(request)?;
         let existing = self.get_fact(wiki_id, fact_key)?;
-        let deduped = dedup(&request.citations);
-        // The register's non-decreasing rule: `max(now, previous)`.
-        let updated_at = std::cmp::max(now(), existing.updated_at.clone());
-        let mut c = self.engine.connection()?;
-        let mut p = BTreeMap::new();
-        p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
-        p.insert(
-            "key".to_string(),
-            Value::String(fact_key.to_string().as_str().into()),
-        );
-        p.insert(
-            "value".to_string(),
-            Value::String(request.value.as_str().into()),
-        );
-        p.insert("cites".to_string(), citations_value(&deduped));
-        p.insert("now".to_string(), Value::String(updated_at.as_str().into()));
-        p.insert(
-            "auth_source".to_string(),
-            Value::String(authorship_source_str(authorship.source).into()),
-        );
-        p.insert(
-            "auth_authority".to_string(),
-            Value::String(authorship_authority_str(authorship.authority).into()),
-        );
-        // **ER-02 W3 (C4)** — the plain in-process path records **no** change row,
-        // so its recorded sequence resets to the sentinel `0`: an outstanding wire
-        // token can no longer match, and a precondition is never satisfied by a
-        // write the change feed cannot show.
-        self.engine.write(
-            &mut c,
-            "MATCH (f:Fact {wiki_id: $wiki, fact_key: $key}) \
-             SET f.value = $value, f.citations = $cites, f.updated_at = $now, f.last_seq = 0, \
-                 f.auth_source = $auth_source, f.auth_authority = $auth_authority",
-            p,
+        // **A3 (B2)** — the same re-home rule on the plain path; the pre-read also
+        // catches an unknown fact before anything is written.
+        self.resolve_rehome(
+            &existing.document_id,
+            request.node_id.as_ref(),
+            &existing.node_id,
         )?;
-
-        // §4.4.3 on-fact-update: every snapshot embed to the changed fact's
-        // location is STALE; each referencing document's revision bumps.
-        self.propagate_fact_staleness(&existing.document_id, &existing.node_id)?;
-        // §4.4.1a: a community incorporating the fact location flips STALE.
-        self.mark_communities_stale(&[loc_key(&existing.document_id, &existing.node_id)])?;
-        self.get_fact(wiki_id, fact_key)
+        let mut c = self.engine.connection()?;
+        c.begin()?;
+        let updated = {
+            let outcome = (|| -> SpikeResult<Fact> {
+                let live = self.get_fact_on(&mut c, wiki_id, fact_key)?;
+                let home = self.resolve_rehome(
+                    &live.document_id,
+                    request.node_id.as_ref(),
+                    &live.node_id,
+                )?;
+                // The register's non-decreasing rule: `max(now, previous)`.
+                let updated_at = std::cmp::max(now(), live.updated_at.clone());
+                let mut p = BTreeMap::new();
+                p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
+                p.insert(
+                    "key".to_string(),
+                    Value::String(fact_key.to_string().as_str().into()),
+                );
+                p.insert(
+                    "value".to_string(),
+                    Value::String(request.value.as_str().into()),
+                );
+                p.insert("cites".to_string(), citations_value(&deduped));
+                p.insert("now".to_string(), Value::String(updated_at.as_str().into()));
+                p.insert("node".to_string(), Value::String(home.0.as_str().into()));
+                p.insert(
+                    "auth_source".to_string(),
+                    Value::String(authorship_source_str(authorship.source).into()),
+                );
+                p.insert(
+                    "auth_authority".to_string(),
+                    Value::String(authorship_authority_str(authorship.authority).into()),
+                );
+                // **ER-02 W3 (C4)** — the plain in-process path records **no**
+                // change row, so its recorded sequence resets to the sentinel
+                // `0`: an outstanding wire token can no longer match, and a
+                // precondition is never satisfied by a write the change feed
+                // cannot show.
+                self.engine.write(
+                    &mut c,
+                    "MATCH (f:Fact {wiki_id: $wiki, fact_key: $key}) \
+                     SET f.value = $value, f.citations = $cites, f.updated_at = $now, \
+                         f.node_id = $node, f.last_seq = 0, \
+                         f.auth_source = $auth_source, f.auth_authority = $auth_authority",
+                    p,
+                )?;
+                // **M4 (B2)** — propagation is inside the same transaction.
+                self.propagate_fact_staleness_on(&mut c, &live.document_id, &live.node_id)?;
+                let mut locs = vec![loc_key(&live.document_id, &live.node_id)];
+                if home != live.node_id {
+                    self.propagate_fact_staleness_on(&mut c, &live.document_id, &home)?;
+                    locs.push(loc_key(&live.document_id, &home));
+                }
+                self.mark_communities_stale_on(&mut c, &locs)?;
+                Ok(Fact {
+                    fact_key: fact_key.to_string(),
+                    value: request.value.clone(),
+                    document_id: live.document_id,
+                    node_id: home,
+                    updated_at,
+                    citations: deduped.clone(),
+                    authorship: *authorship,
+                })
+            })();
+            match outcome {
+                Ok(updated) => updated,
+                Err(e) => {
+                    let _ = c.rollback();
+                    return Err(e);
+                }
+            }
+        };
+        let bookmark = self.commit(&mut c)?;
+        self.engine.record_bookmark(bookmark);
+        Ok(updated)
     }
 
     /// `get_fact`'s row read on the caller's **open transaction** (so an update's
@@ -6093,6 +6287,13 @@ impl RelateStore {
                 "fact key must be non-empty".into(),
             )));
         }
+        // **L1 (B2)** — `0` is never a wire token; it is the lib-only-write
+        // sentinel and must not satisfy a presented precondition.
+        if precondition == Some(0) {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "precondition must be a positive commit token".into(),
+            )));
+        }
         // The retired home node names the change row, so the fact is read before
         // the row is numbered; the transaction re-reads it (a concurrent delete is
         // the transaction's `DocumentNotFound`).
@@ -6125,6 +6326,9 @@ impl RelateStore {
                 "MATCH (f:Fact {wiki_id: $wiki, fact_key: $key}) DELETE f",
                 p,
             )?;
+            // **M4 (B2)** — §4.4.1a's community staleness is part of the delete's
+            // transaction, not a post-commit fallible step.
+            self.mark_communities_stale_on(&mut c, &[loc_key(&live.document_id, &live.node_id)])?;
             Ok(())
         })();
         if let Err(e) = outcome {
@@ -6135,8 +6339,6 @@ impl RelateStore {
         let cut = self.trim_changes_on(&mut c, req.predicted)?;
         let bookmark = self.commit(&mut c)?;
         let seq = self.finish_change(&req, bookmark, cut)?;
-        // §4.4.1a: a community incorporating the retired location flips STALE.
-        self.mark_communities_stale(&[loc_key(&existing.document_id, &existing.node_id)])?;
         Ok((existing, seq))
     }
 
@@ -6198,12 +6400,15 @@ impl RelateStore {
         Ok(())
     }
 
-    fn propagate_fact_staleness(
+    /// The **M4** on-transaction form: the caller's open transaction is the
+    /// propagation's transaction too, so a propagation fault rolls the mutation
+    /// back instead of refusing a committed write after the fact.
+    fn propagate_fact_staleness_on(
         &self,
+        c: &mut relate::Connection,
         fact_doc: &DocumentId,
         fact_node: &NodeId,
     ) -> SpikeResult<()> {
-        let mut c = self.engine.connection()?;
         let mut p = BTreeMap::new();
         p.insert("doc".to_string(), Value::String(fact_doc.0.as_str().into()));
         p.insert(
@@ -6211,7 +6416,7 @@ impl RelateStore {
             Value::String(fact_node.0.as_str().into()),
         );
         let r = self.engine.write(
-            &mut c,
+            c,
             "MATCH (e:Edge {tgt_doc: $doc, tgt_node: $node}) \
              WHERE e.kind IN ['Embed', 'Crosslink'] \
              RETURN e.doc_id AS doc, e.src_node AS src, e.kind AS kind ORDER BY doc, src",
@@ -6222,7 +6427,7 @@ impl RelateStore {
             let doc = as_str(&row[0]).unwrap_or_default();
             let src = as_str(&row[1]).unwrap_or_default();
             let kind = as_str(&row[2]).unwrap_or_default();
-            let snapshot = self.node_value_opt(&doc, &src)?;
+            let snapshot = self.node_value_opt_on(c, &doc, &src)?;
             let is_snapshot = kind == "Embed" || snapshot.is_some();
             if !is_snapshot {
                 continue;
@@ -6233,7 +6438,7 @@ impl RelateStore {
             pe.insert("td".to_string(), Value::String(fact_doc.0.as_str().into()));
             pe.insert("tn".to_string(), Value::String(fact_node.0.as_str().into()));
             self.engine.write(
-                &mut c,
+                c,
                 "MATCH (e:Edge {doc_id: $doc, src_node: $src, tgt_doc: $td, tgt_node: $tn}) \
                  SET e.state = 'Stale'",
                 pe,
@@ -6247,7 +6452,7 @@ impl RelateStore {
             pd.insert("doc".to_string(), Value::String(doc.as_str().into()));
             pd.insert("now".to_string(), Value::String(now().as_str().into()));
             self.engine.write(
-                &mut c,
+                c,
                 "MATCH (d:Doc {doc_id: $doc}) SET d.revision = d.revision + 1, d.updated_at = $now",
                 pd,
             )?;
@@ -6663,20 +6868,16 @@ impl RelateStore {
         if candidate.citations.is_empty() {
             return Ok(reject("citations", "fact requires at least one citation"));
         }
-        for (cdoc, cnode) in &candidate.citations {
-            if !self.node_exists(cdoc, cnode)? {
-                return Err(SpikeError::Store(StoreError::ValidationError(
-                    "citation does not resolve".into(),
-                )));
-            }
-        }
+        // **L9 (B2)** — the proposal path uses the same dedup-first batched
+        // resolution as create/update.
+        let citations = self.resolve_citations(&candidate.citations)?;
         let fact = self.create_fact(
             wiki_id,
-            &candidate.citations[0].0,
+            &citations[0].0,
             None,
             &candidate.fact_key,
             &candidate.value,
-            &candidate.citations,
+            &citations,
             authorship,
         )?;
         Ok(ProposalOutcome {
@@ -7239,6 +7440,18 @@ impl RelateStore {
             return Ok(());
         }
         let mut c = self.engine.connection()?;
+        self.mark_communities_stale_on(&mut c, locs)
+    }
+
+    /// The **M4** on-transaction form of [`Self::mark_communities_stale`].
+    fn mark_communities_stale_on(
+        &self,
+        c: &mut relate::Connection,
+        locs: &[String],
+    ) -> SpikeResult<()> {
+        if locs.is_empty() {
+            return Ok(());
+        }
         let r = c.query("MATCH (c:Community) RETURN c.community_id AS id, c.members AS members")?;
         for row in &r.rows {
             let members = as_str_list(&row[1]);
@@ -7249,7 +7462,7 @@ impl RelateStore {
             let mut p = BTreeMap::new();
             p.insert("id".to_string(), Value::String(id.as_str().into()));
             self.engine.write(
-                &mut c,
+                c,
                 "MATCH (c:Community {community_id: $id}) SET c.state = 'Stale'",
                 p,
             )?;
@@ -9446,11 +9659,20 @@ impl RelateStore {
 
     fn node_value_opt(&self, doc: &str, node: &str) -> SpikeResult<Option<String>> {
         let mut c = self.engine.connection()?;
+        self.node_value_opt_on(&mut c, doc, node)
+    }
+
+    fn node_value_opt_on(
+        &self,
+        c: &mut relate::Connection,
+        doc: &str,
+        node: &str,
+    ) -> SpikeResult<Option<String>> {
         let mut p = BTreeMap::new();
         p.insert("doc".to_string(), Value::String(doc.into()));
         p.insert("node".to_string(), Value::String(node.into()));
         let r = self.engine.write(
-            &mut c,
+            c,
             "MATCH (n:N {doc_id: $doc, node_id: $node}) RETURN n.value AS v",
             p,
         )?;
@@ -9783,9 +10005,12 @@ fn require_wiki_query() -> &'static str {
 }
 
 fn dedup(citations: &[(DocumentId, NodeId)]) -> Vec<(DocumentId, NodeId)> {
-    let mut out = Vec::new();
+    // First-seen order is the stored order (the landed behaviour); the set makes
+    // the dedup itself O(n) instead of the old `Vec::contains` scan.
+    let mut seen: HashSet<&(DocumentId, NodeId)> = HashSet::with_capacity(citations.len());
+    let mut out = Vec::with_capacity(citations.len());
     for c in citations {
-        if !out.contains(c) {
+        if seen.insert(c) {
             out.push(c.clone());
         }
     }

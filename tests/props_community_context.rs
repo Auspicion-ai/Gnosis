@@ -272,6 +272,7 @@ async fn touch_member_via_update_fact(
             &UpdateFactRequest {
                 value: "updated-value".to_string(),
                 citations: vec![(doc.document_id.clone(), nid("n1"))],
+                node_id: None,
             },
             &a1_authorship(),
         )
@@ -1041,6 +1042,7 @@ async fn neg1_fact_incorporation_isolation() {
             &UpdateFactRequest {
                 value: "v2".to_string(),
                 citations: vec![(doc.document_id.clone(), nid("n1"))],
+                node_id: None,
             },
             &a1_authorship(),
         )

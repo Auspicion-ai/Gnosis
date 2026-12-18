@@ -387,6 +387,7 @@ async fn fact_update_marks_embeds_stale_links_resolved_and_community_stale() {
             &gnosis::UpdateFactRequest {
                 value: "Apache-2.0".to_string(),
                 citations: vec![(src.document_id.clone(), nid("cite"))],
+                node_id: None,
             },
             &a1_authorship(),
         )
@@ -1368,6 +1369,7 @@ async fn resync_embed_after_fact_change_carries_new_canonical() {
             &gnosis::UpdateFactRequest {
                 value: "B".to_string(),
                 citations: vec![(src.document_id.clone(), nid("cite"))],
+                node_id: None,
             },
             &a1_authorship(),
         )
@@ -1735,6 +1737,7 @@ async fn propagation_covers_embeds_created_after_fact_update() {
             &gnosis::UpdateFactRequest {
                 value: "B".to_string(),
                 citations: vec![(src.document_id.clone(), nid("cite"))],
+                node_id: None,
             },
             &a1_authorship(),
         )
@@ -1858,6 +1861,7 @@ async fn fact_propagation_bumps_referencing_document_revision() {
             &gnosis::UpdateFactRequest {
                 value: "B".to_string(),
                 citations: vec![(src.document_id.clone(), nid("cite"))],
+                node_id: None,
             },
             &a1_authorship(),
         )
@@ -1963,6 +1967,7 @@ async fn publish_fact_commit_resync_stress_completes() {
                             &gnosis::UpdateFactRequest {
                                 value: val,
                                 citations: vec![(src_id, nid("cite"))],
+                                node_id: None,
                             },
                             &a1_authorship(),
                         )
@@ -2063,6 +2068,7 @@ async fn concurrent_fact_update_with_report_reads_are_coherent() {
                     &gnosis::UpdateFactRequest {
                         value: "Apache-2.0".to_string(),
                         citations: vec![(id.as_ref().clone(), nid("cite"))],
+                        node_id: None,
                     },
                     &a1_authorship(),
                 )

@@ -1044,6 +1044,7 @@ async fn p_im_34_provenance_corpus_round_trip() {
             &UpdateFactRequest {
                 value: "v-updated".to_string(),
                 citations: vec![(doc.clone(), nid("e1"))],
+                node_id: None,
             },
             &updated_fact,
         )
@@ -1761,6 +1762,7 @@ async fn p_im_37_non_fabricability() {
                 &UpdateFactRequest {
                     value: format!("v{i}"),
                     citations: cite.clone(),
+                    node_id: None,
                 },
                 &presented_ow,
             )
@@ -2665,6 +2667,7 @@ async fn authority_rank_behavioral_negative() -> Option<String> {
                 &UpdateFactRequest {
                     value: "v2".to_string(),
                     citations: cite.clone(),
+                    node_id: None,
                 },
                 &presented,
             )

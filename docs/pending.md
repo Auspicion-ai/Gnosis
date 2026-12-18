@@ -295,7 +295,7 @@ unreachable"`), so all six items are now closed (1 by U10, 2 by U11, 3 by U9,
 4 by U8, 5–6 by U9). The `OPEN` word in the heading above is kept as the row's
 dated record. The cutover record is `docs/specs/relate-cutover-spec.md` §23.**)*
 
-## `A2-ADVERSARIAL-FOLLOWUPS` — R1/R2 IN FORCE (2026-12-17); the rest future
+## `A2-ADVERSARIAL-FOLLOWUPS` — R1/R2 IN FORCE (2026-12-17); B2 closes R4/R5 + L1/L9 (2026-12-18); R3/R6/R7-residual/R8 future
 
 The adversarial review of the ontology + fact surfaces
 (`docs/specs/ontology-facts-adversarial-report.md`) found 0 CRITICAL / 3 HIGH /
@@ -314,11 +314,24 @@ update):
 Also deferred: **R3/A1b** (entity-scoped annotation labels, so a same-named node
 and relationship type have independent native constraints; the shared
 `Ont_<type>` label over-refuses cross-entity values and the owner's hard-remove
-drops the survivor's backstop), **R4** (fact home wiki must equal `wikiId`),
-**R5** (fact mutation responses do no post-commit fallible work), **R6** (wire
-casing/`doc_in_use`), **R7** (`precondition:"0"`, total page, N+1 benches), and
-**R8** (the blind set + property register over the 33 candidate invariants in the
-report's §3).
+drops the survivor's backstop), **R6** (wire casing/`doc_in_use`), **R7**'s
+remaining halves (**L2** the total `u64::MAX` instance page and **L8** the
+annotator bench), and **R8** (the blind set + property register over the 33
+candidate invariants in the report's §3).
+
+**Landed by B2 (2026-12-18, `feat/fact-write-hardening`):** **R4/M3** (a fact's
+home document must belong to `wikiId`; a foreign-wiki home is 400
+`validation_error`), **R5/M4** (the fact mutation responses do no post-commit
+fallible read/propagation: create/update return constructed just-committed
+values, update/delete propagation is inside the transaction, and both wire
+dispatchers pre-resolve the citation-wiki map), **A3** (the update's optional
+`nodeId` re-points the home inside the fact's existing home document, in the same
+transaction; the document itself does not move), and **R7/L1+L9** (`precondition:
+"0"` is 400 "precondition must be a positive commit token", refused at the wire
+parse and the store boundary; citations are deduped before one batched
+`UNWIND` existence lookup on create/update/proposal, with the 1k-citation bench in
+the A2 report). Tests: `tests/a2_fact_hardening.rs` (6 cells). The ER-02 review
+§9.4b and the wire contract §14.9 carry the landed shapes.
 
 **In force now:** H2 (cascade the annotations), H3 (refuse a rewrite that would
 dangle a committed fact), H1 (validate-first + immediate status revalidation) —

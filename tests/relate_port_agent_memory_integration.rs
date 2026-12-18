@@ -295,6 +295,7 @@ async fn profile_surfaces_a_fact_value_change_into_the_summary() {
             &gnosis::UpdateFactRequest {
                 value: "AGPL-3.0".into(),
                 citations: vec![(doc.document_id.clone(), nid("n1"))],
+                node_id: None,
             },
             &a1_authorship(),
         )

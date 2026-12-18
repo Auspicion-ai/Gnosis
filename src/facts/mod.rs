@@ -262,6 +262,17 @@ pub fn citation_documents(facts: &[Fact]) -> Vec<DocumentId> {
     unique.into_iter().collect()
 }
 
+/// The **unique**, ordered documents of a raw citation pair list — the batched
+/// write-side projection's input (**M4/L9**, B2). Same ordering and de-dup rule
+/// as [`citation_documents`].
+pub fn citation_documents_of(citations: &[(DocumentId, NodeId)]) -> Vec<DocumentId> {
+    let mut unique: BTreeSet<DocumentId> = BTreeSet::new();
+    for (document_id, _) in citations {
+        unique.insert(document_id.clone());
+    }
+    unique.into_iter().collect()
+}
+
 /// The pure half of the citation projection: `wiki_id` is the cited document's
 /// wiki, read from `cited_wikis` (a missing entry stays `None`, never a dropped
 /// citation); `cross_wiki` is `wiki_id != the scoped wiki`, and a missing

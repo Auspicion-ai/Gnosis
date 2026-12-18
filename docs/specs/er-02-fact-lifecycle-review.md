@@ -144,8 +144,9 @@ a committed fact's citation or home node is one the current document has and the
 new graph drops. The scope mirrors the delete gate — every committed `:Fact`,
 cross-wiki citations included. The fact update route re-points a citation first;
 a fact whose home node would vanish is retired with the delete route (the home
-cannot be re-pointed yet — A3 is future). `P-SM-4`'s text is extended to the
-rewrite in the register (§4.3).
+cannot be re-pointed yet — A3 is future). *(A3 was future at this paragraph's
+date; it is **LANDED** — see §9.4b. The sentence is kept as the dated record.)*
+`P-SM-4`'s text is extended to the rewrite in the register (§4.3).
 
 ## 8. Verdict
 
@@ -289,6 +290,35 @@ moved.**
     node) → update under the create's token → both reads → delete under the
     update's token → the `fact_not_found` read → the `update_fact`/`delete_fact`
     frames whose cursors equal the two tokens.
+
+### 9.4b — A3 (B2, 2026-12-18): the home re-point
+
+**A3 is landed on the update route** (`feat/fact-write-hardening`). `updateFact`'s
+`args` gain the optional camelCase `nodeId`; `UpdateFactRequest` carries the same
+optional field for the in-process path. The rule is the home-node rule, not a
+document move:
+
+- the presented node must resolve **inside the fact's existing home document**
+  (and therefore its wiki). An unknown node, or a node of another document — even
+  one in the same wiki — is `400 validation_error` ("fact home node does not
+  resolve in the home document"), and nothing is written;
+- the update stores the new `node_id` in the **same transaction** as the value/
+  citations replacement, the `last_seq`, and the `update_fact` `:Change` row; the
+  document (`document_id`) is **not** re-pointed (a move to another document is
+  out of scope — it would be a different home, and this unit does not add one);
+- the change row's `nodeIds` names the **effective home** (the new node, or the
+  stored home when `nodeId` is absent), exactly as the create names its home; the
+  frame's `nodeIds` therefore matches the response's `node_id`;
+- the optional `precondition` still compares against the stored `last_seq` inside
+  the transaction, so a stale token refuses the re-home with 409 and no write;
+- propagation runs on both the old and the new location (a re-home makes embeds
+  to the old location stale and embeds to the new one stale as well), inside the
+  transaction.
+
+**Tests** (`tests/a2_fact_hardening.rs`): `rehome_updates_the_home_the_change_row_
+and_both_reads` (the success, both reads, the reverse filter, the row/frame, and
+the stale-token refusal) and `rehome_outside_the_home_document_is_validation_
+error` (unknown node and another document, lib + wire, cursor unmoved).
 
 ### 9.5 Count and census moves
 

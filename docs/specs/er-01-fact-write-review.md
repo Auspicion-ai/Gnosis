@@ -284,3 +284,40 @@ appended rows 29–31); `tests/ontology_live.rs` (28 registrations / 31 rows);
 - **Unchanged residuals:** `ER-01-WATERMARK-CHURN`, no `/changes` schema change
   (the `create_fact` kind was already in the closed vocabulary), no second
   writer, and the E1 read semantics are byte-unchanged.
+
+## 11. B2 landed (2026-12-18) — the write-path hardening
+
+The `FACT-WRITE` batch (branch `feat/fact-write-hardening`) closes the write-side
+findings M3/M4/L9 and the create-adjacent half of L1. No new route, code or
+census row moved.
+
+- **The home document's wiki (M3).** §2's "the home `document_id` is stored but
+  not checked for existence" and §3's "the home `documentId` must exist" are
+  superseded in force: `create_fact_inner` now also requires
+  `doc_wiki_of(document_id) == Some(wiki_id)`. Missing document stays
+  `DocumentNotFound`; a document of another wiki is `400 validation_error`
+  ("fact home document does not belong to the fact's wiki"). The check lives in
+  the store, so the in-process and wire creates cannot drift. **A re-home (A3)
+  is necessarily inside the fact's existing home document**, so it cannot cross
+  a wiki either; see `er-02-fact-lifecycle-review.md` §9.4b.
+- **The response is post-commit-infallible (M4).** The create returns a `Fact`
+  built from the values it just committed instead of a post-commit `get_fact`,
+  and both wire dispatchers resolve the citation-wiki map **before** the store
+  call. An absent map projects `wiki_id:null` with the token still present; it
+  never turns a committed create into a token-less refusal. The one-shot
+  `force_empty_citation_wikis_for_test` seam pins the shape.
+- **Citations are deduped before one batched resolution (L9).** The per-citation
+  `node_exists` loop is gone: `resolve_citations` dedups first and runs one
+  `MATCH (n:N) WHERE n.doc_id IN $docs RETURN n.doc_id AS doc, n.node_id AS node`
+  query, filtering the unique `(doc, node)` pairs against that one result set in
+  memory. The deduped array is the stored citations; create, both update paths and
+  `proposeCandidateFact` share it. The 1k-citation measurement (37.55 s before,
+  0.081 s after on the same fixture) is in the A2 report's L9 closure.
+- **`precondition:"0"` (L1).** A presented `0` is `400 validation_error`
+  ("precondition must be a positive commit token") at the wire parse and at the
+  store boundary, so the lib-only `last_seq = 0` sentinel can never match. See
+  §14.9 clause 4 and `er-02-fact-lifecycle-review.md` §9.2/§9.4b.
+- **Tests:** `tests/a2_fact_hardening.rs` (6 cells: cross-wiki create, re-home
+  success + row/reads/precondition, re-home refusal, 1k-citation dedup/batch,
+  absent-projection token, precondition `0`) and the landed fact targets
+  unchanged.

@@ -524,6 +524,14 @@ pub struct FactList {
 pub struct UpdateFactRequest {
     pub value: String,
     pub citations: Vec<(DocumentId, NodeId)>,
+    /// **A3 (B2, 2026-12-18)** — the optional new **home node**. It must
+    /// resolve inside the fact's *existing* home document (the store reads the
+    /// fact first; a node of another document — and therefore another wiki — is
+    /// the citation-miss `ValidationError`). `None` keeps the stored home.
+    /// This is a re-point of the fact's home coordinate only; it never moves
+    /// the fact to another document.
+    #[serde(default)]
+    pub node_id: Option<NodeId>,
 }
 
 /// The **Propose**-stage output (§4.3.2a.1): `{factKey, value, citations}`. A

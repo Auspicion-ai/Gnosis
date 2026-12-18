@@ -351,6 +351,18 @@ hand-over line. Everything not reproduced is marked **UNVERIFIED**.
   ER-01W/§14.8 contract, and test both the same-wiki accept and cross-wiki
   refusal.
 
+**CLOSED — B2 (2026-12-18, `feat/fact-write-hardening`).** `create_fact_inner`
+now matches `doc_wiki_of(document_id)` against `wiki_id`: a missing document
+stays the landed `DocumentNotFound`, a document of another wiki is `400
+validation_error` ("fact home document does not belong to the fact's wiki"), and
+a same-wiki home — including a presented `nodeId` inside it — is accepted. The
+store is the one site, so the in-process and wire creates agree. The re-home
+route (A3) can only name a node inside the fact's **existing** home document, so
+it cannot cross a wiki. Tests: `tests/a2_fact_hardening.rs`
+`cross_wiki_home_is_refused_on_create` (lib + wire, cursor unmoved) plus the
+same-wiki accepts in the other cells. Contracts moved: ER-01W §2/§3, §14.8
+clause 1, §14.9 clause 1 (dated markers).
+
 ### M4 — Post-commit store reads/propagation can turn a committed fact mutation into a token-less refusal
 
 - **Claim.** The fact create calls `get_fact` **after** the transaction commits
@@ -383,6 +395,20 @@ hand-over line. Everything not reproduced is marked **UNVERIFIED**.
   status/degraded cause rather than a failed mutation, and add a
   fault-injection seam/test for "commit succeeded, response read failed".
 
+**CLOSED — B2 (2026-12-18, `feat/fact-write-hardening`).** Exactly what moved:
+create returns a `Fact` constructed from the values it just wrote (no
+post-commit `get_fact`); update and delete run `propagate_fact_staleness` and
+`mark_communities_stale` through new `*_on` forms **inside** the mutation's
+transaction, and update returns its constructed projection (no post-commit
+read); both wire dispatchers (`src/bin/gnosis_server.rs` and `src/relate/wire.rs`)
+resolve the citation-wiki map **before** the commit (delete pre-reads the fact
+for its citations) and project purely. A one-shot `#[doc(hidden)]`
+`force_empty_citation_wikis_for_test` seam pins the degraded case: the mutation
+commits and the token is returned with `wiki_id:null`, never a token-less
+refusal. Test: `absent_citation_wikis_project_null_and_still_carry_the_token`
+(create/update/delete). No status/degraded-cause path was needed because the
+propagation is now pre-commit and the projection is infallible.
+
 ### L1 — A presented `precondition: "0"` matches the lib-only-write sentinel
 
 - **Claim.** The plain in-process create/update/merge paths store `last_seq = 0`
@@ -410,6 +436,18 @@ hand-over line. Everything not reproduced is marked **UNVERIFIED**.
   and the next precondition works normally.
 - **Fix shape (unit, no code).** `A2-R7`: treat a presented `0` as
   "no precondition" (or refuse it 400), and pin it in the conformance cells.
+
+**CLOSED — B2 (2026-12-18, `feat/fact-write-hardening`).** Chosen behaviour:
+**refuse it, `400 validation_error`** — "precondition must be a positive commit
+token". `0` is never a wire token (the change counter starts at 1), so an
+"absent" reading would silently drop a guard the caller did present; a positive
+token is the only match against `last_seq`. The refusal is enforced at both the
+wire parse (`parse_precondition`) and the store boundary
+(`update_fact_changed`/`delete_fact`, `Some(0)`), so the lib-only sentinel can
+never be satisfied by a presented precondition. A non-numeric value keeps the
+landed `validation_error`. Test:
+`precondition_zero_is_a_positive_token_validation_error` (both mutations, both
+layers, nothing written, no token). Contract: §14.9 clause 4.
 
 ### L2 — `GET /ontology/instances?page=<u64::MAX>` wraps the `SKIP` parameter and returns 502 instead of the empty page
 
@@ -585,6 +623,29 @@ hand-over line. Everything not reproduced is marked **UNVERIFIED**.
 - **Fix shape (unit, no code).** `A2-R7`: dedup before resolution and use one
   `IN $docs`/`UNWIND` existence query (the E2 shape), with a measured 1k-citation
   write bench and a stated ceiling. **UNVERIFIED** (not measured).
+
+**CLOSED — B2 (2026-12-18, `feat/fact-write-hardening`).** `resolve_citations`
+dedups first (`dedup`) and resolves the unique set in **one** connection/query:
+
+```text
+MATCH (n:N) WHERE n.doc_id IN $docs
+RETURN n.doc_id AS doc, n.node_id AS node
+```
+
+`$docs` is the deduped citation array's distinct documents; the unique
+`(doc, node)` pairs are filtered against that one result set in memory
+(`HashSet`), so a missing citation is still the landed `validation_error`; the
+deduped array is both the stored citation list and the write's input. Create,
+both update paths, and `proposeCandidateFact` use it. **Measured 1k-citation create** (1,000 unique
+nodes, every citation presented twice + one extra = 2,001 raw pairs), same
+7 GiB box, same `debug=1` profile, same fixture: **BEFORE (`6cb937a`) 37.55 s**
+(1,000 per-citation `node_exists` connection/query round-trips), **AFTER (B2)
+0.081 s** (one `IN $docs` lookup + an in-memory pair filter) — **~463×**; a
+1-citation control create on the baseline was 35 ms, i.e. the fixed overhead is
+unchanged and the delta is the N+1 itself. No correctness change; the ceiling is
+now one lookup per write, independent of the citation count. Test:
+`citation_resolution_dedups_before_one_batched_lookup` (also pins the proposal
+path).
 
 ## 3. Blind-greens / PBT gap
 
@@ -874,3 +935,10 @@ The rest of the order (R3 A1b entity-scoped labels; R4 fact home wiki; R5
 response atomicity; R6 wire conformance; R7 edge hardening; R8 blind+PBT) remains
 as recommended in §5, scheduled as future updates. The findings are not
 withdrawn; the report stays the record.
+
+**B2 LANDING (2026-12-18, `feat/fact-write-hardening`).** Four findings are now
+**CLOSED**: **M3** (`A2-R4` home wiki), **M4** (`A2-R5` response atomicity),
+**L1** and **L9** (the two `A2-R7` halves). Each finding above carries its dated
+closure block; R7's remaining halves (**L2** the `u64::MAX` page and **L8** the
+annotator bench) and **R3/R6/R8** stay as recommended. No new route, error code
+or census row moved.

@@ -503,6 +503,7 @@ async fn a1_s4_all_seven_surfaces_record_verbatim() {
             &UpdateFactRequest {
                 value: "v2".to_string(),
                 citations: vec![members[0].clone()],
+                node_id: None,
             },
             &ranks[5],
         )

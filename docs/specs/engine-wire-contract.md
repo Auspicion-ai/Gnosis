@@ -2305,7 +2305,7 @@ payload.args   = { caller, wikiId, documentId, factKey, value,
 
 | # | clause | what the shell may rely on | cites |
 | --- | --- | --- | --- |
-| **1** | **THE ROUTE AND THE REQUIRED ARGUMENTS** | `POST /graph/facts` is the fact **create** route (row **31**, appended after the ER-01 read rows 29/30). `caller` and `authorship` (`{"source","authority"}`, the §14.3 token spellings) are **required**: a missing `caller`, a missing or malformed `authorship`, an unknown token or a wrongly-typed citation is **400 `invalid_envelope`**; an unknown method token is **422 `unknown_method`**. The **home `documentId` is required in v1** and must exist; the home node is derived (`fact-<factKey>`) and is not an input. `citations` is non-empty and every citation must resolve. | `er-01-fact-write-review.md` §3, §8 decisions 1/3, §10.1 |
+| **1** | **THE ROUTE AND THE REQUIRED ARGUMENTS** | `POST /graph/facts` is the fact **create** route (row **31**, appended after the ER-01 read rows 29/30). `caller` and `authorship` (`{"source","authority"}`, the §14.3 token spellings) are **required**: a missing `caller`, a missing or malformed `authorship`, an unknown token or a wrongly-typed citation is **400 `invalid_envelope`**; an unknown method token is **422 `unknown_method`**. The **home `documentId` is required in v1** and must exist *(**B2, 2026-12-18: and must belong to `wikiId`; a foreign-wiki home is 400 `validation_error` — see §14.9's B2 landing; the home node may also be the optional `nodeId` of §14.8's dated W2 marker)*; the derived home node is `fact-<factKey>` when no `nodeId` is presented. `citations` is non-empty and every citation must resolve. | `er-01-fact-write-review.md` §3, §8 decisions 1/3, §10.1 |
 | **2** | **THE RESPONSE IS THE E1 VIEW** | an applied create returns `resultVersion: 2`, a decimal-string `commitToken`, and in `result` the **same item projection the two fact reads serve**: `{fact_key, document_id, node_id, value, citations:[{document_id, node_id, wiki_id, cross_wiki}], updated_at, authorship}`. The citation's `wiki_id` is the **cited document's** wiki and `cross_wiki` is `wiki_id != the scoped wiki`, so a cross-wiki citation is marked on the write's response exactly as on the read. | `er-01-fact-read-surface-review.md` §11/§13; `er-01-fact-write-review.md` §10.1 |
 | **3** | **THE TOKEN, THE CHANGE ROW, AND NO TOKEN ON A REFUSAL** | the response's `commitToken` is the `seq` of the `:Change` row the write commits **in the same transaction** (`kind: "create_fact"`, `wikiId` = the wiki, `nodeIds` = `["fact-<factKey>"]`, no edges): `token == :Change.seq == the feed cursor`, so `GET /changes?since=<prior>` frames this row with that cursor. The row is inside the existing closed `kind` vocabulary — **no `/changes` schema change**. **A duplicate `(wikiId, factKey)` is 409 `conflict` and carries NO token**; no refusal carries one (decision 2). | `er-01-fact-write-review.md` §4, §8 decision 2, §10.2; `engine-wire-contract.md` §11's growth clause (the closed `kind` set) |
 | **4** | **THE REFUSALS** | 404 `wiki_not_found`; 404 for an unknown home document via the landed `DocumentNotFound` row, whose code is **`not_found`** (the code table stays **24** rows — `fact_not_found` belongs to the exact-key **read** only); 400 `validation_error` (empty `factKey`/`value`, empty citations, an unresolved citation); 409 `conflict` (duplicate, or a relate commit conflict); 503 as the §11 map renders it. A `401` (`code == "unauthenticated"`) means the transport layer refused before routing, not a validation outcome. | `er-01-fact-write-review.md` §3, §10.1; `engine-wire-contract.md` §11, §14.5 |
@@ -2336,7 +2336,7 @@ payload.args   = { caller, wikiId, documentId, nodeId?, factKey, value,
 POST /graph/facts/:fact_key/update       (route_bijection() row 32, POST-only)
 payload.method = "updateFact"
 payload.args   = { caller, wikiId, value, citations: [{documentId, nodeId}],
-                   authorship: {source, authority}, precondition? }
+                   nodeId?, authorship: {source, authority}, precondition? }
 → 200 { method: "updateFact", resultVersion: 2,
         result: <the E1 FactView>, commitToken: "<decimal>" }
 
@@ -2356,6 +2356,36 @@ payload.args   = { caller, wikiId, precondition? }
 | **5** | **THE HOME-DOCUMENT GATE (W4, option A) AND WHAT DOES NOT EXIST** | `deleteDocument(D)` now refuses **409 `document_in_use`** when a committed fact's **home** is in `D` **as well as** when it cites a node in `D` (`P-SM-4` as amended to "cites **or homes**"); the fact delete is the documented way to lift the refusal (delete the fact, then the document). Still **not** on the wire: `proposeCandidateFact` stays lib-only, **no `Cites` edge** is added (the E3 trigger is unchanged), the fact reads' semantics (watermark, snapshot cursor, `ER-01-WATERMARK-CHURN`) are untouched, and there is no cascade — a document delete never deletes a fact. | `er-02-fact-lifecycle-review.md` C6, §7 decision 4, §7.1; `4-3-facts-property-register.md` P-SM-4 |
 
 **Count and census (as moved by W2–W4):** `route_bijection()` 31 → **33**; live `router()` 28 → **30**; distinct paths 27 → **29**; non-exempt AUTH rows 30 → **32**; the closed `kind` set 20 → **21** (`delete_fact`); `ENGINE_ENDPOINTS` **11** (unmoved); wire-code table **24** (unmoved); `StoreError` variants **24** (unmoved); A2's `OverrideMethod`/`OVERRIDE_ENDPOINTS` **4 / 4** (unmoved — neither lifecycle row is an A2 row).
+
+***(B2 LANDING, 2026-12-18 — `FACT-WRITE` hardening; clauses 1/2/4 are amended in force, and no route, code or census row moves.***
+
+- **The home's wiki (M3, clause 1).** `createFact`'s home `documentId` must
+  **exist and belong to `wikiId`**. A missing document remains the landed
+  `DocumentNotFound` (`not_found`); a document of another wiki is **400
+  `validation_error`** ("fact home document does not belong to the fact's
+  wiki"). This is the same check for the in-process and wire creates.
+- **The update's optional `nodeId` (A3, clause 2).** `updateFact`'s `args` MAY
+  carry `nodeId`, the fact's new **home node**. It must resolve inside the fact's
+  **existing** home document (and therefore its wiki); an unknown node or a node
+  of another document is **400 `validation_error`** and nothing is written. The
+  update stores it with the value/citations, `last_seq` and `update_fact` row in
+  the **same transaction**; the change row's `nodeIds` names the effective home
+  (as `createFact` names its home). **`documentId` is not an update argument and
+  the document is never re-pointed** — a move to another document is out of scope.
+- **The precondition (L1, clause 4).** A presented `precondition` of `"0"` is
+  **400 `validation_error`** ("precondition must be a positive commit token"),
+  never the lib-only-write sentinel match. `0` is never a wire token (the change
+  counter starts at 1); non-numeric values keep the landed refusal. This is
+  enforced at the wire parse and at the store boundary.
+- **The response atomicity (M4) and the batched citations (L9).** The
+  citation-wiki map is resolved **before** the commit (delete pre-reads the fact
+  for its citations); the post-commit projection is pure, so a committed
+  mutation's response cannot lose its token. An absent map degrades a citation
+  cell to `wiki_id:null`, never a refusal. Citations are deduped **before** one
+  batched existence lookup (`MATCH (n:N) WHERE n.doc_id IN $docs RETURN
+  n.doc_id, n.node_id`, with the unique `(doc, node)` pairs filtered in one
+  in-memory pass), shared by create/update/proposal.
+*)***
 
 ---
 

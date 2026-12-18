@@ -22,6 +22,7 @@ use crate::{
     QueryPath, ResolveEntitiesOptions, SseParams, StoreError, WikiId,
 };
 use serde_json::json;
+use std::collections::HashMap;
 
 use crate::relate::RelateStore;
 
@@ -600,6 +601,14 @@ fn create_fact_response(store: &RelateStore, body: &str) -> WireResponse {
         Err(e) => return decode_error(&e),
     };
     let citations = args.citation_pairs();
+    // **M4 (B2)** — the citation-wiki map is resolved **before** the mutation:
+    // a failure here refuses a request that has not landed, and the post-commit
+    // projection is pure (no fallible read after the commit).
+    let cited = crate::facts::citation_documents_of(&citations);
+    let cited_wikis = match store.wiki_ids_for_documents(&cited) {
+        Ok(map) => map,
+        Err(e) => return store_error_response(&spike_store_error(e)),
+    };
     let authorship = crate::Authorship::from(args.authorship);
     match store.create_fact_changed(
         &args.wiki_id,
@@ -611,19 +620,12 @@ fn create_fact_response(store: &RelateStore, body: &str) -> WireResponse {
         &authorship,
     ) {
         Ok((fact, seq)) => {
-            let cited = crate::facts::citation_documents(std::slice::from_ref(&fact));
-            match store.wiki_ids_for_documents(&cited) {
-                Ok(cited_wikis) => {
-                    let view = crate::facts::project_fact(&args.wiki_id, &cited_wikis, &fact);
-                    let payload =
-                        encode_create_fact_response_with_token(override_result_value(&view), seq);
-                    WireResponse {
-                        status: 200,
-                        content_type: JSON,
-                        body: payload.to_json().unwrap_or_default(),
-                    }
-                }
-                Err(e) => store_error_response(&spike_store_error(e)),
+            let view = crate::facts::project_fact(&args.wiki_id, &cited_wikis, &fact);
+            let payload = encode_create_fact_response_with_token(override_result_value(&view), seq);
+            WireResponse {
+                status: 200,
+                content_type: JSON,
+                body: payload.to_json().unwrap_or_default(),
             }
         }
         Err(e) => {
@@ -678,11 +680,21 @@ fn update_fact_response(store: &RelateStore, fact_key: &str, body: &str) -> Wire
     let request = crate::UpdateFactRequest {
         value: args.value.clone(),
         citations: args.citation_pairs(),
+        node_id: args.node_id.clone(),
+    };
+    // **M4 (B2)** — pre-commit citation-wiki resolution; the response projection
+    // below is pure.
+    let cited = crate::facts::citation_documents_of(&request.citations);
+    let cited_wikis = match store.wiki_ids_for_documents(&cited) {
+        Ok(map) => map,
+        Err(e) => return store_error_response(&spike_store_error(e)),
     };
     let authorship = crate::Authorship::from(args.authorship);
     let wiki = args.wiki_id.clone();
     match store.update_fact_changed(&wiki, fact_key, &request, &authorship, precondition) {
-        Ok((fact, seq)) => fact_projection_response(store, UPDATE_FACT_METHOD, &wiki, &fact, seq),
+        Ok((fact, seq)) => {
+            fact_projection_response(UPDATE_FACT_METHOD, &wiki, &cited_wikis, &fact, seq)
+        }
         Err(e) => fact_action_error_response(UPDATE_FACT_METHOD, e),
     }
 }
@@ -709,9 +721,21 @@ fn delete_fact_response(store: &RelateStore, fact_key: &str, body: &str) -> Wire
         }
     };
     let wiki = args.wiki_id.clone();
+    // **M4 (B2)** — the retired fact's citation map is read/resolved **before**
+    // the delete, so the post-commit projection is pure. A failed pre-read is a
+    // refusal that landed nothing (the fact delete itself has not run).
+    let before = match store.get_fact(&wiki, fact_key) {
+        Ok(fact) => fact,
+        Err(e) => return fact_action_error_response(DELETE_FACT_METHOD, e),
+    };
+    let cited = crate::facts::citation_documents_of(&before.citations);
+    let cited_wikis = match store.wiki_ids_for_documents(&cited) {
+        Ok(map) => map,
+        Err(e) => return store_error_response(&spike_store_error(e)),
+    };
     match store.delete_fact(&wiki, fact_key, precondition) {
         Ok((retired, seq)) => {
-            fact_projection_response(store, DELETE_FACT_METHOD, &wiki, &retired, seq)
+            fact_projection_response(DELETE_FACT_METHOD, &wiki, &cited_wikis, &retired, seq)
         }
         Err(e) => fact_action_error_response(DELETE_FACT_METHOD, e),
     }
@@ -721,25 +745,19 @@ fn delete_fact_response(store: &RelateStore, fact_key: &str, body: &str) -> Wire
 /// just-committed (or just-retired) fact through one batched citation-wiki
 /// lookup, then the token-carrying envelope with the route's own method token.
 fn fact_projection_response(
-    store: &RelateStore,
     method: &str,
     wiki: &WikiId,
+    cited_wikis: &HashMap<DocumentId, WikiId>,
     fact: &crate::Fact,
     seq: u64,
 ) -> WireResponse {
-    let cited = crate::facts::citation_documents(std::slice::from_ref(fact));
-    match store.wiki_ids_for_documents(&cited) {
-        Ok(cited_wikis) => {
-            let view = crate::facts::project_fact(wiki, &cited_wikis, fact);
-            let payload =
-                encode_fact_action_response_with_token(method, override_result_value(&view), seq);
-            WireResponse {
-                status: 200,
-                content_type: JSON,
-                body: payload.to_json().unwrap_or_default(),
-            }
-        }
-        Err(e) => store_error_response(&spike_store_error(e)),
+    // Pure and infallible: the map was resolved before the commit (M4).
+    let view = crate::facts::project_fact(wiki, cited_wikis, fact);
+    let payload = encode_fact_action_response_with_token(method, override_result_value(&view), seq);
+    WireResponse {
+        status: 200,
+        content_type: JSON,
+        body: payload.to_json().unwrap_or_default(),
     }
 }
 
