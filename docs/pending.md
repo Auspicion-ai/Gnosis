@@ -295,7 +295,7 @@ unreachable"`), so all six items are now closed (1 by U10, 2 by U11, 3 by U9,
 4 by U8, 5–6 by U9). The `OPEN` word in the heading above is kept as the row's
 dated record. The cutover record is `docs/specs/relate-cutover-spec.md` §23.**)*
 
-## `A2-ADVERSARIAL-FOLLOWUPS` — R1/R2 IN FORCE (2026-12-17); B1/B2/B3 close R3–R7 (2026-12-18); R8 future
+## `A2-ADVERSARIAL-FOLLOWUPS` — R1/R2/B1 IN FORCE (2026-12-17/18); R4–R8 future
 
 The adversarial review of the ontology + fact surfaces
 (`docs/specs/ontology-facts-adversarial-report.md`) found 0 CRITICAL / 3 HIGH /
@@ -311,28 +311,15 @@ update):
 - **H1** (required-property declaration locking instance writes) — validate-first
   + immediate status revalidation, scheduled with R1.
 
-Also deferred **(at the B2 pass; R3–R7 are closed by B1/B3 — see the close-out
-below)**: **R3/A1b** (entity-scoped annotation labels, so a same-named node
+Also deferred: **R3/A1b** (entity-scoped annotation labels, so a same-named node
 and relationship type have independent native constraints; the shared
 `Ont_<type>` label over-refuses cross-entity values and the owner's hard-remove
-drops the survivor's backstop), **R6** (wire casing/`doc_in_use`), **R7**'s
-remaining halves (**L2** the total `u64::MAX` instance page and **L8** the
-annotator bench), and **R8** (the blind set + property register over the 33
-candidate invariants in the report's §3).
-
-**Landed by B2 (2026-12-18, `feat/fact-write-hardening`):** **R4/M3** (a fact's
-home document must belong to `wikiId`; a foreign-wiki home is 400
-`validation_error`), **R5/M4** (the fact mutation responses do no post-commit
-fallible read/propagation: create/update return constructed just-committed
-values, update/delete propagation is inside the transaction, and both wire
-dispatchers pre-resolve the citation-wiki map), **A3** (the update's optional
-`nodeId` re-points the home inside the fact's existing home document, in the same
-transaction; the document itself does not move), and **R7/L1+L9** (`precondition:
-"0"` is 400 "precondition must be a positive commit token", refused at the wire
-parse and the store boundary; citations are deduped before one batched
-`UNWIND` existence lookup on create/update/proposal, with the 1k-citation bench in
-the A2 report). Tests: `tests/a2_fact_hardening.rs` (6 cells). The ER-02 review
-§9.4b and the wire contract §14.9 carry the landed shapes.
+drops the survivor's backstop) — **LANDED by B1 (2026-12-18; see the landing
+note below)** — **R4** (fact home wiki must equal `wikiId`),
+**R5** (fact mutation responses do no post-commit fallible work), **R6** (wire
+casing/`doc_in_use`), **R7** (`precondition:"0"`, total page, N+1 benches), and
+**R8** (the blind set + property register over the 33 candidate invariants in the
+report's §3).
 
 **In force now:** H2 (cascade the annotations), H3 (refuse a rewrite that would
 dangle a committed fact), H1 (validate-first + immediate status revalidation) —
@@ -346,21 +333,18 @@ identities; a dirty flag revalidates the §6.4 findings on the next validity rea
 type/constraint/tombstone declarations and data writes set the dirty flag);
 `update_document` refuses
 (`DocumentInUse`/409 `doc_in_use`) when a committed fact's citation or home node
-would be removed.
+would be removed. **Future:** R4–R8 and the batched-commits revisit. The A1 fix
+and the report are on `fix/ontology-constraint-entity` (`e34977e`).
 
-**R3–R7 are CLOSED by B1/B2/B3 (2026-12-18).** **B1** (`c01bf55`,
-`feat/ontology-entity-labels`) closed **R3/A1b** (entity-scoped `Ont_<entity>_<type>`
-labels + the label-scope migration) and **R6's L5/L6 halves** (the legacy-name
-reconcile and the typed version log). **B2** closed **R4/R5** and **R7's L1/L9**
-(below). **B3/B4** (`feat/a2-low-sweep`) closed **R6's docs half** (**L3**
-`doc_in_use` in §14.9, **L4** the ER-01W `not_found` correction) and **R7's
-remaining halves**: **L2** (`GET /ontology/instances?page=u64::MAX` is the total
-empty page, 200; `listDocuments`/`listFacts`/`listWikiNodes`/`listWikiEdges` pinned
-at the same boundary), **L7** (the instance write takes `ontology_lock`; four
-concurrency cells; §3.4 corrected to the idempotent 200/`applied:false` outcome),
-and **L8** (the boot validator batched after a measured 18.5-minute 10k boot;
-1k/10k deltas now 0.17 s / 2.17 s against a stated 250 ms / 5 s budget). Only
-**R8** (the blind set + property register over the 33 candidates in the report's
-§3) and the batched-commits revisit remain future. The A1 fix and the report are
-on `fix/ontology-constraint-entity` (`e34977e`); the report's §6 carries the
-dated B3–B4 closure block.
+**Landed by B1 (2026-12-18, `feat/ontology-entity-labels`):** **R3/A1b** —
+the annotation label is entity-scoped (`Ont_node_<type>` / `Ont_rel_<type>`,
+the A1 `node`/`rel` token; the wire token is unchanged), so a same-named node
+and relationship type have **independent** native constraints; the open-time
+**label-scope migration** re-labels a pre-B1 store's shared `:Ont_<type>` rows,
+drops/recreates the constraints on the scoped labels, reconciles a pre-A1 served
+name (**L5**) and logs it with the type (**L6**), bumping `registrySchemaVersion`
+2 → 3 with a dated `labelScope` record (idempotent, fail-closed, after the load
+and before the boot validator). M1/M2/L5/L6 are closed; the four-cell matrix, the
+survivor-enforcement and the migration tests are in
+`tests/ontology_surface_conformance.rs`. **Still owed:** R4–R8 and the
+batched-commits revisit.

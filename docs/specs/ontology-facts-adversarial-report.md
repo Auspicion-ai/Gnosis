@@ -230,6 +230,14 @@ hand-over line. Everything not reproduced is marked **UNVERIFIED**.
 
 ### M1 — The A1 shared `Ont_<type>` label over-enforces: a node-only constraint refuses relationship instances that declare no constraint (and the pre-write check crosses entities)
 
+> **Status (2026-12-18): CLOSED by `B1`** (`feat/ontology-entity-labels`). The
+> annotation label is now entity-scoped (`Ont_node_<type>` / `Ont_rel_<type>`),
+> so a node-only `unique` has no native form on the relationship label, and the
+> pre-write duplicate query filters both the label and `v.entity`. Measured by
+> `node_only_unique_does_not_govern_relationship_instances` (relationship rows
+> with the same value are accepted; a duplicate inside the node type is still
+> refused; the node pre-check does not see a relationship-only value).
+
 - **Claim.** The declaration-level collision is fixed (two entity-scoped
   registry names), but the native constraint is still one physical,
   schema-equivalent constraint on the shared label. Measured: declare `unique`
@@ -279,6 +287,14 @@ hand-over line. Everything not reproduced is marked **UNVERIFIED**.
   relationship-only, both, neither) to the conformance/blind sets.
 
 ### M2 — Hard remove (M1) and rename (M2) of the entity that owns the one shared native constraint silently drop the *other* entity's native backstop, while its declaration remains served
+
+> **Status (2026-12-18): CLOSED by `B1`** (`feat/ontology-entity-labels`). Each
+> entity's constraint is compiled on its own label, and hard-remove/rename drop
+> only the removed entity's declarations. Measured by
+> `hard_remove_of_node_owner_keeps_the_relationship_backstop_enforced` and
+> `renaming_the_node_owner_keeps_the_relationship_backstop_enforced`: the
+> survivor stays in `SHOW CONSTRAINTS` and a raw write (bypassing the pre-check)
+> is refused after the owner's removal/rename.
 
 - **Claim.** Because both entity kinds share `Ont_<type>`, relate creates one
   physical constraint for the schema-equivalent pair (the A1 residual). The
@@ -351,18 +367,6 @@ hand-over line. Everything not reproduced is marked **UNVERIFIED**.
   ER-01W/§14.8 contract, and test both the same-wiki accept and cross-wiki
   refusal.
 
-**CLOSED — B2 (2026-12-18, `feat/fact-write-hardening`).** `create_fact_inner`
-now matches `doc_wiki_of(document_id)` against `wiki_id`: a missing document
-stays the landed `DocumentNotFound`, a document of another wiki is `400
-validation_error` ("fact home document does not belong to the fact's wiki"), and
-a same-wiki home — including a presented `nodeId` inside it — is accepted. The
-store is the one site, so the in-process and wire creates agree. The re-home
-route (A3) can only name a node inside the fact's **existing** home document, so
-it cannot cross a wiki. Tests: `tests/a2_fact_hardening.rs`
-`cross_wiki_home_is_refused_on_create` (lib + wire, cursor unmoved) plus the
-same-wiki accepts in the other cells. Contracts moved: ER-01W §2/§3, §14.8
-clause 1, §14.9 clause 1 (dated markers).
-
 ### M4 — Post-commit store reads/propagation can turn a committed fact mutation into a token-less refusal
 
 - **Claim.** The fact create calls `get_fact` **after** the transaction commits
@@ -395,20 +399,6 @@ clause 1, §14.9 clause 1 (dated markers).
   status/degraded cause rather than a failed mutation, and add a
   fault-injection seam/test for "commit succeeded, response read failed".
 
-**CLOSED — B2 (2026-12-18, `feat/fact-write-hardening`).** Exactly what moved:
-create returns a `Fact` constructed from the values it just wrote (no
-post-commit `get_fact`); update and delete run `propagate_fact_staleness` and
-`mark_communities_stale` through new `*_on` forms **inside** the mutation's
-transaction, and update returns its constructed projection (no post-commit
-read); both wire dispatchers (`src/bin/gnosis_server.rs` and `src/relate/wire.rs`)
-resolve the citation-wiki map **before** the commit (delete pre-reads the fact
-for its citations) and project purely. A one-shot `#[doc(hidden)]`
-`force_empty_citation_wikis_for_test` seam pins the degraded case: the mutation
-commits and the token is returned with `wiki_id:null`, never a token-less
-refusal. Test: `absent_citation_wikis_project_null_and_still_carry_the_token`
-(create/update/delete). No status/degraded-cause path was needed because the
-propagation is now pre-commit and the projection is infallible.
-
 ### L1 — A presented `precondition: "0"` matches the lib-only-write sentinel
 
 - **Claim.** The plain in-process create/update/merge paths store `last_seq = 0`
@@ -437,18 +427,6 @@ propagation is now pre-commit and the projection is infallible.
 - **Fix shape (unit, no code).** `A2-R7`: treat a presented `0` as
   "no precondition" (or refuse it 400), and pin it in the conformance cells.
 
-**CLOSED — B2 (2026-12-18, `feat/fact-write-hardening`).** Chosen behaviour:
-**refuse it, `400 validation_error`** — "precondition must be a positive commit
-token". `0` is never a wire token (the change counter starts at 1), so an
-"absent" reading would silently drop a guard the caller did present; a positive
-token is the only match against `last_seq`. The refusal is enforced at both the
-wire parse (`parse_precondition`) and the store boundary
-(`update_fact_changed`/`delete_fact`, `Some(0)`), so the lib-only sentinel can
-never be satisfied by a presented precondition. A non-numeric value keeps the
-landed `validation_error`. Test:
-`precondition_zero_is_a_positive_token_validation_error` (both mutations, both
-layers, nothing written, no token). Contract: §14.9 clause 4.
-
 ### L2 — `GET /ontology/instances?page=<u64::MAX>` wraps the `SKIP` parameter and returns 502 instead of the empty page
 
 - **Claim.** The store computes `(page - 1).saturating_mul(page_size) as i64` and
@@ -474,18 +452,6 @@ layers, nothing written, no token). Contract: §14.9 clause 4.
   `list_documents` does, or clamp/reject the page before the query; add the
   boundary cell.
 
-**CLOSED — B3 (2026-12-18, `feat/a2-low-sweep`).** `list_ontology_instances`
-computes the offset in Rust (`(page - 1).saturating_mul(page_size)`) and returns
-the **empty page with the real `total`** when it is past the set; the in-range
-`SKIP` is `i64::try_from(start)` and can never be negative. The `page >= 1` /
-`page_size 1..=100` validation is unchanged and no wire byte moves. Tests:
-`instance_page_at_u64_max_is_the_empty_page_not_an_engine_error`
-(`tests/ontology_surface_conformance.rs`, also exercises `listDocuments`,
-`listFacts`, `listWikiNodes` and `listWikiEdges` at `u64::MAX`) and the live route
-`live_instance_page_at_u64_max_is_200_and_empty`
-(`tests/ontology_live.rs`: **200**, `total:1`, `items:[]`). Before: a 502
-`NegativeIntegerArgument: SKIP/LIMIT must be non-negative`.
-
 ### L3 — The new §14.9 appendix names the wrong delete-gate code: `document_in_use` vs the landed `doc_in_use`
 
 - **Claim.** `engine-wire-contract.md:2356` (ER-02 W4 clause 5) says
@@ -504,15 +470,6 @@ the **empty page with the real `total`** when it is past the set; the in-range
   (a dated amendment), and add a contract test that the rendered code is the
   §11 code, not the prose spelling.
 
-**CLOSED — B3 (2026-12-18, `feat/a2-low-sweep`).** §14.9 clause 5 now reads
-**`doc_in_use`** with a dated correction that keeps the old word as the record.
-The landed spelling is the §11 row (`src/wire/error.rs:31`,
-`code_table()`/`from_wire` at `:78`/`:139`) and `src/server.rs:55` renders
-`e.wire_code()`, so the wire code is `doc_in_use`; no path emitted
-`document_in_use`. The existing rendered-code cells already pin it
-(`tests/wire_conformance.rs`, `tests/gnosis_server_conformance.rs`,
-`tests/er02_fact_lifecycle.rs`).
-
 ### L4 — The ER-01W decision record still names `document_not_found`, which the landed contract does not have
 
 - **Claim.** `er-01-fact-write-review.md:59-64` and `:121` (decision 3) say the
@@ -529,14 +486,14 @@ The landed spelling is the §11 row (`src/wire/error.rs:31`,
 - **Fix shape (unit, no code).** `A2-R6`: a dated amendment in the review's
   decision table pointing at §10.1/§14.8.
 
-**CLOSED — B3 (2026-12-18, `feat/a2-low-sweep`).** The decision table and the
-recommended shape now read **404 `not_found`** for a missing home document, with
-a dated **L4 correction** that keeps the old `document_not_found` word as the
-record; they point at §10.1 and `engine-wire-contract.md` §14.8 clause 1. The
-ER-01 read's missing fact stays the distinct **`fact_not_found`**. No code or
-contract byte moved.
-
 ### L5 — A pre-A1 single-entity declaration never reconciles its legacy name (the served name stays type-scoped)
+
+> **Status (2026-12-18): CLOSED by `B1`** (`feat/ontology-entity-labels`). The
+> open-time label-scope migration reconciles every served constraint name to the
+> entity-scoped form (whether or not it was re-declared), and the identical
+> redeclaration path reconciles too instead of returning early. Measured by
+> `legacy_shared_label_annotations_are_migrated_at_open` and
+> `identical_redeclaration_reconciles_a_legacy_name`.
 
 - **Claim.** A pre-A1 store with only a node `Person.email.unique` keeps
   `ont_person_email_unique` in its registry natively and in `GET /ontology`. A
@@ -559,6 +516,14 @@ contract byte moved.
   residual explicitly in the consumer appendix.
 
 ### L6 — The wire version log does not identify the type for property/constraint entries, and the A1 owner rename is not logged
+
+> **Status (2026-12-18): CLOSED by `B1`** (`feat/ontology-entity-labels`). A
+> property/constraint entry now carries `type` (and a constraint entry
+> `property`/`kind`) as optional additive fields; the A1 owner rename is logged
+> during a declaration, and the open-time label-scope migration logs each
+> reconciled name as an `add` entry under the new entity-scoped name. Measured by
+> `version_log_entries_identify_the_type` and the reconcile assertions in
+> `legacy_shared_label_annotations_are_migrated_at_open`.
 
 - **Claim.** A property entry is `{version, op:"add", entity:"node", name:"email",
   ...}` and a constraint entry's `name` is the compiled constraint name
@@ -613,21 +578,6 @@ contract byte moved.
   and amend §3.4's concurrent-declaration sentence to the idempotent outcome.
   **UNVERIFIED** as a live race (no deterministic interleaving was driven).
 
-**CLOSED — B3 (2026-12-18, `feat/a2-low-sweep`).** `assign_ontology_instance`
-now takes the same `ontology_lock` as the declaration/migration writers, so its
-type/property snapshot, pre-check and `MERGE` cannot race a declaration (and two
-concurrent writes for one identity converge to one row). This changes no
-single-writer behaviour, route shape or token. Four tests in
-`tests/a2_fact_hardening.rs`: `concurrent_identical_declarations_are_one_apply_and_one_noop`
-(one applied + one `Unchanged`/409, one version), `concurrent_instance_writes_leave_one_row_with_distinct_tokens`
-(one annotation row, distinct tokens, one writer's value),
-`concurrent_updates_same_precondition_one_winner_and_no_lost_update` (one 200,
-one 409; the winner's value **and** re-homed `nodeId` land together; exactly one
-change row) and `concurrent_update_and_delete_same_precondition_one_winner`
-(one lifecycle row; the loser is 409/not-found; the final fact is the winner's
-or absent). §3.4's concurrent-declaration sentence is corrected in place: under
-the lock two identical declarations are **200 `applied:false`**, not 409.
-
 ### L8 — Boot validation is an O(annotations) per-row scan; the cost is unmeasured
 
 - **Claim.** `collect_ontology_validation_errors` iterates every `Ont_*` label
@@ -645,38 +595,6 @@ the lock two identical declarations are **200 `applied:false`**, not 409.
 - **Fix shape (unit, no code).** `A2-R7`: measure a 1k/10k annotation boot (the
   E1 bench discipline), set a ceiling, and batch the identity existence check
   (`IN $ids` / a join) if it is material. **UNVERIFIED** (not measured).
-
-**CLOSED — B3 (2026-12-18, `feat/a2-low-sweep`).** Bench
-`ontology_boot_validation_bench_1k_and_10k`
-(`tests/ontology_surface_conformance.rs`, `#[ignore]`; durable `open_path`,
-`debug = 1`, 7 GiB box, `CARGO_BUILD_JOBS=2`, `--test-threads=1`). A same-node,
-zero-annotation control is opened the same way, so the printed delta is the
-§6.4 validation leg:
-
-| Annotations | Control boot | Annotated boot | Validation delta |
-| --- | --- | --- | --- |
-| ~1,000 | 291.7 ms | 15.96 s | **15.67 s** |
-| ~10,000 | 2.45 s | 1112.19 s | **1109.75 s (18.5 min)** |
-
-**The measurement was pathological** (a pre-bind N+1: one new connection and one
-query per annotation), so the fix shape's conditional batching landed:
-`collect_ontology_validation_errors` collects each label's identity keys and runs
-**one** `MATCH (n:N) WHERE n.doc_id IN $docs` / **one** `MATCH (e:Edge) WHERE
-e.src_doc IN $docs AND e.tgt_doc IN $docs` lookup, checking the per-row membership
-in memory. The error set, its wording and its order are unchanged (same rows,
-same `errors` strings). Re-measured on the same fixture/profile:
-
-| Annotations | Control boot | Annotated boot | Validation delta |
-| --- | --- | --- | --- |
-| ~1,000 | 317.0 ms | 486.8 ms | **169.8 ms** |
-| ~10,000 | 2.87 s | 5.04 s | **2.17 s** |
-
-**Stated budget (reference box, `debug = 1`):** the validation delta is
-**≤ 250 ms at 1k** and **≤ 5 s at 10k** annotations; the measured values sit
-inside both (0.17 s / 2.17 s). A store whose 10k delta exceeds 5 s is the trigger
-for a further join/`UNWIND`-batch change, not a silent slow boot. No behaviour
-change: `ontology_boot_validation_bench_1k_and_10k` is ignored by default; the
-existing orphan/validity cells are the correctness pins.
 
 ### L9 — The fact write path resolves each citation with its own `node_exists` connection/query, before dedup
 
@@ -698,29 +616,6 @@ existing orphan/validity cells are the correctness pins.
 - **Fix shape (unit, no code).** `A2-R7`: dedup before resolution and use one
   `IN $docs`/`UNWIND` existence query (the E2 shape), with a measured 1k-citation
   write bench and a stated ceiling. **UNVERIFIED** (not measured).
-
-**CLOSED — B2 (2026-12-18, `feat/fact-write-hardening`).** `resolve_citations`
-dedups first (`dedup`) and resolves the unique set in **one** connection/query:
-
-```text
-MATCH (n:N) WHERE n.doc_id IN $docs
-RETURN n.doc_id AS doc, n.node_id AS node
-```
-
-`$docs` is the deduped citation array's distinct documents; the unique
-`(doc, node)` pairs are filtered against that one result set in memory
-(`HashSet`), so a missing citation is still the landed `validation_error`; the
-deduped array is both the stored citation list and the write's input. Create,
-both update paths, and `proposeCandidateFact` use it. **Measured 1k-citation create** (1,000 unique
-nodes, every citation presented twice + one extra = 2,001 raw pairs), same
-7 GiB box, same `debug=1` profile, same fixture: **BEFORE (`6cb937a`) 37.55 s**
-(1,000 per-citation `node_exists` connection/query round-trips), **AFTER (B2)
-0.081 s** (one `IN $docs` lookup + an in-memory pair filter) — **~463×**; a
-1-citation control create on the baseline was 35 ms, i.e. the fixed overhead is
-unchanged and the delta is the N+1 itself. No correctness change; the ceiling is
-now one lookup per write, independent of the citation count. Test:
-`citation_resolution_dedups_before_one_batched_lookup` (also pins the proposal
-path).
 
 ## 3. Blind-greens / PBT gap
 
@@ -952,14 +847,12 @@ These adversarial attempts did **not** break the surface:
    to `updateDocument` (or reconcile the citations/home whose node disappeared
    and surface it), amend the register's P-SM-4 text to "cites, homes, or is
    dropped by a rewrite", and add the rewrite leg to the lifecycle cell.
-3. **A2-R3 — `ONTOLOGY-A1b` (MED, M1+M2).** Entity-scope the annotation label
-   (`Ont_node_<type>` / `Ont_rel_<type>`) and migrate, or at minimum reconcile
-   the surviving entity's native constraint after a hard remove/rename and add
-   `AND v.entity = $entity` to the pre-write query. Record the cross-entity
-   over-refusal in the consumer appendix if A1b is deferred; **the over-refusal
-   is acceptable as a documented v1 limitation only, and A1b is recommended
-   before the shell exposes a same-named pair.** Add the four-cell matrix and
-   the measured `SHOW CONSTRAINTS` survivor assertions.
+3. **A2-R3 — `ONTOLOGY-A1b` (MED, M1+M2). — LANDED as `B1` (2026-12-18).**
+   The annotation label is entity-scoped (`Ont_node_<type>` /
+   `Ont_rel_<type>`) with the open-time label-scope migration, the pre-write
+   query filters `v.entity`, and the L5/L6 reconciliations landed. The four-cell
+   matrix and the measured `SHOW CONSTRAINTS` survivor assertions are in
+   `tests/ontology_surface_conformance.rs`.
 4. **A2-R4 — `FACT-HOME-WIKI` (MED, M3).** Require the home document's wiki to
    equal `wikiId`; update the ER-01W/§14.8 contract; test same-wiki accept and
    cross-wiki refusal.
@@ -1005,26 +898,9 @@ will revisit the document/registry commit paths, not gate these rules):
 | **H2** — annotations orphaned by a document delete/rewrite | **A. Cascade**: annotations follow their home document (delete/rewrite remove them), with immediate status revalidation | **IN FORCE — landed by R1/R2** (`fix/a2-integrity`: the delete removes every annotation whose identity lives in `D` in the same transaction; the rewrite prunes exactly the vanished identities and keeps the survivors; a dirty flag revalidates on the next validity read) |
 | **H3** — a rewrite dangling a committed fact's citations/home | **A. Refuse**: `updateDocument` refuses (`DocumentInUse`/409) when a committed fact's citation **or home** is among the removed nodes; the fact update route is the remedy | **IN FORCE — landed by R1/R2** (`update_document` gates on every committed `:Fact`, cross-wiki citations included, before any deletion in its own transaction; the fact update re-points a citation first, and a home-vanishing fact is retired with the delete route) |
 | **H1** — a required-property declaration locking the write path | validate-first (400 when existing instances cannot satisfy it) + immediate status revalidation (no choice was offered; it is the R1 rule) | **IN FORCE — landed by R1/R2** (default-less `required:true` over existing instances is refused 400 with the identities and no version bump; a supplied default is materialized on those rows in the declaration transaction; property declarations and migrations revalidate inline, while type/constraint/tombstone declarations and data writes set the dirty flag) |
+| **M1/M2/L5/L6** — the shared-label residual, the survivor backstop, the legacy-name dead end and the untyped log | **A1b**: entity-scope the annotation label and migrate; reconcile the surviving entity's native constraint; reconcile a pre-A1 name at open and on an identical redeclaration; identify the type in the version log and log the owner rename | **IN FORCE — landed by B1** (`feat/ontology-entity-labels`, 2026-12-18: `Ont_node_<type>`/`Ont_rel_<type>`, the open-time `labelScope` migration (2 → 3), the L5/L6 reconciliations; the four-cell and survivor tests are in `tests/ontology_surface_conformance.rs`) |
 
-The rest of the order (R3 A1b entity-scoped labels; R4 fact home wiki; R5
-response atomicity; R6 wire conformance; R7 edge hardening; R8 blind+PBT) remains
-as recommended in §5, scheduled as future updates. The findings are not
-withdrawn; the report stays the record.
-
-**B2 LANDING (2026-12-18, `feat/fact-write-hardening`).** Four findings are now
-**CLOSED**: **M3** (`A2-R4` home wiki), **M4** (`A2-R5` response atomicity),
-**L1** and **L9** (the two `A2-R7` halves). Each finding above carries its dated
-closure block; R7's remaining halves (**L2** the `u64::MAX` page and **L8** the
-annotator bench) and **R3/R6/R8** stay as recommended. No new route, error code
-or census row moved.
-
-**B3–B4 LANDING (2026-12-18, `feat/a2-low-sweep`).** The remaining LOW findings
-are **CLOSED**: **L2** (the total `u64::MAX` instance page, with the sibling
-paged reads pinned), **L3** (`doc_in_use` in §14.9, dated), **L4** (the ER-01W
-`not_found` correction, dated), **L7** (the instance-write lock, four concurrency
-cells, §3.4 corrected to the idempotent outcome) and **L8** (the boot validator
-batched after an 18.5-minute 10k measurement; 1k/10k deltas now 0.17 s / 2.17 s,
-against a stated 250 ms / 5 s budget). **R3/A1b + L5 + L6 are landed by B1**
-(`c01bf55`, `feat/ontology-entity-labels`, unmerged here) and **R6's remaining
-docs half is the B3 corrections**; **R8** (the blind set + property register over
-§3.2) stays future. No new route, error code, wire byte or census row moved.
+The rest of the order (R4 fact home wiki; R5 response atomicity; R6 wire
+conformance; R7 edge hardening; R8 blind+PBT) remains as recommended in §5,
+scheduled as future updates. The findings are not withdrawn; the report stays the
+record.

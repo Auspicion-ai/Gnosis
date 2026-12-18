@@ -13,10 +13,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use crate::ontology::{
     annotation_label, compile_constraint_cypher, constraint_content_hash, constraint_name,
     is_reserved_property_name, is_reserved_type_name, legacy_constraint_name,
-    normalize_property_value, property_content_hash, validate_property_name,
-    OntologyConstraintDeclaration, OntologyConstraintDrop, OntologyConstraintDropOutcome,
-    OntologyConstraintKind, OntologyEntity, OntologyIdentity, OntologyInstance,
-    OntologyIntegrityReport, OntologyMigrationKind, OntologyMigrationRecord,
+    normalize_property_value, parse_annotation_label, property_content_hash,
+    validate_property_name, OntologyConstraintDeclaration, OntologyConstraintDrop,
+    OntologyConstraintDropOutcome, OntologyConstraintKind, OntologyConstraintRename,
+    OntologyEntity, OntologyIdentity, OntologyInstance, OntologyIntegrityReport,
+    OntologyMigrationKind, OntologyMigrationLabelScope, OntologyMigrationRecord,
     OntologyMigrationRemovals, OntologyMigrationRename, OntologyOrphan,
     OntologyPropertyDeclaration, OntologyStatus, OntologyTypeDeclaration, OntologyValueType,
     OntologyVersionEntry, REGISTRY_CONSTRAINTS_FIELD, REGISTRY_MIGRATIONS_FIELD,
@@ -441,6 +442,47 @@ fn bound_log<T>(entries: &mut Vec<T>) {
     }
 }
 
+/// Write the constraint registry (its declarations, the version log and the
+/// owning `ontologyVersion`) in the caller's transaction. One helper for the
+/// new-declaration tail and the L5 name-reconciliation branch, so the two
+/// cannot serialize a different record shape.
+fn write_constraint_registry(
+    engine: &RelateEngine,
+    c: &mut relate::Connection,
+    next: u64,
+    constraints: &[OntologyConstraintDeclaration],
+    versions: &[OntologyVersionEntry],
+) -> SpikeResult<()> {
+    let constraints_json = serde_json::to_string(constraints).map_err(|e| {
+        SpikeError::Relate(relate::Error::Semantic(format!(
+            "the ontology constraint declarations do not serialize: {e}"
+        )))
+    })?;
+    let versions_json = serde_json::to_string(versions).map_err(|e| {
+        SpikeError::Relate(relate::Error::Semantic(format!(
+            "the ontology version log does not serialize: {e}"
+        )))
+    })?;
+    let mut w = BTreeMap::new();
+    w.insert(
+        "name".to_string(),
+        Value::String(crate::ontology::REGISTRY_META_NAME.into()),
+    );
+    w.insert("version".to_string(), Value::Int(next as i64));
+    w.insert(
+        "constraints".to_string(),
+        Value::String(constraints_json.into()),
+    );
+    w.insert("versions".to_string(), Value::String(versions_json.into()));
+    engine.write(
+        c,
+        "MATCH (m:Meta {name: $name}) \
+         SET m.version = $version, m.constraints = $constraints, m.versions = $versions",
+        w,
+    )?;
+    Ok(())
+}
+
 /// Replace the in-memory declaration/version caches atomically-enough for the
 /// read surface (declarations are serialized by `ontology_lock`).
 #[allow(clippy::too_many_arguments)]
@@ -545,6 +587,12 @@ impl RelateStore {
         // served, so a durable reopen keeps the version and a corrupt registry
         // refuses the open (spec §6.4).
         store.load_ontology_registry()?;
+        // B1 §6.3 — the open-time label-scope migration runs after the registry
+        // is loaded (it reads the declarations/recorded format) and before the
+        // boot validator (which expects only entity-scoped labels). It is
+        // idempotent: a store already at format 3 is a no-op, and a failed
+        // migration rolls back and refuses the open (fail closed).
+        store.migrate_legacy_annotation_labels()?;
         // O5 §6.4: validate the loaded registry against the graph. A data
         // inconsistency opens **Degraded** with `valid:false` (declarations stay
         // allowed as the repair path; instance writes refuse 503); a registry
@@ -676,6 +724,353 @@ impl RelateStore {
             versions,
         );
         Ok(())
+    }
+
+    /// B1 §6.3/§6.4 — the **open-time label-scope migration**: re-label a
+    /// pre-B1 store's shared `:Ont_<type>` annotation rows to the entity-scoped
+    /// `:Ont_node_<type>` / `:Ont_rel_<type>` labels (using each row's `entity`
+    /// discriminator), drop the native constraints compiled on the old shared
+    /// label, recreate them on the entity-scoped labels, and reconcile a
+    /// pre-A1 declaration's served constraint name (L5). One relate
+    /// transaction: a failure rolls back and refuses the open (fail closed).
+    ///
+    /// Idempotency: a store already at [`REGISTRY_SCHEMA_VERSION_MIGRATED`] is a
+    /// no-op. A store below it advances once and appends one dated
+    /// `{kind:"labelScope", …}` migration record — with zero counts when there
+    /// was nothing legacy to move, so the format move is stated, not hidden.
+    /// A recorded format the loader could not read (the §6.4 data inconsistency)
+    /// is never touched.
+    fn migrate_legacy_annotation_labels(&self) -> SpikeResult<()> {
+        // An unreadable/unsupported registry is the §6.4 data inconsistency;
+        // leave it for the read surface and never rewrite it.
+        {
+            let errors = match self.ontology_errors.lock() {
+                Ok(guard) => guard.clone(),
+                Err(poisoned) => poisoned.into_inner().clone(),
+            };
+            if !errors.is_empty() {
+                return Ok(());
+            }
+        }
+        if self
+            .ontology_schema_version
+            .load(std::sync::atomic::Ordering::Acquire)
+            >= REGISTRY_SCHEMA_VERSION_MIGRATED
+        {
+            return Ok(());
+        }
+        let _guard = match self.ontology_lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let mut c = self.engine.connection()?;
+        c.begin()?;
+        let outcome = (|| -> SpikeResult<Option<OntologyMigrationPlan>> {
+            let mut p = BTreeMap::new();
+            p.insert(
+                "name".to_string(),
+                Value::String(crate::ontology::REGISTRY_META_NAME.into()),
+            );
+            let r = self.engine.write(
+                &mut c,
+                "MATCH (m:Meta {name: $name}) \
+                 RETURN m.version AS version, m.registry_schema_version AS rsv, \
+                        m.types AS types, m.properties AS properties, \
+                        m.constraints AS constraints, m.versions AS versions, \
+                        m.migrations AS migrations",
+                p,
+            )?;
+            let row = r.rows.first().ok_or_else(|| {
+                SpikeError::Relate(relate::Error::Semantic(
+                    "the ontology registry metadata node is missing".into(),
+                ))
+            })?;
+            let current_version = as_i64(&row[0])
+                .filter(|v| *v >= 0)
+                .map(|v| v as u64)
+                .ok_or_else(|| {
+                    SpikeError::Relate(relate::Error::Semantic(
+                        "the ontology registry version is unreadable".into(),
+                    ))
+                })?;
+            let schema_from = as_i64(&row[1])
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(|| {
+                    SpikeError::Relate(relate::Error::Semantic(
+                        "the ontology registry schema version is unreadable".into(),
+                    ))
+                })?;
+            // Another writer (or a previous open) already moved the format.
+            if schema_from >= REGISTRY_SCHEMA_VERSION_MIGRATED {
+                return Ok(None);
+            }
+            let types: Vec<OntologyTypeDeclaration> =
+                parse_registry_json_array(as_str(&row[2]).as_deref(), REGISTRY_TYPES_FIELD)?;
+            let properties: Vec<OntologyPropertyDeclaration> =
+                parse_registry_json_array(as_str(&row[3]).as_deref(), REGISTRY_PROPERTIES_FIELD)?;
+            let mut constraints: Vec<OntologyConstraintDeclaration> =
+                parse_registry_json_array(as_str(&row[4]).as_deref(), REGISTRY_CONSTRAINTS_FIELD)?;
+            let mut versions: Vec<OntologyVersionEntry> =
+                parse_registry_json_array(as_str(&row[5]).as_deref(), REGISTRY_VERSIONS_FIELD)?;
+            let mut migrations: Vec<OntologyMigrationRecord> =
+                parse_registry_json_array(as_str(&row[6]).as_deref(), REGISTRY_MIGRATIONS_FIELD)?;
+
+            // (1) find the legacy shared labels actually present, and move each
+            // label's rows by the row's own `entity` discriminator. Only a
+            // grammar-valid type suffix is interpolated; anything else is left
+            // for the validator to report (never injected).
+            let labels = self.engine.write(
+                &mut c,
+                "CALL db.labels() YIELD label RETURN label",
+                BTreeMap::new(),
+            )?;
+            let mut legacy_labels: Vec<String> = labels
+                .rows
+                .iter()
+                .filter_map(|row| as_str(&row[0]))
+                .filter(|label| {
+                    label.starts_with("Ont_") && parse_annotation_label(label).is_none()
+                })
+                .collect();
+            legacy_labels.sort();
+            legacy_labels.dedup();
+            let mut moved: u64 = 0;
+            for label in &legacy_labels {
+                let Some(type_name) = label.strip_prefix("Ont_") else {
+                    continue;
+                };
+                if crate::ontology::validate_type_name(type_name).is_err() {
+                    continue;
+                }
+                // The entities present under the legacy label (a row without a
+                // readable discriminator is left for the validator).
+                let entity_rows = self.engine.write(
+                    &mut c,
+                    &format!("MATCH (v:{label}) RETURN DISTINCT v.entity AS entity"),
+                    BTreeMap::new(),
+                )?;
+                let mut entities: Vec<OntologyEntity> = entity_rows
+                    .rows
+                    .iter()
+                    .filter_map(|row| as_str(&row[0]))
+                    .filter_map(|token| OntologyEntity::from_wire(&token))
+                    .collect();
+                entities.sort_by_key(|entity| entity.as_str());
+                entities.dedup();
+                for entity in entities {
+                    let target = annotation_label(entity, type_name);
+                    let mut move_params = BTreeMap::new();
+                    move_params.insert("entity".to_string(), Value::String(entity.as_str().into()));
+                    let moved_rows = self
+                        .engine
+                        .write(
+                            &mut c,
+                            &format!(
+                                "MATCH (v:{label}) WHERE v.entity = $entity \
+                                 SET v:{target} REMOVE v:{label} RETURN count(v) AS moved"
+                            ),
+                            move_params,
+                        )
+                        .map_err(map_constraint_write_error)?;
+                    moved += moved_rows
+                        .rows
+                        .first()
+                        .and_then(|row| as_i64(&row[0]))
+                        .unwrap_or(0)
+                        .max(0) as u64;
+                }
+            }
+
+            // (2) drop every native constraint compiled on the old shared label,
+            // then ensure the entity-scoped form. A legacy name is dropped once
+            // even when two declarations shared it; an inert policy refusal is
+            // recorded honestly (the old label is empty, so it cannot enforce
+            // the new rows either way).
+            let mut native_constraints: Vec<OntologyConstraintDrop> = Vec::new();
+            let mut dropped: HashSet<String> = HashSet::new();
+            let mut recreated: Vec<String> = Vec::new();
+            let mut reconciled: Vec<OntologyConstraintRename> = Vec::new();
+            let mut next = current_version;
+            let at = now();
+            for declaration in &mut constraints {
+                let scoped = constraint_name(
+                    declaration.entity,
+                    &declaration.type_name,
+                    &declaration.property,
+                    declaration.kind,
+                );
+                let legacy = legacy_constraint_name(
+                    &declaration.type_name,
+                    &declaration.property,
+                    declaration.kind,
+                );
+                if legacy != scoped
+                    && !dropped.contains(&legacy)
+                    && self.native_constraint_present(&mut c, &legacy)?
+                {
+                    let drop = self.drop_compiled_constraint(&mut c, &legacy)?;
+                    dropped.insert(legacy);
+                    native_constraints.push(drop);
+                }
+                c.query(&compile_constraint_cypher(
+                    declaration.entity,
+                    &declaration.type_name,
+                    &declaration.property,
+                    declaration.kind,
+                ))
+                .map_err(map_constraint_declaration_error)?;
+                recreated.push(scoped.clone());
+                if declaration.name != scoped {
+                    // L5 — reconcile the served name even when the declaration
+                    // was never re-declared, and log it (L6) under the new name.
+                    let from_name = declaration.name.clone();
+                    declaration.name = scoped.clone();
+                    next = next.saturating_add(1);
+                    versions.push(OntologyVersionEntry {
+                        version: next,
+                        op: "add".to_string(),
+                        entity: declaration.entity,
+                        name: scoped.clone(),
+                        type_name: Some(declaration.type_name.clone()),
+                        property: Some(declaration.property.clone()),
+                        kind: Some(declaration.kind.as_str().to_string()),
+                        at: at.clone(),
+                        content_hash: declaration.content_hash.clone(),
+                    });
+                    reconciled.push(OntologyConstraintRename {
+                        from: from_name,
+                        to: scoped,
+                        entity: declaration.entity,
+                        type_name: declaration.type_name.clone(),
+                        property: declaration.property.clone(),
+                        kind: declaration.kind,
+                    });
+                }
+            }
+            bound_log(&mut versions);
+
+            // (3) advance the format once and append the dated record. No
+            // legacy data is still a recorded move: the store's format moved.
+            let schema_to = schema_from.max(REGISTRY_SCHEMA_VERSION_MIGRATED);
+            migrations.push(OntologyMigrationRecord {
+                kind: OntologyMigrationKind::LabelScope,
+                at,
+                version: next,
+                schema_version_from: schema_from,
+                schema_version_to: schema_to,
+                removed: None,
+                renamed: None,
+                label_scope: Some(OntologyMigrationLabelScope {
+                    legacy_labels,
+                    moved,
+                    native_constraints,
+                    recreated,
+                    reconciled,
+                }),
+            });
+            bound_log(&mut migrations);
+
+            let types_json = serde_json::to_string(&types).map_err(|e| {
+                SpikeError::Relate(relate::Error::Semantic(format!(
+                    "the ontology declarations do not serialize: {e}"
+                )))
+            })?;
+            let properties_json = serde_json::to_string(&properties).map_err(|e| {
+                SpikeError::Relate(relate::Error::Semantic(format!(
+                    "the ontology property declarations do not serialize: {e}"
+                )))
+            })?;
+            let constraints_json = serde_json::to_string(&constraints).map_err(|e| {
+                SpikeError::Relate(relate::Error::Semantic(format!(
+                    "the ontology constraint declarations do not serialize: {e}"
+                )))
+            })?;
+            let versions_json = serde_json::to_string(&versions).map_err(|e| {
+                SpikeError::Relate(relate::Error::Semantic(format!(
+                    "the ontology version log does not serialize: {e}"
+                )))
+            })?;
+            let migrations_json = serde_json::to_string(&migrations).map_err(|e| {
+                SpikeError::Relate(relate::Error::Semantic(format!(
+                    "the ontology migration log does not serialize: {e}"
+                )))
+            })?;
+            let mut w = BTreeMap::new();
+            w.insert(
+                "name".to_string(),
+                Value::String(crate::ontology::REGISTRY_META_NAME.into()),
+            );
+            w.insert("version".to_string(), Value::Int(next as i64));
+            w.insert(
+                "registry_schema_version".to_string(),
+                Value::Int(i64::from(schema_to)),
+            );
+            w.insert("types".to_string(), Value::String(types_json.into()));
+            w.insert(
+                "properties".to_string(),
+                Value::String(properties_json.into()),
+            );
+            w.insert(
+                "constraints".to_string(),
+                Value::String(constraints_json.into()),
+            );
+            w.insert("versions".to_string(), Value::String(versions_json.into()));
+            w.insert(
+                "migrations".to_string(),
+                Value::String(migrations_json.into()),
+            );
+            self.engine.write(
+                &mut c,
+                "MATCH (m:Meta {name: $name}) \
+                 SET m.version = $version, m.registry_schema_version = $registry_schema_version, \
+                     m.types = $types, m.properties = $properties, \
+                     m.constraints = $constraints, m.versions = $versions, \
+                     m.migrations = $migrations",
+                w,
+            )?;
+            Ok(Some(OntologyMigrationPlan {
+                next_version: next,
+                schema_version: schema_to,
+                types,
+                properties,
+                constraints,
+                versions,
+                migrations,
+            }))
+        })();
+        match outcome {
+            Ok(Some(plan)) => {
+                let bookmark = self.commit(&mut c)?;
+                self.engine.record_bookmark(bookmark);
+                self.ontology_version
+                    .store(plan.next_version, std::sync::atomic::Ordering::Release);
+                self.ontology_schema_version
+                    .store(plan.schema_version, std::sync::atomic::Ordering::Release);
+                match self.ontology_migrations.lock() {
+                    Ok(mut slot) => *slot = plan.migrations,
+                    Err(poisoned) => *poisoned.into_inner() = plan.migrations,
+                }
+                replace_ontology_caches(
+                    &self.ontology_types,
+                    &self.ontology_properties,
+                    &self.ontology_constraints,
+                    &self.ontology_versions,
+                    plan.types,
+                    plan.properties,
+                    plan.constraints,
+                    plan.versions,
+                );
+                Ok(())
+            }
+            Ok(None) => {
+                let _ = c.rollback();
+                Ok(())
+            }
+            Err(e) => {
+                let _ = c.rollback();
+                Err(e)
+            }
+        }
     }
 
     /// O1/O2 — the ontology read surface (`GET /ontology`, spec §3.1): the
@@ -868,6 +1263,9 @@ impl RelateStore {
                 op: "add".to_string(),
                 entity,
                 name: name.to_string(),
+                type_name: Some(name.to_string()),
+                property: None,
+                kind: None,
                 at,
                 content_hash: content_hash.to_string(),
             });
@@ -1113,7 +1511,7 @@ impl RelateStore {
             // materializes the default on those same rows **inside this
             // transaction**, so "required means present" stays true.
             if required {
-                let label = annotation_label(type_name);
+                let label = annotation_label(entity, type_name);
                 match default.as_ref() {
                     None => {
                         let offenders = self
@@ -1165,6 +1563,9 @@ impl RelateStore {
                 op: "add".to_string(),
                 entity,
                 name: name.to_string(),
+                type_name: Some(type_name.to_string()),
+                property: None,
+                kind: None,
                 at,
                 content_hash: content_hash.to_string(),
             });
@@ -1360,23 +1761,65 @@ impl RelateStore {
             // relationship type of the same name occupy two distinct names.
             let compiled_name = constraint_name(entity, type_name, property, kind);
             let legacy_name = legacy_constraint_name(type_name, property, kind);
-            if let Some(existing) = constraints
-                .iter()
-                .find(|d| {
-                    d.entity == entity
-                        && d.type_name == type_name
-                        && d.property == property
-                        && d.kind == kind
-                })
-                .cloned()
-            {
-                return if existing.content_hash == content_hash {
-                    Ok(ConstraintPlan::Unchanged {
+            // L5 — a content-identical redeclaration is normally the read-only
+            // no-op, but a pre-A1 store's served name may still be the
+            // type-scoped `ont_<type>_…`. Reconcile that name here too (not only
+            // when the *other* entity's declaration triggers the legacy block
+            // below): drop the legacy native form, create the entity-scoped one,
+            // and record the name change as an `add` entry at a fresh version.
+            let renamed_existing: Option<usize> = constraints.iter().position(|d| {
+                d.entity == entity
+                    && d.type_name == type_name
+                    && d.property == property
+                    && d.kind == kind
+            });
+            if let Some(index) = renamed_existing {
+                let existing = constraints[index].clone();
+                if existing.content_hash != content_hash {
+                    return Err(SpikeError::Store(StoreError::ConflictError));
+                }
+                if existing.name == compiled_name {
+                    return Ok(ConstraintPlan::Unchanged {
                         declaration: existing,
-                    })
-                } else {
-                    Err(SpikeError::Store(StoreError::ConflictError))
-                };
+                    });
+                }
+                if self.native_constraint_present(&mut c, &existing.name)? {
+                    match self
+                        .drop_compiled_constraint(&mut c, &existing.name)?
+                        .outcome
+                    {
+                        OntologyConstraintDropOutcome::Dropped => {}
+                        OntologyConstraintDropOutcome::Inert => {
+                            return Err(SpikeError::Store(StoreError::ConflictError))
+                        }
+                    }
+                }
+                c.query(&compile_constraint_cypher(
+                    entity, type_name, property, kind,
+                ))
+                .map_err(map_constraint_declaration_error)?;
+                let next = current_version.saturating_add(1);
+                let at = now();
+                constraints[index].name = compiled_name.clone();
+                versions.push(OntologyVersionEntry {
+                    version: next,
+                    op: "add".to_string(),
+                    entity,
+                    name: compiled_name.clone(),
+                    type_name: Some(type_name.to_string()),
+                    property: Some(property.to_string()),
+                    kind: Some(kind.as_str().to_string()),
+                    at,
+                    content_hash: content_hash.clone(),
+                });
+                bound_log(&mut versions);
+                write_constraint_registry(&self.engine, &mut c, next, &constraints, &versions)?;
+                return Ok(ConstraintPlan::Applied {
+                    declaration: constraints[index].clone(),
+                    next_version: next,
+                    constraints,
+                    versions,
+                });
             }
             // The compiled name is deterministic; an existing declaration that
             // owns the same name with a different natural key is a conflict
@@ -1398,6 +1841,7 @@ impl RelateStore {
             // enforced rule (label, property, kind) is unchanged, so no format
             // bump and no migration record is owed; the declaration's `add`
             // version entry records the new name.
+            let mut owner_reconciled: Option<usize> = None;
             if legacy_name != compiled_name
                 && self.native_constraint_present(&mut c, &legacy_name)?
             {
@@ -1428,13 +1872,32 @@ impl RelateStore {
                     c.query(&reconciled_cypher)
                         .map_err(map_constraint_declaration_error)?;
                     constraints[index].name = reconciled_name;
+                    owner_reconciled = Some(index);
                 }
             }
-            self.validate_constraint_against_existing(&mut c, type_name, property, kind)?;
+            self.validate_constraint_against_existing(&mut c, entity, type_name, property, kind)?;
             let cypher = compile_constraint_cypher(entity, type_name, property, kind);
             c.query(&cypher).map_err(map_constraint_declaration_error)?;
-            let next = current_version.saturating_add(1);
+            let mut next = current_version.saturating_add(1);
             let at = now();
+            // L6 — the owner rename is logged at its own version (the log and
+            // the registry never diverge), then the caller's new declaration
+            // lands at the next version.
+            if let Some(index) = owner_reconciled {
+                let owner = &constraints[index];
+                versions.push(OntologyVersionEntry {
+                    version: next,
+                    op: "add".to_string(),
+                    entity: owner.entity,
+                    name: owner.name.clone(),
+                    type_name: Some(owner.type_name.clone()),
+                    property: Some(owner.property.clone()),
+                    kind: Some(owner.kind.as_str().to_string()),
+                    at: at.clone(),
+                    content_hash: owner.content_hash.clone(),
+                });
+                next = next.saturating_add(1);
+            }
             let declaration = OntologyConstraintDeclaration {
                 entity,
                 type_name: type_name.to_string(),
@@ -1451,37 +1914,14 @@ impl RelateStore {
                 op: "add".to_string(),
                 entity,
                 name: compiled_name.clone(),
+                type_name: Some(type_name.to_string()),
+                property: Some(property.to_string()),
+                kind: Some(kind.as_str().to_string()),
                 at,
                 content_hash,
             });
             bound_log(&mut versions);
-            let constraints_json = serde_json::to_string(&constraints).map_err(|e| {
-                SpikeError::Relate(relate::Error::Semantic(format!(
-                    "the ontology constraint declarations do not serialize: {e}"
-                )))
-            })?;
-            let versions_json = serde_json::to_string(&versions).map_err(|e| {
-                SpikeError::Relate(relate::Error::Semantic(format!(
-                    "the ontology version log does not serialize: {e}"
-                )))
-            })?;
-            let mut w = BTreeMap::new();
-            w.insert(
-                "name".to_string(),
-                Value::String(crate::ontology::REGISTRY_META_NAME.into()),
-            );
-            w.insert("version".to_string(), Value::Int(next as i64));
-            w.insert(
-                "constraints".to_string(),
-                Value::String(constraints_json.into()),
-            );
-            w.insert("versions".to_string(), Value::String(versions_json.into()));
-            self.engine.write(
-                &mut c,
-                "MATCH (m:Meta {name: $name}) \
-                 SET m.version = $version, m.constraints = $constraints, m.versions = $versions",
-                w,
-            )?;
+            write_constraint_registry(&self.engine, &mut c, next, &constraints, &versions)?;
             Ok(ConstraintPlan::Applied {
                 declaration,
                 next_version: next,
@@ -1610,6 +2050,9 @@ impl RelateStore {
                 op: "tombstone".to_string(),
                 entity,
                 name: name.to_string(),
+                type_name: Some(name.to_string()),
+                property: None,
+                kind: None,
                 at: now(),
                 content_hash: types[index].content_hash.clone(),
             });
@@ -1772,7 +2215,7 @@ impl RelateStore {
                 })?;
             // Refuse while any instance of THIS entity exists: the shared
             // annotation label may also carry the other entity's instances.
-            let label = annotation_label(name);
+            let label = annotation_label(entity, name);
             let mut count_params = BTreeMap::new();
             count_params.insert("entity".to_string(), Value::String(entity.as_str().into()));
             let counts = self.engine.write(
@@ -1822,19 +2265,19 @@ impl RelateStore {
                 op: "tombstone".to_string(),
                 entity,
                 name: name.to_string(),
+                type_name: Some(name.to_string()),
+                property: None,
+                kind: None,
                 at: at.clone(),
                 content_hash: removed_type.content_hash.clone(),
             });
             bound_log(&mut versions);
-            // (c) the format moves to the migration generation, capped at what
-            // this build reads (§6.1): a store already at the cap records
-            // `2 → 2`, because the record shape it already carries is the one
-            // this migration writes.
-            let schema_to = if schema_from < REGISTRY_SCHEMA_VERSION_MIGRATED {
-                schema_from.saturating_add(1)
-            } else {
-                schema_from
-            };
+            // (c) the format moves to this build's migration generation (§6.1,
+            // B1): a store below it jumps to 3 because the code that performs
+            // the migration already writes the entity-scoped label/record shape;
+            // a store already at the cap records `3 → 3` and no new format is
+            // minted.
+            let schema_to = schema_from.max(REGISTRY_SCHEMA_VERSION_MIGRATED);
             migrations.push(OntologyMigrationRecord {
                 kind: OntologyMigrationKind::HardRemove,
                 at,
@@ -1848,6 +2291,7 @@ impl RelateStore {
                     native_constraints,
                 }),
                 renamed: None,
+                label_scope: None,
             });
             bound_log(&mut migrations);
             let types_json = serde_json::to_string(&types).map_err(|e| {
@@ -2136,8 +2580,8 @@ impl RelateStore {
                 .filter(|d| d.entity == entity && d.type_name == to)
                 .cloned()
                 .collect();
-            let label_from = annotation_label(from);
-            let label_to = annotation_label(to);
+            let label_from = annotation_label(entity, from);
+            let label_to = annotation_label(entity, to);
 
             // (1a) every stored column of `:Ont_<from>` must be declared on `to`
             // with the same value type — measured from the rows themselves, not
@@ -2400,17 +2844,18 @@ impl RelateStore {
                 op: "tombstone".to_string(),
                 entity,
                 name: from.to_string(),
+                type_name: Some(from.to_string()),
+                property: None,
+                kind: None,
                 at: at.clone(),
                 content_hash: removed_type.content_hash.clone(),
             });
             bound_log(&mut versions);
 
-            // (5) the format and the durable record.
-            let schema_to = if schema_from < REGISTRY_SCHEMA_VERSION_MIGRATED {
-                schema_from.saturating_add(1)
-            } else {
-                schema_from
-            };
+            // (5) the format and the durable record. A store below this build's
+            // generation jumps to 3 (the entity-scoped label/record shape is
+            // already written by this code); a store at the cap records `3 → 3`.
+            let schema_to = schema_from.max(REGISTRY_SCHEMA_VERSION_MIGRATED);
             migrations.push(OntologyMigrationRecord {
                 kind: OntologyMigrationKind::Rename,
                 at,
@@ -2424,6 +2869,7 @@ impl RelateStore {
                     moved,
                     native_constraints,
                 }),
+                label_scope: None,
             });
             bound_log(&mut migrations);
             let types_json = serde_json::to_string(&types).map_err(|e| {
@@ -2653,15 +3099,18 @@ impl RelateStore {
     /// constraint. `exists`/`key` refuse (400) when an existing annotation
     /// lacks the property, listing the offending identities; `unique`/`key`
     /// refuse (400) when existing non-null values already collide. The check is
-    /// label-scoped because the compiled constraint is.
+    /// label-scoped because the compiled constraint is, and the label is
+    /// entity-scoped (B1), so a node declaration never validates against the
+    /// relationship type's rows.
     fn validate_constraint_against_existing(
         &self,
         c: &mut relate::Connection,
+        entity: OntologyEntity,
         type_name: &str,
         property: &str,
         kind: OntologyConstraintKind,
     ) -> SpikeResult<()> {
-        let label = annotation_label(type_name);
+        let label = annotation_label(entity, type_name);
         if kind.requires_presence() {
             let query = format!(
                 "MATCH (v:{label}) WHERE v.{property} IS NULL \
@@ -2848,7 +3297,7 @@ impl RelateStore {
         // write path does not move when that unit lands.
         self.check_ontology_constraints(entity, type_name, identity, &materialized)?;
 
-        let label = annotation_label(type_name);
+        let label = annotation_label(entity, type_name);
         let mut params = BTreeMap::new();
         let mut sets: Vec<String> = Vec::new();
         let mut removes: Vec<String> = Vec::new();
@@ -3018,7 +3467,14 @@ impl RelateStore {
         let mut names: Vec<String> = declarations.iter().map(|d| d.name.clone()).collect();
         names.sort();
         names.dedup();
-        let label = annotation_label(type_name);
+        // B1: the label is entity-scoped, so a same-named node+relationship pair
+        // occupies two labels. The read keeps its type-only signature (the wire
+        // `type` param is not entity-scoped) by matching either label and using
+        // the row's `entity` discriminator, exactly as before.
+        let labels: Vec<String> = unique
+            .iter()
+            .map(|entity| annotation_label(*entity, type_name))
+            .collect();
         let mut projected: Vec<String> = vec![
             "v.entity AS entity".to_string(),
             "v.doc_id AS doc_id".to_string(),
@@ -3033,8 +3489,21 @@ impl RelateStore {
         for (index, name) in names.iter().enumerate() {
             projected.push(format!("v.{name} AS p{index}"));
         }
-        let mut filters = vec!["v.entity IN $entities".to_string()];
+        let mut filters = vec![
+            "any(l IN labels(v) WHERE l IN $labels)".to_string(),
+            "v.entity IN $entities".to_string(),
+        ];
         let mut params = BTreeMap::new();
+        params.insert(
+            "labels".to_string(),
+            Value::List(
+                labels
+                    .iter()
+                    .map(|label| Value::String(label.as_str().into()))
+                    .collect::<Vec<_>>()
+                    .into(),
+            ),
+        );
         params.insert(
             "entities".to_string(),
             Value::List(
@@ -3057,7 +3526,7 @@ impl RelateStore {
         let mut c = self.engine.connection()?;
         let count_rows = self.engine.write(
             &mut c,
-            &format!("MATCH (v:{label}) WHERE {where_clause} RETURN count(v) AS n"),
+            &format!("MATCH (v) WHERE {where_clause} RETURN count(v) AS n"),
             params.clone(),
         )?;
         let total = count_rows
@@ -3082,7 +3551,7 @@ impl RelateStore {
         );
         page_params.insert("limit".to_string(), Value::Int(page_size as i64));
         let query = format!(
-            "MATCH (v:{label}) WHERE {where_clause} RETURN {} \
+            "MATCH (v) WHERE {where_clause} RETURN {} \
              ORDER BY v.entity, v.doc_id, v.node_id, v.src_doc, v.src_node, \
                       v.tgt_doc, v.tgt_node, v.kind, v.relation_type \
              SKIP $skip LIMIT $limit",
@@ -3140,7 +3609,7 @@ impl RelateStore {
                 continue;
             }
             seen.push((declaration.entity, declaration.name.clone()));
-            let label = annotation_label(&declaration.name);
+            let label = annotation_label(declaration.entity, &declaration.name);
             let mut c = self.engine.connection()?;
             match declaration.entity {
                 OntologyEntity::Node => {
@@ -3228,7 +3697,7 @@ impl RelateStore {
                 "test column names must be lower-case identifiers".into(),
             )));
         }
-        let label = annotation_label(type_name);
+        let label = annotation_label(identity.entity(), type_name);
         let pattern = match identity {
             OntologyIdentity::Node { .. } => "{doc_id: $doc, node_id: $node}",
             OntologyIdentity::Relationship(_) => "{edge_key: $edge_key}",
@@ -3284,7 +3753,7 @@ impl RelateStore {
         if constraints.is_empty() {
             return Ok(());
         }
-        let label = annotation_label(type_name);
+        let label = annotation_label(entity, type_name);
         for constraint in &constraints {
             let value = materialized
                 .iter()
@@ -3330,10 +3799,14 @@ impl RelateStore {
                                 "v.edge_key <> $edge_key"
                             }
                         };
+                        params.insert("entity".to_string(), Value::String(entity.as_str().into()));
                         let mut c = self.engine.connection()?;
+                        // B1: the label is entity-scoped and the discriminator is
+                        // filtered too, so a node write can never be refused by a
+                        // relationship row's value (M1's pre-check leg).
                         let query = format!(
-                            "MATCH (v:{label}) WHERE v.{} = $value AND {identity_filter} \
-                             RETURN count(v) AS n",
+                            "MATCH (v:{label}) WHERE v.entity = $entity AND v.{} = $value \
+                             AND {identity_filter} RETURN count(v) AS n",
                             constraint.property
                         );
                         let r = self.engine.write(&mut c, &query, params)?;
@@ -3462,11 +3935,24 @@ impl RelateStore {
         labels.sort();
         labels.dedup();
         for label in labels {
-            let Some(type_name) = label.strip_prefix("Ont_").map(str::to_string) else {
+            if !label.starts_with("Ont_") {
+                continue;
+            }
+            // B1: the label names its entity (`Ont_node_<type>` /
+            // `Ont_rel_<type>`). The open-time label-scope migration removes
+            // every pre-A1 shared label before this validator runs, so a
+            // remaining unparseable `Ont_*` label is a hand-created orphan and
+            // is reported rather than silently skipped.
+            let Some((label_entity, type_name)) = parse_annotation_label(&label) else {
+                errors.push(format!(
+                    "annotation label {label:?} is not an entity-scoped annotation label"
+                ));
                 continue;
             };
-            let type_declarations: Vec<&OntologyTypeDeclaration> =
-                types.iter().filter(|d| d.name == type_name).collect();
+            let type_declarations: Vec<&OntologyTypeDeclaration> = types
+                .iter()
+                .filter(|d| d.name == type_name && d.entity == label_entity)
+                .collect();
             if type_declarations.is_empty() {
                 errors.push(format!(
                     "annotation label {label:?} has no declared ontology type"
@@ -3475,10 +3961,7 @@ impl RelateStore {
             }
             let mut property_names: Vec<String> = properties
                 .iter()
-                .filter(|p| {
-                    p.type_name == type_name
-                        && type_declarations.iter().any(|t| t.entity == p.entity)
-                })
+                .filter(|p| p.type_name == type_name && p.entity == label_entity)
                 .map(|p| p.name.clone())
                 .collect();
             property_names.sort();
