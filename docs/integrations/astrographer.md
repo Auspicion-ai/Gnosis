@@ -28,6 +28,12 @@ talks to it over IPC/HTTP. A future engine swap is isolated to this seam.
   panel are shell-side).
 - **Consistency (§4.4):** `getConsistencyReport`.
 - **RAG (§4.6.1):** `ragQuery`/`ragStream`/`getEngineStatus`.
+- **Atomic batched writes (§14.10 of the wire contract, landed 2026-12-19):**
+  `POST /batch` — an ordered, atomic batch of the eight allowlisted mutations
+  (documents, facts, annotations, `approveFact`) with per-op tokens, a cursor,
+  preconditions, `dryRun`, and the additive `attestation` block. The shell's
+  implementation guide is **`docs/consumer-batch-guide.md`**; the approval
+  authority stays shell-side (the engine records).
 
 ## Value
 

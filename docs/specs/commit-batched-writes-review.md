@@ -3,6 +3,9 @@
 - **Status:** GATE-1 RECORD — **APPROVE-WITH-CONDITIONS**, 2026-12-18. This record
   authorizes the *shape* and the first **internal** unit (C1+C2, no wire change);
   the wire route (C3), approvals (C4) and the rest await the decisions below.
+  **IN FORCE (2026-12-19): C1–C6 are ALL LANDED** — the gate-1 sentence and each
+  unit's "Not here" tail are the dated records; the landed entries below and the
+  C6 DONE row are the live state.
 - **Update (2026-12-18): C1+C2 ARE LANDED** (branch `feat/batched-writes`, off
   the merged A2 `main` `1d79ee3`; the gate-1 record `d9ebbcc` + the C1–C2 commit).
   No wire route, wire byte, approval, `dryRun`, limit or single-write behavior
@@ -32,6 +35,20 @@
   `revokeApproval`, no `should have` layer** (the future flag stays a flag — a
   fiat approval is a weak basis, §12.2). See §8's C4 entry and
   `engine-wire-contract.md` §14.10's amended clauses.
+- **Update (2026-12-19): C6 IS LANDED** (same branch, `ae37ec2` + the close-out
+  commit). The **standalone consumer guide** is `docs/consumer-batch-guide.md`;
+  the **canonical-contract ask** is `docs/specs/gnosis-batch-surface-ask.md`
+  (the copied `gnosis.md` is **not** edited); the **blind set**
+  `tests/blind_batch_greens.rs` is **27/27 green**; the **executed property
+  layer** `tests/props_batch.rs` is **`P-BW-1`…`P-BW-5`** at caps
+  **20/20/16/12/10 = Σ 78**, seed `0x0A17_0A17_0A17_5EED`, 14.87 s serial.
+  Full suite **1152 / 0 / 3 ⇒ 1184 / 0 / 3** (+32; 76 result lines = 75
+  binaries + doctest); moved **304 / 0 / 1** unchanged; no `src/` byte changed.
+  The blind writer's ambiguity list is reconciled in §8's C6 entry (four
+  settled by clause, three open, one documented non-defect). The **empty
+  `operations`** question is **not decided**: it is an **open user decision**,
+  recorded here in §12.3, in `docs/pending.md` (first) and in the guide. See §8's
+  C6 entry.
 - **Request:** allow a client to submit an ordered batch of existing mutations
   that commits **atomically**, with the validity checks run once on the
   **post-commit state**, so an otherwise-blocking action proceeds iff the batch
@@ -358,8 +375,10 @@ transaction before commit. Single-writer process semantics unchanged.
   clause requires a minimum. The landed route answers it as a `200` no-op
   (`results:[]`, `commitTokens:[]`, `cursor` = prior). The cell pins that
   contract-conforming behaviour and the C5 report records the refusal
-  expectation as an **open contract question** for the user/C6 — it was not
-  silently added to the wire. **Totals:** full suite **1142 / 0 / 3 ⇒ 1152 / 0 /
+  expectation as an **open contract question** for the user — it was not
+  silently added to the wire. **C6 (2026-12-19) does not decide it either:**
+  §12.3 records both candidate rules and their costs, and the guide says not to
+  send an empty batch. **Totals:** full suite **1142 / 0 / 3 ⇒ 1152 / 0 /
   3** (+10; 74 result lines — 73 binaries + the doctest run, serial on the 7 GiB
   box with `CARGO_BUILD_JOBS=1`); moved targets (`scripts/test-relate.sh`, 16)
   **304 / 0 / 1** unchanged; `cargo build` clean · `cargo clippy --all-targets`
@@ -369,8 +388,49 @@ transaction before commit. Single-writer process semantics unchanged.
   rows 33, `ENGINE_ENDPOINTS` 11, the §11 code table 24, `StoreError` 24, the
   closed `kind` set 21 and `BATCH_METHODS` 8. **Not here:** C6 (the standalone
   consumer guide, the canonical `gnosis.md` ask, the blind/PBT extension).
-- **C6:** the wire contract appendix, the consumer guide, the canonical
-  `gnosis.md` ask, the tracker rows, the blind/PBT extension.
+- **C6 — LANDED 2026-12-19.** The **close-out**: the standalone consumer guide
+  (`docs/consumer-batch-guide.md`), the canonical-contract ask
+  (`docs/specs/gnosis-batch-surface-ask.md`; `gnosis.md` not edited), the blind
+  set and the executed property layer, and the tracker/spec reconciliation.
+  **Blind:** `tests/blind_batch_greens.rs` — **27 cells `bb01`–`bb27`, all
+  green**, authored from the contract alone (the test file's header records the
+  sources and the empty-`operations` non-decision). **PBT:**
+  `tests/props_batch.rs` — `P-BW-1` atomicity (20), `P-BW-2` token monotonicity
+  (20), `P-BW-3` dry-run equivalence (16), `P-BW-4` precondition symmetry (12),
+  `P-BW-5` rollback idempotence (10); **Σ caps = 78 ≤ 400**, 5 rows executed,
+  seed `0x0A17_0A17_0A17_5EED`, 14.87 s serial. The batch layer's **Σ 78 is its
+  own per-unit layer and does not join the five-unit `1592` binary ledger**
+  (`400 + 400 + 127 + 355 + 310`; a binary total is a sum of per-unit layers,
+  so this unit owes no `1592` cell). **Census:** the `P-TP-9` probe
+  (`tests/props_a2.rs`) registers `blind_batch_greens.rs` in `EXCLUDED` by name
+  (the post-`A2` file contributes one class-1 site, `rows.len() == 34`), so the
+  pinned **`11 = 4 + 7`** stands (unregistered: `12 = 5 + 7`); `props_batch.rs`
+  contributes no census site. **Totals:** full suite **1152 / 0 / 3 ⇒ 1184 / 0 /
+  3** (+32 = 27 + 5; **76 result lines = 75 binaries + doctest**); moved
+  **304 / 0 / 1** unchanged; `batched_writes` **49** cells unchanged; build
+  clean · clippy no new warnings · fmt exit 0. One lint-only edit in the new
+  property target (an unnecessary `as u64` cast removed; no assertion, cap,
+  seed or case count moved). **No `src/` change; no route, op, revocation,
+  should-have layer or single-write byte moved.**
+  **Ambiguity reconciliation (the blind writer's list).** **(a)** empty
+  `operations` — **open user decision** (§12.3; `bb13` accepts 200 or 400;
+  guide: do not send one). **(b)** a missing `reason` — the landed answer is
+  400 `invalid_envelope` (the required-arg decode rule); a **blank** reason is
+  400 `validation_error` (clause 8); the contract does not name the absent case
+  (open wording). **(c)** request-level refusals are the bare `{code,message}`
+  shape with no `failedOp`/`applied`, while op-level failures are op-indexed —
+  real, stated in the guide, and open as contract wording (clause 5 pins only
+  the op-level shape). **(d)** a malformed op object is 400
+  `invalid_envelope` at its index (clause 1; `bb19`). **(e)** preview equality is
+  over op effects with `updated_at`/`created_at`/`at` stripped (clause 6 +
+  C4b/L8; `bb11`, `P-BW-3`). **(f)** the block's exact keys are the seven of
+  clause 8 / ER-01 §14 (`bb23`). **(g)** `at` is the attestation document's
+  `created_at` (ER-01 §14; `bb23`). **(h)** the fact-read routes are **bin-level
+  by design** — the lib dispatcher is a test seam and the bin serves the two
+  routes (documented in `ontology-facts-blind-report.md` §2); not a defect, no
+  `defects.md` row. **Open decisions:** §12.3 (empty `operations`, first), the
+  absent-`reason` code and the failure-shape asymmetry (wording), and the
+  canonical ask's local-copy choice (user).
 
 ## 9. Risks
 
@@ -484,3 +544,30 @@ claims completeness. An approval therefore **clears the block and leaves the
 completeness signal pending** — exactly this note's rule — and the tests pin the
 note itself and the absence of a completeness field rather than a behavior that
 does not exist.***
+
+### 12.3 Open decision (not decided by C5 or C6): an empty `operations` array
+
+**Status: open user decision — the v1 shape question.** Clause 1 defines
+`operations` as an array; clause 6 bounds it **above** at 100; no clause states
+a minimum. The C5 brief asked for `[]` to be refused, and the landed route
+answers it as a **200 no-op** (`results:[]`, `commitTokens:[]`, `cursor` = the
+prior cursor, `valid:true`); the C5 battery pins that contract-conforming shape.
+`bb13` (C6) intentionally accepts **either** a 200 no-op or a 400 and asserts
+only that nothing is applied. **C6 does not pick.** The two candidate v1 rules,
+with their costs:
+
+- **Rule A — accept `[]` as a 200 no-op (the landed shape).** Cost: one more
+  accepted request shape; a consumer bug that constructs an empty batch
+  silently succeeds with `valid:true`, and the shell must present “nothing was
+  asked” as a successful no-op; the “cursor = prior” reading must be explained.
+  Benefit: no special-casing for a filtered selection that happens to be empty,
+  and no new error path.
+- **Rule B — refuse `[]` with 400 `validation_error`.** Cost: a consumer
+  building a batch from a filtered selection must special-case zero; clause
+  1/6 gains a minimum rule and the refusal code must be pinned; the landed route
+  and `bb13` change, and the C5 cell that pins the no-op is re-derived. Benefit:
+  an empty request is caught as a client mistake, and there is no 200 that does
+  nothing.
+
+**Until the user pins one: do not send an empty batch.** The same statement is
+in `docs/pending.md` (first open item) and in the consumer guide (§9).

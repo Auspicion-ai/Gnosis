@@ -2461,7 +2461,10 @@ Clause 1 defines `operations` as an array and clause 6 bounds it **above** at
 100; no clause requires a minimum, so the landed route answers `[]` with the
 batch no-op `200 {results:[], commitTokens:[], cursor:<prior>, valid:true}` and
 the C5 cell pins that. Whether a batch must carry at least one operation is
-left to the user/C6; this paragraph records the gap without adding a rule.
+left to the **user** as an open v1 shape decision (**C6 does not decide it**;
+both candidate rules and their costs are in `commit-batched-writes-review.md`
+§12.3, `docs/pending.md` and the consumer guide); this paragraph records the gap
+without adding a rule.
 The battery was **mutation-tested** before being trusted: five temporary `src/`
 mutations (the batch locks, the rollback epoch, the `approveFact` effect order,
 the auth layer and `dryRun` purity) each made their cell red and were reverted,
@@ -2469,6 +2472,34 @@ so the ten cells are not vacuous (review §8 C5).
 Census unmoved: allowlist **8**, route **34**, router **31**, paths **30**, AUTH
 **33**, `ENGINE_ENDPOINTS` **11**, code table **24**, `StoreError` **24**,
 kinds **21**.
+
+**C6 (2026-12-19) — the close-out; no clause moved.** The standalone consumer
+guide is **`docs/consumer-batch-guide.md`** (the shell-facing companion to this
+appendix); the canonical-contract ask is
+**`docs/specs/gnosis-batch-surface-ask.md`** (this repo's copied `gnosis.md` is
+**not** edited). The blind set `tests/blind_batch_greens.rs` is **27/27 green**
+and the executed property layer `tests/props_batch.rs` is **`P-BW-1`…`P-BW-5`**
+at caps **20/20/16/12/10 = Σ 78** (seed `0x0A17_0A17_0A17_5EED`). The blind
+writer's ambiguities are reconciled as follows, and **the text below is a
+clarification of the landed surface, not a new rule**: **(a)** an empty
+`operations` remains an **open user decision** (do not send one; §12.3 of the
+review); **(b)** a **blank** `reason` is 400 `validation_error` (clause 8),
+while an **absent** `reason` is a required-arg decode failure — the landed
+answer is **400 `invalid_envelope`** at the op's index; clause 8 does not name
+the absent case (open wording); **(c)** a **request-level** refusal (malformed
+envelope, a limit, a non-object `operations`) is the standard bare
+`{code,message}` shape with **no `failedOp`/`applied`**, while an **op-level**
+failure is the `{failedOp,error,applied}` shape of clause 5 — the asymmetry is
+real and open as contract wording; **(d)** a malformed op object is 400
+`invalid_envelope` at its index (clause 1); **(e)** preview equality (clause 6 /
+C4b/L8) is compared over **op effects** with the engine clock
+`updated_at`/`created_at`/`at` stripped, and a preview id is a would-be id,
+never a durable reference; **(f)** the block's exact key set and **(g)**
+`at == created_at` are those of clause 8 / `er-01-fact-read-surface-review.md`
+§14; **(h)** the two fact-read routes are **bin-served** (the lib dispatcher is
+an internal test seam, documented in `ontology-facts-blind-report.md` §2), not
+a router accident and not a defect. A fiat approval still does **not** satisfy a
+future `should have` requirement (clause 8; review §12.2).
 
 **Consumer guide (the approval's presentation, C4/C4b).** The shell may rely
 on: (a) `results[i].attestation` being **absent** on every unattested fact (the

@@ -532,3 +532,45 @@ beyond the landed three (`POST /graph/facts` and the two lifecycle actions), no
 **Layer (RCA-12):** lib + wire + live-HTTP, all landed; this ask is a
 canonical-contract documentation reconcile only.
 
+## Consumer notice — the batched-writes surface and its guide (filed 2026-12-19, unit `C6`)
+
+**OUTBOUND to the Astrographer shell (a consumer notice, not an engine defect).**
+The engine now serves `POST /batch` (route 34; C1–C6 landed on
+`feat/batched-writes`, `main` untouched, nothing pushed). The shell-facing
+contract is **`docs/consumer-batch-guide.md`** (the standalone companion to
+`engine-wire-contract.md` §14.10): the F2 envelope; the **eight** operations
+and their per-op token meanings (`"0"` for the row-less
+`assignOntologyInstance`; `approveFact`'s token is the fact row); the
+`results`/`commitTokens`/`cursor`/`applied`/`valid` surface; the pre-batch
+precondition rule and the created-in-batch `conflict`; `dryRun` (preview
+equality over op effects with the engine clock stripped, zero tokens, nothing
+written); rollback and `failedOp`; the two failure shapes and the shell's error
+map; the 100-op / 1 MiB limits; and the approval model — **the engine records,
+the shell enforces authority**, the seven-key `attestation` block, supersession,
+the deletability of the attestation document, and the rule that **a fiat
+approval does not satisfy a future `should have` requirement**. **Known shell
+obligations:** acquire and send the Bearer token (§14.5), map the two failure
+shapes, copy any attestation record it must keep, and **do not send an empty
+`operations` array** until the open v1 shape decision is pinned (`pending.md`;
+review §12.3). The engine does not patch the shell's source; this is the
+adoption record.
+
+## Upstream ask — the canonical batched-writes surface (filed 2026-12-19, unit `C6`)
+
+This section is the **upstream ask** recorded in
+`docs/specs/gnosis-batch-surface-ask.md`: the canonical `docs/specs/gnosis.md`
+describes one write per call (§4.1.3) and a citation-grounded fact model
+(§4.3) but has **no** batch/approval surface. The ask requests an **additive
+§4.7** — the ordered atomic batch, deferred pre-state gates + one post-state
+pass, per-op tokens + cursor, pre-batch preconditions, `dryRun`, the 100-op /
+1 MiB limits, the fiat approval (engine records, shell authorizes), and the
+`should have` boundary — plus the §4.3 / §4.4 / §4.6 / §6 cross-references.
+**Owner:** the canonical contract's owner (the Auspicion Suite top-level repo).
+**This repo must NOT edit the canonical copy** — `docs/specs/gnosis.md` is a
+copied contract; this is the ask. The ask must take the AGENTS.md
+proposal-review path (validity ∥ critique → architecture review →
+change-analysis → a passing review plus the user's go-ahead), after which the
+copy is re-landed. Whether to make the minimal additive edit to the local copy
+now is the user's decision (the ask's §5). **No engine route, op, code, kind or
+single-write byte moves with the ask.**
+

@@ -683,7 +683,7 @@ fn scoped_test_files() -> Vec<PathBuf> {
     // falsifiability — a *second* such site appearing inside a pre-`A2` file still
     // fails it — is untouched. `AUTH` asserts the same two invariants in its own
     // register (`P-IM-44`'s route-table check, `P-TP-10`'s closed-set limb).
-    const EXCLUDED: [&str; 9] = [
+    const EXCLUDED: [&str; 10] = [
         "a2_override_routes_conformance.rs",
         "props_a2.rs",
         "blind_a2_override_routes_greens.rs",
@@ -724,6 +724,19 @@ fn scoped_test_files() -> Vec<PathBuf> {
         // `blind_p2_gnosis_server_greens.rs` and `blind_*`'s other targets predate
         // this unit and stay in scope.)
         "blind_ontology_facts_greens.rs",
+        // **C6 (commit-batched writes, 2026-12-19) — the batch blind target joins
+        // the exclusion by NAME, and the pinned `11 = 4 + 7` does NOT move.** The
+        // file is new (it does not exist on `main` or on the pre-`A2` corpus), so
+        // it is a post-`A2` file rather than a member of the set this census
+        // documents. Unregistered it contributes exactly ONE site — the class-1
+        // `rows.len(), 34` in `bb01_route_is_the_single_post_only_batch_row` (its
+        // `paths.len(), 30` line is not a census site: `paths` is not a receiver
+        // name and the line names no class) — and the sweep would read
+        // `12 = 5 + 7` against the pinned `11 = 4 + 7`. Registering it is the
+        // `AUTH`/O1/U5/R8a precedent and weakens nothing: a *second* such site in
+        // a pre-`A2` file still fails this probe. `tests/props_batch.rs` adds no
+        // `route_bijection()`/`ENGINE_ENDPOINTS` count, so it stays in scope.
+        "blind_batch_greens.rs",
     ];
     let dir = repo_root().join("tests");
     let mut files: Vec<PathBuf> = fs::read_dir(&dir)

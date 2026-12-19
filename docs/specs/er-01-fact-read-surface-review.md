@@ -550,3 +550,13 @@ attestation?: { document_id, node_id, reason, authorship, caller, at, replaced }
   fallible post-commit read is added — the M4 rule); a consumer reads the block
   from this read surface. A fiat approval never counts toward a future
   `should have` requirement (§12.2 — not implemented).
+
+**C6 pin (2026-12-19).** The blind set's `bb23`
+(`tests/blind_batch_greens.rs`) pins this section's **exact seven-key block**
+(`document_id`, `node_id`, `reason`, `authorship`, `caller`, `at`, `replaced`)
+end to end against the spawned server, including **`at` == the attestation
+document's `created_at`** and the stored `authorship`/`caller`; `bb24` pins the
+inert-tag rule; `bb25` pins supersession and the surviving audit document. The
+two fact-read routes are **bin-served**; the lib dispatcher is an internal test
+seam (documented in `ontology-facts-blind-report.md` §2), so the read cells use
+the real server. The consumer-facing guide is `docs/consumer-batch-guide.md`.
