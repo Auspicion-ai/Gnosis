@@ -55,6 +55,30 @@ impl ShouldMethod {
     }
 }
 
+/// M4 — §4.1 types `params` as an **object**, and SH-40 reserves
+/// present-and-null for four named fields, `params` not among them. An omitted
+/// `params` therefore decodes to `{}` (the `default`), and an **explicit
+/// `null`** is accepted as `{}` too: `null` is not an authored params map, so
+/// the stored record and its `RuleView` carry `{}` rather than a `null` the
+/// contract's type forbids.
+fn empty_params() -> Value {
+    Value::Object(serde_json::Map::new())
+}
+
+/// The `params` decoder behind M4: absent ⇒ `empty_params()` (the `default`),
+/// explicit `null` ⇒ `{}`, anything else is passed through so the record's
+/// per-kind schema check can refuse it with `400 validation_error` (SH-39).
+fn params_or_empty<'de, D>(deserializer: D) -> Result<Value, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    Ok(match value {
+        Value::Null => empty_params(),
+        other => other,
+    })
+}
+
 /// `declareRule`'s args (§5.2). `caller` and `authorship` are required and
 /// typed outside the `Option`/`default` path, so an absent/wrongly-typed one is
 /// `400 invalid_envelope` (SH-37). `appliesTo`, `params` and `severity` are
@@ -70,7 +94,7 @@ pub struct DeclareRuleArgs {
     #[serde(rename = "appliesTo", default)]
     pub applies_to: Value,
     pub kind: String,
-    #[serde(default)]
+    #[serde(default = "empty_params", deserialize_with = "params_or_empty")]
     pub params: Value,
     #[serde(default)]
     pub severity: Option<String>,

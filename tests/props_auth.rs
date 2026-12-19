@@ -317,8 +317,13 @@ const B_AUTH_TP10: u32 = 55;
 /// **O1/O2 (`ONTOLOGY-SURFACE`, 2026-12-11):** each ontology row adds another
 /// `+2` to the same two terms (`P-IM-44` `51 ⇒ 53 ⇒ 55`, `P-IM-48` `46 ⇒ 48 ⇒
 /// 50`), and the caps they are measured against move with them (see the cap
-/// constants above). The five other terms are unmoved, so the layer's executed
-/// total is `235` against `Σ caps = 396`.
+/// constants above). The five other terms were unmoved **by that unit**, so its
+/// reading was `235` against `Σ caps = 396` — kept as the O1/O2-dated record.
+/// **The two matrix terms then moved again** with `ER-01W` W1 and `ER-02` W3/W4
+/// (the fact create row and the two fact lifecycle rows), so the **in-force**
+/// totals are **`263` / `400`**, re-derived from the literals below rather than
+/// carried forward: `87 + 35 + 8 + 12 + 82 + 26 + 13 = 263` against
+/// `87 + 40 + 33 + 63 + 82 + 40 + 55 = 400`.
 const AUTH_EXECUTED_IM44: u32 = 87;
 const AUTH_EXECUTED_IM45: u32 = 35;
 const AUTH_EXECUTED_IM46: u32 = 8;
@@ -327,22 +332,27 @@ const AUTH_EXECUTED_IM48: u32 = 82;
 const AUTH_EXECUTED_SM12: u32 = 26;
 const AUTH_EXECUTED_TP10: u32 = 13;
 
-/// The layer's executed total (§13.5 item 2's pinned literal):
-/// `55 + 35 + 8 + 12 + 50 + 26 + 13 = 199` (`55 + 35 = 90; + 8 = 98; + 12 = 110;
-/// + 50 = 160; + 26 = 186; + 13 = 199`).
+/// The layer's executed total (§13.5 item 2's pinned literal), re-derived from
+/// the seven row literals above — **not** carried forward from an older sum:
+/// `87 + 35 + 8 + 12 + 82 + 26 + 13 = 263` (`87 + 35 = 122; + 8 = 130;
+/// + 12 = 142; + 82 = 224; + 26 = 250; + 13 = 263`).
 ///
-/// **O1/O2 (`ONTOLOGY-SURFACE`, 2026-12-11):** the two matrix rows each gain
+/// **O1/O2 (`ONTOLOGY-SURFACE`, 2026-12-11):** the two matrix rows each gained
 /// **two** cases per ontology row — their matrices walk every non-exempt row,
-/// and `NON_EXEMPT_ROWS` moves `21 ⇒ 22` (O1's `GET /ontology`) then `22 ⇒ 23`
-/// (O2's `POST /ontology/types`) — so the total moves `191 ⇒ 195 ⇒ 199`
-/// (`+2 +2` each time). The superseded `53 + 35 + 8 + 12 + 48 + 26 + 13 = 195`
-/// reading is kept immediately above as the dated record.
+/// and `NON_EXEMPT_ROWS` moved `21 ⇒ 22` (O1's `GET /ontology`) then `22 ⇒ 23`
+/// (O2's `POST /ontology/types`) — so the total moved `191 ⇒ 195 ⇒ 199` (`+2 +2`
+/// each time). Those readings, and the `235` the O1/O2 prose above quotes, are
+/// the **dated record**: `ER-01W` W1 and `ER-02` W3/W4 later moved `P-IM-44` to
+/// `87` and `P-IM-48` to `82`, which is the `263` in force.
 const AUTH_EXECUTED_TOTAL: u32 = 263;
 
-/// The layer's cap total (§13.2's own arithmetic):
-/// `55 + 40 + 45 + 75 + 50 + 40 + 55 = 360`, `≤ 400`, max `75 ≤ 100`.
-/// **O1/O2** move the two matrix rows' caps `+2` each landing
-/// (`352 ⇒ 356 ⇒ 360`); the previous values are kept as the dated record.
+/// The layer's cap total (§13.2's own arithmetic), re-derived from the seven cap
+/// constants above:
+/// `87 + 40 + 33 + 63 + 82 + 40 + 55 = 400`, `Σ caps = 400`, max `87 ≤ 100`.
+/// **O1/O2** moved the two matrix rows' caps `+2` each landing
+/// (`352 ⇒ 356 ⇒ 360`); the `ER-01W`/`ER-02` rows then moved them to the `87`/
+/// `82` in force, and the older figures are kept as the dated record. **No cap is
+/// moved by this pass** — the prose follows the constants.
 const AUTH_CAP_TOTAL: u32 = 400;
 
 /// The seven `strat:` ids, in the register table's row order (§13.3: pairwise

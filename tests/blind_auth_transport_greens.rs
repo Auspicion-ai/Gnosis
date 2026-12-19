@@ -1418,9 +1418,12 @@ async fn autg17_every_non_exempt_row_is_behind_the_layer() {
     assert_eq!(paged_rows, 2, "§2.5 C5: BOTH paged reads are covered");
 }
 
-/// `autg18` — §1 / §2.2 / §13.1 `P-IM-44`: the layer is not a route (`route_bijection()` stays 22, with
-/// no auth row) and the bin's `fn router` still declares **19** `.route(` calls, none of them carrying a
-/// wrapper/guard/layer.
+/// `autg18` — §1 / §2.2 / §13.1 `P-IM-44`: the layer is not a route (no row of
+/// `route_bijection()` is an auth row) and no `.route(` call in the bin's
+/// `fn router` carries a wrapper/guard/layer. **The counts are measured, not
+/// restated**: the table and the registration list grow with every unit (L5 —
+/// the earlier spelling of this cell claimed `paths == .route()` count, which is
+/// false now that one legacy path is registered as two calls).
 #[test]
 fn autg18_the_layer_is_not_a_route() {
     let pairs = row_pairs();
@@ -1431,9 +1434,10 @@ fn autg18_the_layer_is_not_a_route() {
          fact read rows + ER-01W W1's fact write row + ER-02 W3/W4's two fact lifecycle rows + \
          C3's batch row + SHOULD-HAVE U1's six record rows)"
     );
-    // §2.2's arithmetic: 28 `(verb, path)` rows over **24** distinct paths (`/documents`,
-    // `/documents/:id`, `/wikis` and `/ontology/instances` each register two verbs) — which is why
-    // the live `router()` declares 25 `.route()` calls for those 28 rows.
+    // §2.2's arithmetic, re-derived from the table rather than carried: the rows
+    // sit on fewer distinct paths because six paths carry two verbs, and the
+    // `.route()` call count is NOT the path count — `/ontology/instances` is
+    // registered as two calls (the legacy shape), so registrations = paths + 1.
     let mut distinct_rows: Vec<(String, String)> = pairs.clone();
     distinct_rows.sort();
     distinct_rows.dedup();
@@ -1451,7 +1455,8 @@ fn autg18_the_layer_is_not_a_route() {
         "§2.2: the 40 rows sit on 34 distinct paths (`8` CRUD + the trio + `3` U4 + `4` `A2` + \
          the maintenance row + the six ontology rows + the two fact read rows + W1's fact write \
          row + ER-02's two lifecycle rows + C3's batch row + SHOULD-HAVE U1's six rows over four \
-         paths), which is the `.route()` call count — six paths carry two verbs"
+         paths); six paths carry two verbs, so the path count is NOT the `.route()` call count \
+         (that is 35: the 34 paths plus `/ontology/instances` registered as two calls)"
     );
     for (verb, path) in &pairs {
         let lower = path.to_ascii_lowercase();

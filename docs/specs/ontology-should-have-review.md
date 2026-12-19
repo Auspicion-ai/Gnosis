@@ -510,7 +510,7 @@ so a consumer cannot tell which one is running.
 
 ## 5. Wire surface
 
-### 5.1 Routes (seven rows, five paths, appended after row 34 — **decided** by D3-1)
+### 5.1 Routes (seven rows, five paths, appended after row 34 — **decided** by D3-1; **landed numbering: E1-11**)
 
 | # | verb + path | handler (distinct) | mutating | request | success body |
 | --- | --- | --- | --- | --- | --- |
@@ -525,6 +525,17 @@ so a consumer cannot tell which one is running.
 - All seven are **appended**, never interleaved (the positional guard,
   `tests/u4_cursor_paged_reads_conformance.rs:2445-2466`, and the membership guard,
   `tests/gnosis_server_conformance.rs:366-391`, stay true).
+- **Erratum E1-11 — this table is the pre-landing plan; the tree numbers the rows
+  differently.** The table above was written before the unit boundary (E1-7) was
+  applied to the **landing order**, so it shows `/incomplete` at 38 and the three
+  waiver rows at 39–41. **In force: unit 1 landed rows 35–40** — rules at
+  **35/36/37** (`POST`/`GET /rules`, `POST /rules/:rule_key/retire`) and waivers at
+  **38/39/40** (`POST`/`GET /waivers`, `POST /waivers/retire`) — and **unit 2
+  appends `GET /wikis/:id/incomplete` at row 41.** The **path order** is the one
+  this table states (`/rules`, `/rules/:rule_key/retire`, `/waivers`,
+  `/waivers/retire`); only `/incomplete` moves from between the rules and the
+  waivers to the end, and no other row's position or bytes move (§6.2's row and
+  path counts — 41 and 35 — are unchanged by the renumbering).
 - No path shadows a landed row in `src/server.rs::route_bijection()`.
 - **POST-action style** (the ER-02 precedent): declare is a `POST` on a collection,
   retire a `POST` on a `/retire` action segment. The waiver retire carries its
@@ -1131,7 +1142,9 @@ non-normative; §8 is argument, not contract.**
 The TestWriter derived **62 cells** from this record and reported **ten ambiguities
 it refused to guess**. Each is closed here **and** in the clause it touches; every
 clause keeps its id and carries **(E1)** where edited. Nothing here changes
-behaviour beyond pinning what the errata state.
+behaviour beyond pinning what the errata state. **E1-11 is post-landing** — raised
+by the U1b adversarial gate, not by the red set — and records the row numbering the
+landing put in the tree rather than a wording decision.
 
 | # | Erratum | Closed by |
 | --- | --- | --- |
@@ -1145,6 +1158,7 @@ behaviour beyond pinning what the errata state.
 | **E1-8** | **The unreachable `resolvable:false` cases.** | **Stated plainly:** `false` requires a custom type that is absent or `deprecated`, and **v1 exposes no route that produces either** (the hard-remove and rename migrations are store-level, M1/M2); the `false` case arrives **with that path**, no unit-1 cell can cover it, and that is a consequence of the registry's landed surface, **not a coverage gap**. **SH-45**. |
 | **E1-9** | **The cap message's two numbers.** At the refusal boundary both are 32. | **Pinned message shape:** `"a wiki may hold at most 32 live rules; this wiki has 32 — retire one before declaring another"`; the two figures diverge **only if the cap is configured lower**, which v1 does not do. **SH-30**. |
 | **E1-10** | **The seventh surface and the batch guard.** Whether the "no batch path to a waiver" guard is scaffolding. | **Pinned:** no batch op declares, retires or waives a rule (`BATCH_METHODS` stays **8**), and `sh42_no_batch_path_produces_a_waiver` is a **permanent invariant**, not unit-1 scaffolding. **SH-42**, **§2** non-goal 7. |
+| **E1-11** | **§5.1's route numbering is the plan, not the tree.** The table numbers `/incomplete` as **38** and the three waiver rows **39–41**, written before E1-7's unit boundary was applied to the **landing order**. | **In force:** **unit 1 landed rows 35–40** — rules **35/36/37** (declare/list/retire), waivers **38/39/40** (declare/list/retire) — and **unit 2 appends `GET /wikis/:id/incomplete` at row 41.** The **path order** is unchanged (`/rules`, `/rules/:rule_key/retire`, `/waivers`, `/waivers/retire`); only `/incomplete` moves to the end, and §6.2's row/path counts (41 / 35) are unmoved. §5.1 carries the same note at the table. |
 
 ### 13.1 Unit boundary (so the split is not inferred)
 

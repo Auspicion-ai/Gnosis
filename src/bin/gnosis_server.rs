@@ -1791,13 +1791,15 @@ async fn declare_rule_handler(State(store): State<AppState>, body: String) -> Re
         Ok(env) => env,
         Err(e) => return decode_error_response(&e),
     };
-    let (decoded, args) = match decode_should_request(&env) {
+    // L2 — the envelope echoes the **route's** method, never the declared
+    // one: a method/route mismatch is refused as this route's request.
+    let (_, args) = match decode_should_request(&env) {
         Ok(x) => x,
         Err(e) => return decode_error_response(&e),
     };
     let ShouldRequestArgs::DeclareRule(args) = args else {
         return should_engine_error_response(
-            decoded,
+            method,
             &StoreError::ValidationError("the request method does not match the route".into()),
         );
     };
@@ -1835,13 +1837,15 @@ async fn retire_rule_handler(
         Ok(env) => env,
         Err(e) => return decode_error_response(&e),
     };
-    let (decoded, args) = match decode_should_request(&env) {
+    // L2 — the envelope echoes the **route's** method, never the declared
+    // one: a method/route mismatch is refused as this route's request.
+    let (_, args) = match decode_should_request(&env) {
         Ok(x) => x,
         Err(e) => return decode_error_response(&e),
     };
     let ShouldRequestArgs::RetireRule(args) = args else {
         return should_engine_error_response(
-            decoded,
+            method,
             &StoreError::ValidationError("the request method does not match the route".into()),
         );
     };
@@ -1859,13 +1863,15 @@ async fn declare_waiver_handler(State(store): State<AppState>, body: String) -> 
         Ok(env) => env,
         Err(e) => return decode_error_response(&e),
     };
-    let (decoded, args) = match decode_should_request(&env) {
+    // L2 — the envelope echoes the **route's** method, never the declared
+    // one: a method/route mismatch is refused as this route's request.
+    let (_, args) = match decode_should_request(&env) {
         Ok(x) => x,
         Err(e) => return decode_error_response(&e),
     };
     let ShouldRequestArgs::DeclareWaiver(args) = args else {
         return should_engine_error_response(
-            decoded,
+            method,
             &StoreError::ValidationError("the request method does not match the route".into()),
         );
     };
@@ -1912,13 +1918,15 @@ async fn retire_waiver_handler(State(store): State<AppState>, body: String) -> R
         Ok(env) => env,
         Err(e) => return decode_error_response(&e),
     };
-    let (decoded, args) = match decode_should_request(&env) {
+    // L2 — the envelope echoes the **route's** method, never the declared
+    // one: a method/route mismatch is refused as this route's request.
+    let (_, args) = match decode_should_request(&env) {
         Ok(x) => x,
         Err(e) => return decode_error_response(&e),
     };
     let ShouldRequestArgs::RetireWaiver(args) = args else {
         return should_engine_error_response(
-            decoded,
+            method,
             &StoreError::ValidationError("the request method does not match the route".into()),
         );
     };

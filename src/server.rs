@@ -135,7 +135,9 @@ pub fn request_decode_status(e: &DecodeError) -> Option<u16> {
 /// their positions and bytes; `ENGINE_ENDPOINTS` stays **11**, the §11 code
 /// table **24**, `BATCH_METHODS` **8** and the `/changes` kind set **21**
 /// (`docs/specs/ontology-should-have-review.md` §5.1; E1-7 splits the seventh
-/// route, `GET /wikis/:id/incomplete`, into unit 2).
+/// route, `GET /wikis/:id/incomplete`, into unit 2, and E1-11 records that the
+/// landed numbering is rows **35–40** — the spec table's plan numbers them
+/// 35–37 / 39–41).
 pub fn route_bijection() -> &'static [(&'static str, &'static str)] {
     &[
         // 11 CRUD paths (verbatim from P1a `ENGINE_ENDPOINTS`).
@@ -256,12 +258,12 @@ pub fn route_bijection() -> &'static [(&'static str, &'static str)] {
         // ops' own single-write bodies with per-op tokens and a cursor.
         ("POST /batch", "batch_handler"),
         // **`ONTOLOGY-SHOULD-HAVE` unit 1 (2026-12-19)** — the six **record**
-        // routes of `docs/specs/ontology-should-have-review.md` §5.1 (rows
-        // 35–37 and 39–41 of the spec's seven-row table; the seventh,
-        // `GET /wikis/:id/incomplete`, is unit 2 and appends after these), so
-        // rows 1–34 keep their positions and bytes and the table carries
-        // **40** rows over **34** distinct paths. The two-verb `/rules` and
-        // `/waivers` paths are each registered with ONE `.route(` chaining
+        // routes of `docs/specs/ontology-should-have-review.md` §5.1 (the spec
+        // table's rows 35–37 and 39–41; **in this table they land as 35–40**
+        // because the seventh, `GET /wikis/:id/incomplete`, is unit 2 — erratum
+        // E1-11), so rows 1–34 keep their positions and bytes and the table
+        // carries **40** rows over **34** distinct paths. The two-verb `/rules`
+        // and `/waivers` paths are each registered with ONE `.route(` chaining
         // `.post().get()`, so the live router carries **35** registrations.
         // `ENGINE_ENDPOINTS` stays **11**, the §11 code table stays **24**,
         // `BATCH_METHODS` stays **8** and no `/changes` kind is added.

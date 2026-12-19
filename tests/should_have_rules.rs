@@ -30,39 +30,36 @@
 //! here. The 7th route (`GET /wikis/:id/incomplete`) is unit 2, so SH-37's
 //! "all seven routes" is asserted over the six record routes.
 //!
-//! ## Readings this file pins (and the ones it will not)
+//! ## Readings this file pins
 //!
-//! The spec is ambiguous in four places; each cell asserts only what the spec
-//! states and the ambiguity is named at the cell (also reported with the red
-//! set, not silently chosen):
+//! Errata **E1** (spec §13) closed the readings this file first left open, and
+//! the cells below pin them — a cell that only asserted `presence` where E1 pins
+//! a value would stay green through a regression, which is exactly what the
+//! U1b pass fixed:
 //!
-//! 1. **`ruleKey` grammar.** §4.1 says "the ontology declaration identifier
-//!    grammar (`ontology-surface-spec.md` §9 Q1)", whose two grammars are
-//!    `^[A-Z][A-Za-z0-9]{0,63}$` (types) and `^[a-z][a-z0-9_]{0,62}$`
-//!    (properties) — and **every** `ruleKey` example in this spec
-//!    (`fact-grounded-by-3`) contains a hyphen and matches **neither**. The
-//!    grammar cell therefore pins only the unambiguous core (empty / whitespace
-//!    refused); it does not assert that a hyphen is legal.
-//! 2. **`appliesTo.resolvable` on the fact arm and on a built-in token.**
-//!    SH-45 defines the boolean as "false iff the type is absent from the
-//!    registry or its declaration is `deprecated:true`". A fact rule has no
-//!    type at all and a built-in token has no registry declaration, so both
-//!    readings (present-`true`, or present-`false`) survive the text. The cells
-//!    assert **presence** and the custom-type `true`; they do not pin the other
-//!    two values.
-//! 3. **The refusal's nesting.** SH-40 says "every refusal is the canonical
-//!    `{"code","message"}`"; §5.2/§5.4/§5.6 print it at the top level, while the
-//!    landed F2 families put an engine refusal inside the envelope's
-//!    `payload.error` and a transport refusal at the top level. `error_code`
-//!    below accepts both placements and every cell asserts **status + code**
-//!    (the normative content), never the nesting.
-//! 4. **`params` defaults.** §4.2 gives `nonEmpty = false` and `edgeKinds = all
-//!    three` as defaults; whether the stored view **materialises** a default the
-//!    caller omitted is unstated, so the cells assert only authored keys.
-//!
-//! **RED-stage.** The seven routes do not exist yet, so every cell is red at
-//! runtime (the server answers **404** for the unrouted paths); the file
-//! compiles, so the red set is per-cell and not a missing-symbol wall.
+//! 1. **`ruleKey` grammar (E1-1)** — `^[a-z][a-z0-9_-]{0,63}$`, deliberately not
+//!    the type or property grammar. It is enforced on **all four write paths**
+//!    (rule declare/retire, waiver declare/retire): `""`, `"bad key"`, `"Bad"`,
+//!    `"1abc"`, `"_x"` and a 65-character key are 400, while a hyphenated key and
+//!    a 64-character key declare.
+//! 2. **`appliesTo.resolvable` (E1-2)** — **`true`** on a node arm naming a
+//!    built-in kind token, **`null`** on the fact arm, `true` on a live custom
+//!    type. The `false` case needs an absent/`deprecated` type and no v1 route
+//!    produces one (E1-8), so no cell here claims it.
+//! 3. **The refusal's placement (E1-6)** — an **engine** refusal on the four
+//!    envelope (write) routes is `payload.error = {code, message}` and carries
+//!    **no** root `code`; a **transport** refusal, and every refusal on a
+//!    plain-JSON read, is the top-level `{code, message}` with **no**
+//!    `payload.error`. Every cell states its placement through
+//!    `assert_engine_refusal` / `assert_transport_refusal` — no helper searches
+//!    all three placements, so a refusal that moved would go red.
+//! 4. **`params` defaults (E1-3)** — defaults are **evaluation** defaults: the
+//!    stored record and its `RuleView` echo only the keys the caller authored,
+//!    and `contentHash` compares that authored form (so `params:{}` and the
+//!    all-three `edgeKinds` form are different content under one key ⇒ 409).
+//! 5. **`params` is an object (M4)** — §4.1 types it as an object, so an
+//!    omitted `params` and an explicit `params: null` both decode to `{}` and
+//!    are served as `{}`.
 
 use std::io::BufRead;
 use std::net::TcpListener;
@@ -220,48 +217,146 @@ async fn get_json(client: &reqwest::Client, base: &str, path: &str) -> (u16, Val
     (status, parsed_body(&text))
 }
 
-/// SH-40's canonical refusal is `{code,message}`. On this transport a
-/// **transport** refusal (malformed envelope, unknown method, unknown id
-/// format) is top-level while an **engine** refusal on a write route sits at
-/// `payload.error` in the family envelope (the landed CRUD/ontology shape,
-/// which §5.2's examples abbreviate). The cells assert status + code.
-fn error_code(body: &Value) -> Option<&str> {
-    body.get("code")
-        .and_then(Value::as_str)
-        .or_else(|| body.pointer("/payload/error/code").and_then(Value::as_str))
-        .or_else(|| body.pointer("/payload/code").and_then(Value::as_str))
-        // The landed batch refusal is a root `{failedOp, error, applied}`.
-        .or_else(|| body.pointer("/error/code").and_then(Value::as_str))
+/// Where a refusal's `{code,message}` sits on this surface — the placement is
+/// part of the contract (SH-40/E1-6), so it is part of every assertion.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Placement {
+    /// An **engine** refusal on the four envelope (write) routes:
+    /// `payload.error = {code, message}` inside the F2 envelope, and **no** root
+    /// `code`.
+    Engine,
+    /// A **transport** refusal (malformed JSON/envelope, unknown method, the two
+    /// schema/id codes) and every refusal on a plain-JSON **read** route: the
+    /// top-level `{code, message}`, and **no** `payload.error`.
+    Transport,
 }
 
-fn error_message(body: &Value) -> &str {
-    body.get("message")
-        .and_then(Value::as_str)
-        .or_else(|| {
-            body.pointer("/payload/error/message")
+impl Placement {
+    fn code(self, body: &Value) -> Option<&str> {
+        match self {
+            Self::Engine => body.pointer("/payload/error/code").and_then(Value::as_str),
+            Self::Transport => body.get("code").and_then(Value::as_str),
+        }
+    }
+
+    fn message(self, body: &Value) -> &str {
+        match self {
+            Self::Engine => body
+                .pointer("/payload/error/message")
                 .and_then(Value::as_str)
-        })
-        .or_else(|| body.pointer("/error/message").and_then(Value::as_str))
-        .unwrap_or("")
+                .unwrap_or(""),
+            Self::Transport => body.get("message").and_then(Value::as_str).unwrap_or(""),
+        }
+    }
+
+    /// E1-6 — the **other** placements must be absent. This is what stops a cell
+    /// from passing because the code was found somewhere (anywhere) on the body.
+    fn assert_exclusive(self, body: &Value, cell: &str) {
+        match self {
+            Self::Engine => {
+                assert_eq!(
+                    keys(&body["payload"]["error"]),
+                    vec!["code".to_string(), "message".to_string()],
+                    "{cell}: E1-6 — an engine refusal is `payload.error = {{code, message}}` ({body})"
+                );
+                assert!(
+                    body.get("code").is_none(),
+                    "{cell}: E1-6 — an engine refusal carries no root `code` ({body})"
+                );
+                assert!(
+                    body.get("error").is_none(),
+                    "{cell}: E1-6 — the batch's root `error` is not this family's placement ({body})"
+                );
+            }
+            Self::Transport => {
+                assert_eq!(
+                    keys(body),
+                    vec!["code".to_string(), "message".to_string()],
+                    "{cell}: E1-6 — a transport refusal is the top-level {{code, message}} ({body})"
+                );
+                assert!(
+                    body.pointer("/payload/error").is_none(),
+                    "{cell}: E1-6 — a transport refusal has no `payload.error` ({body})"
+                );
+                assert!(
+                    body.get("error").is_none(),
+                    "{cell}: E1-6 — the batch's root `error` is not this family's placement ({body})"
+                );
+            }
+        }
+    }
 }
 
-/// Assert a refusal's status and wire code (SH-39/SH-40).
-fn assert_refusal(
+fn error_message_at(body: &Value, placement: Placement) -> &str {
+    placement.message(body)
+}
+
+/// The message of an **engine** refusal (`payload.error.message`).
+fn engine_message(body: &Value) -> &str {
+    error_message_at(body, Placement::Engine)
+}
+
+/// The message of a **transport**/read refusal (`message`).
+fn transport_message(body: &Value) -> &str {
+    error_message_at(body, Placement::Transport)
+}
+
+/// Assert an **engine** refusal: the status, the code at `payload.error`, and
+/// that no other placement carries one (SH-39/SH-40, E1-6).
+fn assert_engine_refusal(
     status: u16,
     body: &Value,
     expected_status: u16,
     expected_code: &str,
     cell: &str,
 ) {
+    assert_refusal_at(
+        status,
+        body,
+        expected_status,
+        expected_code,
+        cell,
+        Placement::Engine,
+    );
+}
+
+/// Assert a **transport** (or plain-JSON read) refusal: the status, the code at
+/// the top level, and that no `payload.error` is present (SH-40, E1-6).
+fn assert_transport_refusal(
+    status: u16,
+    body: &Value,
+    expected_status: u16,
+    expected_code: &str,
+    cell: &str,
+) {
+    assert_refusal_at(
+        status,
+        body,
+        expected_status,
+        expected_code,
+        cell,
+        Placement::Transport,
+    );
+}
+
+fn assert_refusal_at(
+    status: u16,
+    body: &Value,
+    expected_status: u16,
+    expected_code: &str,
+    cell: &str,
+    placement: Placement,
+) {
     assert_eq!(
         status, expected_status,
         "{cell}: expected {expected_status} {expected_code}, got {status} {body}"
     );
     assert_eq!(
-        error_code(body),
+        placement.code(body),
         Some(expected_code),
-        "{cell}: the refusal must carry the canonical code ({body})"
+        "{cell}: the refusal must carry the canonical code at its family's placement ({body})"
     );
+    placement.assert_exclusive(body, cell);
 }
 
 /// SH-39/SH-40: a refusal writes nothing and returns no commit token.
@@ -776,14 +871,14 @@ async fn sh03_community_is_refused_at_declare() {
         ),
     )
     .await;
-    assert_refusal(
+    assert_engine_refusal(
         status,
         &body,
         400,
         "validation_error",
         "sh03_community_is_refused_at_declare",
     );
-    let message = error_message(&body).to_lowercase();
+    let message = engine_message(&body).to_lowercase();
     assert!(
         message.contains("community") && message.contains("enumerab"),
         "SH-3: the refusal names `Community` and its unenumerable subject set ({body})"
@@ -821,7 +916,7 @@ async fn sh03_fact_arm_carries_no_type() {
         ),
     )
     .await;
-    assert_refusal(
+    assert_engine_refusal(
         status,
         &body,
         400,
@@ -988,7 +1083,7 @@ async fn sh04_fact_subject_is_not_the_fact_node_coordinate() {
         authorship(),
     )
     .await;
-    assert_refusal(
+    assert_engine_refusal(
         status,
         &body,
         404,
@@ -1030,6 +1125,15 @@ async fn sh05_a_should_violation_never_refuses_a_single_write() {
     let (status, body) =
         declare_fact_grounded_rule(&client, &base, &wiki, "fact-grounded-by-5", 5).await;
     assert_eq!(status, 200, "{body}");
+    // M2 — the rule must EXIST for the cell to say anything: a declare that was
+    // silently a no-op would leave every assertion below green.
+    let (status, listed) = list_rules(&client, &base, &wiki, "").await;
+    assert_eq!(status, 200, "{listed}");
+    assert_eq!(
+        listed["counts"]["live"],
+        json!(1),
+        "M2: the rule the write is measured against is live ({listed})"
+    );
 
     // Cited by its home only: measuredDocuments 1 < 5 ⇒ the rule is violated.
     let (status, body) =
@@ -1078,6 +1182,14 @@ async fn sh06_a_should_violation_never_enters_the_post_state_validator() {
     let (status, body) =
         declare_fact_grounded_rule(&client, &base, &wiki, "fact-grounded-by-5", 5).await;
     assert_eq!(status, 200, "{body}");
+    // M2 — the batch is validated against a rule that is actually there.
+    let (status, listed) = list_rules(&client, &base, &wiki, "").await;
+    assert_eq!(status, 200, "{listed}");
+    assert_eq!(
+        listed["counts"]["live"],
+        json!(1),
+        "M2: the rule the batch is measured against is live ({listed})"
+    );
 
     let fact_op = json!({
         "method": "createFact",
@@ -1189,7 +1301,7 @@ async fn sh07_hard_and_soft_on_one_property_report_independently() {
         &instance(json!({"summary": "s"})),
     )
     .await;
-    assert_refusal(
+    assert_engine_refusal(
         status,
         &body,
         400,
@@ -1308,14 +1420,14 @@ async fn sh11_kind_is_closed_at_three() {
         ),
     )
     .await;
-    assert_refusal(
+    assert_engine_refusal(
         status,
         &body,
         400,
         "validation_error",
         "sh11_kind_is_closed_at_three",
     );
-    let message = error_message(&body);
+    let message = engine_message(&body);
     for closed in ["required_property", "grounded_by", "reference_state"] {
         assert!(
             message.contains(closed),
@@ -1324,8 +1436,8 @@ async fn sh11_kind_is_closed_at_three() {
     }
 }
 
-/// SH-12: `required_property` on a declared custom type round-trips
-/// `{property, nonEmpty}`.
+/// SH-12/E1-3: `required_property` on a declared custom type round-trips
+/// `{property, nonEmpty}` — exactly the authored keys, in the authored form.
 #[tokio::test]
 async fn sh12_required_property_round_trips_on_a_custom_type() {
     let (guard, base, client) = spawn_server().await;
@@ -1351,7 +1463,26 @@ async fn sh12_required_property_round_trips_on_a_custom_type() {
     assert_eq!(view["kind"], json!("required_property"));
     assert_eq!(view["params"]["property"], json!("status"));
     assert_eq!(view["params"]["nonEmpty"], json!(true));
+    assert_keys(
+        &view["params"],
+        &["property", "nonEmpty"],
+        "SH-12/E1-3: the stored params is exactly the authored pair",
+    );
     assert_eq!(view["appliesTo"]["type"], json!("Claim"));
+
+    // The stored row — read back through the list — carries the same form.
+    let (status, listed) = list_rules(&client, &base, &wiki, "includeRetired=true").await;
+    assert_eq!(status, 200, "{listed}");
+    let stored = listed["rules"]
+        .as_array()
+        .expect("the rule rows")
+        .iter()
+        .find(|row| row["ruleKey"] == json!("claim-status-non-empty"))
+        .expect("the declared rule is in the list");
+    assert_eq!(
+        stored["params"], view["params"],
+        "§5.3: the view is the record"
+    );
 }
 
 /// SH-12: `required_property.property` is validated at declare time against the
@@ -1376,7 +1507,7 @@ async fn sh12_required_property_on_an_undeclared_property_is_400() {
         ),
     )
     .await;
-    assert_refusal(
+    assert_engine_refusal(
         status,
         &body,
         400,
@@ -1384,7 +1515,7 @@ async fn sh12_required_property_on_an_undeclared_property_is_400() {
         "sh12_required_property_on_an_undeclared_property_is_400",
     );
     assert!(
-        error_message(&body).contains("sourse"),
+        engine_message(&body).contains("sourse"),
         "SH-12: the refusal names the undeclared property ({body})"
     );
     assert_no_token(
@@ -1415,7 +1546,7 @@ async fn sh12_required_property_non_empty_on_a_non_string_or_list_is_400() {
         ),
     )
     .await;
-    assert_refusal(
+    assert_engine_refusal(
         status,
         &body,
         400,
@@ -1423,7 +1554,7 @@ async fn sh12_required_property_non_empty_on_a_non_string_or_list_is_400() {
         "sh12_required_property_non_empty_on_a_non_string_or_list_is_400",
     );
     assert!(
-        error_message(&body).to_lowercase().contains("nonempty"),
+        engine_message(&body).to_lowercase().contains("nonempty"),
         "SH-39: the refusal names the offending field ({body})"
     );
 }
@@ -1449,7 +1580,7 @@ async fn sh12_required_property_on_the_fact_arm_is_400() {
         ),
     )
     .await;
-    assert_refusal(
+    assert_engine_refusal(
         status,
         &body,
         400,
@@ -1481,7 +1612,7 @@ async fn sh12_required_property_on_a_builtin_token_is_400() {
             ),
         )
         .await;
-        assert_refusal(
+        assert_engine_refusal(
             status,
             &body,
             400,
@@ -1579,7 +1710,7 @@ async fn sh13_grounded_by_min_distinct_documents_bounds() {
             ),
         )
         .await;
-        assert_refusal(
+        assert_engine_refusal(
             status,
             &body,
             400,
@@ -1603,7 +1734,7 @@ async fn sh13_grounded_by_min_distinct_documents_bounds() {
             ),
         )
         .await;
-        assert_refusal(
+        assert_engine_refusal(
             status,
             &body,
             400,
@@ -1657,7 +1788,7 @@ async fn sh15_citing_filter_is_document_tag_only() {
         ),
     )
     .await;
-    assert_refusal(
+    assert_engine_refusal(
         status,
         &body,
         400,
@@ -1665,7 +1796,7 @@ async fn sh15_citing_filter_is_document_tag_only() {
         "sh15_citing_filter_is_document_tag_only",
     );
     assert!(
-        error_message(&body).contains("documentType"),
+        engine_message(&body).contains("documentType"),
         "SH-39: the refusal names the unknown params key ({body})"
     );
 }
@@ -1694,14 +1825,14 @@ async fn sh15_citing_node_type_is_400_naming_the_deferral() {
         ),
     )
     .await;
-    assert_refusal(
+    assert_engine_refusal(
         status,
         &body,
         400,
         "validation_error",
         "sh15_citing_node_type_is_400_naming_the_deferral",
     );
-    let message = error_message(&body);
+    let message = engine_message(&body);
     assert!(
         message.contains("citingNodeType"),
         "D3-9: the refusal names `citingNodeType` ({body})"
@@ -1772,7 +1903,7 @@ async fn sh16_reference_state_edge_kinds_are_closed() {
         ),
     )
     .await;
-    assert_refusal(
+    assert_engine_refusal(
         status,
         &body,
         400,
@@ -1793,7 +1924,7 @@ async fn sh16_reference_state_edge_kinds_are_closed() {
         ),
     )
     .await;
-    assert_refusal(
+    assert_engine_refusal(
         status,
         &body,
         400,
@@ -1873,22 +2004,18 @@ async fn sh30_the_cap_is_32_live_rules_and_retirement_frees_a_slot() {
     assert_eq!(listed["counts"]["total"], json!(32));
 
     let (status, body) = declare_fact_grounded_rule(&client, &base, &wiki, "cap-rule-32", 1).await;
-    assert_refusal(
+    assert_engine_refusal(
         status,
         &body,
         400,
         "validation_error",
         "sh30_the_cap_is_32_live_rules_and_retirement_frees_a_slot",
     );
-    let message = error_message(&body);
-    assert!(
-        message.contains("32"),
-        "SH-30: the refusal names the cap and the live count ({body})"
-    );
-    let lowered = message.to_lowercase();
-    assert!(
-        lowered.contains("live") || lowered.contains("cap") || lowered.contains("active"),
-        "SH-30: the refusal names the live count, not just a number ({body})"
+    let message = engine_message(&body);
+    assert_eq!(
+        message,
+        "a wiki may hold at most 32 live rules; this wiki has 32 — retire one before declaring another",
+        "SH-30/E1-9: the pinned message, both figures 32 at the refusal boundary ({body})"
     );
     assert_no_token(
         &body,
@@ -1915,7 +2042,7 @@ async fn sh30_the_cap_is_32_live_rules_and_retirement_frees_a_slot() {
     let (status, body) = declare_fact_grounded_rule(&client, &base, &wiki, "cap-rule-33", 1).await;
     assert_eq!(status, 200, "SH-30: the freed slot admits one rule: {body}");
     let (status, body) = declare_fact_grounded_rule(&client, &base, &wiki, "cap-rule-34", 1).await;
-    assert_refusal(
+    assert_engine_refusal(
         status,
         &body,
         400,
@@ -1978,7 +2105,7 @@ async fn sh33_token_less_is_401_on_every_record_route() {
     ];
     for (path, body) in posts {
         let (status, response) = post_json(&anonymous, &base, &path, &body).await;
-        assert_refusal(
+        assert_transport_refusal(
             status,
             &response,
             401,
@@ -1991,7 +2118,7 @@ async fn sh33_token_less_is_401_on_every_record_route() {
         format!("/wikis/{wiki}/waivers"),
     ] {
         let (status, response) = get_json(&anonymous, &base, &path).await;
-        assert_refusal(
+        assert_transport_refusal(
             status,
             &response,
             401,
@@ -2095,7 +2222,7 @@ async fn sh34_changed_content_under_a_live_key_is_409() {
 
     let (status, body) =
         declare_fact_grounded_rule(&client, &base, &wiki, "fact-grounded-by-3", 4).await;
-    assert_refusal(
+    assert_engine_refusal(
         status,
         &body,
         409,
@@ -2172,14 +2299,14 @@ async fn sh34_a_retired_rule_key_is_terminal() {
     assert_eq!(status, 200, "{body}");
 
     let (status, body) = declare_fact_grounded_rule(&client, &base, &wiki, "terminal-key", 3).await;
-    assert_refusal(
+    assert_engine_refusal(
         status,
         &body,
         409,
         "conflict",
         "sh34_a_retired_rule_key_is_terminal",
     );
-    let message = error_message(&body);
+    let message = engine_message(&body);
     assert!(
         message.contains("terminal"),
         "§5.2: the refusal says the key is terminal ({body})"
@@ -2362,14 +2489,14 @@ async fn sh37_unknown_wiki_is_404_on_every_record_route() {
     ];
     for (path, body) in posts {
         let (status, response) = post_json(&client, &base, &path, &body).await;
-        assert_refusal(status, &response, 404, "wiki_not_found", cell);
+        assert_engine_refusal(status, &response, 404, "wiki_not_found", cell);
     }
     for path in [
         format!("/wikis/{missing}/rules"),
         format!("/wikis/{missing}/waivers"),
     ] {
         let (status, response) = get_json(&client, &base, &path).await;
-        assert_refusal(status, &response, 404, "wiki_not_found", cell);
+        assert_transport_refusal(status, &response, 404, "wiki_not_found", cell);
     }
 }
 
@@ -2429,7 +2556,7 @@ async fn sh37_missing_caller_is_invalid_envelope() {
     ];
     for (path, body) in cases {
         let (status, response) = post_json(&client, &base, &path, &body).await;
-        assert_refusal(status, &response, 400, "invalid_envelope", cell);
+        assert_transport_refusal(status, &response, 400, "invalid_envelope", cell);
         assert_no_token(&response, cell);
     }
 }
@@ -2493,7 +2620,7 @@ async fn sh37_missing_authorship_is_invalid_envelope() {
     ];
     for (path, body) in cases {
         let (status, response) = post_json(&client, &base, &path, &body).await;
-        assert_refusal(status, &response, 400, "invalid_envelope", cell);
+        assert_transport_refusal(status, &response, 400, "invalid_envelope", cell);
     }
 
     // A wrongly-typed authorship is a decode refusal too, never a validation
@@ -2517,7 +2644,7 @@ async fn sh37_missing_authorship_is_invalid_envelope() {
         ),
     )
     .await;
-    assert_refusal(status, &response, 400, "invalid_envelope", cell);
+    assert_transport_refusal(status, &response, 400, "invalid_envelope", cell);
 }
 
 /// SH-37/§5.7: an unknown method is the closed transport **422**
@@ -2538,7 +2665,7 @@ async fn sh37_unknown_method_is_422_and_schema_and_id_format_are_400() {
         ),
     )
     .await;
-    assert_refusal(
+    assert_transport_refusal(
         status,
         &body,
         422,
@@ -2564,7 +2691,7 @@ async fn sh37_unknown_method_is_422_and_schema_and_id_format_are_400() {
         &unsupported,
     )
     .await;
-    assert_refusal(
+    assert_transport_refusal(
         status,
         &body,
         400,
@@ -2585,7 +2712,7 @@ async fn sh37_unknown_method_is_422_and_schema_and_id_format_are_400() {
     id_format["idFormat"] = json!("opaque-string-v2");
     let (status, body) =
         post_json(&client, &base, &format!("/wikis/{wiki}/rules"), &id_format).await;
-    assert_refusal(
+    assert_transport_refusal(
         status,
         &body,
         400,
@@ -2604,7 +2731,7 @@ async fn sh37_malformed_and_non_object_bodies() {
     let path = format!("/wikis/{wiki}/rules");
 
     let (status, body) = post_raw(&client, &base, &path, "{").await;
-    assert_refusal(
+    assert_transport_refusal(
         status,
         &body,
         400,
@@ -2614,7 +2741,7 @@ async fn sh37_malformed_and_non_object_bodies() {
 
     for raw in ["[]", "\"just a string\"", "42"] {
         let (status, body) = post_raw(&client, &base, &path, raw).await;
-        assert_refusal(
+        assert_transport_refusal(
             status,
             &body,
             400,
@@ -2656,10 +2783,10 @@ async fn sh37_list_limit_and_offset_bounds() {
     ] {
         let (status, body) =
             get_json(&client, &base, &format!("/wikis/{wiki}/{list}?{query}")).await;
-        assert_refusal(status, &body, 400, "validation_error", cell);
+        assert_transport_refusal(status, &body, 400, "validation_error", cell);
         let parameter = query.split('=').next().expect("the parameter name");
         assert!(
-            error_message(&body)
+            transport_message(&body)
                 .to_lowercase()
                 .contains(&parameter.to_lowercase()),
             "§5.5/§5.7: the refusal names `{parameter}` ({body})"
@@ -2705,13 +2832,14 @@ async fn sh37_a_past_the_end_page_is_empty_with_counts_and_integrity() {
 }
 
 /// §5.3/§5.6 (L-5): `includeRetired` is exactly `true`/`false`
-/// (case-insensitive); any other value is 400 naming the parameter.
+/// (case-insensitive); any other value is 400 naming the parameter. (Named for
+/// L-5, its clause — it is not an SH-35 cell: SH-35 is the retire tombstone.)
 #[tokio::test]
-async fn sh35_include_retired_grammar_is_closed() {
+async fn l5_include_retired_grammar_is_closed() {
     let (guard, base, client) = spawn_server().await;
     let _guard = guard;
     let wiki = create_wiki(&client, &base).await;
-    let cell = "sh35_include_retired_grammar_is_closed";
+    let cell = "l5_include_retired_grammar_is_closed";
 
     for list in ["rules", "waivers"] {
         let (status, body) = get_json(
@@ -2720,9 +2848,9 @@ async fn sh35_include_retired_grammar_is_closed() {
             &format!("/wikis/{wiki}/{list}?includeRetired=maybe"),
         )
         .await;
-        assert_refusal(status, &body, 400, "validation_error", cell);
+        assert_transport_refusal(status, &body, 400, "validation_error", cell);
         assert!(
-            error_message(&body)
+            transport_message(&body)
                 .to_lowercase()
                 .contains("includeretired"),
             "L-5: the refusal names the parameter ({body})"
@@ -2759,7 +2887,7 @@ async fn sh38_unknown_rule_key_on_retire_is_404() {
         authorship(),
     )
     .await;
-    assert_refusal(
+    assert_engine_refusal(
         status,
         &body,
         404,
@@ -2767,7 +2895,7 @@ async fn sh38_unknown_rule_key_on_retire_is_404() {
         "sh38_unknown_rule_key_on_retire_is_404",
     );
     assert!(
-        error_message(&body).contains("never-declared"),
+        engine_message(&body).contains("never-declared"),
         "§5.4: the refusal names the key ({body})"
     );
 }
@@ -2790,7 +2918,7 @@ async fn sh38_waiver_retire_without_a_row_is_404() {
         authorship(),
     )
     .await;
-    assert_refusal(
+    assert_engine_refusal(
         status,
         &body,
         404,
@@ -2800,21 +2928,21 @@ async fn sh38_waiver_retire_without_a_row_is_404() {
     assert_no_token(&body, "sh38_waiver_retire_without_a_row_is_404");
 }
 
-/// SH-39: a `ruleKey` that fails the identifier grammar is 400.
-///
-/// **The spec's ambiguity, pinned narrowly:** §4.1 cites
-/// `ontology-surface-spec.md` §9 Q1's grammar, but this spec's own examples
-/// (`fact-grounded-by-3`) match neither of Q1's grammars (types start uppercase
-/// and carry no hyphens; properties carry no hyphens). This cell therefore
-/// asserts only the unambiguous core — an **empty** key and a key containing
-/// **whitespace** are refused — and does not assert that a hyphen is legal.
+/// SH-39/E1-1: the rule-key grammar `^[a-z][a-z0-9_-]{0,63}$` is **closed and
+/// enforced on all four write paths** — rule declare, rule retire, waiver
+/// declare and waiver retire — with the negative space pinned, not just the
+/// empty key.
 #[tokio::test]
 async fn sh39_bad_rule_key_grammar_is_400() {
     let (guard, base, client) = spawn_server().await;
     let _guard = guard;
     let wiki = create_wiki(&client, &base).await;
+    let cell = "sh39_bad_rule_key_grammar_is_400";
+    let long = "a".repeat(65);
 
-    for (index, key) in ["", "bad key"].into_iter().enumerate() {
+    // (a) declare: uppercase, a leading digit, a leading underscore, whitespace,
+    // empty, and a 65th character all fail the grammar.
+    for key in ["", "bad key", "Bad", "1abc", "_x", long.as_str()] {
         let (status, body) = declare_rule(
             &client,
             &base,
@@ -2828,18 +2956,67 @@ async fn sh39_bad_rule_key_grammar_is_400() {
             ),
         )
         .await;
-        assert_refusal(
-            status,
-            &body,
-            400,
-            "validation_error",
-            "sh39_bad_rule_key_grammar_is_400",
-        );
+        assert_engine_refusal(status, &body, 400, "validation_error", cell);
         assert!(
-            !error_message(&body).is_empty(),
-            "the refusal is worded ({index})"
+            engine_message(&body).contains("ruleKey"),
+            "E1-1: the refusal names the field ({key:?}): {body}"
         );
-        assert_no_token(&body, "sh39_bad_rule_key_grammar_is_400");
+        assert_no_token(&body, cell);
+    }
+
+    // (b) the retire path carries the key as a segment — same grammar.
+    let (status, body) =
+        retire_rule(&client, &base, &wiki, "Bad", "user:alice", authorship()).await;
+    assert_engine_refusal(status, &body, 400, "validation_error", cell);
+    assert!(
+        engine_message(&body).contains("ruleKey"),
+        "E1-1: the retire path enforces the grammar too ({body})"
+    );
+
+    // (c) the waiver declare and (d) the waiver retire address a rule by key.
+    let (status, body) = declare_waiver(
+        &client,
+        &base,
+        &wiki,
+        waiver_args(&wiki, "Bad", fact_subject(&wiki, "license"), "accepted"),
+    )
+    .await;
+    assert_engine_refusal(status, &body, 400, "validation_error", cell);
+    let (status, body) = retire_waiver(
+        &client,
+        &base,
+        &wiki,
+        "Bad",
+        fact_subject(&wiki, "license"),
+        "user:alice",
+        authorship(),
+    )
+    .await;
+    assert_engine_refusal(status, &body, 400, "validation_error", cell);
+
+    // The closed bounds themselves are legal: a hyphenated key and a
+    // 64-character key both declare (the grammar's upper bound is 64).
+    let at_64 = format!("a{}", "b".repeat(63));
+    assert_eq!(at_64.len(), 64);
+    for key in ["hyphen-is-legal", at_64.as_str()] {
+        let (status, body) = declare_rule(
+            &client,
+            &base,
+            &wiki,
+            rule_args(
+                &wiki,
+                key,
+                fact_arm(),
+                "grounded_by",
+                json!({"minDistinctDocuments": 1}),
+            ),
+        )
+        .await;
+        assert_eq!(
+            status, 200,
+            "E1-1: `{key}` is inside the grammar (a lowercase letter, then \
+             letters/digits/`_`/`-`, at most 64 characters): {body}"
+        );
     }
 }
 
@@ -2860,7 +3037,7 @@ async fn sh39_non_should_severity_is_400() {
     );
     args["severity"] = json!("must");
     let (status, body) = declare_rule(&client, &base, &wiki, args).await;
-    assert_refusal(
+    assert_engine_refusal(
         status,
         &body,
         400,
@@ -2896,7 +3073,7 @@ async fn sh39_unknown_applies_to_type_is_400() {
         ),
     )
     .await;
-    assert_refusal(
+    assert_engine_refusal(
         status,
         &body,
         400,
@@ -2904,7 +3081,7 @@ async fn sh39_unknown_applies_to_type_is_400() {
         "sh39_unknown_applies_to_type_is_400",
     );
     assert!(
-        error_message(&body).contains("Cniam"),
+        engine_message(&body).contains("Cniam"),
         "SH-39: the refusal names the unknown type ({body})"
     );
 }
@@ -2930,7 +3107,7 @@ async fn sh39_unknown_subject_kind_is_400() {
         ),
     )
     .await;
-    assert_refusal(
+    assert_engine_refusal(
         status,
         &body,
         400,
@@ -2960,7 +3137,7 @@ async fn sh39_unknown_param_key_is_400() {
         ),
     )
     .await;
-    assert_refusal(
+    assert_engine_refusal(
         status,
         &body,
         400,
@@ -2968,7 +3145,7 @@ async fn sh39_unknown_param_key_is_400() {
         "sh39_unknown_param_key_is_400",
     );
     assert!(
-        error_message(&body).contains("minDocuments"),
+        engine_message(&body).contains("minDocuments"),
         "SH-39: the refusal names the unknown params key ({body})"
     );
 }
@@ -2996,7 +3173,7 @@ async fn sh39_blank_waiver_reason_is_400() {
             ),
         )
         .await;
-        assert_refusal(
+        assert_engine_refusal(
             status,
             &body,
             400,
@@ -3004,7 +3181,7 @@ async fn sh39_blank_waiver_reason_is_400() {
             "sh39_blank_waiver_reason_is_400",
         );
         assert!(
-            error_message(&body).to_lowercase().contains("reason"),
+            engine_message(&body).to_lowercase().contains("reason"),
             "SH-39: the refusal names the reason ({body})"
         );
         assert_no_token(&body, "sh39_blank_waiver_reason_is_400");
@@ -3043,7 +3220,7 @@ async fn sh39_a_refused_declare_writes_nothing() {
     ];
     for args in refusals {
         let (status, body) = declare_rule(&client, &base, &wiki, args).await;
-        assert_refusal(
+        assert_engine_refusal(
             status,
             &body,
             400,
@@ -3150,27 +3327,17 @@ async fn sh40_refusals_are_code_and_message_without_batch_keys() {
         rule_args(&wiki, "no-kind", fact_arm(), "nonsense", json!({})),
     )
     .await;
-    assert_refusal(
+    assert_engine_refusal(
         status,
         &body,
         400,
         "validation_error",
         "sh40_refusals_are_code_and_message_without_batch_keys",
     );
-    let code = body
-        .pointer("/payload/error/code")
-        .or_else(|| body.get("code"))
-        .and_then(Value::as_str);
-    let message = body
-        .pointer("/payload/error/message")
-        .or_else(|| body.get("message"))
-        .and_then(Value::as_str);
+    // E1-6: the refusal's placement is asserted, not searched for — the engine
+    // family puts `{code,message}` at `payload.error` and nowhere else.
     assert!(
-        code.is_some() && message.is_some(),
-        "SH-40: {{code,message}} ({body})"
-    );
-    assert!(
-        !message.unwrap().is_empty(),
+        !engine_message(&body).is_empty(),
         "SH-40: the message is worded ({body})"
     );
     assert!(
@@ -3326,8 +3493,11 @@ async fn sh42_no_batch_path_produces_a_waiver() {
         status, 400,
         "SH-42: the op is off the allowlist: {response}"
     );
+    // The batch is the one family whose refusal is a root `{failedOp, error,
+    // applied}` (SH-40's stated exception), so its code is read there by name —
+    // never through a helper that also accepts this surface's two placements.
     assert_eq!(
-        error_code(&response),
+        response.pointer("/error/code").and_then(Value::as_str),
         Some("invalid_envelope"),
         "SH-42: an off-allowlist op is a decode refusal: {response}"
     );
@@ -3395,7 +3565,7 @@ async fn sh43_a_live_waiver_identity_is_single_and_idempotent() {
         ),
     )
     .await;
-    assert_refusal(
+    assert_engine_refusal(
         status,
         &body,
         409,
@@ -3493,8 +3663,9 @@ async fn sh43_retire_then_redeclare_creates_a_new_live_row() {
     );
 }
 
-/// SH-43/SH-38: a retire with **no live row but existing history** is 200
-/// `applied:false`; the tombstones stay.
+/// SH-43/SH-38/L3: a retire with **no live row but existing history** is 200
+/// `applied:false`, and it answers with the **newest** tombstone (the latest
+/// generation), not the oldest. The tombstones stay readable.
 #[tokio::test]
 async fn sh43_retire_with_only_history_is_applied_false() {
     let (guard, base, client) = spawn_server().await;
@@ -3504,6 +3675,9 @@ async fn sh43_retire_with_only_history_is_applied_false() {
         declare_fact_grounded_rule(&client, &base, &wiki, "fact-grounded-by-3", 3).await;
     assert_eq!(status, 200, "{body}");
     let subject = fact_subject(&wiki, "license");
+    let cell = "sh43_retire_with_only_history_is_applied_false";
+
+    // Generation 1: declare, then retire — the first tombstone.
     let (status, body) = declare_waiver(
         &client,
         &base,
@@ -3523,7 +3697,38 @@ async fn sh43_retire_with_only_history_is_applied_false() {
     )
     .await;
     assert_eq!(status, 200, "{body}");
+    let first_tombstone = result_of(&body, cell);
 
+    // Generation 2: re-declare (a new live row), then retire it — a second,
+    // newer tombstone on the same identity.
+    let (status, body) = declare_waiver(
+        &client,
+        &base,
+        &wiki,
+        waiver_args(&wiki, "fact-grounded-by-3", subject.clone(), "accepted gap"),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let second = result_of(&body, cell);
+    assert_ne!(
+        second["createdAt"], first_tombstone["createdAt"],
+        "SH-43: a re-declared row carries a new createdAt"
+    );
+    let (status, body) = retire_waiver(
+        &client,
+        &base,
+        &wiki,
+        "fact-grounded-by-3",
+        subject.clone(),
+        "user:alice",
+        authorship(),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let second_tombstone = result_of(&body, cell);
+
+    // History only now: the no-op answers with the NEWEST tombstone, pinned
+    // whole (so returning the oldest row cannot pass).
     let (status, body) = retire_waiver(
         &client,
         &base,
@@ -3538,11 +3743,21 @@ async fn sh43_retire_with_only_history_is_applied_false() {
         status, 200,
         "SH-43: a retire with only history is 200, not 404: {body}"
     );
-    assert_applied_false(&body, "sh43_retire_with_only_history_is_applied_false");
+    assert_applied_false(&body, cell);
+    assert_eq!(
+        result_of(&body, cell),
+        second_tombstone,
+        "L3: the history-only no-op answers with the NEWEST tombstone"
+    );
+    assert_ne!(
+        result_of(&body, cell),
+        first_tombstone,
+        "L3: never the oldest tombstone"
+    );
 
     let (status, listed) = list_waivers(&client, &base, &wiki, "includeRetired=true").await;
     assert_eq!(status, 200, "{listed}");
-    assert_eq!(listed["counts"]["total"], json!(1));
+    assert_eq!(listed["counts"]["total"], json!(2));
     assert_eq!(listed["counts"]["live"], json!(0));
 }
 
@@ -3741,7 +3956,7 @@ async fn sh44_declare_requires_an_enumerable_subject_set() {
         ),
     )
     .await;
-    assert_refusal(
+    assert_engine_refusal(
         status,
         &body,
         400,
@@ -3779,7 +3994,7 @@ async fn sh44_declare_requires_an_enumerable_subject_set() {
         ),
     )
     .await;
-    assert_refusal(
+    assert_engine_refusal(
         status,
         &body,
         400,
@@ -3793,16 +4008,12 @@ async fn sh44_declare_requires_an_enumerable_subject_set() {
     assert_eq!(status, 200, "SH-44: the fact arm enumerates: {body}");
 }
 
-/// SH-45: the rule view carries `appliesTo.resolvable`, which is `true` for a
-/// live declared type.
-///
-/// **Ambiguity, not asserted:** SH-45 defines the boolean as false iff the type
-/// is absent from the registry or `deprecated:true`. A **built-in token** has no
-/// registry declaration and a **fact** rule has no type at all, so both
-/// readings (`true`, `false`) survive the text. This cell asserts **presence**
-/// for those two and the value only for the custom type. (The `false` cases —
-/// a tombstoned or hard-removed type — need a deprecation/removal path that has
-/// no v1 route; `M1` is store-level.)
+/// SH-45/E1-2: the rule view carries `appliesTo.resolvable` — **`true`** for a
+/// live declared custom type, **`true`** for a built-in kind token (enumeration
+/// never depends on the registry) and **`null`** on the fact arm (there is no
+/// type to resolve). The `false` cases (an absent or `deprecated` type) need a
+/// hard-remove/deprecate path that has no v1 route (E1-8, store-level `M1`/`M2`),
+/// so no cell here claims them.
 #[tokio::test]
 async fn sh45_the_rule_view_carries_applies_to_resolvable() {
     let (guard, base, client) = spawn_server().await;
@@ -3831,8 +4042,7 @@ async fn sh45_the_rule_view_carries_applies_to_resolvable() {
         "SH-45: a live declared type is resolvable"
     );
 
-    // Presence on a built-in token's node arm (value not pinned: see the cell's
-    // note).
+    // A built-in kind token: `true`, not merely present (E1-2).
     let (status, body) = declare_rule(
         &client,
         &base,
@@ -3847,25 +4057,768 @@ async fn sh45_the_rule_view_carries_applies_to_resolvable() {
     )
     .await;
     assert_eq!(status, 200, "{body}");
-    assert!(
-        result_of(&body, "sh45 (built-in)")["appliesTo"]
-            .get("resolvable")
-            .is_some(),
-        "SH-45: `appliesTo.resolvable` is present on every rule view"
+    assert_eq!(
+        result_of(&body, "sh45 (built-in)")["appliesTo"]["resolvable"],
+        json!(true),
+        "SH-45/E1-2: a built-in token is resolvable — enumeration never depends on the registry"
     );
 
-    // Presence on the fact arm, and no `type` (SH-3).
+    // The fact arm: `null` (present-and-null), and no `type` (SH-3).
     let (status, body) =
         declare_fact_grounded_rule(&client, &base, &wiki, "resolvable-fact", 1).await;
     assert_eq!(status, 200, "{body}");
     let fact_view = result_of(&body, "sh45 (fact)");
     let applies_to = &fact_view["appliesTo"];
-    assert!(
-        applies_to.get("resolvable").is_some(),
-        "SH-45: present on the fact arm too ({applies_to})"
+    assert_eq!(
+        applies_to["resolvable"],
+        Value::Null,
+        "SH-45/E1-2: the fact arm has no type to resolve, so the boolean is null ({applies_to})"
     );
     assert!(
         applies_to.get("type").is_none(),
         "SH-3: the fact arm has no type ({applies_to})"
     );
+}
+
+// ===========================================================================
+// Errata E1's remaining pins, the M-items and the two U1b decisions
+// ===========================================================================
+
+/// E1-3/H1b — the stored `params` is the **authored form**: an omitted default
+/// is never materialised, so `params:{}` and the all-three `edgeKinds` form are
+/// *different content* under one key (**409**), and each is stored as written.
+#[tokio::test]
+async fn e1_3_the_authored_form_is_what_is_stored_and_compared() {
+    let (guard, base, client) = spawn_server().await;
+    let _guard = guard;
+    seed_claim_type(&client, &base).await;
+    let wiki = create_wiki(&client, &base).await;
+    let cell = "e1_3_the_authored_form_is_what_is_stored_and_compared";
+
+    // (a) `nonEmpty` omitted: the stored params has exactly ONE key — the
+    // evaluation default is not materialised into the record.
+    let (status, body) = declare_rule(
+        &client,
+        &base,
+        &wiki,
+        rule_args(
+            &wiki,
+            "claim-status-required",
+            node_arm("Claim"),
+            "required_property",
+            json!({"property": "status"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let view = result_of(&body, cell);
+    assert_keys(
+        &view["params"],
+        &["property"],
+        "E1-3: `nonEmpty:false` is an evaluation default, never a stored key",
+    );
+
+    // (b) the same rule in the other direction: for `reference_state` the
+    // absent `edgeKinds` is NOT expanded to the three-kind default, so `{}` and
+    // the explicit all-three form are different authored content.
+    let (status, body) = declare_rule(
+        &client,
+        &base,
+        &wiki,
+        rule_args(
+            &wiki,
+            "claim-reference-authored",
+            node_arm("Claim"),
+            "reference_state",
+            json!({}),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        result_of(&body, cell)["params"],
+        json!({}),
+        "E1-3: an authored `{{}}` is served as `{{}}`"
+    );
+
+    let (status, body) = declare_rule(
+        &client,
+        &base,
+        &wiki,
+        rule_args(
+            &wiki,
+            "claim-reference-authored",
+            node_arm("Claim"),
+            "reference_state",
+            json!({"edgeKinds": ["link", "crosslink", "embed"]}),
+        ),
+    )
+    .await;
+    assert_engine_refusal(status, &body, 409, "conflict", cell);
+    assert!(
+        engine_message(&body).contains("different content"),
+        "E1-3: the authored forms differ, so the re-declare conflicts instead of \
+         no-oping on a default-expanded form ({body})"
+    );
+
+    // The stored row still echoes `{}`: the refused re-declare wrote nothing.
+    let (status, listed) = list_rules(&client, &base, &wiki, "includeRetired=true").await;
+    assert_eq!(status, 200, "{listed}");
+    let stored = listed["rules"]
+        .as_array()
+        .expect("the rule rows")
+        .iter()
+        .find(|row| row["ruleKey"] == json!("claim-reference-authored"))
+        .expect("the rule is listed");
+    assert_eq!(
+        stored["params"],
+        json!({}),
+        "E1-3: the stored authored form is unmoved"
+    );
+}
+
+/// E1-4/H1c — `counts` describes the **wiki**, never the filter: the same wiki
+/// read with `includeRetired=false` and then `=true` serves **identical** counts,
+/// and the arrays differ only in length.
+#[tokio::test]
+async fn e1_4_the_counts_are_the_wikis_not_the_filters() {
+    let (guard, base, client) = spawn_server().await;
+    let _guard = guard;
+    let wiki = create_wiki(&client, &base).await;
+    let cell = "e1_4_the_counts_are_the_wikis_not_the_filters";
+
+    for key in ["counts-rule-a", "counts-rule-b"] {
+        let (status, body) = declare_fact_grounded_rule(&client, &base, &wiki, key, 1).await;
+        assert_eq!(status, 200, "{body}");
+    }
+    let (status, body) = retire_rule(
+        &client,
+        &base,
+        &wiki,
+        "counts-rule-a",
+        "user:alice",
+        authorship(),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    for fact in ["alpha", "beta"] {
+        let (status, body) = declare_waiver(
+            &client,
+            &base,
+            &wiki,
+            waiver_args(
+                &wiki,
+                "counts-rule-b",
+                fact_subject(&wiki, fact),
+                "accepted",
+            ),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+    }
+    let (status, body) = retire_waiver(
+        &client,
+        &base,
+        &wiki,
+        "counts-rule-b",
+        fact_subject(&wiki, "alpha"),
+        "user:alice",
+        authorship(),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+
+    // Rules: the counts are the wiki's two rows either way; only the array moves.
+    let (status, live_page) = list_rules(&client, &base, &wiki, "").await;
+    assert_eq!(status, 200, "{live_page}");
+    let (status, all_page) = list_rules(&client, &base, &wiki, "includeRetired=true").await;
+    assert_eq!(status, 200, "{all_page}");
+    for key in ["live", "retired", "total", "cap"] {
+        assert_eq!(
+            live_page["counts"][key], all_page["counts"][key],
+            "E1-4: `counts.{key}` is unmoved by `includeRetired` ({live_page} / {all_page})"
+        );
+    }
+    assert_eq!(
+        live_page["counts"],
+        json!({"live": 1, "retired": 1, "cap": 32, "total": 2}),
+        "E1-4/§5.3: the rule counts ({cell})"
+    );
+    assert_eq!(
+        live_page["rules"].as_array().map(Vec::len),
+        Some(1),
+        "§5.3: `includeRetired` defaults to false"
+    );
+    assert_eq!(
+        all_page["rules"].as_array().map(Vec::len),
+        Some(2),
+        "E1-4: the filter moves the ARRAY"
+    );
+
+    // Waivers: the same rule on the second list.
+    let (status, live_page) = list_waivers(&client, &base, &wiki, "").await;
+    assert_eq!(status, 200, "{live_page}");
+    let (status, all_page) = list_waivers(&client, &base, &wiki, "includeRetired=true").await;
+    assert_eq!(status, 200, "{all_page}");
+    for key in ["live", "retired", "total"] {
+        assert_eq!(
+            live_page["counts"][key], all_page["counts"][key],
+            "E1-4: `counts.{key}` is unmoved by `includeRetired` ({live_page} / {all_page})"
+        );
+    }
+    assert_eq!(
+        live_page["counts"],
+        json!({"live": 1, "retired": 1, "total": 2}),
+        "E1-4/§5.6: the waiver counts ({cell})"
+    );
+    assert_eq!(live_page["waivers"].as_array().map(Vec::len), Some(1));
+    assert_eq!(all_page["waivers"].as_array().map(Vec::len), Some(2));
+}
+
+/// E1-5/H1d — **no subject-domain validation**: a waiver for a node that is not
+/// live, for a **deleted** fact, and for a subject whose arm differs from the
+/// rule's all declare `200` and list live. Never a 400/404 — an acceptance must
+/// be declarable *ahead of* the thing it accepts.
+#[tokio::test]
+async fn e1_5_a_waiver_needs_no_subject_domain_validation() {
+    let (guard, base, client) = spawn_server().await;
+    let _guard = guard;
+    let wiki = create_wiki(&client, &base).await;
+    let cell = "e1_5_a_waiver_needs_no_subject_domain_validation";
+    let doc = create_document(&client, &base, &wiki).await;
+    let (status, body) = set_graph(&client, &base, &doc, &["n1", "n2"], 0).await;
+    assert_eq!(status, 200, "{body}");
+
+    // A fact that is created and then deleted, so its subject is genuinely gone.
+    let (status, body) =
+        create_fact(&client, &base, &wiki, &doc, Some("n2"), "license", &["n1"]).await;
+    assert_eq!(status, 200, "{body}");
+    let delete = envelope(
+        "deleteFact",
+        json!({
+            "caller": "user:alice",
+            "authorship": authorship(),
+            "wikiId": wiki,
+            "factKey": "license",
+        }),
+    );
+    let (status, body) = post_json(&client, &base, "/graph/facts/license/delete", &delete).await;
+    assert_eq!(status, 200, "the fact is deleted: {body}");
+
+    // Drop `n2` from the document, so that node subject is genuinely not live.
+    let (status, body) = set_graph(&client, &base, &doc, &["n1"], 1).await;
+    assert_eq!(status, 200, "the rewrite drops n2: {body}");
+
+    // The rule is on the FACT arm, so a node subject is arm-mismatched.
+    let (status, body) =
+        declare_fact_grounded_rule(&client, &base, &wiki, "fact-grounded-by-3", 3).await;
+    assert_eq!(status, 200, "{body}");
+
+    // (a) a node subject that is no longer live (the rewrite dropped `n2`).
+    // (b) the deleted fact. (c) an arm-mismatched node subject for a fact rule.
+    let subjects = [
+        node_subject(&doc, "n2"),
+        fact_subject(&wiki, "license"),
+        node_subject(&doc, "n1"),
+    ];
+    for subject in &subjects {
+        let (status, body) = declare_waiver(
+            &client,
+            &base,
+            &wiki,
+            waiver_args(&wiki, "fact-grounded-by-3", subject.clone(), "accepted"),
+        )
+        .await;
+        assert_eq!(
+            status, 200,
+            "E1-5: a waiver is identity-addressed — no subject-domain check, so \
+             `{subject}` is accepted and inert: {body}"
+        );
+        commit_token(&body, cell);
+        assert_eq!(
+            result_of(&body, cell)["retiredAt"],
+            Value::Null,
+            "E1-5: the acceptance is a live row"
+        );
+    }
+
+    let (status, listed) = list_waivers(&client, &base, &wiki, "").await;
+    assert_eq!(status, 200, "{listed}");
+    assert_eq!(
+        listed["counts"]["live"],
+        json!(3),
+        "E1-5: all three waivers list live ({listed})"
+    );
+}
+
+/// E1-6/H1f — the refusal's **placement**, asserted in both directions: an
+/// engine refusal carries `payload.error.code` and **no** root `code`; a
+/// transport refusal (a malformed body) is the top-level `{code, message}` and
+/// has **no** `payload.error`.
+#[tokio::test]
+async fn e1_6_the_refusal_placement_both_directions() {
+    let (guard, base, client) = spawn_server().await;
+    let _guard = guard;
+    let wiki = create_wiki(&client, &base).await;
+    let path = format!("/wikis/{wiki}/rules");
+
+    // Engine: the record's own validation refusal, inside the F2 envelope.
+    let (status, body) = declare_rule(
+        &client,
+        &base,
+        &wiki,
+        rule_args(&wiki, "no-such-kind", fact_arm(), "exists", json!({})),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(
+        body.pointer("/payload/error/code").and_then(Value::as_str),
+        Some("validation_error"),
+        "E1-6: an engine refusal sits at `payload.error.code` ({body})"
+    );
+    assert!(
+        body.get("code").is_none() && body.get("error").is_none(),
+        "E1-6: and NOT at the root ({body})"
+    );
+    assert_eq!(
+        body.pointer("/payload/method").and_then(Value::as_str),
+        Some("declareRule"),
+        "E1-6: the envelope names the route's method ({body})"
+    );
+
+    // Transport: the same route, a body that is not JSON at all.
+    let (status, body) = post_raw(&client, &base, &path, "{not json").await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(
+        body.get("code").and_then(Value::as_str),
+        Some("invalid_json"),
+        "E1-6: a transport refusal is the top-level `code` ({body})"
+    );
+    assert!(
+        body.pointer("/payload/error").is_none() && body.get("error").is_none(),
+        "E1-6: and carries no envelope error ({body})"
+    );
+    assert_eq!(
+        keys(&body),
+        vec!["code".to_string(), "message".to_string()],
+        "E1-6: the transport body is exactly {{code, message}} ({body})"
+    );
+}
+
+/// L2 — a method/route **mismatch** is refused by the route, and the refusal's
+/// envelope echoes the **route's** method, never the declared one.
+#[tokio::test]
+async fn l2_a_method_route_mismatch_names_the_routes_method() {
+    let (guard, base, client) = spawn_server().await;
+    let _guard = guard;
+    let wiki = create_wiki(&client, &base).await;
+    let cell = "l2_a_method_route_mismatch_names_the_routes_method";
+
+    // `retireRule` args on the declare route: well-formed args for another
+    // method, so the decode succeeds and the mismatch is what is refused.
+    let (status, body) = post_json(
+        &client,
+        &base,
+        &format!("/wikis/{wiki}/rules"),
+        &envelope(
+            "retireRule",
+            json!({"caller": "user:alice", "wikiId": wiki, "authorship": authorship()}),
+        ),
+    )
+    .await;
+    assert_engine_refusal(status, &body, 400, "validation_error", cell);
+    assert_eq!(
+        body.pointer("/payload/method").and_then(Value::as_str),
+        Some("declareRule"),
+        "L2: the refusal echoes the ROUTE's method, not the declared one ({body})"
+    );
+    assert!(
+        engine_message(&body).contains("does not match the route"),
+        "L2: the message names the mismatch ({body})"
+    );
+
+    // The same on a different route: `declareWaiver` args on the retire route.
+    let (status, body) = post_json(
+        &client,
+        &base,
+        &format!("/wikis/{wiki}/waivers/retire"),
+        &envelope(
+            "declareWaiver",
+            waiver_args(&wiki, "k", fact_subject(&wiki, "license"), "accepted"),
+        ),
+    )
+    .await;
+    assert_engine_refusal(status, &body, 400, "validation_error", cell);
+    assert_eq!(
+        body.pointer("/payload/method").and_then(Value::as_str),
+        Some("retireWaiver"),
+        "L2: the route's method, again ({body})"
+    );
+}
+
+/// M4 — `params` is an **object** (§4.1): an **omitted** `params` decodes to `{}`
+/// and is stored/served as `{}`, and an explicit `params:null` is accepted as
+/// `{}` too, so the two are one authored form for the idempotency branch.
+#[tokio::test]
+async fn m4_an_omitted_params_serves_an_empty_object() {
+    let (guard, base, client) = spawn_server().await;
+    let _guard = guard;
+    let wiki = create_wiki(&client, &base).await;
+    let cell = "m4_an_omitted_params_serves_an_empty_object";
+
+    // `reference_state` on the fact arm needs no param, so omitting the key
+    // altogether is a legal declare.
+    let mut args = rule_args(
+        &wiki,
+        "omitted-params",
+        fact_arm(),
+        "reference_state",
+        json!({}),
+    );
+    assert!(
+        args.as_object_mut()
+            .expect("args object")
+            .remove("params")
+            .is_some(),
+        "the fixture carries a params key to omit"
+    );
+    let (status, body) = declare_rule(&client, &base, &wiki, args.clone()).await;
+    assert_eq!(status, 200, "{body}");
+    let view = result_of(&body, cell);
+    assert_eq!(
+        view["params"],
+        json!({}),
+        "M4: an omitted params is an OBJECT — `{{}}`, never `null` ({view})"
+    );
+    assert_eq!(
+        keys(&view["params"]),
+        Vec::<String>::new(),
+        "M4: and it carries no materialised default"
+    );
+
+    // The stored row agrees.
+    let (status, listed) = list_rules(&client, &base, &wiki, "includeRetired=true").await;
+    assert_eq!(status, 200, "{listed}");
+    let stored = listed["rules"]
+        .as_array()
+        .expect("the rule rows")
+        .iter()
+        .find(|row| row["ruleKey"] == json!("omitted-params"))
+        .expect("the rule is listed");
+    assert_eq!(
+        stored["params"],
+        json!({}),
+        "M4: the stored column is `{{}}`"
+    );
+
+    // An explicit `null` is the same authored form: the decode normalises it to
+    // `{}` before the content hash, so the identical re-declare is a no-op.
+    let mut explicit_null = args;
+    explicit_null["params"] = Value::Null;
+    let (status, body) = declare_rule(&client, &base, &wiki, explicit_null).await;
+    assert_eq!(status, 200, "{body}");
+    assert_applied_false(&body, cell);
+    assert_eq!(
+        result_of(&body, cell),
+        view,
+        "M4: `params:null` and an omitted `params` are ONE authored form"
+    );
+}
+
+/// M1/§4.8 (cell 30j) — the **corrupt** state: two LIVE rows for one waiver
+/// identity. Only a store written outside the engine can hold that (the declare
+/// path answers `applied:false` or 409), so it is seeded through the
+/// `#[doc(hidden)]` test seam. Pinned: `integrity.duplicateKeys == 1`, the list
+/// serves **one** row per identity (so a corrupt pair cannot double-count), and
+/// the winner is the **lowest-`createdAt`** live row — the row an identical
+/// re-declare answers `applied:false` with.
+#[test]
+fn m1_a_corrupt_live_waiver_pair_is_counted_and_the_oldest_wins() {
+    use gnosis::relate::should::parse_subject;
+    use gnosis::relate::{NewWaiver, RelateStore, ShouldWriteOutcome};
+
+    let store = RelateStore::open_memory(4).expect("the in-memory adapter opens");
+    let wiki = store
+        .create_wiki("Corrupt Pair")
+        .expect("create wiki")
+        .wiki_id;
+    // The declared subject (the wire shape the record layer parses) and the
+    // parsed identity the seam seeds.
+    let subject = json!({"subjectKind": "fact", "wikiId": wiki, "factKey": "license"});
+    let identity = parse_subject(&subject).expect("the subject parses");
+    let reason = "accepted gap";
+    let rule_key = "corrupt-rule";
+
+    // Generation 1 through the engine.
+    let first = match store
+        .declare_should_waiver(
+            &wiki,
+            &NewWaiver {
+                rule_key: rule_key.to_string(),
+                subject: subject.clone(),
+                reason: reason.to_string(),
+                caller: "user:alice".to_string(),
+                authorship: gnosis::Authorship {
+                    source: gnosis::AuthorshipSource::Human,
+                    authority: gnosis::Authority::HumanSenior,
+                },
+            },
+        )
+        .expect("the declare lands")
+    {
+        ShouldWriteOutcome::Applied { record, .. } => record,
+        other => panic!("the first declare applies, got {other:?}"),
+    };
+
+    // The hand-edited second live row: an identity-identical row with an OLDER
+    // `createdAt`, so the §4.8 winner (lowest createdAt) is unambiguous.
+    let oldest = "2000-01-01T00:00:00.000000000Z";
+    store
+        .seed_should_waiver_row_for_test(&wiki, rule_key, &identity, reason, oldest)
+        .expect("the corrupt row is seeded");
+
+    // §4.8: the counter names the identity, the counts count ROWS.
+    let page = store
+        .list_should_waivers(&wiki, None, false, 50, 0)
+        .expect("the list");
+    assert_eq!(
+        page.integrity.duplicate_keys, 1,
+        "§4.8: two live rows for one identity is the one shape that moves duplicateKeys"
+    );
+    assert_eq!(page.counts.live, 2, "E1-4: `counts` counts rows");
+    assert_eq!(page.counts.total, 2);
+    assert_eq!(
+        page.waivers.len(),
+        1,
+        "the list serves ONE row per identity — a corrupt pair cannot double-count"
+    );
+    assert_eq!(
+        page.waivers[0].created_at, oldest,
+        "§4.8: the winner among live rows is the lowest-`createdAt` one"
+    );
+
+    // With `includeRetired` on, the identity still serves its one live winner
+    // (there are no tombstones here).
+    let page = store
+        .list_should_waivers(&wiki, None, true, 50, 0)
+        .expect("the list");
+    assert_eq!(page.waivers.len(), 1);
+    assert_eq!(page.waivers[0].created_at, oldest);
+
+    // The identical re-declare answers `applied:false` with the WINNING row.
+    let noop = store
+        .declare_should_waiver(
+            &wiki,
+            &NewWaiver {
+                rule_key: rule_key.to_string(),
+                subject: subject.clone(),
+                reason: reason.to_string(),
+                caller: "user:alice".to_string(),
+                authorship: gnosis::Authorship {
+                    source: gnosis::AuthorshipSource::Human,
+                    authority: gnosis::Authority::HumanSenior,
+                },
+            },
+        )
+        .expect("the re-declare answers");
+    let winner_created_at = match noop {
+        ShouldWriteOutcome::Unchanged { record } => record.created_at,
+        other => panic!("an identical re-declare is a no-op, got {other:?}"),
+    };
+    assert_eq!(
+        winner_created_at, oldest,
+        "§4.8: the no-op answers with the lowest-`createdAt` row, not the newer one"
+    );
+    assert_ne!(
+        winner_created_at, first.created_at,
+        "the corrupt older row is the winner even though it was written second"
+    );
+}
+
+/// M3 — the `/changes` boundary: a rule/waiver declare **and** retire writes no
+/// journal row, so the feed's cursor does not move, no `change` frame names a
+/// should record, and the closed `kind` set stays **21**.
+#[tokio::test]
+async fn m3_no_should_record_reaches_the_change_feed() {
+    let (guard, base, client) = spawn_server().await;
+    let _guard = guard;
+    let wiki = create_wiki(&client, &base).await;
+    let doc = create_document(&client, &base, &wiki).await;
+    let (status, body) = set_graph(&client, &base, &doc, &["n1"], 0).await;
+    assert_eq!(status, 200, "{body}");
+
+    let before = read_change_feed(&client, &base).await;
+    assert!(
+        !before.kinds.is_empty(),
+        "M3: the setup's own writes (wiki, document, graph) are framed, so the \
+         \"no should frame\" assertion below is not vacuous"
+    );
+
+    // A rule declared and retired, a waiver declared and retired — four applied
+    // writes on the record routes.
+    let (status, body) = declare_fact_grounded_rule(&client, &base, &wiki, "feed-rule", 1).await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = declare_waiver(
+        &client,
+        &base,
+        &wiki,
+        waiver_args(
+            &wiki,
+            "feed-rule",
+            fact_subject(&wiki, "license"),
+            "accepted",
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = retire_rule(
+        &client,
+        &base,
+        &wiki,
+        "feed-rule",
+        "user:alice",
+        authorship(),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = retire_waiver(
+        &client,
+        &base,
+        &wiki,
+        "feed-rule",
+        fact_subject(&wiki, "license"),
+        "user:alice",
+        authorship(),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+
+    let after = read_change_feed(&client, &base).await;
+    assert_eq!(
+        after.cursor, before.cursor,
+        "M3/§5.1: the four record writes append NO journal row — the cursor is unmoved"
+    );
+    assert_eq!(
+        after.kinds, before.kinds,
+        "M3: the framed tail is unchanged, so no should record was framed"
+    );
+    assert_eq!(
+        closed_change_kinds().len(),
+        21,
+        "M3/E1-10: the closed `/changes` kind set stays 21 (this unit adds no kind)"
+    );
+    for kind in &after.kinds {
+        assert!(
+            closed_change_kinds().contains(&kind.as_str()),
+            "M3: `{kind}` is outside the closed 21-token set"
+        );
+        let lowered = kind.to_ascii_lowercase();
+        assert!(
+            !["rule", "waiver", "should"]
+                .iter()
+                .any(|n| lowered.contains(n)),
+            "M3: no frame names a should record, got `{kind}`"
+        );
+    }
+}
+
+/// The closed `/changes` `kind` set, for M3's census pin. This is the same
+/// 21-token literal `tests/props_er01.rs`'s census carries (the contract's 20 +
+/// `delete_fact`); the unit-1 record routes add none.
+fn closed_change_kinds() -> Vec<&'static str> {
+    vec![
+        "create_document",
+        "update_document",
+        "delete_document",
+        "publish_document",
+        "unpublish_document",
+        "archive_document",
+        "create_wiki",
+        "add_triple",
+        "declare_community",
+        "update_community_summary",
+        "set_reference_state",
+        "resolve_entities",
+        "merge_facts",
+        "create_fact",
+        "update_fact",
+        "propose_candidate_fact",
+        "re_sync_embed",
+        "re_derive_community",
+        "propagate_fact_staleness",
+        "propagate_archived_target",
+        "delete_fact",
+    ]
+}
+
+/// One read of `GET /changes`: the cursor frame's cursor and every `change`
+/// frame's `kind`. The feed is a **subscription** that never ends, so the
+/// retained tail is collected and the connection dropped once the stream goes
+/// idle (no new frame within the pause) — the tail is framed eagerly on connect,
+/// so an idle read has seen it all.
+struct FeedRead {
+    cursor: String,
+    kinds: Vec<String>,
+}
+
+async fn read_change_feed(client: &reqwest::Client, base: &str) -> FeedRead {
+    let mut response = client
+        .get(format!("{base}/changes"))
+        .send()
+        .await
+        .expect("GET /changes");
+    assert_eq!(response.status().as_u16(), 200, "the feed is admitted");
+    let mut body = String::new();
+    loop {
+        // The first chunk gets a generous deadline; afterwards a short idle gap
+        // means the eagerly-framed tail is complete.
+        let wait = if body.is_empty() {
+            Duration::from_secs(5)
+        } else {
+            Duration::from_millis(300)
+        };
+        match tokio::time::timeout(wait, response.chunk()).await {
+            Ok(Ok(Some(bytes))) => body.push_str(&String::from_utf8_lossy(&bytes)),
+            Ok(Ok(None)) => break,
+            Ok(Err(e)) => panic!("the feed's stream: {e}"),
+            Err(_) => {
+                assert!(
+                    !body.is_empty(),
+                    "the feed framed nothing within the deadline (body {body:?})"
+                );
+                break;
+            }
+        }
+    }
+
+    let mut cursor = String::new();
+    let mut kinds = Vec::new();
+    for frame in body.split("\n\n").filter(|frame| !frame.trim().is_empty()) {
+        let data = frame
+            .lines()
+            .find_map(|line| line.strip_prefix("data: "))
+            .unwrap_or_else(|| panic!("every frame carries a data line, got {frame:?}"));
+        let value: Value =
+            serde_json::from_str(data).unwrap_or_else(|e| panic!("frame JSON {data:?}: {e}"));
+        match value["type"].as_str() {
+            Some("cursor") => {
+                cursor = value["cursor"]
+                    .as_str()
+                    .expect("the cursor frame carries a cursor")
+                    .to_string();
+            }
+            Some("change") => kinds.push(
+                value["kind"]
+                    .as_str()
+                    .expect("a change frame carries its kind")
+                    .to_string(),
+            ),
+            other => panic!("unexpected frame type {other:?}"),
+        }
+    }
+    assert!(
+        !cursor.is_empty(),
+        "§3.6: the cursor frame precedes every change frame"
+    );
+    FeedRead { cursor, kinds }
 }

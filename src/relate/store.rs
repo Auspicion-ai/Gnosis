@@ -12773,7 +12773,11 @@ impl RelateStore {
             let rows =
                 self.should_waiver_rows_on(&mut c, &wiki_id.0, Some(rule_key), Some(subject))?;
             let Some(existing) = rows.iter().find(|row| row.retired_at.is_none()) else {
-                return match rows.first() {
+                // L3 — history-only: the no-op answers with the **newest**
+                // tombstone (the latest acceptance/retirement), not the oldest.
+                // Selection is by `createdAt` rather than by row order so the
+                // answer does not depend on the query's ORDER BY.
+                return match rows.iter().max_by(|a, b| a.created_at.cmp(&b.created_at)) {
                     Some(retired) => Ok(ShouldWaiverPlan::Unchanged(retired.clone())),
                     None => Ok(ShouldWaiverPlan::NotFound(format!(
                         "no waiver row for rule '{rule_key}' on subject '{}'",
@@ -12858,6 +12862,14 @@ impl RelateStore {
     /// filtered by `ruleKey`. `counts` describes the wiki (and its rule, when
     /// given) — never the page or the filter (E1-4). `integrity.duplicateKeys`
     /// counts identities with more than one **live** row only (§4.8/N-19).
+    ///
+    /// **The served array is one row per identity** (§4.8's winner rule + the
+    /// unit-1 decision recorded in `engine-wire-contract.md` §14.11): among an
+    /// identity's **live** rows only the lowest-`createdAt` one is served, and
+    /// its **retired** rows are served when `includeRetired` is on. A corrupt
+    /// pair of live rows therefore cannot double-count in the list — it shows
+    /// up in `integrity.duplicateKeys` (and in `counts`, which counts **rows**),
+    /// never as two rows of the page.
     pub fn list_should_waivers(
         &self,
         wiki_id: &WikiId,
@@ -12873,22 +12885,36 @@ impl RelateStore {
         let retired = rows.iter().filter(|r| r.retired_at.is_some()).count() as u64;
         let live = total.saturating_sub(retired);
         let mut per_identity: BTreeMap<String, u64> = BTreeMap::new();
-        for row in rows.iter().filter(|row| row.retired_at.is_none()) {
-            *per_identity
-                .entry(format!(
-                    "{}\u{1f}{}",
-                    row.rule_key,
-                    row.subject.identity_key()
-                ))
-                .or_insert(0) += 1;
+        let mut winner: BTreeMap<String, usize> = BTreeMap::new();
+        for (index, row) in rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.retired_at.is_none())
+        {
+            let identity = should_waiver_identity(row);
+            *per_identity.entry(identity.clone()).or_insert(0) += 1;
+            winner
+                .entry(identity)
+                .and_modify(|current| {
+                    if row.created_at < rows[*current].created_at {
+                        *current = index;
+                    }
+                })
+                .or_insert(index);
         }
         let duplicate_keys = per_identity.values().filter(|n| **n > 1).count() as u64;
         let waivers: Vec<WaiverView> = rows
             .iter()
-            .filter(|row| include_retired || row.retired_at.is_none())
+            .enumerate()
+            .filter(|(index, row)| match row.retired_at {
+                Some(_) => include_retired,
+                None => winner
+                    .get(&should_waiver_identity(row))
+                    .is_some_and(|chosen| chosen == index),
+            })
             .skip(usize::try_from(offset).unwrap_or(usize::MAX))
             .take(usize::try_from(limit).unwrap_or(usize::MAX))
-            .map(ShouldWaiver::view)
+            .map(|(_, row)| row.view())
             .collect();
         Ok(WaiverPage {
             wiki_id: wiki_id.0.clone(),
@@ -12902,6 +12928,55 @@ impl RelateStore {
             offset,
             integrity: Integrity { duplicate_keys },
         })
+    }
+
+    /// §4.8/N-19 test seam — insert a **live** `:ShouldWaiver` row for an
+    /// existing identity with an explicit `createdAt`, standing in for a store
+    /// written outside the engine. Two live rows for one identity are
+    /// unreachable through the declare path (it answers `applied:false` or
+    /// `409`), so the `integrity.duplicateKeys` counter and the winner rule
+    /// have no other way to be exercised. No production caller.
+    #[doc(hidden)]
+    pub fn seed_should_waiver_row_for_test(
+        &self,
+        wiki_id: &WikiId,
+        rule_key: &str,
+        subject: &RuleSubject,
+        reason: &str,
+        created_at: &str,
+    ) -> SpikeResult<()> {
+        if created_at.is_empty() {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "the test seam requires an explicit createdAt".into(),
+            )));
+        }
+        let record = ShouldWaiver {
+            wiki_id: wiki_id.0.clone(),
+            rule_key: rule_key.to_string(),
+            subject: subject.clone(),
+            reason: reason.to_string(),
+            authorship: Authorship {
+                source: AuthorshipSource::System,
+                authority: Authority::System,
+            },
+            caller: "test-seam".to_string(),
+            created_at: created_at.to_string(),
+            retired_at: None,
+            retired_by: None,
+            content_hash: waiver_content_hash(subject, reason),
+        };
+        let mut c = self.engine.connection()?;
+        c.begin()?;
+        let outcome = (|| -> SpikeResult<()> {
+            self.insert_should_waiver_on(&mut c, &record)?;
+            Ok(())
+        })();
+        if let Err(e) = outcome {
+            let _ = c.rollback();
+            return Err(e);
+        }
+        self.commit_should_write(&mut c)?;
+        Ok(())
     }
 
     /// Commit a rule/waiver write and return its commit bookmark as a decimal
@@ -12963,6 +13038,12 @@ impl RuleSubject {
             Self::Fact { wiki_id, fact_key } => format!("fact\u{1f}{wiki_id}\u{1f}{fact_key}"),
         }
     }
+}
+
+/// §4.8's waiver identity, as the list's grouping key: `(ruleKey, subjectKey)`.
+/// The wiki is the list's own scope, so it is not repeated here.
+fn should_waiver_identity(row: &ShouldWaiver) -> String {
+    format!("{}\u{1f}{}", row.rule_key, row.subject.identity_key())
 }
 
 const SHOULD_RULE_ROW_QUERY: &str = "MATCH (r:ShouldRule {wiki_id: $wiki}) \
@@ -13235,9 +13316,15 @@ fn should_rule_from_row(row: &[Value], wiki: &str) -> Option<ShouldRule> {
         rule_key,
         arm,
         kind: as_str(&row[3]).unwrap_or_default(),
+        // M4 — `params` is an **object** (§4.1). The write path normalises an
+        // absent/`null` authored value to `{}` at decode; this read-side
+        // normalisation keeps the same type for a row written before that
+        // rule (or by a hand-edited store): a non-object column reads as `{}`,
+        // never as the `null` SH-40 does not admit here.
         params: as_str(&row[4])
             .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or(serde_json::Value::Null),
+            .filter(serde_json::Value::is_object)
+            .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new())),
         severity: as_str(&row[5]).unwrap_or_else(|| SHOULD_SEVERITY.to_string()),
         authorship: Authorship {
             source: parse_authorship_source(&as_str(&row[6]).unwrap_or_default()),
