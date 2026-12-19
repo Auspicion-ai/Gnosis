@@ -3827,3 +3827,1228 @@ fn http_batch_route_census() {
     let endpoints = gnosis::wire::crud::ENGINE_ENDPOINTS;
     assert_eq!(endpoints.len(), 11, "ENGINE_ENDPOINTS is unmoved");
 }
+
+// ===========================================================================
+// C5 — the wire/live battery: concurrency, journal integrity, rollback
+// naming, feed order, auth, cross-wiki, shapes, `dryRun` under load and the
+// one scripted live scenario.
+//
+// Authority: `docs/specs/commit-batched-writes-review.md` §3–§6/§12 and
+// `docs/specs/engine-wire-contract.md` §14.10. Everything here runs against the
+// spawned `gnosis-server` (the same fixtures as C3/C4), so the process-spawning
+// harness is shared rather than duplicated into a second integration target.
+// ===========================================================================
+
+/// C5's concurrent fan-out. The server is a multi-threaded `gnosis-server`
+/// process; these requests are issued concurrently over one pooled client, so
+/// N executions are genuinely in flight against the server's runtime (the
+/// store's fixed lock order serializes the transactions, which is what the
+/// one-winner/one-row properties below assert).
+const C5_CONCURRENCY: usize = 8;
+
+/// A C5 load bound. The host is a 7 GiB box with swap nearly full, so the bound
+/// is deliberately generous; each cell prints its observed wall time.
+const C5_TIME_BOUND: Duration = Duration::from_secs(30);
+
+/// Issue N `POST /batch` requests concurrently and return their `(status,
+/// body)` pairs in submission order. Each request is individually bounded.
+async fn post_batch_concurrently(
+    client: &reqwest::Client,
+    base: &str,
+    bodies: Vec<Value>,
+) -> Vec<(u16, Value)> {
+    let requests = bodies.into_iter().map(|body| {
+        let client = client.clone();
+        let url = format!("{base}/batch");
+        async move {
+            let response = tokio::time::timeout(C5_TIME_BOUND, client.post(url).json(&body).send())
+                .await
+                .unwrap_or_else(|_| panic!("a concurrent POST /batch exceeded {C5_TIME_BOUND:?}"))
+                .expect("POST /batch");
+            let status = response.status().as_u16();
+            let text = response.text().await.expect("the response body");
+            let value: Value = serde_json::from_str(&text)
+                .unwrap_or_else(|e| panic!("POST /batch must answer JSON ({e}): {text}"));
+            (status, value)
+        }
+    });
+    futures::future::join_all(requests).await
+}
+
+/// Read the feed until at least `expected` rows after `since` are framed. The
+/// live feed is a subscription (see `http_feed`), so a fresh subscription may
+/// hand the cursor frame and the retained tail in more than one read; this
+/// wrapper retries the same `since` until the round's rows are all visible.
+async fn http_feed_rows(
+    client: &reqwest::Client,
+    base: &str,
+    since: u64,
+    expected: usize,
+) -> (u64, Vec<(u64, String)>) {
+    let mut last = http_feed(client, base, since).await;
+    for _ in 0..40 {
+        if last.1.len() >= expected {
+            return last;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        last = http_feed(client, base, since).await;
+    }
+    last
+}
+
+/// **C5 cell 1 — concurrency on one fact.** N concurrent `/batch` calls each
+/// present the **same** fact precondition: exactly one commits, the rest get
+/// `409 conflict` (never 500), and the final fact state equals the winner's.
+/// The serialized success case then re-presents the winner's token and commits.
+#[tokio::test]
+async fn c5_concurrent_same_fact_precondition_has_one_winner() {
+    let (guard, base, client) = spawn_server().await;
+    let _guard = guard;
+    let wiki = http_wiki(&client, &base).await;
+    let doc = http_document(&client, &base, &wiki).await;
+    let (status, _) = http_set_graph(&client, &base, &doc, &["n1", "n2"], 0).await;
+    assert_eq!(status, 200);
+    let (status, created) =
+        http_create_fact(&client, &base, &wiki, &doc, "n1", "license", "n1").await;
+    assert_eq!(status, 200, "createFact: {created}");
+    let token = created["payload"]["commitToken"]
+        .as_str()
+        .expect("the fact token")
+        .parse::<u64>()
+        .expect("a decimal token");
+    let before = http_feed(&client, &base, 0).await.0;
+
+    let bodies: Vec<Value> = (0..C5_CONCURRENCY)
+        .map(|i| {
+            batch_body(
+                vec![op(
+                    "updateFact",
+                    json!({
+                        "caller": "user:alice",
+                        "authorship": authorship(),
+                        "wikiId": wiki.clone(),
+                        "factKey": "license",
+                        "value": format!("winner-{i}"),
+                        "nodeId": "n2",
+                        "citations": [{"documentId": doc.clone(), "nodeId": "n2"}],
+                        "precondition": decimal(token),
+                    }),
+                )],
+                None,
+            )
+        })
+        .collect();
+    let responses = post_batch_concurrently(&client, &base, bodies).await;
+
+    let winners: Vec<&(u16, Value)> = responses.iter().filter(|(s, _)| *s == 200).collect();
+    let conflicts = responses.iter().filter(|(s, _)| *s == 409).count();
+    assert_eq!(
+        winners.len(),
+        1,
+        "exactly one contender commits: {responses:?}"
+    );
+    assert_eq!(
+        conflicts,
+        C5_CONCURRENCY - 1,
+        "the rest conflict: {responses:?}"
+    );
+    assert!(
+        responses.iter().all(|(s, _)| *s == 200 || *s == 409),
+        "no contender answers 500: {responses:?}"
+    );
+    for (status, body) in &responses {
+        if *status == 409 {
+            assert_eq!(body["failedOp"], json!(0));
+            assert_eq!(body["error"]["code"], json!("conflict"));
+            assert_eq!(body["applied"], json!(false));
+            assert!(
+                body.get("commitTokens").is_none(),
+                "a refusal carries no token: {body}"
+            );
+        }
+    }
+
+    let (_, winner_body) = winners[0];
+    let winner_token = winner_body["payload"]["commitTokens"][0]
+        .as_str()
+        .expect("the winner token")
+        .parse::<u64>()
+        .expect("a decimal token");
+    let winner_value = winner_body["payload"]["results"][0]["value"]
+        .as_str()
+        .expect("the winner value")
+        .to_string();
+    assert_eq!(winner_token, before + 1, "the lone row is the winner's");
+
+    let (status, fact) = get_json(&client, &base, &format!("/wikis/{wiki}/facts/license")).await;
+    assert_eq!(status, 200, "the fact read: {fact}");
+    assert_eq!(
+        fact["value"],
+        json!(winner_value),
+        "the final state is the winner's"
+    );
+    assert_eq!(fact["node_id"], json!("n2"));
+    assert_eq!(fact["citations"][0]["node_id"], json!("n2"));
+    assert!(fact.get("attestation").is_none());
+
+    let (head, rows) = http_feed_rows(&client, &base, before, 1).await;
+    assert_eq!(
+        rows,
+        vec![(before + 1, "update_fact".to_string())],
+        "only the winner wrote a row"
+    );
+    assert_eq!(head, before + 1);
+
+    // Serialized success: the winner's token is the next write's precondition.
+    let body = batch_body(
+        vec![op(
+            "updateFact",
+            json!({
+                "caller": "user:alice",
+                "authorship": authorship(),
+                "wikiId": wiki,
+                "factKey": "license",
+                "value": "serialized",
+                "nodeId": "n2",
+                "citations": [{"documentId": doc, "nodeId": "n2"}],
+                "precondition": decimal(winner_token),
+            }),
+        )],
+        None,
+    );
+    let (status, response) = post_batch(&client, &base, &body).await;
+    assert_eq!(status, 200, "the chained token commits: {response}");
+    assert_eq!(
+        response["payload"]["commitTokens"],
+        json!([decimal(before + 2)])
+    );
+    let (_, fact) = get_json(&client, &base, &format!("/wikis/{wiki}/facts/license")).await;
+    assert_eq!(fact["value"], json!("serialized"));
+}
+
+/// **C5 cell 2 — journal integrity under concurrency.** A concurrent round of
+/// distinct-fact writers (all successful) leaves `GET /changes?since=<before>`
+/// strictly increasing and **gap-free**, each row exactly once; every
+/// `commitToken` the callers observed is distinct and present in the feed; and
+/// each batch's `cursor` equals the last row it wrote (its one row).
+#[tokio::test]
+async fn c5_journal_is_gap_free_under_concurrent_writers() {
+    let (guard, base, client) = spawn_server().await;
+    let _guard = guard;
+    let wiki = http_wiki(&client, &base).await;
+    let doc = http_document(&client, &base, &wiki).await;
+    let names: Vec<String> = (1..=C5_CONCURRENCY).map(|i| format!("n{i}")).collect();
+    let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let (status, _) = http_set_graph(&client, &base, &doc, &name_refs, 0).await;
+    assert_eq!(status, 200);
+    for (i, name) in names.iter().enumerate() {
+        let key = format!("fact-{i}");
+        let (status, created) =
+            http_create_fact(&client, &base, &wiki, &doc, name, &key, name).await;
+        assert_eq!(status, 200, "createFact {key}: {created}");
+    }
+    let before = http_feed(&client, &base, 0).await.0;
+
+    let bodies: Vec<Value> = (0..C5_CONCURRENCY)
+        .map(|i| {
+            batch_body(
+                vec![op(
+                    "updateFact",
+                    json!({
+                        "caller": "user:alice",
+                        "authorship": authorship(),
+                        "wikiId": wiki.clone(),
+                        "factKey": format!("fact-{i}"),
+                        "value": format!("value-{i}"),
+                        "citations": [{"documentId": doc.clone(), "nodeId": names[i]}],
+                    }),
+                )],
+                None,
+            )
+        })
+        .collect();
+    let responses = post_batch_concurrently(&client, &base, bodies).await;
+    assert!(
+        responses.iter().all(|(s, _)| *s == 200),
+        "distinct facts never conflict: {responses:?}"
+    );
+
+    let mut tokens = Vec::new();
+    for (_, body) in &responses {
+        let token = body["payload"]["commitTokens"][0]
+            .as_str()
+            .expect("the token")
+            .parse::<u64>()
+            .expect("a decimal token");
+        let cursor = body["payload"]["cursor"]
+            .as_str()
+            .expect("the cursor")
+            .parse::<u64>()
+            .expect("a decimal cursor");
+        assert_eq!(
+            cursor, token,
+            "a one-op batch's cursor is the last row it wrote"
+        );
+        tokens.push(token);
+    }
+    tokens.sort_unstable();
+    let expected: Vec<u64> = (before + 1..=before + C5_CONCURRENCY as u64).collect();
+    assert_eq!(
+        tokens, expected,
+        "every concurrent commit received its own contiguous journal seq"
+    );
+
+    let (head, rows) = http_feed_rows(&client, &base, before, C5_CONCURRENCY).await;
+    assert_eq!(
+        rows.len(),
+        C5_CONCURRENCY,
+        "each concurrent row appears exactly once: {rows:?}"
+    );
+    assert_eq!(head, before + C5_CONCURRENCY as u64);
+    let seqs: Vec<u64> = rows.iter().map(|(seq, _)| *seq).collect();
+    assert_eq!(
+        seqs, expected,
+        "the feed is strictly increasing and gap-free from the pre-round cursor"
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|(_, kind)| kind == "update_fact")
+            .count(),
+        C5_CONCURRENCY
+    );
+    assert_eq!(
+        seqs, tokens,
+        "every commitToken observed by a caller is in the feed, once"
+    );
+}
+
+/// **C5 cell 3 — no false conflicts across facts.** Two concurrent batches
+/// writing two *different* facts of the same wiki both commit: the serialization
+/// point is the transaction, never a coarser wiki-wide fact lock.
+#[tokio::test]
+async fn c5_concurrent_writes_to_different_facts_both_commit() {
+    let (guard, base, client) = spawn_server().await;
+    let _guard = guard;
+    let wiki = http_wiki(&client, &base).await;
+    let doc = http_document(&client, &base, &wiki).await;
+    let (status, _) = http_set_graph(&client, &base, &doc, &["n1", "n2"], 0).await;
+    assert_eq!(status, 200);
+    let (status, _) = http_create_fact(&client, &base, &wiki, &doc, "n1", "alpha", "n1").await;
+    assert_eq!(status, 200);
+    let (status, _) = http_create_fact(&client, &base, &wiki, &doc, "n2", "beta", "n2").await;
+    assert_eq!(status, 200);
+    let before = http_feed(&client, &base, 0).await.0;
+
+    let bodies = vec![
+        batch_body(
+            vec![op(
+                "updateFact",
+                json!({
+                    "caller": "user:alice",
+                    "authorship": authorship(),
+                    "wikiId": wiki.clone(),
+                    "factKey": "alpha",
+                    "value": "alpha-2",
+                    "citations": [{"documentId": doc.clone(), "nodeId": "n1"}],
+                }),
+            )],
+            None,
+        ),
+        batch_body(
+            vec![op(
+                "updateFact",
+                json!({
+                    "caller": "user:alice",
+                    "authorship": authorship(),
+                    "wikiId": wiki.clone(),
+                    "factKey": "beta",
+                    "value": "beta-2",
+                    "citations": [{"documentId": doc.clone(), "nodeId": "n2"}],
+                }),
+            )],
+            None,
+        ),
+    ];
+    let responses = post_batch_concurrently(&client, &base, bodies).await;
+    assert!(
+        responses.iter().all(|(s, _)| *s == 200),
+        "different facts commit together: {responses:?}"
+    );
+
+    let (_, alpha) = get_json(&client, &base, &format!("/wikis/{wiki}/facts/alpha")).await;
+    let (_, beta) = get_json(&client, &base, &format!("/wikis/{wiki}/facts/beta")).await;
+    assert_eq!(alpha["value"], json!("alpha-2"));
+    assert_eq!(beta["value"], json!("beta-2"));
+
+    let (head, rows) = http_feed_rows(&client, &base, before, 2).await;
+    assert_eq!(
+        rows.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
+        vec![before + 1, before + 2],
+        "both rows landed contiguously: {rows:?}"
+    );
+    assert_eq!(head, before + 2);
+}
+
+/// **C5 cell 4 — rollback naming + journal cleanliness.** A three-op batch
+/// whose index 2 fails (a citation to a missing node) names `failedOp: 2`,
+/// applies nothing, appends no row, and the next successful batch reuses the
+/// same journal seqs — proving the failed transaction consumed none.
+#[tokio::test]
+async fn c5_failed_batch_names_op_two_and_consumes_no_journal() {
+    let (guard, base, client) = spawn_server().await;
+    let _guard = guard;
+    let wiki = http_wiki(&client, &base).await;
+    let doc = http_document(&client, &base, &wiki).await;
+    let (status, _) = http_set_graph(&client, &base, &doc, &["n1", "n2"], 0).await;
+    assert_eq!(status, 200);
+    let before = http_feed(&client, &base, 0).await.0;
+    let documents_before = http_document_total(&client, &base, &wiki).await;
+
+    let body = batch_body(
+        vec![
+            op(
+                "createDocument",
+                json!({
+                    "caller": "user:alice",
+                    "wikiId": wiki,
+                    "body": {"title": "rolled back", "tags": null, "author": null},
+                }),
+            ),
+            op(
+                "updateDocument",
+                json!({
+                    "caller": "user:alice",
+                    "documentId": doc,
+                    "body": {
+                        "base_revision": 1,
+                        "graph": wire_graph(&doc, &["n1", "n3"]),
+                        "title": null,
+                        "tags": null,
+                    },
+                }),
+            ),
+            op(
+                "createFact",
+                json!({
+                    "caller": "user:alice",
+                    "authorship": authorship(),
+                    "wikiId": wiki,
+                    "documentId": doc,
+                    "nodeId": "n1",
+                    "factKey": "broken",
+                    "value": "X",
+                    "citations": [{"documentId": doc, "nodeId": "missing"}],
+                }),
+            ),
+        ],
+        None,
+    );
+    let (status, response) = post_batch(&client, &base, &body).await;
+    assert_eq!(
+        status, 400,
+        "the third op's citation is missing: {response}"
+    );
+    assert_eq!(response["failedOp"], json!(2), "the failing op is named");
+    assert_eq!(response["error"]["code"], json!("validation_error"));
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .expect("the message")
+            .contains("citation does not resolve"),
+        "the genuine failure is named: {response}"
+    );
+    assert_eq!(response["applied"], json!(false));
+    assert!(
+        response.get("commitTokens").is_none() && response.get("cursor").is_none(),
+        "a refusal carries no token: {response}"
+    );
+
+    // Nothing applied: the earlier create and rewrite rolled back too.
+    assert_eq!(
+        http_document_total(&client, &base, &wiki).await,
+        documents_before,
+        "op 0's preview document rolled back"
+    );
+    let (status, document) = http_document_view(&client, &base, &doc).await;
+    assert_eq!(status, 200);
+    assert_eq!(document["revision"], json!(1), "op 1's rewrite rolled back");
+    let (head, rows) = http_feed(&client, &base, before).await;
+    assert_eq!(head, before, "the failed batch moved no cursor");
+    assert!(rows.is_empty(), "the failed batch wrote no row: {rows:?}");
+
+    // The next successful batch reuses `before + 1`: no seq was consumed.
+    let body = batch_body(
+        vec![
+            op(
+                "createDocument",
+                json!({
+                    "caller": "user:alice",
+                    "wikiId": wiki,
+                    "body": {"title": "reused", "tags": null, "author": null},
+                }),
+            ),
+            op(
+                "createFact",
+                json!({
+                    "caller": "user:alice",
+                    "authorship": authorship(),
+                    "wikiId": wiki,
+                    "documentId": doc,
+                    "nodeId": "n1",
+                    "factKey": "ok",
+                    "value": "ok",
+                    "citations": [{"documentId": doc, "nodeId": "n1"}],
+                }),
+            ),
+        ],
+        None,
+    );
+    let (status, response) = post_batch(&client, &base, &body).await;
+    assert_eq!(status, 200, "the follow-up batch commits: {response}");
+    assert_eq!(
+        response["payload"]["commitTokens"],
+        json!([decimal(before + 1), decimal(before + 2)]),
+        "the failed batch consumed no journal seq"
+    );
+    assert_eq!(response["payload"]["cursor"], json!(decimal(before + 2)));
+    let (head, rows) = http_feed_rows(&client, &base, before, 2).await;
+    assert_eq!(
+        rows,
+        vec![
+            (before + 1, "create_document".to_string()),
+            (before + 2, "create_fact".to_string()),
+        ]
+    );
+    assert_eq!(head, before + 2);
+}
+
+/// **C5 cell 5 — feed order.** A four-row, three-op batch (createDocument,
+/// updateDocument, approveFact) is framed **in op order**, and within the
+/// approval op the attestation's `create_document` row precedes the fact's
+/// `update_fact` row — §14.10 clause 4's documented rule. The approval's token
+/// is the fact row's seq, the second of its two rows.
+#[tokio::test]
+async fn c5_feed_frames_rows_in_op_order_including_within_op_effects() {
+    let (guard, base, client) = spawn_server().await;
+    let _guard = guard;
+    let wiki = http_wiki(&client, &base).await;
+    let doc = http_document(&client, &base, &wiki).await;
+    let (status, _) = http_set_graph(&client, &base, &doc, &["n1", "n2"], 0).await;
+    assert_eq!(status, 200);
+    // Home `n2` survives the rewrite; the citation `n1` is removed.
+    let (status, _) = http_create_fact(&client, &base, &wiki, &doc, "n2", "license", "n1").await;
+    assert_eq!(status, 200);
+    let before = http_feed(&client, &base, 0).await.0;
+
+    let body = batch_body(
+        vec![
+            op(
+                "createDocument",
+                json!({
+                    "caller": "user:alice",
+                    "wikiId": wiki,
+                    "body": {"title": "second", "tags": null, "author": null},
+                }),
+            ),
+            op(
+                "updateDocument",
+                json!({
+                    "caller": "user:alice",
+                    "documentId": doc,
+                    "body": {
+                        "base_revision": 1,
+                        "graph": wire_graph(&doc, &["n2", "n3"]),
+                        "title": null,
+                        "tags": null,
+                    },
+                }),
+            ),
+            op(
+                "approveFact",
+                json!({
+                    "caller": "user:alice",
+                    "authorship": authorship(),
+                    "wikiId": wiki,
+                    "factKey": "license",
+                    "reason": "feed order",
+                    "replaces": {"citation": {"documentId": doc, "nodeId": "n1"}},
+                }),
+            ),
+        ],
+        None,
+    );
+    let (status, response) = post_batch(&client, &base, &body).await;
+    assert_eq!(status, 200, "the mixed batch commits: {response}");
+    let payload = &response["payload"];
+    assert_eq!(payload["results"].as_array().expect("results").len(), 3);
+    assert_eq!(payload["results"][0]["title"], json!("second"));
+    assert_eq!(
+        payload["commitTokens"],
+        json!([
+            decimal(before + 1),
+            decimal(before + 2),
+            decimal(before + 4)
+        ]),
+        "the approval's token is its fact row (the second of its two rows)"
+    );
+    assert_eq!(payload["cursor"], json!(decimal(before + 4)));
+    let attestation_doc = payload["results"][2]["attestation"]["document_id"]
+        .as_str()
+        .expect("the attestation document id")
+        .to_string();
+
+    let (head, rows) = http_feed_rows(&client, &base, before, 4).await;
+    assert_eq!(
+        rows,
+        vec![
+            (before + 1, "create_document".to_string()),
+            (before + 2, "update_document".to_string()),
+            (before + 3, "create_document".to_string()),
+            (before + 4, "update_fact".to_string()),
+        ],
+        "op order first; inside approveFact, create_document precedes update_fact \
+         (clause 4)"
+    );
+    assert_eq!(head, before + 4);
+    assert_eq!(
+        rows[2].0 + 1,
+        rows[3].0,
+        "the attestation's row is exactly one below the fact row"
+    );
+    let (status, attestation) = http_document_view(&client, &base, &attestation_doc).await;
+    assert_eq!(status, 200, "the attestation document: {attestation}");
+    assert_eq!(attestation["wiki_id"], json!(wiki));
+}
+
+/// **C5 cell 6 — auth.** A missing token and a wrong token are both the closed
+/// `401` `unauthenticated`; neither leaves a row, and the next real write reuses
+/// the pre-attempt cursor. The model is a **single bearer token** — a batch op
+/// is not per-wiki scoped: the same token writes a second wiki, and a document
+/// op naming an unknown wiki is `404 wiki_not_found` (there is no per-wiki auth
+/// gate to fail first).
+#[tokio::test]
+async fn c5_auth_refusals_leave_no_rows_and_batches_are_not_per_wiki_scoped() {
+    let (guard, base, client) = spawn_server().await;
+    let _guard = guard;
+    let wiki = http_wiki(&client, &base).await;
+    let before = http_feed(&client, &base, 0).await.0;
+    let documents_before = http_document_total(&client, &base, &wiki).await;
+    let body = batch_body(
+        vec![op(
+            "createDocument",
+            json!({
+                "caller": "user:alice",
+                "wikiId": wiki,
+                "body": {"title": "unauthorized", "tags": null, "author": null},
+            }),
+        )],
+        None,
+    );
+
+    // Missing token.
+    let plain = reqwest::Client::new();
+    let resp = plain
+        .post(format!("{base}/batch"))
+        .json(&body)
+        .send()
+        .await
+        .expect("POST /batch without a token");
+    assert_eq!(resp.status().as_u16(), 401, "a token-less batch is refused");
+    let refusal: Value = resp.json().await.expect("the refusal body");
+    assert_eq!(refusal["code"], json!("unauthenticated"));
+    assert!(
+        refusal.get("failedOp").is_none(),
+        "the transport boundary is not a per-op refusal: {refusal}"
+    );
+
+    // Wrong token.
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::AUTHORIZATION,
+        reqwest::header::HeaderValue::from_static("Bearer not-the-boot-token"),
+    );
+    let wrong = reqwest::Client::builder()
+        .default_headers(headers)
+        .build()
+        .expect("the wrong-token client");
+    let resp = wrong
+        .post(format!("{base}/batch"))
+        .json(&body)
+        .send()
+        .await
+        .expect("POST /batch with a wrong token");
+    assert_eq!(resp.status().as_u16(), 401, "a wrong token is refused");
+    let refusal: Value = resp.json().await.expect("the refusal body");
+    assert_eq!(refusal["code"], json!("unauthenticated"));
+
+    // Neither attempt wrote a row or consumed a seq.
+    assert_eq!(
+        http_document_total(&client, &base, &wiki).await,
+        documents_before
+    );
+    let (head, rows) = http_feed(&client, &base, before).await;
+    assert_eq!(head, before, "the refusals moved no cursor");
+    assert!(rows.is_empty(), "the refusals wrote no row: {rows:?}");
+
+    // A single bearer token is not wiki-scoped: the same client writes wiki B.
+    let wiki_b = http_wiki_named(&client, &base, "Second Wiki").await;
+    let body = batch_body(
+        vec![op(
+            "createDocument",
+            json!({
+                "caller": "user:alice",
+                "wikiId": wiki_b,
+                "body": {"title": "cross-wiki write", "tags": null, "author": null},
+            }),
+        )],
+        None,
+    );
+    let (status, response) = post_batch(&client, &base, &body).await;
+    assert_eq!(
+        status, 200,
+        "the same token writes another wiki: {response}"
+    );
+    assert_eq!(response["payload"]["results"][0]["wiki_id"], json!(wiki_b));
+
+    // The only gate on a batch op's wikiId is existence.
+    let body = batch_body(
+        vec![op(
+            "createDocument",
+            json!({
+                "caller": "user:alice",
+                "wikiId": "no-such-wiki",
+                "body": {"title": "nowhere", "tags": null, "author": null},
+            }),
+        )],
+        None,
+    );
+    let (status, response) = post_batch(&client, &base, &body).await;
+    assert_eq!(status, 404, "an unknown wiki is refused: {response}");
+    assert_eq!(response["failedOp"], json!(0));
+    assert_eq!(response["error"]["code"], json!("wiki_not_found"));
+    assert_eq!(response["applied"], json!(false));
+}
+
+/// **C5 cell 7 — cross-wiki citations and the approval's wiki binding.** A fact
+/// in wiki A citing a wiki-B node commits (the L9 citation predicate is
+/// wiki-agnostic) and the read marks `wiki_id`/`cross_wiki`; the batch
+/// post-state validator accepts the same final state. An `approveFact` whose
+/// `wikiId` names wiki B while the fact lives in A is a fact **lookup** miss:
+/// `404 not_found` (the C4-pinned code), nothing applied and no attestation
+/// document created in B.
+#[tokio::test]
+async fn c5_cross_wiki_citations_and_the_approvals_wiki_binding() {
+    let (guard, base, client) = spawn_server().await;
+    let _guard = guard;
+    let wiki_a = http_wiki_named(&client, &base, "Wiki A").await;
+    let doc_a = http_document(&client, &base, &wiki_a).await;
+    let (status, _) = http_set_graph(&client, &base, &doc_a, &["n1", "n2"], 0).await;
+    assert_eq!(status, 200);
+    let wiki_b = http_wiki_named(&client, &base, "Wiki B").await;
+    let doc_b = http_document(&client, &base, &wiki_b).await;
+    let (status, _) = http_set_graph(&client, &base, &doc_b, &["b1", "b2"], 0).await;
+    assert_eq!(status, 200);
+
+    // The A fact cites B's `b1` (a single write): it commits and the E1 view
+    // marks the foreign wiki.
+    let body = envelope(
+        "createFact",
+        json!({
+            "caller": "user:alice",
+            "authorship": authorship(),
+            "wikiId": wiki_a,
+            "documentId": doc_a,
+            "nodeId": "n1",
+            "factKey": "license",
+            "value": "MIT",
+            "citations": [{"documentId": doc_b, "nodeId": "b1"}],
+        }),
+    );
+    let (status, response) = post_json(&client, &base, "/graph/facts", &body).await;
+    assert_eq!(status, 200, "a cross-wiki citation commits: {response}");
+    let view = &response["payload"]["result"];
+    assert_eq!(view["citations"][0]["wiki_id"], json!(wiki_b));
+    assert_eq!(view["citations"][0]["cross_wiki"], json!(true));
+    let (status, fact) = get_json(&client, &base, &format!("/wikis/{wiki_a}/facts/license")).await;
+    assert_eq!(status, 200, "the fact read: {fact}");
+    assert_eq!(fact["citations"][0]["wiki_id"], json!(wiki_b));
+    assert_eq!(fact["citations"][0]["cross_wiki"], json!(true));
+
+    // A batch's post-state validator accepts the same cross-wiki resolution.
+    let body = batch_body(
+        vec![op(
+            "createFact",
+            json!({
+                "caller": "user:alice",
+                "authorship": authorship(),
+                "wikiId": wiki_a,
+                "documentId": doc_a,
+                "nodeId": "n2",
+                "factKey": "cross",
+                "value": "B-derived",
+                "citations": [{"documentId": doc_b, "nodeId": "b2"}],
+            }),
+        )],
+        None,
+    );
+    let (status, response) = post_batch(&client, &base, &body).await;
+    assert_eq!(
+        status, 200,
+        "the batch accepts the cross-wiki citation: {response}"
+    );
+    assert_eq!(
+        response["payload"]["results"][0]["citations"][0]["cross_wiki"],
+        json!(true)
+    );
+
+    // The mismatched approval wiki: the fact lives in A, the op names B.
+    let before = http_feed(&client, &base, 0).await.0;
+    let documents_b_before = http_document_total(&client, &base, &wiki_b).await;
+    let body = batch_body(
+        vec![
+            op(
+                "updateDocument",
+                json!({
+                    "caller": "user:alice",
+                    "documentId": doc_a,
+                    "body": {
+                        "base_revision": 1,
+                        "graph": wire_graph(&doc_a, &["n2"]),
+                        "title": null,
+                        "tags": null,
+                    },
+                }),
+            ),
+            op(
+                "approveFact",
+                json!({
+                    "caller": "user:alice",
+                    "authorship": authorship(),
+                    "wikiId": wiki_b,
+                    "factKey": "license",
+                    "reason": "mismatched wiki",
+                }),
+            ),
+        ],
+        None,
+    );
+    let (status, response) = post_batch(&client, &base, &body).await;
+    assert_eq!(
+        status, 404,
+        "the fact is looked up in the op's wiki; B has no such fact: {response}"
+    );
+    assert_eq!(response["failedOp"], json!(1));
+    assert_eq!(response["error"]["code"], json!("not_found"));
+    assert_eq!(response["applied"], json!(false));
+    assert!(
+        response.get("commitTokens").is_none(),
+        "the refusal carries no token: {response}"
+    );
+
+    // Nothing applied: A's document/fact are unmoved and B gained no document.
+    let (status, document) = http_document_view(&client, &base, &doc_a).await;
+    assert_eq!(status, 200);
+    assert_eq!(document["revision"], json!(1));
+    assert_eq!(
+        http_document_total(&client, &base, &wiki_b).await,
+        documents_b_before,
+        "no attestation document was created in the mismatched wiki"
+    );
+    let (_, fact) = get_json(&client, &base, &format!("/wikis/{wiki_a}/facts/license")).await;
+    assert_eq!(fact["node_id"], json!("n1"));
+    assert_eq!(fact["citations"][0]["document_id"], json!(doc_b));
+    let (head, rows) = http_feed(&client, &base, before).await;
+    assert_eq!(head, before);
+    assert!(rows.is_empty(), "the refused batch wrote no row: {rows:?}");
+}
+
+/// **C5 cell 8 — limits and shapes.** 101 ops and a body over 1 MiB are
+/// request-level `400 validation_error`s; an unknown method and an args array
+/// are `400 invalid_envelope` at the op index. None consumes a journal seq.
+///
+/// **Contract note (recorded, not decided here):** the C5 brief asked for `[]`
+/// to be refused, but §14.10 clause 1 defines `operations` as an array (op
+/// members) and clause 6 bounds it **above** at 100; no clause requires a
+/// minimum. The landed route therefore answers an empty batch as a `200`
+/// no-op, and this cell pins that contract-conforming behaviour. The brief's
+/// refusal expectation is reported as a **contract gap**, not silently added
+/// to the wire.
+#[tokio::test]
+async fn c5_request_shapes_and_limits_consume_no_journal() {
+    let (guard, base, client) = spawn_server().await;
+    let _guard = guard;
+    let wiki = http_wiki(&client, &base).await;
+    let before = http_feed(&client, &base, 0).await.0;
+
+    let assert_no_rows = |head: u64, rows: &[(u64, String)], context: &str| {
+        assert_eq!(head, before, "{context}: the cursor did not move");
+        assert!(rows.is_empty(), "{context}: no row landed: {rows:?}");
+    };
+
+    // 101 ops: one too many (a request-level limit, so no `failedOp`).
+    let hundred_and_one: Vec<Value> = (0..101)
+        .map(|_| {
+            op(
+                "createDocument",
+                json!({
+                    "caller": "user:alice",
+                    "wikiId": wiki.clone(),
+                    "body": {"title": "overflow", "tags": null, "author": null},
+                }),
+            )
+        })
+        .collect();
+    let (status, response) = post_batch(&client, &base, &batch_body(hundred_and_one, None)).await;
+    assert_eq!(status, 400, "101 ops is refused: {response}");
+    assert_eq!(response["code"], json!("validation_error"));
+    assert!(
+        response["message"]
+            .as_str()
+            .expect("the message")
+            .contains("at most 100 operations"),
+        "the limit is named: {response}"
+    );
+    assert!(
+        response.get("failedOp").is_none(),
+        "a request-level refusal names no op"
+    );
+    let (head, rows) = http_feed(&client, &base, before).await;
+    assert_no_rows(head, &rows, "101 ops");
+
+    // A body over 1 MiB is refused before any decode.
+    let oversized = json!({
+        "schemaVersion": 1,
+        "idFormat": "opaque-string-v1",
+        "payload": {
+            "operations": [],
+            "atomic": true,
+            "padding": "x".repeat(gnosis::wire::batch::MAX_BATCH_BODY_BYTES + 1),
+        },
+    });
+    let (status, response) = post_batch(&client, &base, &oversized).await;
+    assert_eq!(status, 400, "an oversize body is refused: {response}");
+    assert_eq!(response["code"], json!("validation_error"));
+    assert!(
+        response["message"]
+            .as_str()
+            .expect("the message")
+            .contains("1048576"),
+        "the byte limit is named: {response}"
+    );
+    let (head, rows) = http_feed(&client, &base, before).await;
+    assert_no_rows(head, &rows, "oversize body");
+
+    // `[]`: see the contract note above — a contract-conforming no-op.
+    let (status, response) = post_batch(&client, &base, &batch_body(vec![], None)).await;
+    assert_eq!(
+        status, 200,
+        "an empty batch is the landed no-op: {response}"
+    );
+    assert_eq!(response["payload"]["valid"], json!(true));
+    assert_eq!(response["payload"]["results"], json!([]));
+    assert_eq!(response["payload"]["commitTokens"], json!([]));
+    assert_eq!(response["payload"]["cursor"], json!(decimal(before)));
+    let (head, rows) = http_feed(&client, &base, before).await;
+    assert_no_rows(head, &rows, "empty batch");
+
+    // An unknown method at index 1 (a per-op refusal naming the index).
+    let body = batch_body(
+        vec![
+            op(
+                "createDocument",
+                json!({
+                    "caller": "user:alice",
+                    "wikiId": wiki,
+                    "body": {"title": "before", "tags": null, "author": null},
+                }),
+            ),
+            op("readDocument", json!({"documentId": "x"})),
+        ],
+        None,
+    );
+    let (status, response) = post_batch(&client, &base, &body).await;
+    assert_eq!(status, 400, "an unknown method is refused: {response}");
+    assert_eq!(response["failedOp"], json!(1));
+    assert_eq!(response["error"]["code"], json!("invalid_envelope"));
+    assert_eq!(response["applied"], json!(false));
+    let (head, rows) = http_feed(&client, &base, before).await;
+    assert_no_rows(head, &rows, "unknown method");
+
+    // `args` as an array at index 0 (a per-op shape refusal).
+    let body = batch_body(vec![op("createDocument", json!([]))], None);
+    let (status, response) = post_batch(&client, &base, &body).await;
+    assert_eq!(status, 400, "an array args is refused: {response}");
+    assert_eq!(response["failedOp"], json!(0));
+    assert_eq!(response["error"]["code"], json!("invalid_envelope"));
+    let (head, rows) = http_feed(&client, &base, before).await;
+    assert_no_rows(head, &rows, "array args");
+
+    // None of the refusals consumed a seq: the next real batch gets `before + 1`.
+    let body = batch_body(
+        vec![op(
+            "createDocument",
+            json!({
+                "caller": "user:alice",
+                "wikiId": wiki,
+                "body": {"title": "after the refusals", "tags": null, "author": null},
+            }),
+        )],
+        None,
+    );
+    let (status, response) = post_batch(&client, &base, &body).await;
+    assert_eq!(status, 200, "the follow-up batch commits: {response}");
+    assert_eq!(
+        response["payload"]["commitTokens"],
+        json!([decimal(before + 1)]),
+        "no refusal consumed a journal seq"
+    );
+    let (head, rows) = http_feed_rows(&client, &base, before, 1).await;
+    assert_eq!(rows, vec![(before + 1, "create_document".to_string())]);
+    assert_eq!(head, before + 1);
+}
+
+/// **C5 cell 9 — `dryRun` under load.** A `dryRun` submitted concurrently with a
+/// real batch neither blocks the real batch beyond a bounded time nor leaves a
+/// row, a token or a lock behind: the feed shows exactly the real row, and a
+/// subsequent write reuses the next seq and completes promptly.
+#[tokio::test]
+async fn c5_dry_run_under_load_does_not_block_or_leave_rows() {
+    let (guard, base, client) = spawn_server().await;
+    let _guard = guard;
+    let wiki = http_wiki(&client, &base).await;
+    let doc = http_document(&client, &base, &wiki).await;
+    let (status, _) = http_set_graph(&client, &base, &doc, &["n1", "n2"], 0).await;
+    assert_eq!(status, 200);
+    let (status, created) =
+        http_create_fact(&client, &base, &wiki, &doc, "n1", "license", "n1").await;
+    assert_eq!(status, 200);
+    let token = created["payload"]["commitToken"]
+        .as_str()
+        .expect("the fact token")
+        .parse::<u64>()
+        .expect("a decimal token");
+    let before = http_feed(&client, &base, 0).await.0;
+
+    let real = batch_body(
+        vec![op(
+            "updateFact",
+            json!({
+                "caller": "user:alice",
+                "authorship": authorship(),
+                "wikiId": wiki.clone(),
+                "factKey": "license",
+                "value": "real",
+                "nodeId": "n2",
+                "citations": [{"documentId": doc.clone(), "nodeId": "n2"}],
+                "precondition": decimal(token),
+            }),
+        )],
+        None,
+    );
+    let preview = batch_body(
+        vec![op(
+            "updateFact",
+            json!({
+                "caller": "user:alice",
+                "authorship": authorship(),
+                "wikiId": wiki.clone(),
+                "factKey": "license",
+                "value": "preview",
+                "nodeId": "n2",
+                "citations": [{"documentId": doc.clone(), "nodeId": "n2"}],
+            }),
+        )],
+        Some(true),
+    );
+    let started = std::time::Instant::now();
+    let responses = post_batch_concurrently(&client, &base, vec![real, preview]).await;
+    let elapsed = started.elapsed();
+    eprintln!("C5 cell 9: real+dryRun concurrent round took {elapsed:?}");
+    assert!(
+        elapsed < C5_TIME_BOUND,
+        "the real batch is bounded under load: {elapsed:?}"
+    );
+    assert_eq!(
+        responses[0].0, 200,
+        "the real batch commits: {:?}",
+        responses[0]
+    );
+    assert_eq!(
+        responses[1].0, 200,
+        "the dry run validates: {:?}",
+        responses[1]
+    );
+    assert_eq!(
+        responses[0].1["payload"]["commitTokens"],
+        json!([decimal(before + 1)])
+    );
+    assert_eq!(responses[1].1["payload"]["valid"], json!(true));
+    assert!(
+        responses[1].1["payload"].get("commitTokens").is_none()
+            && responses[1].1["payload"].get("cursor").is_none(),
+        "a preview carries no token/cursor: {:?}",
+        responses[1].1
+    );
+
+    // Only the real row landed; the dry run left nothing behind.
+    let (head, rows) = http_feed_rows(&client, &base, before, 1).await;
+    assert_eq!(rows, vec![(before + 1, "update_fact".to_string())]);
+    assert_eq!(head, before + 1);
+    let (_, fact) = get_json(&client, &base, &format!("/wikis/{wiki}/facts/license")).await;
+    assert_eq!(fact["value"], json!("real"), "the preview wrote nothing");
+
+    // The lock was released: a subsequent chained write succeeds promptly and
+    // reuses `before + 2` (the dry run consumed no seq).
+    let started = std::time::Instant::now();
+    let body = batch_body(
+        vec![op(
+            "updateFact",
+            json!({
+                "caller": "user:alice",
+                "authorship": authorship(),
+                "wikiId": wiki,
+                "factKey": "license",
+                "value": "after",
+                "nodeId": "n2",
+                "citations": [{"documentId": doc, "nodeId": "n2"}],
+                "precondition": decimal(before + 1),
+            }),
+        )],
+        None,
+    );
+    let (status, response) = post_batch(&client, &base, &body).await;
+    let elapsed = started.elapsed();
+    eprintln!("C5 cell 9: the subsequent chained write took {elapsed:?}");
+    assert_eq!(status, 200, "the subsequent write commits: {response}");
+    assert!(
+        elapsed < C5_TIME_BOUND,
+        "the lock was released: {elapsed:?}"
+    );
+    assert_eq!(
+        response["payload"]["commitTokens"],
+        json!([decimal(before + 2)])
+    );
+}
+
+/// **C5 cell 10 — the one scripted live scenario.** Boot the real server, seed a
+/// wiki + document + fact, run `[updateDocument(removing the cited node),
+/// approveFact]`, assert the read's attestation block and the re-pointed
+/// coordinate, then chain the approval's token into an `updateFact` that
+/// supersedes it: the block disappears, the citation is a live node again, and
+/// the attestation document survives as the audit record.
+#[tokio::test]
+async fn c5_live_scenario_approval_then_supersession() {
+    let (guard, base, client) = spawn_server().await;
+    let _guard = guard;
+    let wiki = http_wiki(&client, &base).await;
+    let doc = http_document(&client, &base, &wiki).await;
+    let (status, _) = http_set_graph(&client, &base, &doc, &["n1", "n2"], 0).await;
+    assert_eq!(status, 200);
+    let (status, _) = http_create_fact(&client, &base, &wiki, &doc, "n2", "license", "n1").await;
+    assert_eq!(status, 200);
+
+    let reason = "live scenario: the operator accepts MIT";
+    let body = batch_body(
+        vec![
+            op(
+                "updateDocument",
+                json!({
+                    "caller": "user:alice",
+                    "documentId": doc,
+                    "body": {
+                        "base_revision": 1,
+                        "graph": wire_graph(&doc, &["n2"]),
+                        "title": null,
+                        "tags": null,
+                    },
+                }),
+            ),
+            op(
+                "approveFact",
+                json!({
+                    "caller": "user:alice",
+                    "authorship": authorship(),
+                    "wikiId": wiki,
+                    "factKey": "license",
+                    "reason": reason,
+                    "replaces": {"citation": {"documentId": doc, "nodeId": "n1"}},
+                }),
+            ),
+        ],
+        None,
+    );
+    let (status, response) = post_batch(&client, &base, &body).await;
+    assert_eq!(status, 200, "the live approval commits: {response}");
+    let approved = &response["payload"]["results"][1];
+    let attestation_doc = approved["attestation"]["document_id"]
+        .as_str()
+        .expect("the attestation document id")
+        .to_string();
+    let attestation_node = approved["attestation"]["node_id"]
+        .as_str()
+        .expect("the attestation node id")
+        .to_string();
+    let approval_token = response["payload"]["commitTokens"][1]
+        .as_str()
+        .expect("the approval's chainable token")
+        .to_string();
+
+    // The read: the attestation block and the re-pointed coordinate.
+    let (status, fact) = get_json(&client, &base, &format!("/wikis/{wiki}/facts/license")).await;
+    assert_eq!(status, 200, "the fact read: {fact}");
+    assert_eq!(fact["attestation"]["document_id"], json!(attestation_doc));
+    assert_eq!(fact["attestation"]["node_id"], json!(attestation_node));
+    assert_eq!(fact["attestation"]["reason"], json!(reason));
+    assert_eq!(fact["attestation"]["caller"], json!("user:alice"));
+    assert_eq!(
+        fact["node_id"],
+        json!("n2"),
+        "the home survived the rewrite"
+    );
+    assert_eq!(fact["citations"][0]["document_id"], json!(attestation_doc));
+    assert_eq!(fact["citations"][0]["node_id"], json!(attestation_node));
+    let (status, attestation) = http_document_view(&client, &base, &attestation_doc).await;
+    assert_eq!(
+        status, 200,
+        "the attestation is a real document: {attestation}"
+    );
+    assert_eq!(attestation["wiki_id"], json!(wiki));
+    assert!(
+        attestation["title"]
+            .as_str()
+            .is_some_and(|title| title.contains("license") && title.contains(reason)),
+        "the record names the fact and the reason: {attestation}"
+    );
+
+    // The supersession: chain the approval's token into a real re-point.
+    let body = envelope(
+        "updateFact",
+        json!({
+            "caller": "user:alice",
+            "authorship": authorship(),
+            "wikiId": wiki,
+            "value": "MIT (re-pointed)",
+            "citations": [{"documentId": doc, "nodeId": "n2"}],
+            "precondition": approval_token,
+        }),
+    );
+    let (status, response) = post_json(&client, &base, "/graph/facts/license/update", &body).await;
+    assert_eq!(status, 200, "the chained supersession commits: {response}");
+
+    // The block disappears (the coordinate is a live node again) and the audit
+    // record survives — the contract's supersession rule.
+    let (status, fact) = get_json(&client, &base, &format!("/wikis/{wiki}/facts/license")).await;
+    assert_eq!(status, 200, "the superseded read: {fact}");
+    assert!(
+        fact.get("attestation").is_none(),
+        "the superseded block disappears: {fact}"
+    );
+    assert_eq!(fact["value"], json!("MIT (re-pointed)"));
+    assert_eq!(fact["citations"][0]["document_id"], json!(doc));
+    assert_eq!(fact["citations"][0]["node_id"], json!("n2"));
+    let (status, attestation) = http_document_view(&client, &base, &attestation_doc).await;
+    assert_eq!(
+        status, 200,
+        "the superseded attestation document remains: {attestation}"
+    );
+}

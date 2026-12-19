@@ -2446,6 +2446,30 @@ paths **30**, non-exempt AUTH rows **33**, `ENGINE_ENDPOINTS` **11**, the §11
 code table **24** and `StoreError` variants **24** are all **unmoved** — there is
 no approval route, no revocation route and no should-have surface.
 
+**C5 (2026-12-19) — the wire/live battery; no clause moved.** Ten cells in
+`tests/batched_writes.rs` (target 39 ⇒ **49**) now pin the batch surface under
+concurrency and against the live server: one winner / the rest `409` on a
+same-fact precondition, a gap-free journal from the pre-round cursor, no false
+conflicts across facts, `failedOp` + no seq consumption on rollback, op-order
+feed framing (including `create_document` before `update_fact` inside
+`approveFact`), both auth refusals writing nothing, cross-wiki citations marked
+on the read while a mismatched `approveFact` `wikiId` is a fact-lookup `404
+not_found`, the 100-op / 1 MiB / allowlist / args-shape refusals, `dryRun` under
+load, and an end-to-end approval → chained supersession. **One open contract
+question was surfaced and is not decided here:** an empty `operations` array.
+Clause 1 defines `operations` as an array and clause 6 bounds it **above** at
+100; no clause requires a minimum, so the landed route answers `[]` with the
+batch no-op `200 {results:[], commitTokens:[], cursor:<prior>, valid:true}` and
+the C5 cell pins that. Whether a batch must carry at least one operation is
+left to the user/C6; this paragraph records the gap without adding a rule.
+The battery was **mutation-tested** before being trusted: five temporary `src/`
+mutations (the batch locks, the rollback epoch, the `approveFact` effect order,
+the auth layer and `dryRun` purity) each made their cell red and were reverted,
+so the ten cells are not vacuous (review §8 C5).
+Census unmoved: allowlist **8**, route **34**, router **31**, paths **30**, AUTH
+**33**, `ENGINE_ENDPOINTS` **11**, code table **24**, `StoreError` **24**,
+kinds **21**.
+
 **Consumer guide (the approval's presentation, C4/C4b).** The shell may rely
 on: (a) `results[i].attestation` being **absent** on every unattested fact (the
 landed E1 bytes are unmoved) and **present iff this fact's coordinate was set by

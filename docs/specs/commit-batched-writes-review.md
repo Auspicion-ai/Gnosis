@@ -12,6 +12,16 @@
   tokens/cursor, `dryRun`, the 100-op/1 MiB limits and the census move. No
   approval op (C4), no ontology declaration/migration op, no single-write route
   or byte changed. See §8's C3 entry and `engine-wire-contract.md` §14.10.
+- **Update (2026-12-19): C5 IS LANDED** (same branch). The wire/live battery for
+  the batch surface: same-fact concurrency (one winner, the rest `409`), journal
+  gap-freeness under concurrent writers, no false conflicts across facts,
+  rollback naming + no seq consumption, feed order (including inside an
+  `approveFact`), auth, cross-wiki citations and the approval's `wikiId` binding,
+  the limits/shapes, `dryRun` under load, and one scripted live scenario
+  (approval → chained supersession). Ten cells in `tests/batched_writes.rs`
+  (target **39 ⇒ 49**); **no route, auth, allowlist or wire byte moved**. One
+  **contract question** was surfaced and **not decided**: an empty
+  `operations` array — see §8's C5 entry.
 - **Update (2026-12-19): C4 IS LANDED** (same branch). `approveFact` joins the
   batch allowlist as its **eighth** method — the fiat approval of §12 decision 2:
   it materializes a real **attestation document** in the fact's wiki and
@@ -282,8 +292,83 @@ transaction before commit. Single-writer process semantics unchanged.
 - **C4 (pre-landing scope, kept as the dated record):** the `approve` op
   (caller/authorship/reason, storage/audit, the post-state treatment, the
   authority rule) — superseded in fact by the landed entry above.
-- **C5:** the wire scenarios, rollback/no-token, concurrency/preconditions, feed
-  order, auth, census.
+- **C5 — LANDED 2026-12-19.** The **wire/live battery** for the batch surface:
+  concurrency and journal integrity, rollback naming, feed order, auth,
+  cross-wiki behaviour, the limits/shapes, `dryRun` under load and one scripted
+  live scenario. **Shape:** ten cells appended to the existing wire target
+  `tests/batched_writes.rs` (target **39 ⇒ 49**) against the spawned
+  `gnosis-server` — the process-spawning fixtures are reused, so no second
+  integration target was created. **(1) Same-fact concurrency:** eight
+  concurrent `/batch` callers present the **same** fact precondition; exactly one
+  commits, the other seven are `409 conflict` (none `500`), the final fact value
+  is the winner's, and the winner's token chains into a later serialized commit.
+  **(2) Journal integrity:** a concurrent round of eight distinct-fact writers
+  yields eight distinct `commitTokens`; `GET /changes?since=<before>` is
+  strictly increasing and gap-free (`before+1 … before+8`), each row once, every
+  caller token present, and each one-op batch's `cursor` equals the row it wrote.
+  **(3) No false conflicts:** two concurrent batches updating two different facts
+  of the same wiki both commit. **(4) Rollback naming + cleanliness:** a 3-op
+  batch failing at index 2 (a citation to a missing node) returns
+  `failedOp: 2` / `400 validation_error`, applies nothing, appends no row, and
+  the next successful batch reuses `before+1…` (no seq consumption).
+  **(5) Feed order:** a `[createDocument, updateDocument, approveFact]` batch is
+  framed in op order, and inside the approval `create_document` precedes
+  `update_fact`; the approval's token is the fact row's seq (clause 4).
+  **(6) Auth:** a missing token and a wrong token are both `401
+  unauthenticated`, write no row and consume no seq; the model is the single
+  bearer token — a batch op is **not** per-wiki scoped (the same token writes a
+  second wiki, and a document op naming an unknown wiki is `404
+  wiki_not_found`; there is no per-wiki auth gate), which the contract does not
+  claim otherwise. **(7) Cross-wiki:** a fact in wiki A
+  citing a wiki-B node commits and the read marks `wiki_id`/`cross_wiki` (the
+  batch post-state validator accepts the same); an `approveFact` naming wiki B
+  for a fact that lives in A is a fact-lookup miss — `404 not_found` (the
+  C4-pinned code), nothing applied, no attestation document in B.
+  **(8) Limits/shapes:** 101 ops and a >1 MiB body are request-level
+  `400 validation_error`s; an unknown method and an array `args` are
+  `400 invalid_envelope` at the op index; none consumes a journal seq.
+  **(9) `dryRun` under load:** a concurrent real batch and `dryRun` both return
+  200 within the bound, only the real row lands, the preview carries no
+  token/cursor, and a subsequent chained write succeeds. **(10) Live scenario:**
+  boot the real server, seed wiki/document/fact, run
+  `[updateDocument(removing the cited node), approveFact]`, assert the read's
+  attestation block + re-pointed coordinate, then chain the approval's token
+  into `updateFact`; the block disappears and the attestation document survives.
+  **Red evidence (mutation pass).** The first-run red set was **empty** — the
+  cells characterize already-landed C1–C4b behaviour — so the battery was
+  mutation-tested before being trusted. Five small **temporary** `src/`
+  mutations, each run against only its cell and then reverted (`git diff --stat
+  -- src/` empty): **(1)** remove the batch's change/fact-home/ontology locks →
+  still green: relate's in-memory engine serializes the transactions underneath,
+  so the adapter locks are not the only exclusion point; the **precondition
+  conflict rule itself** was then disabled (`if false && …`) and the cell went
+  red (`exactly one contender commits: 8 vs 1`); **(2)** advance the persisted
+  journal epoch on the per-op rollback path → cell 4 red (`the failed batch
+  consumed no journal seq: ["5","6"] vs ["4","5"]`); **(3)** swap the two effect
+  kinds in `approveFact` → cell 5 red (`create_document precedes update_fact:
+  [(…,update_fact),(…,create_document)] vs [(…,create_document),(…,update_fact)]`);
+  **(4)** exempt `/batch` from the bearer layer → cell 6 red (`a token-less
+  batch is refused: 200 vs 401`); **(5)** make `dryRun` commit its transaction
+  and advance the epoch → cell 9 red (two feed rows where one was expected).
+  Every mutation was reverted and the target re-ran **49 / 0 / 0**. The
+  mutations are not landed and **no production defect surfaced** (no `src/`
+  change in the commit). **Contract question (not decided):** the
+  brief asked for `[]` (`operations: []`) to be **refused**, but §14.10 clause 1
+  defines `operations` as an array and clause 6 bounds it **above** at 100; no
+  clause requires a minimum. The landed route answers it as a `200` no-op
+  (`results:[]`, `commitTokens:[]`, `cursor` = prior). The cell pins that
+  contract-conforming behaviour and the C5 report records the refusal
+  expectation as an **open contract question** for the user/C6 — it was not
+  silently added to the wire. **Totals:** full suite **1142 / 0 / 3 ⇒ 1152 / 0 /
+  3** (+10; 74 result lines — 73 binaries + the doctest run, serial on the 7 GiB
+  box with `CARGO_BUILD_JOBS=1`); moved targets (`scripts/test-relate.sh`, 16)
+  **304 / 0 / 1** unchanged; `cargo build` clean · `cargo clippy --all-targets`
+  **0 new warnings** (only the pre-existing `blind_ontology_facts_greens`
+  dead-code warnings) · `cargo fmt --check` exit 0. **Census:** unmoved —
+  `route_bijection()` 34, live `router()` 31, distinct paths 30, non-exempt AUTH
+  rows 33, `ENGINE_ENDPOINTS` 11, the §11 code table 24, `StoreError` 24, the
+  closed `kind` set 21 and `BATCH_METHODS` 8. **Not here:** C6 (the standalone
+  consumer guide, the canonical `gnosis.md` ask, the blind/PBT extension).
 - **C6:** the wire contract appendix, the consumer guide, the canonical
   `gnosis.md` ask, the tracker rows, the blind/PBT extension.
 

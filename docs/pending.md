@@ -5,7 +5,7 @@ constraints owned by the Auspicion Suite top-level architecture repo that Gnosis
 must respect; (b) DEFERRED — lower-value gaps parked until a use case surfaces;
 (c) SPECULATIVE — future features with their revisit conditions.
 
-## BATCHED WRITES — C1–C4 + C4b LANDED; C5–C6 PARKED (2026-12-19)
+## BATCHED WRITES — C1–C4b + C5 LANDED; C6 PARKED (2026-12-19)
 
 **C1+C2 (the internal half) are LANDED** — the ordered batch executor
 (`RelateStore::apply_batch`), the transaction-aware op variants, the deferred
@@ -66,17 +66,44 @@ table 24, `StoreError` 24, kinds 21; `BATCH_METHODS` 8). Evidence: the C4b entry
 in `docs/specs/commit-batched-writes-review.md` §8 + §12 decision 2; the C4b row
 in `docs/next-steps.md`.
 
-**Parked — C5–C6:**
+**C5 (the wire/live battery) is LANDED** — ten cells appended to
+`tests/batched_writes.rs` (target **39 ⇒ 49**) proving, against the spawned
+server: same-fact concurrency (one winner, the rest `409`, the winner's token
+chains), gap-free journal seqs under concurrent writers (distinct tokens, each
+row once, `cursor` == the last row written), no false conflicts across facts,
+`failedOp` + no seq consumption on a 3-op rollback, op-order feed framing
+(including `create_document` before `update_fact` inside `approveFact`), both
+auth refusals writing nothing, cross-wiki citations marked on the read while a
+mismatched `approveFact` `wikiId` is a fact-lookup `404 not_found`, the
+limits/shapes refusals, `dryRun` under load, and the end-to-end approval →
+chained-supersession scenario. **First-run red set empty; five temporary `src/`
+mutations then went red and were reverted** (lock removal diagnosed the engine's
+underlying serialization; the precondition rule, the rollback epoch, the
+`approveFact` effect order, the auth layer and `dryRun` purity each produced a
+cell red — see review §8 C5), so the battery is not vacuous. **No production
+defect found; no landed `src/` change.** No census row moved (route 34, router
+31, paths 30, AUTH 33,
+`ENGINE_ENDPOINTS` 11, code table 24, `StoreError` 24, kinds 21,
+`BATCH_METHODS` 8). Evidence: the review's §8 C5 entry,
+`engine-wire-contract.md` §14.10's C5 note, and the C5 row in
+`docs/next-steps.md`.
 
-1. **C5:** the remaining wire scenarios (concurrency/preconditions under load,
-   cross-wiki citations, the full live battery for the batch surface including
-   the approval's authority paths, and the adversarial gate for the wire
-   surface).
-2. **C6:** the standalone consumer guide, the canonical `gnosis.md` ask, the
-   tracker rows and the blind/PBT extension for the batch surface.
+**Open contract question (C5, not decided).** The C5 brief asked for an empty
+`operations` array (`[]`) to be **refused**. §14.10 clause 1 defines
+`operations` as an array and clause 6 bounds it **above** at 100; no clause
+requires a minimum. The landed route answers `[]` as a `200` no-op
+(`results:[]`, `commitTokens:[]`, `cursor` = prior), and the C5 cell pins that
+contract-conforming behaviour rather than inventing a refusal. A minimum-op
+rule (or the explicit confirmation that `[]` is a valid no-op) is the user's/C6's
+decision; nothing was silently added to the wire.
 
-**Un-park trigger:** the user's go-ahead for C5's code (the batch surface's
-wire/live battery), then C6.
+**Parked — C6:**
+
+1. **C6:** the standalone consumer guide, the canonical `gnosis.md` ask, the
+   tracker rows and the blind/PBT extension for the batch surface (plus the
+   empty-batch contract question above if the user wants a rule).
+
+**Un-park trigger:** the user's go-ahead for C6's code/docs.
 
 ## UPSTREAM (imported constraints)
 
