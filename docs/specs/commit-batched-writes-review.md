@@ -172,3 +172,54 @@ and may proceed; C3–C6 await the decisions above. The design **generalizes** t
 existing gates rather than weakening them: a single write is a one-op batch with
 the pre-state gates; a multi-op batch defers them and validates the final state —
 one contract, one validator, atomic auditable transitions.
+
+## 12. Decisions (2026-12-19)
+
+| # | Decision |
+| --- | --- |
+| 1 | **`POST /batch`, array-only** (`payload.operations`, `atomic`, `dryRun?`). |
+| 2 | **Approvals as recommended, with the fiat semantics**: an approval is not a waiver flag. When a fact's home/citation is invalidated, the `approveFact` operation **materializes a new relevant document** (an attestation record carrying the caller, authorship, reason, timestamp, and the waived invariants) and the fact's home or the unresolved citation is **re-pointed to that new relevant document/node**, so the fact has a valid, auditable coordinate — "the operator asserts the fact by fiat." The post-state validator treats that coordinate as resolved; the read exposes the attestation; the consistency surface can still name it as an operator assertion. The engine records, the shell enforces who may approve (the A1 rule); a later re-point supersedes the attestation; a `revokeApproval` is deferred unless the shell needs it. |
+| 4 | **v1 operations: documents + facts + annotations**; no ontology declarations/migrations; an explicit allowlist (no arbitrary routes). |
+| 5 | **`dryRun` in v1** (locks + post-state validation, then rollback; a `valid`/blocker response). |
+| 6 | **Limits ≤100 ops / 1 MiB**; per-op preconditions; no nested batches; the explicit op allowlist. |
+| 3 | **Per-op tokens + cursor** (elaborated in §12.1; the model is the recommendation and is the C3 token contract unless the user changes it). |
+
+### 12.1 Token use (decision 3 elaboration)
+
+- **What a token is.** The decimal `commitToken` of an operation is that operation's
+  `:Change` row's journal **sequence** (the C-3 identity: token == row seq == the
+  change feed's cursor). The batch returns `commitTokens[i]` per operation and a
+  `cursor` = the last row's seq (the batch's high-water mark). An operation that
+  writes no row (`assignOntologyInstance`) returns **`0`** ("no feed row"), and a
+  batch with only row-less operations leaves the `cursor` at the prior value.
+- **Feed resume.** `GET /changes?since=<cursor>` resumes after the batch; each
+  operation's row appears as its own `change` frame with its own cursor. A cursor
+  below the 256-row retained floor is the usual `resync_required`.
+- **Optimistic preconditions.** A later single write or batch passes
+  `precondition = <the fact's last_seq>` (fact update/delete) or `base_revision`
+  (document). The token returned by an earlier create/re-point **is** that fact's
+  `last_seq`, so a consumer can chain: create a fact (token `t1`), then re-point it
+  with `precondition: t1`; a stale token is `409` with nothing applied. Inside a
+  batch, preconditions are the **pre-batch** tokens (the operations' own tokens are
+  only known after commit); ordering/identity uses explicit ids, not tokens.
+- **Correlation/audit.** Each token names its row in the feed and the audit; a
+  consumer can tie a result to its change event. A batch has no separate token —
+  the `cursor` is its high-water mark.
+- **Approvals.** The `approveFact` operation materializes the attestation document
+  (a `create_document` row) and re-points the fact (an `update_fact` row), so it
+  carries per-op tokens like any other transition; the attestation's document id is
+  the fact's new relevant coordinate.
+- **Row-less operations.** `assignOntologyInstance` has no feed row and no cursor
+  token; the ontology instance read is its surface. (If the shell later needs a
+  token there, a contract unit can make the ontology instance writes record rows.)
+
+### 12.2 Future (not this pass): the `should have` ontology
+
+Recorded as a future feature (`ONTOLOGY-SHOULD-HAVE`): a declaration may carry
+**hard** requirements (`must`: e.g. a fact must have a home) and **soft**
+requirements (`should`: e.g. X supporting citations, Y relevant use cases). An
+instance that misses a `should` is **not invalid** — it is **flagged**
+(`incomplete`, with the missing soft requirements named) to the consumer as
+incomplete work/next steps, and the status/read surface exposes the flag. This is
+a completeness signal, not a new fail-state; the approval-as-new-relevant (decision
+2) is one way an operator can satisfy a missing coordinate by fiat.
