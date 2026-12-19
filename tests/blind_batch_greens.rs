@@ -17,11 +17,13 @@
 //! spawn it because the two fact-read routes are served by the bin's router
 //! rather than the lib seam (see `docs/consumer-batch-guide.md` §12 item (h)).
 //!
-//! **Contract ambiguity, recorded not invented.** The empty-`operations` case
-//! (C5 §8 / `docs/pending.md`'s open question) is left to whatever the route
-//! answers: `bb13` asserts only that *nothing is applied* and, if the answer is
-//! `200`, that the no-op envelope is empty and the cursor is the prior cursor.
-//! It does not invent a minimum.
+//! **Contract ambiguity, recorded not invented — and now closed.** The
+//! empty-`operations` case was left open at first (`bb13` accepted either a
+//! 200 no-op or a 400 while asserting that nothing was applied, rather than
+//! inventing a minimum). The user pinned **Rule A** on 2026-12-19: an empty
+//! `operations` is a **200 no-op** with empty `results`/`commitTokens`, the
+//! prior cursor and `valid:true` (`engine-wire-contract.md` §14.10 clause 6,
+//! review §12.3). `bb13` now pins that shape instead of hedging.
 
 use std::collections::BTreeSet;
 
@@ -1041,40 +1043,37 @@ fn bb12_rollback_applies_nothing_and_consumes_no_journal_seq() {
 }
 
 // ---------------------------------------------------------------------------
-// bb13 — the empty `operations` array: the contract states no minimum.
-// (§14.10 clause 1/6; docs/pending.md's open C5 question — NOT a rule)
+// bb13 — the empty `operations` array: the pinned no-op (Rule A, user decision
+// 2026-12-19; §14.10 clause 6, review §12.3). Earlier the contract stated no
+// minimum and this cell accepted either a 200 no-op or a 400; the shape is now
+// decided, so the cell pins it rather than hedging.
 // ---------------------------------------------------------------------------
 
 #[test]
-fn bb13_empty_operations_is_left_to_the_route_and_applies_nothing() {
+fn bb13_empty_operations_is_the_pinned_no_op() {
     let store = RelateStore::open_memory(4).expect("adapter");
     let (wiki, _home) = seeded_wiki(&store, "w");
     let before = store.change_cursor().expect("cursor");
     let docs_before = doc_total(&store, &wiki);
 
     let (status, body) = batch(&store, &[]);
-    // The contract bounds `operations` ABOVE at 100 and never states a minimum
-    // (docs/pending.md, "Open contract question (C5, not decided)"). Assert only
-    // what is stated under either reading: the request is a documented envelope
-    // outcome and it applies nothing.
-    assert!(
-        status == 200 || status == 400,
-        "an empty `operations` is a 200 no-op or a 400 envelope refusal, not {status}: {body}"
+    // Rule A (pinned 2026-12-19): `[]` is a 200 no-op, not a refusal.
+    assert_eq!(
+        status, 200,
+        "an empty `operations` is the pinned 200 no-op: {body}"
     );
-    if status == 200 {
-        assert_eq!(body["results"], json!([]), "the no-op has no results");
-        assert_eq!(body["commitTokens"], json!([]), "the no-op has no tokens");
-        assert_eq!(body["valid"], json!(true));
-        if let Some(cursor) = body["cursor"].as_str() {
-            assert_eq!(
-                cursor.parse::<u64>().expect("a decimal cursor"),
-                before,
-                "§14.10 clause 4: a batch that wrote no row leaves the prior cursor"
-            );
-        }
-    } else {
-        assert_eq!(body["applied"], json!(false), "a refusal applies nothing");
-    }
+    assert_eq!(body["results"], json!([]), "the no-op has no results");
+    assert_eq!(body["commitTokens"], json!([]), "the no-op has no tokens");
+    assert_eq!(body["valid"], json!(true));
+    assert_eq!(
+        body["cursor"]
+            .as_str()
+            .expect("§14.10 clause 4: a success body carries the cursor")
+            .parse::<u64>()
+            .expect("a decimal cursor"),
+        before,
+        "a batch that wrote no row leaves the prior cursor"
+    );
     assert_nothing_applied(&store, before, "the empty batch");
     assert_eq!(doc_total(&store, &wiki), docs_before);
 }

@@ -545,29 +545,35 @@ completeness signal pending** — exactly this note's rule — and the tests pin
 note itself and the absence of a completeness field rather than a behavior that
 does not exist.***
 
-### 12.3 Open decision (not decided by C5 or C6): an empty `operations` array
+### 12.3 An empty `operations` array — **DECIDED 2026-12-19: Rule A**
 
-**Status: open user decision — the v1 shape question.** Clause 1 defines
-`operations` as an array; clause 6 bounds it **above** at 100; no clause states
-a minimum. The C5 brief asked for `[]` to be refused, and the landed route
-answers it as a **200 no-op** (`results:[]`, `commitTokens:[]`, `cursor` = the
-prior cursor, `valid:true`); the C5 battery pins that contract-conforming shape.
-`bb13` (C6) intentionally accepts **either** a 200 no-op or a 400 and asserts
-only that nothing is applied. **C6 does not pick.** The two candidate v1 rules,
-with their costs:
+**Status: decided by the user (2026-12-19).** Clause 1 defines `operations` as
+an array; clause 6 bounds it **above** at 100; no clause states a minimum. The
+C5 brief asked for `[]` to be refused, the landed route answers it as a **200
+no-op** (`results:[]`, `commitTokens:[]`, `cursor` = the prior cursor,
+`valid:true`), and `bb13` (C6) initially accepted **either** shape and asserted
+only that nothing was applied. The supervisor surfaced the question instead of
+deciding it; **the user then pinned Rule A.**
 
-- **Rule A — accept `[]` as a 200 no-op (the landed shape).** Cost: one more
-  accepted request shape; a consumer bug that constructs an empty batch
-  silently succeeds with `valid:true`, and the shell must present “nothing was
-  asked” as a successful no-op; the “cursor = prior” reading must be explained.
-  Benefit: no special-casing for a filtered selection that happens to be empty,
-  and no new error path.
-- **Rule B — refuse `[]` with 400 `validation_error`.** Cost: a consumer
-  building a batch from a filtered selection must special-case zero; clause
-  1/6 gains a minimum rule and the refusal code must be pinned; the landed route
-  and `bb13` change, and the C5 cell that pins the no-op is re-derived. Benefit:
-  an empty request is caught as a client mistake, and there is no 200 that does
-  nothing.
+- **The pinned rule (Rule A) — accept `[]` as a 200 no-op.** `operations: []`
+  is a valid request: `200 {results: [], commitTokens: [], cursor: <prior>,
+  valid: true}`, nothing applied, no journal seq consumed. Cost, accepted: one
+  more accepted request shape, a consumer bug that builds an empty batch
+  succeeds with `valid:true`, and the shell must present "nothing was asked" as
+  a no-op rather than a write. Benefit, taken: no special-casing for a filtered
+  selection that happens to be empty, and no new error path.
+- **Rule B (rejected) — refuse `[]` with 400 `validation_error`.** Rejected
+  because it forces every consumer building a batch from a filtered selection
+  to special-case zero, and adds a minimum rule plus a refusal code for a case
+  that is not a mistake in itself. Its costs (a re-derived `bb13`, a rewritten
+  clause 6) are moot under Rule A.
 
-**Until the user pins one: do not send an empty batch.** The same statement is
-in `docs/pending.md` (first open item) and in the consumer guide (§9).
+**What landed with the decision:** §14.10 clause 6 now states the zero minimum
+and the exact no-op shape; `bb13` was tightened from "accepts either" to
+pinning the 200 no-op (including a required `cursor` equal to the prior
+cursor); the HTTP cell `c5_request_shapes_and_limits_consume_no_journal` keeps
+its byte-level pin and its comment now cites the decision; the consumer guide
+(§1, §9, §12 item (a)) states the rule; `docs/pending.md` moves the item from
+the open-decision list to the decided record. **No `src/` change was needed** —
+the landed route already behaved this way; this is a contract pin, not a
+behaviour change.

@@ -4666,13 +4666,14 @@ async fn c5_cross_wiki_citations_and_the_approvals_wiki_binding() {
 /// request-level `400 validation_error`s; an unknown method and an args array
 /// are `400 invalid_envelope` at the op index. None consumes a journal seq.
 ///
-/// **Contract note (recorded, not decided here):** the C5 brief asked for `[]`
-/// to be refused, but §14.10 clause 1 defines `operations` as an array (op
-/// members) and clause 6 bounds it **above** at 100; no clause requires a
-/// minimum. The landed route therefore answers an empty batch as a `200`
-/// no-op, and this cell pins that contract-conforming behaviour. The brief's
-/// refusal expectation is reported as a **contract gap**, not silently added
-/// to the wire.
+/// **The empty batch is the pinned no-op (user decision, 2026-12-19).** The C5
+/// brief asked for `[]` to be refused; clause 1 defines `operations` as an
+/// array and clause 6 bounds it **above** at 100, with no minimum stated. The
+/// question was surfaced rather than decided, and the user then pinned **Rule
+/// A**: an empty `operations` is a **`200` no-op** — `results:[]`,
+/// `commitTokens:[]`, `cursor` = the prior cursor, `valid:true`, nothing
+/// applied (`commit-batched-writes-review.md` §12.3, §14.10 clause 6). This
+/// cell is the pin.
 #[tokio::test]
 async fn c5_request_shapes_and_limits_consume_no_journal() {
     let (guard, base, client) = spawn_server().await;
@@ -4738,11 +4739,12 @@ async fn c5_request_shapes_and_limits_consume_no_journal() {
     let (head, rows) = http_feed(&client, &base, before).await;
     assert_no_rows(head, &rows, "oversize body");
 
-    // `[]`: see the contract note above — a contract-conforming no-op.
+    // `[]`: the pinned v1 no-op (Rule A, user decision 2026-12-19; §14.10
+    // clause 6, review §12.3).
     let (status, response) = post_batch(&client, &base, &batch_body(vec![], None)).await;
     assert_eq!(
         status, 200,
-        "an empty batch is the landed no-op: {response}"
+        "an empty batch is the pinned no-op: {response}"
     );
     assert_eq!(response["payload"]["valid"], json!(true));
     assert_eq!(response["payload"]["results"], json!([]));

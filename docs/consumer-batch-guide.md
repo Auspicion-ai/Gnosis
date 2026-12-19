@@ -366,14 +366,15 @@ Notes:
 
 - **100 operations**, **1 MiB** request body. Beyond either: 400
   `validation_error` naming the limit and the measured size (§14.10 clause 6).
-- **Do not send an empty batch (`operations: []`).** The contract bounds the
-  array above at 100 and states **no minimum**, so the behaviour is **not yet
-  pinned**: the landed route answers `200 {results:[], commitTokens:[],
-  cursor:<prior>, valid:true}`, while the C5 brief had expected a refusal and
-  `bb13` intentionally accepts either a 200 no-op or a 400. The two candidate
-  v1 rules and their costs are recorded in `docs/pending.md` as an **open
-  decision for the user**. Until that is pinned, construct the request so it
-  always contains at least one operation.
+- **The empty batch is a valid no-op** (Rule A, pinned 2026-12-19;
+  review §12.3). `operations: []` answers `200 {results: [], commitTokens: [],
+  cursor: <prior cursor>, valid: true}` — nothing is applied and no journal seq
+  is consumed. Treat it as "nothing was asked": do **not** render it as a
+  successful write, and do not use it as a probe for liveness. If an empty
+  selection means "the user asked for something and nothing qualified", say so
+  in the UI rather than showing a success banner. The rule exists so a batch
+  built from a filtered selection needs no zero-case special handling; it is
+  the **only** pinned minimum.
 
 ---
 
@@ -485,8 +486,9 @@ cursor.
 - [ ] Send `POST /batch` with the Bearer token; map **401** as a handshake
   failure.
 - [ ] Wrap the request in the F2 envelope; `atomic` is `true` or absent.
-- [ ] Keep `operations` non-empty; do not send `[]` until the open decision is
-  pinned.
+- [ ] Understand that `operations: []` is a valid **no-op** (`200`, empty
+  `results`/`commitTokens`, cursor = prior) and present it as "nothing was
+  asked", not as a write.
 - [ ] Send each op with its single-write args; put `factKey` in `args` for
   `updateFact`/`deleteFact`.
 - [ ] Treat `results[i]` as the single-write body, `commitTokens[i]` as the
@@ -513,7 +515,7 @@ item is either settled by a clause (cited) or left open (and recorded in
 
 | # | Item | Status |
 | --- | --- | --- |
-| **(a)** | Empty `operations` | **OPEN — a user decision.** Clause 1 defines an array; clause 6 bounds it above at 100; no minimum is stated. The landed route answers a 200 no-op; `bb13` accepts 200 or 400. Both candidate rules and their costs are in `docs/pending.md` (empty-batch item first). **Do not send `[]`.** |
+| **(a)** | Empty `operations` | **DECIDED 2026-12-19 — Rule A.** `[]` is a valid **200 no-op**: `results:[]`, `commitTokens:[]`, cursor = the prior cursor, `valid:true`, nothing applied (`engine-wire-contract.md` §14.10 clause 6; review §12.3). `bb13` was tightened from "accepts either" to pin exactly that shape, including a required `cursor` equal to the prior cursor. Rule B (400 `validation_error`) was rejected: it forces a zero-case on every filtered selection. |
 | **(b)** | Missing `reason` — `invalid_envelope` vs `validation_error` | **Settled in behaviour, open in wording.** A **blank** reason is **400 `validation_error`** (clause 8). A **missing** reason is a required-arg decode failure; the landed decoder answers **400 `invalid_envelope`** at the op index (the same rule clause 8 states for missing `caller`/`authorship`). The wire contract does not name the absent case; recorded as an open wording question in `docs/pending.md`. `bb21` pins the status for both and accepts the contract-implied code for the absent case. |
 | **(c)** | Request-level refusals are bare `{code,message}` with no `failedOp`/`applied`, while op-level failures are op-indexed | **Real and stated here.** Clause 5 pins only the op-level shape; clause 1 pins the request-level 400 without its body shape. The guide states both shapes (§5/§8). The asymmetry is listed as an open contract-wording question in `docs/pending.md`. |
 | **(d)** | Code for a malformed op object | **Settled.** Clause 1: a non-object op / missing `method`/`args` is 400 **at that op's index**; the batch's one op-decode code is **`invalid_envelope`** (`src/wire/batch.rs`; `bb19`). |

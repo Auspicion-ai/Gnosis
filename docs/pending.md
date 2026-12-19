@@ -116,30 +116,26 @@ new warnings · `cargo fmt --check` exit 0. Evidence: the review's §8 C6 entry,
 C1–C6 are landed.** The live state is this section, the C6 DONE row, the
 review's §8 C6 entry and §14.10's C6 note.
 
+**Decided (2026-12-19) — recorded here so the open list does not re-open it.**
+
+0. **Empty `operations` — DECIDED 2026-12-19: Rule A (the 200 no-op).** The C5
+   brief asked for `[]` to be refused; §14.10 clause 1 defines `operations` as
+   an array and clause 6 bounds it **above** at 100, with no minimum stated.
+   The question was surfaced rather than decided, and the user pinned **Rule
+   A**: `operations: []` is a valid request answered `200 {results: [],
+   commitTokens: [], cursor: <prior>, valid: true}`, nothing applied, no journal
+   seq consumed. **Rule B (400 `validation_error`) was rejected** — it forces a
+   zero-case on every consumer building a batch from a filtered selection, for a
+   request that is not a mistake in itself. Landed with the decision: §14.10
+   clause 6 states the zero minimum and the exact shape; `bb13` was tightened
+   from "accepts either" to pinning the 200 no-op (required `cursor` = prior);
+   the C5 HTTP cell keeps its byte-level pin and now cites the decision; the
+   guide (§9, §11, §12 (a)) and review §12.3 record it. **No `src/` change** —
+   the route already behaved this way.
+
 **Open decisions / questions for the user (not decided by C6).**
 
-1. **Empty `operations` — the v1 shape question (FIRST; open).** The C5 brief
-   asked for `[]` to be refused; §14.10 clause 1 defines `operations` as an
-   array and clause 6 bounds it **above** at 100; no clause states a minimum.
-   The landed route answers `[]` as a `200` no-op (`results:[]`,
-   `commitTokens:[]`, `cursor` = the prior cursor, `valid:true`), and `bb13`
-   deliberately accepts **either** a 200 no-op or a 400. Two candidate v1
-   rules, with their costs (C6 picks neither):
-   - **Rule A — accept `[]` as a 200 no-op (the landed shape).** Cost: one more
-     accepted request shape; a consumer bug that constructs an empty batch
-     silently succeeds with `valid:true`, and the shell must present “nothing
-     was asked” as a successful no-op; the “cursor = prior” reading must be
-     explained. Benefit: no special-casing for a filtered selection that
-     happens to be empty, and no new error path.
-   - **Rule B — refuse `[]` with 400 `validation_error`.** Cost: a consumer
-     building a batch from a filtered selection must special-case zero; clause
-     1/6 gains a minimum rule and the refusal code must be pinned; the landed
-     route and `bb13` change, and a test that currently pins the no-op is
-     re-derived. Benefit: an empty request is caught as a client mistake, and
-     there is no 200 that does nothing.
-   **Until the user pins one: do not send an empty batch** (the guide says the
-   same).
-2. **The code for an absent `reason` (open contract wording; small).** Clause 8
+1. **The code for an absent `reason` (open contract wording; small).** Clause 8
    pins a **blank** `reason` as 400 `validation_error` and states that a
    missing/ill-formed `caller`/`authorship` is 400 `invalid_envelope`; it does
    not name the absent-`reason` case. The landed decoder answers **400
