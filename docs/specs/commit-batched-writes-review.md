@@ -3,6 +3,10 @@
 - **Status:** GATE-1 RECORD — **APPROVE-WITH-CONDITIONS**, 2026-12-18. This record
   authorizes the *shape* and the first **internal** unit (C1+C2, no wire change);
   the wire route (C3), approvals (C4) and the rest await the decisions below.
+- **Update (2026-12-18): C1+C2 ARE LANDED** (branch `feat/batched-writes`, off
+  the merged A2 `main` `1d79ee3`; the gate-1 record `d9ebbcc` + the C1–C2 commit).
+  No wire route, wire byte, approval, `dryRun`, limit or single-write behavior
+  changed. See §8's C1+C2 entry for the landed shape, tests and totals.
 - **Request:** allow a client to submit an ordered batch of existing mutations
   that commits **atomically**, with the validity checks run once on the
   **post-commit state**, so an otherwise-blocking action proceeds iff the batch
@@ -90,10 +94,47 @@ transaction before commit. Single-writer process semantics unchanged.
 
 ## 8. Units (RCA-5)
 
-- **C1+C2 (internal, authorized):** the batch executor + transaction-aware op
-  variants + the post-state validator + the gate deferral + the lock order;
-  proven in-process by the split/re-point, delete/retire, annotation-move and
-  rollback scenarios. No wire change.
+- **C1+C2 (internal, authorized) — LANDED 2026-12-18.** The batch executor, the
+  transaction-aware op variants, the gate deferral, the fixed lock order and the
+  post-state validator. **No wire change** (C3 owns the route, the envelope, the
+  tokens/cursor surface, `dryRun` and the limits; C4 the approval op).
+  **Shape:** `RelateStore::apply_batch(&[BatchOp]) -> Result<Vec<BatchOutcome>,
+  BatchError>`. v1 ops: `CreateDocument`, `UpdateDocument`, `DeleteDocument`,
+  `CreateFact`, `UpdateFact`, `DeleteFact`, `AssignOntologyInstance` (typed args
+  mirroring the existing request surfaces; no declarations/migrations). Each op
+  delegates to a `*_tx` variant that runs on the **shared** connection and does
+  not lock or commit (`create_document_tx`, `update_document_tx`,
+  `delete_document_tx`, `create_fact_tx`, `update_fact_tx`, `delete_fact_tx`,
+  `assign_ontology_instance_tx`); the public single-write methods keep their
+  locks, transactions, gates and post-commit side effects, now delegating to
+  those same bodies. The executor takes `change_lock → fact_home_lock →
+  ontology_lock` **once** (fixed order, no nesting), opens **one** relate
+  transaction, and writes each op's `:Change` row (where the op has one today)
+  in that transaction with a contiguous journal sequence; the outcomes carry
+  each row's own `seq` (`0` for `assignOntologyInstance`, whose single-write
+  token is a relate bookmark, not a journal entry — the wire token model is
+  C3's). **Deferral:** inside a batch the delete/rewrite `DocumentInUse` fact
+  scans are skipped for intermediate states (the annotation cascade/prune still
+  runs); per-op structural checks (decode/title/graph shape, key/value,
+  citations, base revision and precondition shape, the identity existence check)
+  still run and roll back naming the op index. **C2:** one post-state pass on the
+  final transaction state — every fact's home document exists and its wiki
+  matches; a presented home node resolves (the derived `fact-<key>` synthetic
+  location stays legal); every citation resolves (the L9 predicate reused); the
+  §6.4 annotation scan runs on the open transaction (its one identity predicate,
+  reused). Native constraints/reserved sets are relate's apply-time enforcement;
+  reference states are reported, never blocking. A violation rolls back and
+  names the op/invariant. **Tests:** the new target `tests/batched_writes.rs`
+  (7 cells — the §7 split/re-point, delete/retire, annotation move, dangling
+  citation rollback, stale precondition, single-write gates, structural
+  failure), plus the source lock census (`a2_residual_cleanup.rs`) gained
+  `apply_batch` as a member and the pre-existing `a2_fact_hardening.rs`
+  concurrency cell's `keep_home` expectation was corrected to the derived
+  `fact-license` home (the test was latently flaky: a `None` home keeps the
+  derived location). **Totals:** full suite **1110 / 0 / 3** (baseline
+  **1103 / 0 / 3** + the 7 new cells); moved targets **304 / 0 / 1** unchanged;
+  `cargo build` clean · `cargo clippy --all-targets` 0 warnings · `cargo fmt
+  --check` exit 0. **Not here:** C3–C6.
 - **C3:** `POST /batch`, the envelope/results/tokens/cursor, `dryRun`, limits,
   the route census.
 - **C4:** the `approve` op (caller/authorship/reason, storage/audit, the

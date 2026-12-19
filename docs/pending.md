@@ -5,6 +5,36 @@ constraints owned by the Auspicion Suite top-level architecture repo that Gnosis
 must respect; (b) DEFERRED — lower-value gaps parked until a use case surfaces;
 (c) SPECULATIVE — future features with their revisit conditions.
 
+## BATCHED WRITES — C1+C2 LANDED; C3–C6 PARKED (2026-12-18)
+
+**C1+C2 (the internal half) are LANDED** — the ordered batch executor
+(`RelateStore::apply_batch`), the transaction-aware op variants, the deferred
+pre-state fact gates, the fixed `change_lock → fact_home_lock → ontology_lock`
+order, and the post-state validator. Evidence and the exact shape/totals are in
+`docs/specs/commit-batched-writes-review.md` §8 (C1+C2) and the §DONE row of
+`docs/next-steps.md`; the new target is `tests/batched_writes.rs` (7 cells).
+**No wire route, wire byte, approval, `dryRun`, limit or single-write behavior
+changed.**
+
+**Parked — C3–C6 await the six decisions the gate-1 record §10 left open:**
+
+1. **Surface:** `POST /batch` (recommended) vs `/transactions`; array-only vs
+   streaming.
+2. **Approval authority/scope:** who may approve (the shell's policy over the
+   transport auth + caller/authorship, recommended); the scope (a fact / a
+   citation / a home); revocation.
+3. **Token model:** per-op tokens + cursor (recommended) vs one batch token.
+4. **v1 op set:** documents + facts + annotations (recommended); no ontology
+   declarations/migrations.
+5. **`dryRun`:** v1 (recommended) or later.
+6. **Limits:** ≤100 ops / 1 MiB (recommended) and whether any write route may
+   appear in a batch.
+
+**Un-park trigger:** the user's decisions above, then C3 (the route/envelope),
+C4 (the `approve` op), C5 (the wire scenarios/rollback/no-token/concurrency/
+feed/auth/census) and C6 (the wire contract appendix, consumer guide, canonical
+`gnosis.md` ask, tracker rows, the blind/PBT extension).
+
 ## UPSTREAM (imported constraints)
 
 | Constraint | Source | What Gnosis does |

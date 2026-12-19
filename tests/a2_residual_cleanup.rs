@@ -667,8 +667,10 @@ fn the_residual_fact_paths_take_the_home_lock() {
     // The members, by design (see the `fact_home_lock` field's doc): the fact
     // row writers on one side, the two document paths whose fact gates scan
     // those rows on the other. R8c: create/update/delete-document/rewrite; R9:
-    // `delete_fact` and both merge paths.
+    // `delete_fact` and both merge paths; **C1**: the batch executor takes the
+    // one serialization point once, for every deferred-gate op it contains.
     let expected = vec![
+        "apply_batch",
         "create_fact_inner",
         "delete_document_inner",
         "delete_fact",
