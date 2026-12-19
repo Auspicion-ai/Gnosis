@@ -520,6 +520,71 @@ async fn live_ontology_property_and_instance_round_trip() {
     drop(guard);
 }
 
+/// **L2 (B3, 2026-12-18) — the live route at `page=u64::MAX`.** The overflowed
+/// page is a **200 with the empty page and the real total**, never a 502 from a
+/// wrapped `SKIP`. The store-level boundary is pinned in
+/// `tests/ontology_surface_conformance.rs`; this leg pins the route + status.
+#[tokio::test]
+async fn live_instance_page_at_u64_max_is_200_and_empty() {
+    let (guard, base, token) = spawn_server().await;
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::AUTHORIZATION,
+        reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
+            .expect("a valid bearer header"),
+    );
+    let client = reqwest::Client::builder()
+        .default_headers(headers)
+        .build()
+        .expect("build the transport client");
+
+    let doc_id = seed_document(&client, &base, &["n1"]).await;
+    let (status, type_env) = crud(
+        &client,
+        &base,
+        "/ontology/types",
+        "declareOntologyType",
+        serde_json::json!({ "caller": "c", "entity": "node", "name": "Person" }),
+    )
+    .await;
+    assert_eq!(status, 200, "declareOntologyType: {type_env}");
+    let (status, instance_env) = crud(
+        &client,
+        &base,
+        "/ontology/instances",
+        "assignOntologyInstance",
+        serde_json::json!({
+            "caller": "c", "entity": "node", "type": "Person",
+            "documentId": doc_id, "nodeId": "n1", "properties": {}
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "assignOntologyInstance: {instance_env}");
+
+    let resp = client
+        .get(format!("{base}/ontology/instances"))
+        .query(&[
+            ("type", "Person"),
+            ("page", "18446744073709551615"),
+            ("pageSize", "20"),
+        ])
+        .send()
+        .await
+        .expect("GET /ontology/instances?page=u64::MAX");
+    assert_eq!(
+        resp.status().as_u16(),
+        200,
+        "L2: an overflowed page is the empty page, not a 502"
+    );
+    let page: Value = resp.json().await.expect("the instance page");
+    assert_eq!(page["total"], 1, "the total is the whole set");
+    assert_eq!(page["page"], u64::MAX);
+    assert_eq!(page["pageSize"], 20);
+    assert_eq!(page["items"].as_array().expect("items").len(), 0);
+
+    drop(guard);
+}
+
 // ---------------------------------------------------------------------------
 // O4 — constraint declaration + enforcement over the live transport
 // ---------------------------------------------------------------------------

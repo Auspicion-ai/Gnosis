@@ -514,6 +514,7 @@ async fn pim1_case(rng: &mut SplitMix64, case: usize) -> Result<(), String> {
             &UpdateFactRequest {
                 value: format!("B{case}"),
                 citations: vec![(src.document_id.clone(), nid("cite"))],
+                node_id: None,
             },
             &a1_authorship(),
         )
@@ -1073,6 +1074,7 @@ async fn psm1_case(rng: &mut SplitMix64, case: usize) -> Result<(), String> {
             &UpdateFactRequest {
                 value: "B".into(),
                 citations: vec![(src.document_id.clone(), nid("cite"))],
+                node_id: None,
             },
             &a1_authorship(),
         )
@@ -1345,6 +1347,7 @@ async fn psm3_case(rng: &mut SplitMix64, case: usize) -> Result<(), String> {
             &UpdateFactRequest {
                 value: "B".into(),
                 citations: vec![(src.document_id.clone(), nid("cite"))],
+                node_id: None,
             },
             &a1_authorship(),
         )
@@ -2059,6 +2062,7 @@ async fn ptp2_concurrent_round(rng: SplitMix64, round: usize) -> Result<(), Stri
                         &UpdateFactRequest {
                             value: val,
                             citations: vec![(src_id, nid("cite"))],
+                            node_id: None,
                         },
                         &a1_authorship(),
                     )
@@ -2634,6 +2638,7 @@ async fn p_sm3_audit_exact_plus_one_propagation_impl() -> Result<(), String> {
             &UpdateFactRequest {
                 value: "C".into(),
                 citations: vec![(src.document_id.clone(), nid("cite"))],
+                node_id: None,
             },
             &a1_authorship(),
         )

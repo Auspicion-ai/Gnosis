@@ -956,6 +956,7 @@ async fn a1g11_seven_surfaces_record_presented_verbatim() {
             &UpdateFactRequest {
                 value: "v2".to_string(),
                 citations: citation.clone(),
+                node_id: None,
             },
             &update_fact_presented,
         )
@@ -1459,6 +1460,7 @@ async fn a1g14_insufficient_authority_is_absent() {
             &UpdateFactRequest {
                 value: "v2".to_string(),
                 citations: citation.clone(),
+                node_id: None,
             },
             &junior,
         )

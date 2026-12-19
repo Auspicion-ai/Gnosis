@@ -819,6 +819,7 @@ async fn update_fact_propagates_stale_to_embeds() {
         &gnosis::UpdateFactRequest {
             value: "v2".into(),
             citations: vec![citation],
+            node_id: None,
         },
         &author_human(),
     )

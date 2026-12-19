@@ -8,20 +8,21 @@
 //! Not here yet (phase 2): facts/citations, communities, entity resolution,
 //! authorship, triples, `resolve_references`, the wire layer, durability modes.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::ontology::{
     annotation_label, compile_constraint_cypher, constraint_content_hash, constraint_name,
     is_reserved_property_name, is_reserved_type_name, legacy_constraint_name,
-    normalize_property_value, property_content_hash, validate_property_name,
-    OntologyConstraintDeclaration, OntologyConstraintDrop, OntologyConstraintDropOutcome,
-    OntologyConstraintKind, OntologyEntity, OntologyIdentity, OntologyInstance,
-    OntologyIntegrityReport, OntologyMigrationKind, OntologyMigrationRecord,
+    normalize_property_value, parse_annotation_label, property_content_hash,
+    validate_property_name, OntologyConstraintDeclaration, OntologyConstraintDrop,
+    OntologyConstraintDropOutcome, OntologyConstraintKind, OntologyConstraintRename,
+    OntologyEntity, OntologyIdentity, OntologyInstance, OntologyIntegrityReport,
+    OntologyMigrationKind, OntologyMigrationLabelScope, OntologyMigrationRecord,
     OntologyMigrationRemovals, OntologyMigrationRename, OntologyOrphan,
     OntologyPropertyDeclaration, OntologyStatus, OntologyTypeDeclaration, OntologyValueType,
     OntologyVersionEntry, REGISTRY_CONSTRAINTS_FIELD, REGISTRY_MIGRATIONS_FIELD,
-    REGISTRY_PROPERTIES_FIELD, REGISTRY_SCHEMA_VERSION, REGISTRY_SCHEMA_VERSION_MIGRATED,
-    REGISTRY_TYPES_FIELD, REGISTRY_VERSIONS_FIELD,
+    REGISTRY_PROPERTIES_FIELD, REGISTRY_SCHEMA_VERSION_CURRENT, REGISTRY_SCHEMA_VERSION_LEGACY,
+    REGISTRY_SCHEMA_VERSION_MIGRATED, REGISTRY_TYPES_FIELD, REGISTRY_VERSIONS_FIELD,
 };
 use crate::{
     Alias, Authority, Authorship, AuthorshipSource, BlockedBy, CandidateFact, Community,
@@ -97,6 +98,11 @@ pub struct RelateStore {
     /// `Error::Storage`, so the fenced-handle / 503 path is reachable
     /// deterministically without a filesystem race.
     fail_next_commit: std::sync::atomic::AtomicBool,
+    /// **M4 (B2)** — one-shot test seam: make the next citation-wiki lookup
+    /// return an **empty map** (the degraded "projection input absent" shape),
+    /// so a committed mutation's response can be proven to carry its token even
+    /// when the citation wikis cannot be resolved.
+    force_empty_citation_wikis: std::sync::atomic::AtomicBool,
     /// The transport sets this when a NON-CORE subsystem (the embedding
     /// provider) is configured but unreachable: the landed `Degraded` state,
     /// distinct from `Unavailable` (nothing configured).
@@ -153,10 +159,12 @@ pub struct RelateStore {
     /// O2 — the append-only version log, loaded/refreshed with the declarations
     /// (spec §6.1).
     ontology_versions: std::sync::Mutex<Vec<OntologyVersionEntry>>,
-    /// M1 — the store's own recorded record format (§6.1/§6.3): 1 until a
-    /// breaking migration writes it, `REGISTRY_SCHEMA_VERSION_MIGRATED` after.
-    /// Loaded from the registry node and served as `GET /ontology`'s
-    /// `registrySchemaVersion`, so the read reflects the store, not the build.
+    /// M1 — the store's own recorded record format (§6.1/§6.3): the format the
+    /// record was created with — [`REGISTRY_SCHEMA_VERSION_CURRENT`] for every
+    /// store this build creates (R9, in-memory and fresh durable alike) — and
+    /// the migration target after a legacy store is advanced. Loaded from the
+    /// registry node and served as `GET /ontology`'s `registrySchemaVersion`, so
+    /// the read reflects the store, not the build.
     ontology_schema_version: std::sync::atomic::AtomicU32,
     /// M1 — the append-only migration log (§6.3), loaded at open and appended by
     /// a committed hard remove. A store-level operator record: no wire key and
@@ -166,6 +174,40 @@ pub struct RelateStore {
     /// after a commit is ordered; the read-modify-write itself is one relate
     /// transaction, which is what maps a cross-thread race to `409 conflict`.
     ontology_lock: std::sync::Mutex<()>,
+    /// **R8c — the fact/home serialization point** (finding
+    /// `R8B-CREATE-DELETE-DANGLE`, `P-TP-17`). The fact write paths
+    /// (`create_fact_inner`, `try_update_fact`, `update_fact_changed`) take this
+    /// lock across the whole transaction **including its commit**, and so do the
+    /// two document paths that can remove a fact's home or a cited node
+    /// (`delete_document_inner`'s committed-fact gate and
+    /// `try_update_document_meta`'s rewrite gate). The pre-transaction home check
+    /// and the delete's fact scan can therefore no longer straddle one another:
+    /// whichever wins, the loser sees the committed winner. The create
+    /// additionally re-checks the home **inside** its own transaction (the
+    /// legacy `reference_lock` + in-write re-verify shape). Order under
+    /// `change_lock`: `change_lock` → `fact_home_lock`, never the reverse.
+    ///
+    /// **R9 (2026-12-18) — the residual members.** `R8c` deliberately left
+    /// `delete_fact` and the two merge paths outside the lock, noting neither can
+    /// create a dangling home. That holds, but a `delete_fact` racing a
+    /// `delete_document` could still make the delete's fact scan refuse
+    /// `DocumentInUse` over a fact that was gone by the time that scan's
+    /// transaction committed — a **spurious refusal** the caller cannot tell from
+    /// the true one. So `delete_fact` (which deletes a committed `:Fact` row the
+    /// document gates scan) and both merge paths (`merge_facts`,
+    /// `merge_facts_checked` — they rewrite the canonical row's `citations`
+    /// column, the very column the delete/rewrite gates scan, and the unchecked
+    /// form holds no `change_lock` at all) take the lock too. Every path that
+    /// **reads the facts the document gates scan and then writes a fact row**
+    /// therefore runs in one critical section with those gates.
+    ///
+    /// **Scope, by design (unchanged):** the lock is **in-process**. The adapter
+    /// is the single writer for its store (one process per durable store, one
+    /// lock set per `RelateStore`), so a second process on the same files is
+    /// already outside the supported contract; the lock maps a same-process
+    /// interleave onto the two defined winners instead of adding cross-process
+    /// coordination.
+    fact_home_lock: std::sync::Mutex<()>,
 }
 
 /// The metadata a `:Change` row carries (the landed frame's fields).
@@ -436,6 +478,47 @@ fn bound_log<T>(entries: &mut Vec<T>) {
     }
 }
 
+/// Write the constraint registry (its declarations, the version log and the
+/// owning `ontologyVersion`) in the caller's transaction. One helper for the
+/// new-declaration tail and the L5 name-reconciliation branch, so the two
+/// cannot serialize a different record shape.
+fn write_constraint_registry(
+    engine: &RelateEngine,
+    c: &mut relate::Connection,
+    next: u64,
+    constraints: &[OntologyConstraintDeclaration],
+    versions: &[OntologyVersionEntry],
+) -> SpikeResult<()> {
+    let constraints_json = serde_json::to_string(constraints).map_err(|e| {
+        SpikeError::Relate(relate::Error::Semantic(format!(
+            "the ontology constraint declarations do not serialize: {e}"
+        )))
+    })?;
+    let versions_json = serde_json::to_string(versions).map_err(|e| {
+        SpikeError::Relate(relate::Error::Semantic(format!(
+            "the ontology version log does not serialize: {e}"
+        )))
+    })?;
+    let mut w = BTreeMap::new();
+    w.insert(
+        "name".to_string(),
+        Value::String(crate::ontology::REGISTRY_META_NAME.into()),
+    );
+    w.insert("version".to_string(), Value::Int(next as i64));
+    w.insert(
+        "constraints".to_string(),
+        Value::String(constraints_json.into()),
+    );
+    w.insert("versions".to_string(), Value::String(versions_json.into()));
+    engine.write(
+        c,
+        "MATCH (m:Meta {name: $name}) \
+         SET m.version = $version, m.constraints = $constraints, m.versions = $versions",
+        w,
+    )?;
+    Ok(())
+}
+
 /// Replace the in-memory declaration/version caches atomically-enough for the
 /// read surface (declarations are serialized by `ontology_lock`).
 #[allow(clippy::too_many_arguments)]
@@ -479,6 +562,7 @@ impl RelateStore {
             change_lock: std::sync::Mutex::new(()),
             change_uid: std::sync::atomic::AtomicU64::new(1),
             fail_next_commit: std::sync::atomic::AtomicBool::new(false),
+            force_empty_citation_wikis: std::sync::atomic::AtomicBool::new(false),
             status_degraded: std::sync::atomic::AtomicBool::new(false),
             status_unusable: std::sync::atomic::AtomicBool::new(false),
             status_incompatible: std::sync::atomic::AtomicBool::new(false),
@@ -492,9 +576,12 @@ impl RelateStore {
             ontology_properties: std::sync::Mutex::new(Vec::new()),
             ontology_constraints: std::sync::Mutex::new(Vec::new()),
             ontology_versions: std::sync::Mutex::new(Vec::new()),
-            ontology_schema_version: std::sync::atomic::AtomicU32::new(REGISTRY_SCHEMA_VERSION),
+            ontology_schema_version: std::sync::atomic::AtomicU32::new(
+                REGISTRY_SCHEMA_VERSION_CURRENT,
+            ),
             ontology_migrations: std::sync::Mutex::new(Vec::new()),
             ontology_lock: std::sync::Mutex::new(()),
+            fact_home_lock: std::sync::Mutex::new(()),
         };
         // Learn the live write epoch (schema-init commits have already consumed
         // relate sequences) before any change-aware mutation predicts one.
@@ -515,6 +602,7 @@ impl RelateStore {
             change_lock: std::sync::Mutex::new(()),
             change_uid: std::sync::atomic::AtomicU64::new(1),
             fail_next_commit: std::sync::atomic::AtomicBool::new(false),
+            force_empty_citation_wikis: std::sync::atomic::AtomicBool::new(false),
             status_degraded: std::sync::atomic::AtomicBool::new(false),
             status_unusable: std::sync::atomic::AtomicBool::new(false),
             status_incompatible: std::sync::atomic::AtomicBool::new(false),
@@ -528,9 +616,12 @@ impl RelateStore {
             ontology_properties: std::sync::Mutex::new(Vec::new()),
             ontology_constraints: std::sync::Mutex::new(Vec::new()),
             ontology_versions: std::sync::Mutex::new(Vec::new()),
-            ontology_schema_version: std::sync::atomic::AtomicU32::new(REGISTRY_SCHEMA_VERSION),
+            ontology_schema_version: std::sync::atomic::AtomicU32::new(
+                REGISTRY_SCHEMA_VERSION_CURRENT,
+            ),
             ontology_migrations: std::sync::Mutex::new(Vec::new()),
             ontology_lock: std::sync::Mutex::new(()),
+            fact_home_lock: std::sync::Mutex::new(()),
         };
         // Learn the live write epoch before predicting the first change seq.
         store.engine.probe_sequence()?;
@@ -538,6 +629,12 @@ impl RelateStore {
         // served, so a durable reopen keeps the version and a corrupt registry
         // refuses the open (spec §6.4).
         store.load_ontology_registry()?;
+        // B1 §6.3 — the open-time label-scope migration runs after the registry
+        // is loaded (it reads the declarations/recorded format) and before the
+        // boot validator (which expects only entity-scoped labels). It is
+        // idempotent: a store already at format 3 is a no-op, and a failed
+        // migration rolls back and refuses the open (fail closed).
+        store.migrate_legacy_annotation_labels()?;
         // O5 §6.4: validate the loaded registry against the graph. A data
         // inconsistency opens **Degraded** with `valid:false` (declarations stay
         // allowed as the repair path; instance writes refuse 503); a registry
@@ -555,10 +652,16 @@ impl RelateStore {
     /// durable). A missing or unreadable node is **corruption**: the open
     /// refuses, the durable-store precedent (spec §6.4). A readable node whose
     /// `registry_schema_version` is outside this build's readable range
-    /// (`REGISTRY_SCHEMA_VERSION..=REGISTRY_SCHEMA_VERSION_MIGRATED`) is **data
-    /// inconsistency**: recorded in `errors` so the read surface answers
-    /// `valid:false`. A format-1 store (no `migrations` field) and a migrated
-    /// format-2 store are both readable — M1's delta is additive.
+    /// (`REGISTRY_SCHEMA_VERSION_LEGACY..=REGISTRY_SCHEMA_VERSION_MIGRATED`) is
+    /// **data inconsistency**: recorded in `errors` so the read surface answers
+    /// `valid:false`. A format-1 store (no `migrations` field), a pre-B1
+    /// format-2 store and the current format are all readable — every delta is
+    /// additive.
+    ///
+    /// **R9 (2026-12-18)** — a store this build creates is written at
+    /// `REGISTRY_SCHEMA_VERSION_CURRENT` by `init_schema`, so a fresh store reads
+    /// the current format here with **no** migration record; the range's lower
+    /// bound is the legacy floor only (the migration source).
     ///
     /// O2 adds the `types`/`versions` JSON-text fields; a malformed array is a
     /// registry that cannot be read at all, so it refuses the open (fail closed,
@@ -593,13 +696,14 @@ impl RelateStore {
                 ))
             })?;
         let mut errors: Vec<String> = Vec::new();
-        // M1: the readable range is `REGISTRY_SCHEMA_VERSION..=MIGRATED` — the
-        // pre-migration format and the one breaking migration this build
-        // performs are both readable. The store's own value is what the read
-        // surface serves, so a migrated store reports 2 and an O1–O6 store 1.
+        // M1/R9: the readable range is `LEGACY..=MIGRATED` — every format this
+        // build can still read (1, 2 and the current 3). The store's own value
+        // is what the read surface serves, so a legacy store reports 1/2 until
+        // the open-time migration advances it, and a store this build created
+        // reports 3 from its first read.
         let recorded_schema_version = match as_i64(&row[1]) {
             Some(rsv)
-                if rsv >= i64::from(REGISTRY_SCHEMA_VERSION)
+                if rsv >= i64::from(REGISTRY_SCHEMA_VERSION_LEGACY)
                     && rsv <= i64::from(REGISTRY_SCHEMA_VERSION_MIGRATED) =>
             {
                 rsv as u32
@@ -607,13 +711,15 @@ impl RelateStore {
             Some(rsv) => {
                 errors.push(format!(
                     "unsupported ontology registry schema version: expected {}..={}, found {rsv}",
-                    REGISTRY_SCHEMA_VERSION, REGISTRY_SCHEMA_VERSION_MIGRATED
+                    REGISTRY_SCHEMA_VERSION_LEGACY, REGISTRY_SCHEMA_VERSION_MIGRATED
                 ));
-                REGISTRY_SCHEMA_VERSION
+                // The served value for an unreadable record is the legacy floor:
+                // the read states a format it can name, never a minted one.
+                REGISTRY_SCHEMA_VERSION_LEGACY
             }
             None => {
                 errors.push("the ontology registry schema version is unreadable".to_string());
-                REGISTRY_SCHEMA_VERSION
+                REGISTRY_SCHEMA_VERSION_LEGACY
             }
         };
         let types: Vec<OntologyTypeDeclaration> =
@@ -671,6 +777,355 @@ impl RelateStore {
         Ok(())
     }
 
+    /// B1 §6.3/§6.4 — the **open-time label-scope migration**: re-label a
+    /// pre-B1 store's shared `:Ont_<type>` annotation rows to the entity-scoped
+    /// `:Ont_node_<type>` / `:Ont_rel_<type>` labels (using each row's `entity`
+    /// discriminator), drop the native constraints compiled on the old shared
+    /// label, recreate them on the entity-scoped labels, and reconcile a
+    /// pre-A1 declaration's served constraint name (L5). One relate
+    /// transaction: a failure rolls back and refuses the open (fail closed).
+    ///
+    /// Idempotency: a store already at [`REGISTRY_SCHEMA_VERSION_MIGRATED`] is a
+    /// no-op — which is every store this build creates, since R9 writes a new
+    /// record at [`REGISTRY_SCHEMA_VERSION_CURRENT`] (**no** migration record on
+    /// a fresh store). A store below it (1 or 2) advances once and appends one
+    /// dated `{kind:"labelScope", …}` migration record — with zero counts when
+    /// there was nothing legacy to move, so the format move is stated, not
+    /// hidden. A recorded format the loader could not read (the §6.4 data
+    /// inconsistency) is never touched.
+    fn migrate_legacy_annotation_labels(&self) -> SpikeResult<()> {
+        // An unreadable/unsupported registry is the §6.4 data inconsistency;
+        // leave it for the read surface and never rewrite it.
+        {
+            let errors = match self.ontology_errors.lock() {
+                Ok(guard) => guard.clone(),
+                Err(poisoned) => poisoned.into_inner().clone(),
+            };
+            if !errors.is_empty() {
+                return Ok(());
+            }
+        }
+        if self
+            .ontology_schema_version
+            .load(std::sync::atomic::Ordering::Acquire)
+            >= REGISTRY_SCHEMA_VERSION_MIGRATED
+        {
+            return Ok(());
+        }
+        let _guard = match self.ontology_lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let mut c = self.engine.connection()?;
+        c.begin()?;
+        let outcome = (|| -> SpikeResult<Option<OntologyMigrationPlan>> {
+            let mut p = BTreeMap::new();
+            p.insert(
+                "name".to_string(),
+                Value::String(crate::ontology::REGISTRY_META_NAME.into()),
+            );
+            let r = self.engine.write(
+                &mut c,
+                "MATCH (m:Meta {name: $name}) \
+                 RETURN m.version AS version, m.registry_schema_version AS rsv, \
+                        m.types AS types, m.properties AS properties, \
+                        m.constraints AS constraints, m.versions AS versions, \
+                        m.migrations AS migrations",
+                p,
+            )?;
+            let row = r.rows.first().ok_or_else(|| {
+                SpikeError::Relate(relate::Error::Semantic(
+                    "the ontology registry metadata node is missing".into(),
+                ))
+            })?;
+            let current_version = as_i64(&row[0])
+                .filter(|v| *v >= 0)
+                .map(|v| v as u64)
+                .ok_or_else(|| {
+                    SpikeError::Relate(relate::Error::Semantic(
+                        "the ontology registry version is unreadable".into(),
+                    ))
+                })?;
+            let schema_from = as_i64(&row[1])
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(|| {
+                    SpikeError::Relate(relate::Error::Semantic(
+                        "the ontology registry schema version is unreadable".into(),
+                    ))
+                })?;
+            // Another writer (or a previous open) already moved the format.
+            if schema_from >= REGISTRY_SCHEMA_VERSION_MIGRATED {
+                return Ok(None);
+            }
+            let types: Vec<OntologyTypeDeclaration> =
+                parse_registry_json_array(as_str(&row[2]).as_deref(), REGISTRY_TYPES_FIELD)?;
+            let properties: Vec<OntologyPropertyDeclaration> =
+                parse_registry_json_array(as_str(&row[3]).as_deref(), REGISTRY_PROPERTIES_FIELD)?;
+            let mut constraints: Vec<OntologyConstraintDeclaration> =
+                parse_registry_json_array(as_str(&row[4]).as_deref(), REGISTRY_CONSTRAINTS_FIELD)?;
+            let mut versions: Vec<OntologyVersionEntry> =
+                parse_registry_json_array(as_str(&row[5]).as_deref(), REGISTRY_VERSIONS_FIELD)?;
+            let mut migrations: Vec<OntologyMigrationRecord> =
+                parse_registry_json_array(as_str(&row[6]).as_deref(), REGISTRY_MIGRATIONS_FIELD)?;
+
+            // (1) find the legacy shared labels actually present, and move each
+            // label's rows by the row's own `entity` discriminator. Only a
+            // grammar-valid type suffix is interpolated; anything else is left
+            // for the validator to report (never injected).
+            let labels = self.engine.write(
+                &mut c,
+                "CALL db.labels() YIELD label RETURN label",
+                BTreeMap::new(),
+            )?;
+            let mut legacy_labels: Vec<String> = labels
+                .rows
+                .iter()
+                .filter_map(|row| as_str(&row[0]))
+                .filter(|label| {
+                    label.starts_with("Ont_") && parse_annotation_label(label).is_none()
+                })
+                .collect();
+            legacy_labels.sort();
+            legacy_labels.dedup();
+            let mut moved: u64 = 0;
+            for label in &legacy_labels {
+                let Some(type_name) = label.strip_prefix("Ont_") else {
+                    continue;
+                };
+                if crate::ontology::validate_type_name(type_name).is_err() {
+                    continue;
+                }
+                // The entities present under the legacy label (a row without a
+                // readable discriminator is left for the validator).
+                let entity_rows = self.engine.write(
+                    &mut c,
+                    &format!("MATCH (v:{label}) RETURN DISTINCT v.entity AS entity"),
+                    BTreeMap::new(),
+                )?;
+                let mut entities: Vec<OntologyEntity> = entity_rows
+                    .rows
+                    .iter()
+                    .filter_map(|row| as_str(&row[0]))
+                    .filter_map(|token| OntologyEntity::from_wire(&token))
+                    .collect();
+                entities.sort_by_key(|entity| entity.as_str());
+                entities.dedup();
+                for entity in entities {
+                    let target = annotation_label(entity, type_name);
+                    let mut move_params = BTreeMap::new();
+                    move_params.insert("entity".to_string(), Value::String(entity.as_str().into()));
+                    let moved_rows = self
+                        .engine
+                        .write(
+                            &mut c,
+                            &format!(
+                                "MATCH (v:{label}) WHERE v.entity = $entity \
+                                 SET v:{target} REMOVE v:{label} RETURN count(v) AS moved"
+                            ),
+                            move_params,
+                        )
+                        .map_err(map_constraint_write_error)?;
+                    moved += moved_rows
+                        .rows
+                        .first()
+                        .and_then(|row| as_i64(&row[0]))
+                        .unwrap_or(0)
+                        .max(0) as u64;
+                }
+            }
+
+            // (2) drop every native constraint compiled on the old shared label,
+            // then ensure the entity-scoped form. A legacy name is dropped once
+            // even when two declarations shared it; an inert policy refusal is
+            // recorded honestly (the old label is empty, so it cannot enforce
+            // the new rows either way).
+            let mut native_constraints: Vec<OntologyConstraintDrop> = Vec::new();
+            let mut dropped: HashSet<String> = HashSet::new();
+            let mut recreated: Vec<String> = Vec::new();
+            let mut reconciled: Vec<OntologyConstraintRename> = Vec::new();
+            let mut next = current_version;
+            let at = now();
+            for declaration in &mut constraints {
+                let scoped = constraint_name(
+                    declaration.entity,
+                    &declaration.type_name,
+                    &declaration.property,
+                    declaration.kind,
+                );
+                let legacy = legacy_constraint_name(
+                    &declaration.type_name,
+                    &declaration.property,
+                    declaration.kind,
+                );
+                if legacy != scoped
+                    && !dropped.contains(&legacy)
+                    && self.native_constraint_present(&mut c, &legacy)?
+                {
+                    let drop = self.drop_compiled_constraint(&mut c, &legacy)?;
+                    dropped.insert(legacy);
+                    native_constraints.push(drop);
+                }
+                c.query(&compile_constraint_cypher(
+                    declaration.entity,
+                    &declaration.type_name,
+                    &declaration.property,
+                    declaration.kind,
+                ))
+                .map_err(map_constraint_declaration_error)?;
+                recreated.push(scoped.clone());
+                if declaration.name != scoped {
+                    // L5 — reconcile the served name even when the declaration
+                    // was never re-declared, and log it (L6) under the new name.
+                    let from_name = declaration.name.clone();
+                    declaration.name = scoped.clone();
+                    next = next.saturating_add(1);
+                    versions.push(OntologyVersionEntry {
+                        version: next,
+                        op: "add".to_string(),
+                        entity: declaration.entity,
+                        name: scoped.clone(),
+                        type_name: Some(declaration.type_name.clone()),
+                        property: Some(declaration.property.clone()),
+                        kind: Some(declaration.kind.as_str().to_string()),
+                        at: at.clone(),
+                        content_hash: declaration.content_hash.clone(),
+                    });
+                    reconciled.push(OntologyConstraintRename {
+                        from: from_name,
+                        to: scoped,
+                        entity: declaration.entity,
+                        type_name: declaration.type_name.clone(),
+                        property: declaration.property.clone(),
+                        kind: declaration.kind,
+                    });
+                }
+            }
+            bound_log(&mut versions);
+
+            // (3) advance the format once and append the dated record. No
+            // legacy data is still a recorded move: the store's format moved.
+            let schema_to = schema_from.max(REGISTRY_SCHEMA_VERSION_MIGRATED);
+            migrations.push(OntologyMigrationRecord {
+                kind: OntologyMigrationKind::LabelScope,
+                at,
+                version: next,
+                schema_version_from: schema_from,
+                schema_version_to: schema_to,
+                removed: None,
+                renamed: None,
+                label_scope: Some(OntologyMigrationLabelScope {
+                    legacy_labels,
+                    moved,
+                    native_constraints,
+                    recreated,
+                    reconciled,
+                }),
+            });
+            bound_log(&mut migrations);
+
+            let types_json = serde_json::to_string(&types).map_err(|e| {
+                SpikeError::Relate(relate::Error::Semantic(format!(
+                    "the ontology declarations do not serialize: {e}"
+                )))
+            })?;
+            let properties_json = serde_json::to_string(&properties).map_err(|e| {
+                SpikeError::Relate(relate::Error::Semantic(format!(
+                    "the ontology property declarations do not serialize: {e}"
+                )))
+            })?;
+            let constraints_json = serde_json::to_string(&constraints).map_err(|e| {
+                SpikeError::Relate(relate::Error::Semantic(format!(
+                    "the ontology constraint declarations do not serialize: {e}"
+                )))
+            })?;
+            let versions_json = serde_json::to_string(&versions).map_err(|e| {
+                SpikeError::Relate(relate::Error::Semantic(format!(
+                    "the ontology version log does not serialize: {e}"
+                )))
+            })?;
+            let migrations_json = serde_json::to_string(&migrations).map_err(|e| {
+                SpikeError::Relate(relate::Error::Semantic(format!(
+                    "the ontology migration log does not serialize: {e}"
+                )))
+            })?;
+            let mut w = BTreeMap::new();
+            w.insert(
+                "name".to_string(),
+                Value::String(crate::ontology::REGISTRY_META_NAME.into()),
+            );
+            w.insert("version".to_string(), Value::Int(next as i64));
+            w.insert(
+                "registry_schema_version".to_string(),
+                Value::Int(i64::from(schema_to)),
+            );
+            w.insert("types".to_string(), Value::String(types_json.into()));
+            w.insert(
+                "properties".to_string(),
+                Value::String(properties_json.into()),
+            );
+            w.insert(
+                "constraints".to_string(),
+                Value::String(constraints_json.into()),
+            );
+            w.insert("versions".to_string(), Value::String(versions_json.into()));
+            w.insert(
+                "migrations".to_string(),
+                Value::String(migrations_json.into()),
+            );
+            self.engine.write(
+                &mut c,
+                "MATCH (m:Meta {name: $name}) \
+                 SET m.version = $version, m.registry_schema_version = $registry_schema_version, \
+                     m.types = $types, m.properties = $properties, \
+                     m.constraints = $constraints, m.versions = $versions, \
+                     m.migrations = $migrations",
+                w,
+            )?;
+            Ok(Some(OntologyMigrationPlan {
+                next_version: next,
+                schema_version: schema_to,
+                types,
+                properties,
+                constraints,
+                versions,
+                migrations,
+            }))
+        })();
+        match outcome {
+            Ok(Some(plan)) => {
+                let bookmark = self.commit(&mut c)?;
+                self.engine.record_bookmark(bookmark);
+                self.ontology_version
+                    .store(plan.next_version, std::sync::atomic::Ordering::Release);
+                self.ontology_schema_version
+                    .store(plan.schema_version, std::sync::atomic::Ordering::Release);
+                match self.ontology_migrations.lock() {
+                    Ok(mut slot) => *slot = plan.migrations,
+                    Err(poisoned) => *poisoned.into_inner() = plan.migrations,
+                }
+                replace_ontology_caches(
+                    &self.ontology_types,
+                    &self.ontology_properties,
+                    &self.ontology_constraints,
+                    &self.ontology_versions,
+                    plan.types,
+                    plan.properties,
+                    plan.constraints,
+                    plan.versions,
+                );
+                Ok(())
+            }
+            Ok(None) => {
+                let _ = c.rollback();
+                Ok(())
+            }
+            Err(e) => {
+                let _ = c.rollback();
+                Err(e)
+            }
+        }
+    }
+
     /// O1/O2 — the ontology read surface (`GET /ontology`, spec §3.1): the
     /// registry's version, validity, reserved built-ins and accepted
     /// declarations. **No graph scan**: the version/errors/declarations were
@@ -724,10 +1179,11 @@ impl RelateStore {
         }
     }
 
-    /// M1 §6.1 — the record format **this store** carries: `1` until a breaking
-    /// migration writes it, `REGISTRY_SCHEMA_VERSION_MIGRATED` after. The same
-    /// value `GET /ontology` serves, so the accessor and the wire cannot
-    /// disagree.
+    /// M1 §6.1 — the record format **this store** carries: the format its record
+    /// was created with (`REGISTRY_SCHEMA_VERSION_CURRENT` for every store this
+    /// build creates — R9, in-memory and fresh durable) or the migration target
+    /// after a legacy store is advanced. The same value `GET /ontology` serves,
+    /// so the accessor and the wire cannot disagree.
     pub fn registry_schema_version(&self) -> u32 {
         self.ontology_schema_version
             .load(std::sync::atomic::Ordering::Acquire)
@@ -861,6 +1317,9 @@ impl RelateStore {
                 op: "add".to_string(),
                 entity,
                 name: name.to_string(),
+                type_name: Some(name.to_string()),
+                property: None,
+                kind: None,
                 at,
                 content_hash: content_hash.to_string(),
             });
@@ -1106,7 +1565,7 @@ impl RelateStore {
             // materializes the default on those same rows **inside this
             // transaction**, so "required means present" stays true.
             if required {
-                let label = annotation_label(type_name);
+                let label = annotation_label(entity, type_name);
                 match default.as_ref() {
                     None => {
                         let offenders = self
@@ -1158,6 +1617,9 @@ impl RelateStore {
                 op: "add".to_string(),
                 entity,
                 name: name.to_string(),
+                type_name: Some(type_name.to_string()),
+                property: None,
+                kind: None,
                 at,
                 content_hash: content_hash.to_string(),
             });
@@ -1353,23 +1815,65 @@ impl RelateStore {
             // relationship type of the same name occupy two distinct names.
             let compiled_name = constraint_name(entity, type_name, property, kind);
             let legacy_name = legacy_constraint_name(type_name, property, kind);
-            if let Some(existing) = constraints
-                .iter()
-                .find(|d| {
-                    d.entity == entity
-                        && d.type_name == type_name
-                        && d.property == property
-                        && d.kind == kind
-                })
-                .cloned()
-            {
-                return if existing.content_hash == content_hash {
-                    Ok(ConstraintPlan::Unchanged {
+            // L5 — a content-identical redeclaration is normally the read-only
+            // no-op, but a pre-A1 store's served name may still be the
+            // type-scoped `ont_<type>_…`. Reconcile that name here too (not only
+            // when the *other* entity's declaration triggers the legacy block
+            // below): drop the legacy native form, create the entity-scoped one,
+            // and record the name change as an `add` entry at a fresh version.
+            let renamed_existing: Option<usize> = constraints.iter().position(|d| {
+                d.entity == entity
+                    && d.type_name == type_name
+                    && d.property == property
+                    && d.kind == kind
+            });
+            if let Some(index) = renamed_existing {
+                let existing = constraints[index].clone();
+                if existing.content_hash != content_hash {
+                    return Err(SpikeError::Store(StoreError::ConflictError));
+                }
+                if existing.name == compiled_name {
+                    return Ok(ConstraintPlan::Unchanged {
                         declaration: existing,
-                    })
-                } else {
-                    Err(SpikeError::Store(StoreError::ConflictError))
-                };
+                    });
+                }
+                if self.native_constraint_present(&mut c, &existing.name)? {
+                    match self
+                        .drop_compiled_constraint(&mut c, &existing.name)?
+                        .outcome
+                    {
+                        OntologyConstraintDropOutcome::Dropped => {}
+                        OntologyConstraintDropOutcome::Inert => {
+                            return Err(SpikeError::Store(StoreError::ConflictError))
+                        }
+                    }
+                }
+                c.query(&compile_constraint_cypher(
+                    entity, type_name, property, kind,
+                ))
+                .map_err(map_constraint_declaration_error)?;
+                let next = current_version.saturating_add(1);
+                let at = now();
+                constraints[index].name = compiled_name.clone();
+                versions.push(OntologyVersionEntry {
+                    version: next,
+                    op: "add".to_string(),
+                    entity,
+                    name: compiled_name.clone(),
+                    type_name: Some(type_name.to_string()),
+                    property: Some(property.to_string()),
+                    kind: Some(kind.as_str().to_string()),
+                    at,
+                    content_hash: content_hash.clone(),
+                });
+                bound_log(&mut versions);
+                write_constraint_registry(&self.engine, &mut c, next, &constraints, &versions)?;
+                return Ok(ConstraintPlan::Applied {
+                    declaration: constraints[index].clone(),
+                    next_version: next,
+                    constraints,
+                    versions,
+                });
             }
             // The compiled name is deterministic; an existing declaration that
             // owns the same name with a different natural key is a conflict
@@ -1391,6 +1895,7 @@ impl RelateStore {
             // enforced rule (label, property, kind) is unchanged, so no format
             // bump and no migration record is owed; the declaration's `add`
             // version entry records the new name.
+            let mut owner_reconciled: Option<usize> = None;
             if legacy_name != compiled_name
                 && self.native_constraint_present(&mut c, &legacy_name)?
             {
@@ -1421,13 +1926,32 @@ impl RelateStore {
                     c.query(&reconciled_cypher)
                         .map_err(map_constraint_declaration_error)?;
                     constraints[index].name = reconciled_name;
+                    owner_reconciled = Some(index);
                 }
             }
-            self.validate_constraint_against_existing(&mut c, type_name, property, kind)?;
+            self.validate_constraint_against_existing(&mut c, entity, type_name, property, kind)?;
             let cypher = compile_constraint_cypher(entity, type_name, property, kind);
             c.query(&cypher).map_err(map_constraint_declaration_error)?;
-            let next = current_version.saturating_add(1);
+            let mut next = current_version.saturating_add(1);
             let at = now();
+            // L6 — the owner rename is logged at its own version (the log and
+            // the registry never diverge), then the caller's new declaration
+            // lands at the next version.
+            if let Some(index) = owner_reconciled {
+                let owner = &constraints[index];
+                versions.push(OntologyVersionEntry {
+                    version: next,
+                    op: "add".to_string(),
+                    entity: owner.entity,
+                    name: owner.name.clone(),
+                    type_name: Some(owner.type_name.clone()),
+                    property: Some(owner.property.clone()),
+                    kind: Some(owner.kind.as_str().to_string()),
+                    at: at.clone(),
+                    content_hash: owner.content_hash.clone(),
+                });
+                next = next.saturating_add(1);
+            }
             let declaration = OntologyConstraintDeclaration {
                 entity,
                 type_name: type_name.to_string(),
@@ -1444,37 +1968,14 @@ impl RelateStore {
                 op: "add".to_string(),
                 entity,
                 name: compiled_name.clone(),
+                type_name: Some(type_name.to_string()),
+                property: Some(property.to_string()),
+                kind: Some(kind.as_str().to_string()),
                 at,
                 content_hash,
             });
             bound_log(&mut versions);
-            let constraints_json = serde_json::to_string(&constraints).map_err(|e| {
-                SpikeError::Relate(relate::Error::Semantic(format!(
-                    "the ontology constraint declarations do not serialize: {e}"
-                )))
-            })?;
-            let versions_json = serde_json::to_string(&versions).map_err(|e| {
-                SpikeError::Relate(relate::Error::Semantic(format!(
-                    "the ontology version log does not serialize: {e}"
-                )))
-            })?;
-            let mut w = BTreeMap::new();
-            w.insert(
-                "name".to_string(),
-                Value::String(crate::ontology::REGISTRY_META_NAME.into()),
-            );
-            w.insert("version".to_string(), Value::Int(next as i64));
-            w.insert(
-                "constraints".to_string(),
-                Value::String(constraints_json.into()),
-            );
-            w.insert("versions".to_string(), Value::String(versions_json.into()));
-            self.engine.write(
-                &mut c,
-                "MATCH (m:Meta {name: $name}) \
-                 SET m.version = $version, m.constraints = $constraints, m.versions = $versions",
-                w,
-            )?;
+            write_constraint_registry(&self.engine, &mut c, next, &constraints, &versions)?;
             Ok(ConstraintPlan::Applied {
                 declaration,
                 next_version: next,
@@ -1603,6 +2104,9 @@ impl RelateStore {
                 op: "tombstone".to_string(),
                 entity,
                 name: name.to_string(),
+                type_name: Some(name.to_string()),
+                property: None,
+                kind: None,
                 at: now(),
                 content_hash: types[index].content_hash.clone(),
             });
@@ -1687,9 +2191,10 @@ impl RelateStore {
     ///    `DependentConstraintManagedIndividually`) falls back to the
     ///    documented **inert** constraint, is recorded as inert, and is never
     ///    claimed as dropped;
-    /// 2. `registrySchemaVersion` moves to the migration format (`1 → 2`); a
-    ///    store already at 2 records `2 → 2` because no new record shape exists
-    ///    to version (§6.1's readable range);
+    /// 2. `registrySchemaVersion` moves to the migration format (§6.1:
+    ///    `1/2 → 3` on a legacy store, `3 → 3` on a store this build created —
+    ///    **R9, 2026-12-18**: a migration on the current format records the move
+    ///    because no newer record shape exists to version);
     /// 3. a dated migration record — the removed declaration, its properties,
     ///    its constraint declarations and each native constraint's fate — is
     ///    appended to the registry's durable migration log (§6.3);
@@ -1765,7 +2270,7 @@ impl RelateStore {
                 })?;
             // Refuse while any instance of THIS entity exists: the shared
             // annotation label may also carry the other entity's instances.
-            let label = annotation_label(name);
+            let label = annotation_label(entity, name);
             let mut count_params = BTreeMap::new();
             count_params.insert("entity".to_string(), Value::String(entity.as_str().into()));
             let counts = self.engine.write(
@@ -1815,19 +2320,19 @@ impl RelateStore {
                 op: "tombstone".to_string(),
                 entity,
                 name: name.to_string(),
+                type_name: Some(name.to_string()),
+                property: None,
+                kind: None,
                 at: at.clone(),
                 content_hash: removed_type.content_hash.clone(),
             });
             bound_log(&mut versions);
-            // (c) the format moves to the migration generation, capped at what
-            // this build reads (§6.1): a store already at the cap records
-            // `2 → 2`, because the record shape it already carries is the one
-            // this migration writes.
-            let schema_to = if schema_from < REGISTRY_SCHEMA_VERSION_MIGRATED {
-                schema_from.saturating_add(1)
-            } else {
-                schema_from
-            };
+            // (c) the format moves to this build's migration generation (§6.1,
+            // B1): a store below it jumps to 3 because the code that performs
+            // the migration already writes the entity-scoped label/record shape;
+            // a store already at the cap records `3 → 3` and no new format is
+            // minted.
+            let schema_to = schema_from.max(REGISTRY_SCHEMA_VERSION_MIGRATED);
             migrations.push(OntologyMigrationRecord {
                 kind: OntologyMigrationKind::HardRemove,
                 at,
@@ -1841,6 +2346,7 @@ impl RelateStore {
                     native_constraints,
                 }),
                 renamed: None,
+                label_scope: None,
             });
             bound_log(&mut migrations);
             let types_json = serde_json::to_string(&types).map_err(|e| {
@@ -1984,7 +2490,8 @@ impl RelateStore {
     ///    them) while its property declarations stay (the type still exists,
     ///    deprecated; §6.3's tombstone keeps the declaration).
     /// 5. **Format + record** — `registrySchemaVersion` moves to the migration
-    ///    format (§6.1; `2 → 2` on a store already there) and a dated
+    ///    format (§6.1; `1/2 → 3` on a legacy store and `3 → 3` on one already
+    ///    at the current format — R9) and a dated
     ///    `{kind:"rename", renamed:{from, to, moved, nativeConstraints[]}}`
     ///    record joins the durable migration log.
     ///
@@ -2129,8 +2636,8 @@ impl RelateStore {
                 .filter(|d| d.entity == entity && d.type_name == to)
                 .cloned()
                 .collect();
-            let label_from = annotation_label(from);
-            let label_to = annotation_label(to);
+            let label_from = annotation_label(entity, from);
+            let label_to = annotation_label(entity, to);
 
             // (1a) every stored column of `:Ont_<from>` must be declared on `to`
             // with the same value type — measured from the rows themselves, not
@@ -2393,17 +2900,18 @@ impl RelateStore {
                 op: "tombstone".to_string(),
                 entity,
                 name: from.to_string(),
+                type_name: Some(from.to_string()),
+                property: None,
+                kind: None,
                 at: at.clone(),
                 content_hash: removed_type.content_hash.clone(),
             });
             bound_log(&mut versions);
 
-            // (5) the format and the durable record.
-            let schema_to = if schema_from < REGISTRY_SCHEMA_VERSION_MIGRATED {
-                schema_from.saturating_add(1)
-            } else {
-                schema_from
-            };
+            // (5) the format and the durable record. A store below this build's
+            // generation jumps to 3 (the entity-scoped label/record shape is
+            // already written by this code); a store at the cap records `3 → 3`.
+            let schema_to = schema_from.max(REGISTRY_SCHEMA_VERSION_MIGRATED);
             migrations.push(OntologyMigrationRecord {
                 kind: OntologyMigrationKind::Rename,
                 at,
@@ -2417,6 +2925,7 @@ impl RelateStore {
                     moved,
                     native_constraints,
                 }),
+                label_scope: None,
             });
             bound_log(&mut migrations);
             let types_json = serde_json::to_string(&types).map_err(|e| {
@@ -2646,15 +3155,18 @@ impl RelateStore {
     /// constraint. `exists`/`key` refuse (400) when an existing annotation
     /// lacks the property, listing the offending identities; `unique`/`key`
     /// refuse (400) when existing non-null values already collide. The check is
-    /// label-scoped because the compiled constraint is.
+    /// label-scoped because the compiled constraint is, and the label is
+    /// entity-scoped (B1), so a node declaration never validates against the
+    /// relationship type's rows.
     fn validate_constraint_against_existing(
         &self,
         c: &mut relate::Connection,
+        entity: OntologyEntity,
         type_name: &str,
         property: &str,
         kind: OntologyConstraintKind,
     ) -> SpikeResult<()> {
-        let label = annotation_label(type_name);
+        let label = annotation_label(entity, type_name);
         if kind.requires_presence() {
             let query = format!(
                 "MATCH (v:{label}) WHERE v.{property} IS NULL \
@@ -2744,6 +3256,17 @@ impl RelateStore {
         identity: &OntologyIdentity,
         supplied: &BTreeMap<String, serde_json::Value>,
     ) -> SpikeResult<OntologyInstanceWriteOutcome> {
+        // **L7 (B3, 2026-12-18)** — the instance write is serialized with the
+        // declaration/migration writers. Without the lock the type/property
+        // snapshot and the existence pre-check run outside the MERGE's
+        // transaction, so a concurrent declaration or a duplicate concurrent
+        // write could race the commit (the report's L7). The lock changes no
+        // single-writer behaviour: the same pre-check, the same MERGE, the same
+        // token.
+        let _guard = match self.ontology_lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
         if self.ontology_invalid() {
             return Err(SpikeError::Store(StoreError::EngineUnavailable));
         }
@@ -2802,8 +3325,20 @@ impl RelateStore {
         let mut materialized: Vec<(&OntologyPropertyDeclaration, serde_json::Value)> = Vec::new();
         let mut absent: Vec<&OntologyPropertyDeclaration> = Vec::new();
         for declaration in &declarations {
+            // R8a blind red (2026-12-18): a *present* null is not "absent" — the
+            // closed value-type set has no null (§4.1) and §4.3 forbids an
+            // implicit null-vs-absent ambiguity. Omit the key to mean absent.
+            if supplied
+                .get(&declaration.name)
+                .is_some_and(|value| value.is_null())
+            {
+                return Err(SpikeError::Store(StoreError::ValidationError(format!(
+                    "ontology property {:?} must not be null; omit it to mean absent",
+                    declaration.name
+                ))));
+            }
             match supplied.get(&declaration.name) {
-                Some(value) if !value.is_null() => {
+                Some(value) => {
                     let normalized = normalize_property_value(declaration.value_type, value)
                         .map_err(|message| {
                             SpikeError::Store(StoreError::ValidationError(format!(
@@ -2830,7 +3365,7 @@ impl RelateStore {
         // write path does not move when that unit lands.
         self.check_ontology_constraints(entity, type_name, identity, &materialized)?;
 
-        let label = annotation_label(type_name);
+        let label = annotation_label(entity, type_name);
         let mut params = BTreeMap::new();
         let mut sets: Vec<String> = Vec::new();
         let mut removes: Vec<String> = Vec::new();
@@ -3000,7 +3535,14 @@ impl RelateStore {
         let mut names: Vec<String> = declarations.iter().map(|d| d.name.clone()).collect();
         names.sort();
         names.dedup();
-        let label = annotation_label(type_name);
+        // B1: the label is entity-scoped, so a same-named node+relationship pair
+        // occupies two labels. The read keeps its type-only signature (the wire
+        // `type` param is not entity-scoped) by matching either label and using
+        // the row's `entity` discriminator, exactly as before.
+        let labels: Vec<String> = unique
+            .iter()
+            .map(|entity| annotation_label(*entity, type_name))
+            .collect();
         let mut projected: Vec<String> = vec![
             "v.entity AS entity".to_string(),
             "v.doc_id AS doc_id".to_string(),
@@ -3015,8 +3557,21 @@ impl RelateStore {
         for (index, name) in names.iter().enumerate() {
             projected.push(format!("v.{name} AS p{index}"));
         }
-        let mut filters = vec!["v.entity IN $entities".to_string()];
+        let mut filters = vec![
+            "any(l IN labels(v) WHERE l IN $labels)".to_string(),
+            "v.entity IN $entities".to_string(),
+        ];
         let mut params = BTreeMap::new();
+        params.insert(
+            "labels".to_string(),
+            Value::List(
+                labels
+                    .iter()
+                    .map(|label| Value::String(label.as_str().into()))
+                    .collect::<Vec<_>>()
+                    .into(),
+            ),
+        );
         params.insert(
             "entities".to_string(),
             Value::List(
@@ -3039,7 +3594,7 @@ impl RelateStore {
         let mut c = self.engine.connection()?;
         let count_rows = self.engine.write(
             &mut c,
-            &format!("MATCH (v:{label}) WHERE {where_clause} RETURN count(v) AS n"),
+            &format!("MATCH (v) WHERE {where_clause} RETURN count(v) AS n"),
             params.clone(),
         )?;
         let total = count_rows
@@ -3048,14 +3603,23 @@ impl RelateStore {
             .and_then(|row| as_i64(&row[0]))
             .unwrap_or(0)
             .max(0) as u64;
+        // **L2 (B3, 2026-12-18)** — the offset is computed in Rust and never
+        // cast through a signed boundary. A page past the set (including
+        // `u64::MAX`, where the product overflows) is the total/empty page, the
+        // `list_documents` precedent, not a negative `SKIP` the engine refuses
+        // as a 502.
+        let start = (page - 1).saturating_mul(page_size);
+        if start >= total {
+            return Ok((Vec::new(), total));
+        }
         let mut page_params = params;
         page_params.insert(
             "skip".to_string(),
-            Value::Int(((page - 1).saturating_mul(page_size)) as i64),
+            Value::Int(i64::try_from(start).unwrap_or(i64::MAX)),
         );
         page_params.insert("limit".to_string(), Value::Int(page_size as i64));
         let query = format!(
-            "MATCH (v:{label}) WHERE {where_clause} RETURN {} \
+            "MATCH (v) WHERE {where_clause} RETURN {} \
              ORDER BY v.entity, v.doc_id, v.node_id, v.src_doc, v.src_node, \
                       v.tgt_doc, v.tgt_node, v.kind, v.relation_type \
              SKIP $skip LIMIT $limit",
@@ -3113,7 +3677,7 @@ impl RelateStore {
                 continue;
             }
             seen.push((declaration.entity, declaration.name.clone()));
-            let label = annotation_label(&declaration.name);
+            let label = annotation_label(declaration.entity, &declaration.name);
             let mut c = self.engine.connection()?;
             match declaration.entity {
                 OntologyEntity::Node => {
@@ -3201,7 +3765,7 @@ impl RelateStore {
                 "test column names must be lower-case identifiers".into(),
             )));
         }
-        let label = annotation_label(type_name);
+        let label = annotation_label(identity.entity(), type_name);
         let pattern = match identity {
             OntologyIdentity::Node { .. } => "{doc_id: $doc, node_id: $node}",
             OntologyIdentity::Relationship(_) => "{edge_key: $edge_key}",
@@ -3257,7 +3821,7 @@ impl RelateStore {
         if constraints.is_empty() {
             return Ok(());
         }
-        let label = annotation_label(type_name);
+        let label = annotation_label(entity, type_name);
         for constraint in &constraints {
             let value = materialized
                 .iter()
@@ -3303,10 +3867,14 @@ impl RelateStore {
                                 "v.edge_key <> $edge_key"
                             }
                         };
+                        params.insert("entity".to_string(), Value::String(entity.as_str().into()));
                         let mut c = self.engine.connection()?;
+                        // B1: the label is entity-scoped and the discriminator is
+                        // filtered too, so a node write can never be refused by a
+                        // relationship row's value (M1's pre-check leg).
                         let query = format!(
-                            "MATCH (v:{label}) WHERE v.{} = $value AND {identity_filter} \
-                             RETURN count(v) AS n",
+                            "MATCH (v:{label}) WHERE v.entity = $entity AND v.{} = $value \
+                             AND {identity_filter} RETURN count(v) AS n",
                             constraint.property
                         );
                         let r = self.engine.write(&mut c, &query, params)?;
@@ -3435,11 +4003,24 @@ impl RelateStore {
         labels.sort();
         labels.dedup();
         for label in labels {
-            let Some(type_name) = label.strip_prefix("Ont_").map(str::to_string) else {
+            if !label.starts_with("Ont_") {
+                continue;
+            }
+            // B1: the label names its entity (`Ont_node_<type>` /
+            // `Ont_rel_<type>`). The open-time label-scope migration removes
+            // every pre-A1 shared label before this validator runs, so a
+            // remaining unparseable `Ont_*` label is a hand-created orphan and
+            // is reported rather than silently skipped.
+            let Some((label_entity, type_name)) = parse_annotation_label(&label) else {
+                errors.push(format!(
+                    "annotation label {label:?} is not an entity-scoped annotation label"
+                ));
                 continue;
             };
-            let type_declarations: Vec<&OntologyTypeDeclaration> =
-                types.iter().filter(|d| d.name == type_name).collect();
+            let type_declarations: Vec<&OntologyTypeDeclaration> = types
+                .iter()
+                .filter(|d| d.name == type_name && d.entity == label_entity)
+                .collect();
             if type_declarations.is_empty() {
                 errors.push(format!(
                     "annotation label {label:?} has no declared ontology type"
@@ -3448,10 +4029,7 @@ impl RelateStore {
             }
             let mut property_names: Vec<String> = properties
                 .iter()
-                .filter(|p| {
-                    p.type_name == type_name
-                        && type_declarations.iter().any(|t| t.entity == p.entity)
-                })
+                .filter(|p| p.type_name == type_name && p.entity == label_entity)
                 .map(|p| p.name.clone())
                 .collect();
             property_names.sort();
@@ -3476,6 +4054,122 @@ impl RelateStore {
                 &format!("MATCH (v:{label}) RETURN {}", projection.join(", ")),
                 BTreeMap::new(),
             )?;
+            // **L8 (B3, 2026-12-18)** — batched identity existence. The old
+            // scan opened one connection and ran one query per annotation
+            // (`node_exists`/`edge_identity_exists`), which is O(n) round-trips
+            // and measured ~16 s at 1k / ~18.5 min at 10k annotations on the
+            // reference debug box. One `IN $docs` lookup per label builds the
+            // existing-identity set; the per-row error text and order are
+            // unchanged.
+            let node_pairs: Vec<(String, String)> = rows
+                .rows
+                .iter()
+                .filter(|row| as_str(&row[0]).as_deref() == Some("node"))
+                .map(|row| {
+                    (
+                        as_str(&row[1]).unwrap_or_default(),
+                        as_str(&row[2]).unwrap_or_default(),
+                    )
+                })
+                .collect();
+            let missing_nodes: HashSet<(String, String)> = if node_pairs.is_empty() {
+                HashSet::new()
+            } else {
+                let mut docs: Vec<String> = node_pairs.iter().map(|(d, _)| d.clone()).collect();
+                docs.sort();
+                docs.dedup();
+                let mut p = BTreeMap::new();
+                p.insert(
+                    "docs".to_string(),
+                    Value::List(
+                        docs.iter()
+                            .map(|d| Value::String(d.as_str().into()))
+                            .collect::<Vec<_>>()
+                            .into(),
+                    ),
+                );
+                let r = self.engine.write(
+                    &mut c,
+                    "MATCH (n:N) WHERE n.doc_id IN $docs \
+                     RETURN n.doc_id AS doc, n.node_id AS node",
+                    p,
+                )?;
+                let existing: HashSet<(String, String)> = r
+                    .rows
+                    .iter()
+                    .map(|row| {
+                        (
+                            as_str(&row[0]).unwrap_or_default(),
+                            as_str(&row[1]).unwrap_or_default(),
+                        )
+                    })
+                    .collect();
+                node_pairs
+                    .into_iter()
+                    .filter(|pair| !existing.contains(pair))
+                    .collect()
+            };
+            let edge_identities: Vec<EdgeIdRef> = rows
+                .rows
+                .iter()
+                .filter(|row| as_str(&row[0]).as_deref() == Some("relationship"))
+                .map(|row| EdgeIdRef {
+                    source_document_id: DocumentId(as_str(&row[3]).unwrap_or_default()),
+                    source_node_id: NodeId(as_str(&row[4]).unwrap_or_default()),
+                    target_document_id: DocumentId(as_str(&row[5]).unwrap_or_default()),
+                    target_node_id: NodeId(as_str(&row[6]).unwrap_or_default()),
+                    kind: parse_edge_kind(&as_str(&row[7]).unwrap_or_default()),
+                    relation_type: as_str(&row[8]),
+                })
+                .collect();
+            let missing_edges: HashSet<String> = if edge_identities.is_empty() {
+                HashSet::new()
+            } else {
+                let mut docs: Vec<String> = Vec::new();
+                for edge in &edge_identities {
+                    docs.push(edge.source_document_id.0.clone());
+                    docs.push(edge.target_document_id.0.clone());
+                }
+                docs.sort();
+                docs.dedup();
+                let mut p = BTreeMap::new();
+                p.insert(
+                    "docs".to_string(),
+                    Value::List(
+                        docs.iter()
+                            .map(|d| Value::String(d.as_str().into()))
+                            .collect::<Vec<_>>()
+                            .into(),
+                    ),
+                );
+                let r = self.engine.write(
+                    &mut c,
+                    "MATCH (e:Edge) WHERE e.src_doc IN $docs AND e.tgt_doc IN $docs \
+                     RETURN e.src_doc AS sd, e.src_node AS sn, e.tgt_doc AS td, \
+                            e.tgt_node AS tn, e.kind AS kind, e.relation_type AS rt",
+                    p,
+                )?;
+                let existing: HashSet<String> = r
+                    .rows
+                    .iter()
+                    .map(|row| {
+                        EdgeIdRef {
+                            source_document_id: DocumentId(as_str(&row[0]).unwrap_or_default()),
+                            source_node_id: NodeId(as_str(&row[1]).unwrap_or_default()),
+                            target_document_id: DocumentId(as_str(&row[2]).unwrap_or_default()),
+                            target_node_id: NodeId(as_str(&row[3]).unwrap_or_default()),
+                            kind: parse_edge_kind(&as_str(&row[4]).unwrap_or_default()),
+                            relation_type: as_str(&row[5]),
+                        }
+                        .encode()
+                    })
+                    .collect();
+                edge_identities
+                    .iter()
+                    .filter(|edge| !existing.contains(&edge.encode()))
+                    .map(|edge| edge.encode())
+                    .collect()
+            };
             for row in &rows.rows {
                 let entity_token = as_str(&row[0]).unwrap_or_default();
                 let Some(entity) = OntologyEntity::from_wire(&entity_token) else {
@@ -3517,7 +4211,7 @@ impl RelateStore {
                     OntologyEntity::Node => {
                         let document_id = DocumentId(as_str(&row[1]).unwrap_or_default());
                         let node_id = NodeId(as_str(&row[2]).unwrap_or_default());
-                        if !self.node_exists(&document_id, &node_id)? {
+                        if missing_nodes.contains(&(document_id.0.clone(), node_id.0.clone())) {
                             errors.push(format!(
                                 "annotation {label:?} at node {}/{} is orphaned: the node no \
                                  longer exists",
@@ -3534,7 +4228,7 @@ impl RelateStore {
                             kind: parse_edge_kind(&as_str(&row[7]).unwrap_or_default()),
                             relation_type: as_str(&row[8]),
                         };
-                        if !self.edge_identity_exists(&edge)? {
+                        if missing_edges.contains(&edge.encode()) {
                             errors.push(format!(
                                 "annotation {label:?} at relationship {} is orphaned: the edge no \
                                  longer exists",
@@ -3695,6 +4389,15 @@ impl RelateStore {
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
+    /// **M4 (B2)** — one-shot seam: the next citation-wiki lookup returns an
+    /// empty map. The mutation still commits; its projection degrades to
+    /// `wiki_id: null` instead of refusing a landed write.
+    #[doc(hidden)]
+    pub fn force_empty_citation_wikis_for_test(&self) {
+        self.force_empty_citation_wikis
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
     fn next_change_req(&self, spec: ChangeSpec) -> ChangeReq {
         // U1c parity: the change cursor is a **journal-entry counter**, stepping
         // by exactly one per recorded change (the wire contract's `(floor, head]`
@@ -3845,6 +4548,23 @@ impl RelateStore {
         self.change_epoch
             .store(seq, std::sync::atomic::Ordering::Release);
         Ok(seq)
+    }
+
+    /// **R8c** — take the fact/home serialization point (`fact_home_lock`).
+    /// Poison-tolerant, like the ontology lock: a panicked holder must not wedge
+    /// every later fact/document write; the transaction's own rollback is what
+    /// makes a panic safe here.
+    ///
+    /// **R9** — the members are now every path that reads the facts the document
+    /// delete/rewrite gates scan and then writes a fact row: the create/update
+    /// paths, `delete_fact`, both merge paths, and the two document gates above
+    /// (see the field's own doc). The lock is **in-process by design**: the
+    /// adapter is the single writer for its store.
+    fn lock_fact_home(&self) -> std::sync::MutexGuard<'_, ()> {
+        match self.fact_home_lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
     }
 
     /// The wiki that owns a document, if it exists (a read; commits nothing).
@@ -4170,6 +4890,12 @@ impl RelateStore {
         tags: Option<&[String]>,
         change: Option<ChangeReq>,
     ) -> SpikeResult<(Document, Option<u64>)> {
+        // **R8c** — the rewrite's fact gate (A2-R2/H3) is the delete gate's
+        // sibling: it too scans committed `:Fact` rows and then removes nodes,
+        // so it takes the fact/home serialization point for the whole
+        // transaction. A create homed (or citing) into the removed set can no
+        // longer land between the scan and the commit.
+        let _guard = self.lock_fact_home();
         let mut c = self.engine.connection()?;
         let mut p = BTreeMap::new();
         p.insert(
@@ -4706,6 +5432,15 @@ impl RelateStore {
         if document_ids.is_empty() {
             return Ok(HashMap::new());
         }
+        // **M4 (B2)** — the one-shot degraded-projection seam. Its *only* caller
+        // in production is the pre-commit response projection; an empty map
+        // projects every citation with `wiki_id: null`, never a refusal.
+        if self
+            .force_empty_citation_wikis
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            return Ok(HashMap::new());
+        }
         let mut c = self.engine.connection()?;
         let mut p = BTreeMap::new();
         p.insert(
@@ -5215,6 +5950,15 @@ impl RelateStore {
         document_id: &DocumentId,
         change: Option<ChangeReq>,
     ) -> SpikeResult<Option<u64>> {
+        // **R8c — the other half of the serialization point**
+        // (`R8B-CREATE-DELETE-DANGLE`): the committed-fact gate below (which now
+        // covers a fact's **home**, not only its citations) and the delete it
+        // guards run under the same lock a concurrent `create_fact` /
+        // `update_fact` holds across its own transaction, so the scan cannot
+        // straddle a fact commit. A create that wins is seen by the scan and
+        // refuses the delete (`DocumentInUse`); a delete that wins makes the
+        // create's in-transaction re-check answer `DocumentNotFound`.
+        let _guard = self.lock_fact_home();
         let mut c = self.engine.connection()?;
         c.begin()?;
         let outcome = (|| -> SpikeResult<()> {
@@ -5570,6 +6314,149 @@ impl RelateStore {
         }
     }
 
+    /// **R8c — the home re-check INSIDE the create's transaction**
+    /// (`R8B-CREATE-DELETE-DANGLE`, `P-TP-17`). The pre-transaction check in
+    /// [`Self::create_fact_inner`] is not enough on its own: a `delete_document`
+    /// (or a rewrite that drops the home node) could commit between it and this
+    /// transaction's commit. Called under `fact_home_lock`, so the delete/rewrite
+    /// gate cannot straddle the create; this re-verification inside the same
+    /// transaction closes the remaining window (the legacy store's
+    /// `reference_lock` + in-write re-verify shape).
+    ///
+    /// A vanished home document stays the landed `DocumentNotFound`, a
+    /// same-named-but-foreign home the pinned `ValidationError`, and a vanished
+    /// presented home node its own `ValidationError` — the same errors the
+    /// pre-transaction checks raise.
+    fn verify_fact_home_on(
+        &self,
+        c: &mut relate::Connection,
+        wiki_id: &WikiId,
+        document_id: &DocumentId,
+        node_id: Option<&NodeId>,
+    ) -> SpikeResult<()> {
+        let mut p = BTreeMap::new();
+        p.insert(
+            "doc".to_string(),
+            Value::String(document_id.0.as_str().into()),
+        );
+        let r = self.engine.write(
+            c,
+            "MATCH (d:Doc {doc_id: $doc}) RETURN d.wiki_id AS wiki",
+            p,
+        )?;
+        match r.rows.first().and_then(|row| as_str(&row[0])) {
+            None => return Err(SpikeError::Store(StoreError::DocumentNotFound)),
+            Some(wiki) if wiki != wiki_id.0 => {
+                return Err(SpikeError::Store(StoreError::ValidationError(
+                    "fact home document does not belong to the fact's wiki".into(),
+                )));
+            }
+            Some(_) => {}
+        }
+        if let Some(node) = node_id {
+            let mut p = BTreeMap::new();
+            p.insert(
+                "doc".to_string(),
+                Value::String(document_id.0.as_str().into()),
+            );
+            p.insert("node".to_string(), Value::String(node.0.as_str().into()));
+            let r = self.engine.write(
+                c,
+                "MATCH (n:N {doc_id: $doc, node_id: $node}) RETURN 1 AS ok",
+                p,
+            )?;
+            if r.rows.is_empty() {
+                return Err(SpikeError::Store(StoreError::ValidationError(
+                    "fact home node does not resolve in the home document".into(),
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// **A3 (B2)** — the update's home re-point: the presented node must resolve
+    /// inside the fact's **existing home document** (and therefore its wiki), or
+    /// the stored home is kept. A node of another document is the citation-miss
+    /// `ValidationError`; the document itself never moves.
+    fn resolve_rehome(
+        &self,
+        document_id: &DocumentId,
+        node_id: Option<&NodeId>,
+        current: &NodeId,
+    ) -> SpikeResult<NodeId> {
+        match node_id {
+            Some(node) => {
+                if !self.node_exists(document_id, node)? {
+                    return Err(SpikeError::Store(StoreError::ValidationError(
+                        "fact home node does not resolve in the home document".into(),
+                    )));
+                }
+                Ok(node.clone())
+            }
+            None => Ok(current.clone()),
+        }
+    }
+
+    /// **L9 (B2)** — deduplicate first, then resolve every unique citation in
+    /// **one** connection/query. Shape:
+    ///
+    /// ```text
+    /// MATCH (n:N) WHERE n.doc_id IN $docs
+    /// RETURN n.doc_id AS doc, n.node_id AS node
+    /// ```
+    ///
+    /// `$docs` is the deduped set's documents; the unique `(doc, node)` pairs are
+    /// filtered against that one result set in memory. The deduped list is the
+    /// write's stored citation array; no per-citation `node_exists` round-trip
+    /// remains on the fact write path. A citation absent from the result set is
+    /// the `validation_error` "citation does not resolve".
+    fn resolve_citations(
+        &self,
+        citations: &[(DocumentId, NodeId)],
+    ) -> SpikeResult<Vec<(DocumentId, NodeId)>> {
+        let deduped = dedup(citations);
+        if deduped.is_empty() {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "fact requires at least one citation".into(),
+            )));
+        }
+        // One query, the E2 read's `IN $docs` shape: fetch the nodes of every
+        // cited document, then filter the unique (doc, node) pairs in one pass.
+        let docs: Vec<Value> = deduped
+            .iter()
+            .map(|(document_id, _)| document_id)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(|document_id| Value::String(document_id.0.as_str().into()))
+            .collect();
+        let mut c = self.engine.connection()?;
+        let mut p = BTreeMap::new();
+        p.insert("docs".to_string(), Value::List(docs.into()));
+        let r = self.engine.write(
+            &mut c,
+            "MATCH (n:N) WHERE n.doc_id IN $docs \
+             RETURN n.doc_id AS doc, n.node_id AS node",
+            p,
+        )?;
+        let resolved: HashSet<String> = r
+            .rows
+            .iter()
+            .filter_map(|row| match (as_str(&row[0]), as_str(&row[1])) {
+                (Some(doc), Some(node)) => Some(format!("{doc}\u{1f}{node}")),
+                _ => None,
+            })
+            .collect();
+        if deduped
+            .iter()
+            .any(|(doc, node)| !resolved.contains(&loc_key(doc, node)))
+        {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "citation does not resolve".into(),
+            )));
+        }
+        Ok(deduped)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn create_fact_inner(
         &self,
@@ -5582,6 +6469,10 @@ impl RelateStore {
         authorship: &Authorship,
         change: Option<ChangeReq>,
     ) -> SpikeResult<(Fact, u64)> {
+        // **R8c** — the fact/home serialization point, held across the whole
+        // transaction (the commit included), so a concurrent delete/rewrite of
+        // the home cannot interleave with the checks below.
+        let _guard = self.lock_fact_home();
         self.require_wiki(wiki_id)?;
         if fact_key.trim().is_empty() || value.trim().is_empty() {
             return Err(SpikeError::Store(StoreError::ValidationError(
@@ -5593,20 +6484,24 @@ impl RelateStore {
                 "fact requires at least one citation".into(),
             )));
         }
-        for (cdoc, cnode) in citations {
-            if !self.node_exists(cdoc, cnode)? {
+        // **L9 (B2)** — dedup before resolution and resolve the unique set in
+        // one batched query (not one `node_exists` connection per citation).
+        let deduped = self.resolve_citations(citations)?;
+        // **ER-01W W1 + M3 (B2)** — the home document must exist **and belong to
+        // the fact's wiki**. Without the existence check a fact could be created
+        // with a dangling home, and the list join (`MATCH (d:Doc {doc_id:
+        // f.document_id})`) would then drop it silently. Without the wiki check a
+        // fact under wiki A could be homed in a document of wiki B (P-SM-1: facts
+        // are wiki-scoped). A missing document stays the landed
+        // `DocumentNotFound`; a foreign-wiki home is `validation_error`.
+        match self.doc_wiki_of(document_id)? {
+            None => return Err(SpikeError::Store(StoreError::DocumentNotFound)),
+            Some(wiki) if wiki != wiki_id.0 => {
                 return Err(SpikeError::Store(StoreError::ValidationError(
-                    "citation does not resolve".into(),
+                    "fact home document does not belong to the fact's wiki".into(),
                 )));
             }
-        }
-        // **ER-01W W1** — the **home document must exist**. Without this check a
-        // fact could be created with a dangling home, and the list join
-        // (`MATCH (d:Doc {doc_id: f.document_id})`) would then drop it silently.
-        // The check lives here, in the store, so the in-process and wire paths
-        // agree (the review §6 records it as the one new validation).
-        if self.doc_wiki_of(document_id)?.is_none() {
-            return Err(SpikeError::Store(StoreError::DocumentNotFound));
+            Some(_) => {}
         }
         // **ER-02 W2 (C1)** — the presented home node must resolve *inside* the
         // home document (the citation-miss validation class).
@@ -5614,11 +6509,18 @@ impl RelateStore {
         // **ER-02 W3 (C4)** — the fact's latest change sequence: the row this
         // transaction writes, or `0` when the caller records no change row.
         let last_seq = change.as_ref().map(|r| r.predicted).unwrap_or(0);
-        let deduped = dedup(citations);
         let now = now();
         let mut c = self.engine.connection()?;
         c.begin()?;
         let outcome = (|| -> SpikeResult<()> {
+            // **R8c — the home re-check inside the transaction.** The
+            // pre-transaction checks above (`doc_wiki_of` + `resolve_fact_home`)
+            // are now backed by two things: `fact_home_lock`, which keeps the
+            // document delete/rewrite gates out of this window, and this
+            // re-verification in the create's own transaction, which closes it
+            // even for a path that does not take the lock. A home that vanished
+            // in between is `DocumentNotFound`, never a committed dangling home.
+            self.verify_fact_home_on(&mut c, wiki_id, document_id, node_id)?;
             let mut p = BTreeMap::new();
             p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
             p.insert(
@@ -5700,7 +6602,18 @@ impl RelateStore {
                 0
             }
         };
-        let fact = self.get_fact(wiki_id, fact_key)?;
+        // **M4 (B2)** — the response is built from the just-committed values, not
+        // a post-commit store read: a read fault can no longer turn a committed
+        // create into a token-less refusal.
+        let fact = Fact {
+            fact_key: fact_key.to_string(),
+            value: value.to_string(),
+            document_id: document_id.clone(),
+            node_id: NodeId(home),
+            updated_at: now,
+            citations: deduped,
+            authorship: *authorship,
+        };
         Ok((fact, seq))
     }
 
@@ -5853,18 +6766,32 @@ impl RelateStore {
         precondition: Option<u64>,
     ) -> SpikeResult<(Fact, u64)> {
         let _guard = self.change_lock.lock().unwrap();
+        // **R8c** — the update is a fact write path too: it can store citations
+        // into a document a concurrent delete is about to remove, so it takes
+        // the same serialization point as the create and the delete gate.
+        let _home_guard = self.lock_fact_home();
         self.require_wiki(wiki_id)?;
-        self.validate_fact_update(request)?;
+        // **L1 (B2)** — `0` is the lib-only-write sentinel, never a wire token.
+        // Refusing it here keeps the in-process and wire paths identical.
+        if precondition == Some(0) {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "precondition must be a positive commit token".into(),
+            )));
+        }
+        let deduped = self.validate_fact_update(request)?;
+        // The row's home and the re-home target must be known before the change
+        // row is numbered. This read is pre-commit (nothing has landed yet).
+        let pre = self.get_fact(wiki_id, fact_key)?;
+        let home = self.resolve_rehome(&pre.document_id, request.node_id.as_ref(), &pre.node_id)?;
         let req = self.next_change_req(ChangeSpec {
             kind: "update_fact".to_string(),
             wiki_id: Some(wiki_id.0.clone()),
-            node_ids: Vec::new(),
+            node_ids: vec![home.0.clone()],
             edge_ids: Vec::new(),
         });
-        let deduped = dedup(&request.citations);
         let mut c = self.engine.connection()?;
         c.begin()?;
-        let existing = {
+        let updated = {
             let outcome = (|| -> SpikeResult<Fact> {
                 let existing = self.get_fact_on(&mut c, wiki_id, fact_key)?;
                 let stored = self.fact_last_seq_on(&mut c, wiki_id, fact_key)?;
@@ -5874,6 +6801,13 @@ impl RelateStore {
                         return Err(SpikeError::Store(StoreError::ConflictError));
                     }
                 }
+                // **A3 (B2)** — re-point the home *inside the fact's existing home
+                // document*; the document itself never moves.
+                let home = self.resolve_rehome(
+                    &existing.document_id,
+                    request.node_id.as_ref(),
+                    &existing.node_id,
+                )?;
                 // The register's non-decreasing rule: `max(now, previous)`.
                 let updated_at = std::cmp::max(now(), existing.updated_at.clone());
                 let mut p = BTreeMap::new();
@@ -5888,6 +6822,7 @@ impl RelateStore {
                 );
                 p.insert("cites".to_string(), citations_value(&deduped));
                 p.insert("now".to_string(), Value::String(updated_at.as_str().into()));
+                p.insert("node".to_string(), Value::String(home.0.as_str().into()));
                 p.insert("last_seq".to_string(), Value::Int(req.predicted as i64));
                 p.insert(
                     "auth_source".to_string(),
@@ -5901,14 +6836,34 @@ impl RelateStore {
                     &mut c,
                     "MATCH (f:Fact {wiki_id: $wiki, fact_key: $key}) \
                      SET f.value = $value, f.citations = $cites, f.updated_at = $now, \
-                         f.last_seq = $last_seq, \
+                         f.node_id = $node, f.last_seq = $last_seq, \
                          f.auth_source = $auth_source, f.auth_authority = $auth_authority",
                     p,
                 )?;
-                Ok(existing)
+                // **M4 (B2)** — the staleness/community propagation runs **inside**
+                // the mutation's transaction, not after the commit: a propagation
+                // fault rolls the whole update back instead of leaving a committed
+                // write whose response is refused. A re-home marks both the old
+                // and the new location.
+                self.propagate_fact_staleness_on(&mut c, &existing.document_id, &existing.node_id)?;
+                let mut locs = vec![loc_key(&existing.document_id, &existing.node_id)];
+                if home != existing.node_id {
+                    self.propagate_fact_staleness_on(&mut c, &existing.document_id, &home)?;
+                    locs.push(loc_key(&existing.document_id, &home));
+                }
+                self.mark_communities_stale_on(&mut c, &locs)?;
+                Ok(Fact {
+                    fact_key: fact_key.to_string(),
+                    value: request.value.clone(),
+                    document_id: existing.document_id,
+                    node_id: home,
+                    updated_at,
+                    citations: deduped.clone(),
+                    authorship: *authorship,
+                })
             })();
             match outcome {
-                Ok(existing) => existing,
+                Ok(updated) => updated,
                 Err(e) => {
                     let _ = c.rollback();
                     return Err(e);
@@ -5919,17 +6874,18 @@ impl RelateStore {
         let cut = self.trim_changes_on(&mut c, req.predicted)?;
         let bookmark = self.commit(&mut c)?;
         let seq = self.finish_change(&req, bookmark, cut)?;
-        // §4.4.3 on-fact-update: every snapshot embed to the changed fact's
-        // location is STALE; each referencing document's revision bumps.
-        self.propagate_fact_staleness(&existing.document_id, &existing.node_id)?;
-        // §4.4.1a: a community incorporating the fact location flips STALE.
-        self.mark_communities_stale(&[loc_key(&existing.document_id, &existing.node_id)])?;
-        Ok((self.get_fact(wiki_id, fact_key)?, seq))
+        // **M4 (B2)** — no post-commit read or propagation: the response is the
+        // constructed just-committed projection.
+        Ok((updated, seq))
     }
 
     /// The register's C2 rules, shared by both update paths: a non-empty value, a
-    /// non-empty citation list, every citation resolving.
-    fn validate_fact_update(&self, request: &UpdateFactRequest) -> SpikeResult<()> {
+    /// non-empty citation list, every citation resolving. Returns the **deduped**
+    /// citation array (**L9** — dedup before the one batched resolution).
+    fn validate_fact_update(
+        &self,
+        request: &UpdateFactRequest,
+    ) -> SpikeResult<Vec<(DocumentId, NodeId)>> {
         if request.value.trim().is_empty() {
             return Err(SpikeError::Store(StoreError::ValidationError(
                 "fact value must be non-empty".into(),
@@ -5940,14 +6896,7 @@ impl RelateStore {
                 "fact requires at least one citation".into(),
             )));
         }
-        for (cdoc, cnode) in &request.citations {
-            if !self.node_exists(cdoc, cnode)? {
-                return Err(SpikeError::Store(StoreError::ValidationError(
-                    "citation does not resolve".into(),
-                )));
-            }
-        }
-        Ok(())
+        self.resolve_citations(&request.citations)
     }
 
     fn try_update_fact(
@@ -5957,51 +6906,95 @@ impl RelateStore {
         request: &UpdateFactRequest,
         authorship: &Authorship,
     ) -> SpikeResult<Fact> {
+        // **R8c** — the plain update path shares the fact/home serialization
+        // point (see `create_fact_inner`); `retry_on_conflict` re-acquires it on
+        // each attempt, which is harmless because nothing nests it.
+        let _guard = self.lock_fact_home();
         self.require_wiki(wiki_id)?;
-        self.validate_fact_update(request)?;
+        let deduped = self.validate_fact_update(request)?;
         let existing = self.get_fact(wiki_id, fact_key)?;
-        let deduped = dedup(&request.citations);
-        // The register's non-decreasing rule: `max(now, previous)`.
-        let updated_at = std::cmp::max(now(), existing.updated_at.clone());
-        let mut c = self.engine.connection()?;
-        let mut p = BTreeMap::new();
-        p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
-        p.insert(
-            "key".to_string(),
-            Value::String(fact_key.to_string().as_str().into()),
-        );
-        p.insert(
-            "value".to_string(),
-            Value::String(request.value.as_str().into()),
-        );
-        p.insert("cites".to_string(), citations_value(&deduped));
-        p.insert("now".to_string(), Value::String(updated_at.as_str().into()));
-        p.insert(
-            "auth_source".to_string(),
-            Value::String(authorship_source_str(authorship.source).into()),
-        );
-        p.insert(
-            "auth_authority".to_string(),
-            Value::String(authorship_authority_str(authorship.authority).into()),
-        );
-        // **ER-02 W3 (C4)** — the plain in-process path records **no** change row,
-        // so its recorded sequence resets to the sentinel `0`: an outstanding wire
-        // token can no longer match, and a precondition is never satisfied by a
-        // write the change feed cannot show.
-        self.engine.write(
-            &mut c,
-            "MATCH (f:Fact {wiki_id: $wiki, fact_key: $key}) \
-             SET f.value = $value, f.citations = $cites, f.updated_at = $now, f.last_seq = 0, \
-                 f.auth_source = $auth_source, f.auth_authority = $auth_authority",
-            p,
+        // **A3 (B2)** — the same re-home rule on the plain path; the pre-read also
+        // catches an unknown fact before anything is written.
+        self.resolve_rehome(
+            &existing.document_id,
+            request.node_id.as_ref(),
+            &existing.node_id,
         )?;
-
-        // §4.4.3 on-fact-update: every snapshot embed to the changed fact's
-        // location is STALE; each referencing document's revision bumps.
-        self.propagate_fact_staleness(&existing.document_id, &existing.node_id)?;
-        // §4.4.1a: a community incorporating the fact location flips STALE.
-        self.mark_communities_stale(&[loc_key(&existing.document_id, &existing.node_id)])?;
-        self.get_fact(wiki_id, fact_key)
+        let mut c = self.engine.connection()?;
+        c.begin()?;
+        let updated = {
+            let outcome = (|| -> SpikeResult<Fact> {
+                let live = self.get_fact_on(&mut c, wiki_id, fact_key)?;
+                let home = self.resolve_rehome(
+                    &live.document_id,
+                    request.node_id.as_ref(),
+                    &live.node_id,
+                )?;
+                // The register's non-decreasing rule: `max(now, previous)`.
+                let updated_at = std::cmp::max(now(), live.updated_at.clone());
+                let mut p = BTreeMap::new();
+                p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
+                p.insert(
+                    "key".to_string(),
+                    Value::String(fact_key.to_string().as_str().into()),
+                );
+                p.insert(
+                    "value".to_string(),
+                    Value::String(request.value.as_str().into()),
+                );
+                p.insert("cites".to_string(), citations_value(&deduped));
+                p.insert("now".to_string(), Value::String(updated_at.as_str().into()));
+                p.insert("node".to_string(), Value::String(home.0.as_str().into()));
+                p.insert(
+                    "auth_source".to_string(),
+                    Value::String(authorship_source_str(authorship.source).into()),
+                );
+                p.insert(
+                    "auth_authority".to_string(),
+                    Value::String(authorship_authority_str(authorship.authority).into()),
+                );
+                // **ER-02 W3 (C4)** — the plain in-process path records **no**
+                // change row, so its recorded sequence resets to the sentinel
+                // `0`: an outstanding wire token can no longer match, and a
+                // precondition is never satisfied by a write the change feed
+                // cannot show.
+                self.engine.write(
+                    &mut c,
+                    "MATCH (f:Fact {wiki_id: $wiki, fact_key: $key}) \
+                     SET f.value = $value, f.citations = $cites, f.updated_at = $now, \
+                         f.node_id = $node, f.last_seq = 0, \
+                         f.auth_source = $auth_source, f.auth_authority = $auth_authority",
+                    p,
+                )?;
+                // **M4 (B2)** — propagation is inside the same transaction.
+                self.propagate_fact_staleness_on(&mut c, &live.document_id, &live.node_id)?;
+                let mut locs = vec![loc_key(&live.document_id, &live.node_id)];
+                if home != live.node_id {
+                    self.propagate_fact_staleness_on(&mut c, &live.document_id, &home)?;
+                    locs.push(loc_key(&live.document_id, &home));
+                }
+                self.mark_communities_stale_on(&mut c, &locs)?;
+                Ok(Fact {
+                    fact_key: fact_key.to_string(),
+                    value: request.value.clone(),
+                    document_id: live.document_id,
+                    node_id: home,
+                    updated_at,
+                    citations: deduped.clone(),
+                    authorship: *authorship,
+                })
+            })();
+            match outcome {
+                Ok(updated) => updated,
+                Err(e) => {
+                    let _ = c.rollback();
+                    return Err(e);
+                }
+            }
+        };
+        let bookmark = self.commit(&mut c)?;
+        self.engine.record_bookmark(bookmark);
+        Ok(updated)
     }
 
     /// `get_fact`'s row read on the caller's **open transaction** (so an update's
@@ -6087,10 +7080,27 @@ impl RelateStore {
         precondition: Option<u64>,
     ) -> SpikeResult<(Fact, u64)> {
         let _guard = self.change_lock.lock().unwrap();
+        // **R9 — the delete is a participant too** (`docs/specs/
+        // ontology-facts-adversarial-report.md` §6's R8c residual). This path
+        // deletes a committed `:Fact` row — the exact row `delete_document`'s and
+        // the rewrite's fact gates scan. Outside the lock, a `delete_fact` that
+        // commits while a `delete_document` is scanning makes the delete answer
+        // `DocumentInUse` over a fact that is gone by the time that transaction
+        // commits: a **spurious refusal** (a retry would succeed) that no caller
+        // can tell from the true one. Under the lock the scan sees only committed
+        // states, so `DocumentInUse` is always true at the moment it is served.
+        let _home_guard = self.lock_fact_home();
         self.require_wiki(wiki_id)?;
         if fact_key.trim().is_empty() {
             return Err(SpikeError::Store(StoreError::ValidationError(
                 "fact key must be non-empty".into(),
+            )));
+        }
+        // **L1 (B2)** — `0` is never a wire token; it is the lib-only-write
+        // sentinel and must not satisfy a presented precondition.
+        if precondition == Some(0) {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "precondition must be a positive commit token".into(),
             )));
         }
         // The retired home node names the change row, so the fact is read before
@@ -6125,6 +7135,9 @@ impl RelateStore {
                 "MATCH (f:Fact {wiki_id: $wiki, fact_key: $key}) DELETE f",
                 p,
             )?;
+            // **M4 (B2)** — §4.4.1a's community staleness is part of the delete's
+            // transaction, not a post-commit fallible step.
+            self.mark_communities_stale_on(&mut c, &[loc_key(&live.document_id, &live.node_id)])?;
             Ok(())
         })();
         if let Err(e) = outcome {
@@ -6135,8 +7148,6 @@ impl RelateStore {
         let cut = self.trim_changes_on(&mut c, req.predicted)?;
         let bookmark = self.commit(&mut c)?;
         let seq = self.finish_change(&req, bookmark, cut)?;
-        // §4.4.1a: a community incorporating the retired location flips STALE.
-        self.mark_communities_stale(&[loc_key(&existing.document_id, &existing.node_id)])?;
         Ok((existing, seq))
     }
 
@@ -6198,12 +7209,15 @@ impl RelateStore {
         Ok(())
     }
 
-    fn propagate_fact_staleness(
+    /// The **M4** on-transaction form: the caller's open transaction is the
+    /// propagation's transaction too, so a propagation fault rolls the mutation
+    /// back instead of refusing a committed write after the fact.
+    fn propagate_fact_staleness_on(
         &self,
+        c: &mut relate::Connection,
         fact_doc: &DocumentId,
         fact_node: &NodeId,
     ) -> SpikeResult<()> {
-        let mut c = self.engine.connection()?;
         let mut p = BTreeMap::new();
         p.insert("doc".to_string(), Value::String(fact_doc.0.as_str().into()));
         p.insert(
@@ -6211,7 +7225,7 @@ impl RelateStore {
             Value::String(fact_node.0.as_str().into()),
         );
         let r = self.engine.write(
-            &mut c,
+            c,
             "MATCH (e:Edge {tgt_doc: $doc, tgt_node: $node}) \
              WHERE e.kind IN ['Embed', 'Crosslink'] \
              RETURN e.doc_id AS doc, e.src_node AS src, e.kind AS kind ORDER BY doc, src",
@@ -6222,7 +7236,7 @@ impl RelateStore {
             let doc = as_str(&row[0]).unwrap_or_default();
             let src = as_str(&row[1]).unwrap_or_default();
             let kind = as_str(&row[2]).unwrap_or_default();
-            let snapshot = self.node_value_opt(&doc, &src)?;
+            let snapshot = self.node_value_opt_on(c, &doc, &src)?;
             let is_snapshot = kind == "Embed" || snapshot.is_some();
             if !is_snapshot {
                 continue;
@@ -6233,7 +7247,7 @@ impl RelateStore {
             pe.insert("td".to_string(), Value::String(fact_doc.0.as_str().into()));
             pe.insert("tn".to_string(), Value::String(fact_node.0.as_str().into()));
             self.engine.write(
-                &mut c,
+                c,
                 "MATCH (e:Edge {doc_id: $doc, src_node: $src, tgt_doc: $td, tgt_node: $tn}) \
                  SET e.state = 'Stale'",
                 pe,
@@ -6247,7 +7261,7 @@ impl RelateStore {
             pd.insert("doc".to_string(), Value::String(doc.as_str().into()));
             pd.insert("now".to_string(), Value::String(now().as_str().into()));
             self.engine.write(
-                &mut c,
+                c,
                 "MATCH (d:Doc {doc_id: $doc}) SET d.revision = d.revision + 1, d.updated_at = $now",
                 pd,
             )?;
@@ -6663,20 +7677,16 @@ impl RelateStore {
         if candidate.citations.is_empty() {
             return Ok(reject("citations", "fact requires at least one citation"));
         }
-        for (cdoc, cnode) in &candidate.citations {
-            if !self.node_exists(cdoc, cnode)? {
-                return Err(SpikeError::Store(StoreError::ValidationError(
-                    "citation does not resolve".into(),
-                )));
-            }
-        }
+        // **L9 (B2)** — the proposal path uses the same dedup-first batched
+        // resolution as create/update.
+        let citations = self.resolve_citations(&candidate.citations)?;
         let fact = self.create_fact(
             wiki_id,
-            &candidate.citations[0].0,
+            &citations[0].0,
             None,
             &candidate.fact_key,
             &candidate.value,
-            &candidate.citations,
+            &citations,
             authorship,
         )?;
         Ok(ProposalOutcome {
@@ -6712,6 +7722,15 @@ impl RelateStore {
                 "canonicalKey must be among factKeys".into(),
             )));
         }
+        // **R9 — the unchecked merge joins the fact/home serialization point.**
+        // It rewrites the canonical row's `citations` (the column the document
+        // delete/rewrite gates scan) and, unlike `merge_facts_checked`, holds no
+        // `change_lock`, so without this guard its read-union-write cycle could
+        // straddle a document delete's scan. It cannot *create* a dangling home
+        // (no `CREATE`, no home write) and cannot *remove* a citation (the union
+        // is over committed member rows), which is why R8c left it out; the lock
+        // closes the residual interleave class, not an integrity hole.
+        let _home_guard = self.lock_fact_home();
         // §3.7 route 4 (A2): an unknown wiki is NOT `WikiNotFound` — the landed
         // contract pins the `fact_store` map's missing-wiki arm, 400
         // `validation_error` ("no facts exist in this wiki"), which the count
@@ -7239,6 +8258,18 @@ impl RelateStore {
             return Ok(());
         }
         let mut c = self.engine.connection()?;
+        self.mark_communities_stale_on(&mut c, locs)
+    }
+
+    /// The **M4** on-transaction form of [`Self::mark_communities_stale`].
+    fn mark_communities_stale_on(
+        &self,
+        c: &mut relate::Connection,
+        locs: &[String],
+    ) -> SpikeResult<()> {
+        if locs.is_empty() {
+            return Ok(());
+        }
         let r = c.query("MATCH (c:Community) RETURN c.community_id AS id, c.members AS members")?;
         for row in &r.rows {
             let members = as_str_list(&row[1]);
@@ -7249,7 +8280,7 @@ impl RelateStore {
             let mut p = BTreeMap::new();
             p.insert("id".to_string(), Value::String(id.as_str().into()));
             self.engine.write(
-                &mut c,
+                c,
                 "MATCH (c:Community {community_id: $id}) SET c.state = 'Stale'",
                 p,
             )?;
@@ -7859,6 +8890,14 @@ impl RelateStore {
         // check below answers. The legacy engine's measured behaviour.
         let mutated_at = now();
         let _guard = self.change_lock.lock().unwrap();
+        // **R9 — the checked merge takes the fact/home serialization point** on
+        // the same terms as `delete_fact`: it rewrites the canonical row's
+        // `citations` (the column the document gates scan), so it runs in one
+        // critical section with the delete/rewrite fact gates. `change_lock`
+        // already serializes it against every change-aware fact path; this guard
+        // extends that ordering to the unchecked document paths, which take only
+        // `fact_home_lock`. Order unchanged: `change_lock` → `fact_home_lock`.
+        let _home_guard = self.lock_fact_home();
         let mut req = self.next_change_req(ChangeSpec {
             kind: "merge_facts".to_string(),
             wiki_id: Some(options.wiki_id.0.clone()),
@@ -9446,11 +10485,20 @@ impl RelateStore {
 
     fn node_value_opt(&self, doc: &str, node: &str) -> SpikeResult<Option<String>> {
         let mut c = self.engine.connection()?;
+        self.node_value_opt_on(&mut c, doc, node)
+    }
+
+    fn node_value_opt_on(
+        &self,
+        c: &mut relate::Connection,
+        doc: &str,
+        node: &str,
+    ) -> SpikeResult<Option<String>> {
         let mut p = BTreeMap::new();
         p.insert("doc".to_string(), Value::String(doc.into()));
         p.insert("node".to_string(), Value::String(node.into()));
         let r = self.engine.write(
-            &mut c,
+            c,
             "MATCH (n:N {doc_id: $doc, node_id: $node}) RETURN n.value AS v",
             p,
         )?;
@@ -9783,9 +10831,12 @@ fn require_wiki_query() -> &'static str {
 }
 
 fn dedup(citations: &[(DocumentId, NodeId)]) -> Vec<(DocumentId, NodeId)> {
-    let mut out = Vec::new();
+    // First-seen order is the stored order (the landed behaviour); the set makes
+    // the dedup itself O(n) instead of the old `Vec::contains` scan.
+    let mut seen: HashSet<&(DocumentId, NodeId)> = HashSet::with_capacity(citations.len());
+    let mut out = Vec::with_capacity(citations.len());
     for c in citations {
-        if !out.contains(c) {
+        if seen.insert(c) {
             out.push(c.clone());
         }
     }

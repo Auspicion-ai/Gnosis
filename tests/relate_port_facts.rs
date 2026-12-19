@@ -622,6 +622,7 @@ async fn update_fact_changes_value_and_citations() {
                     (doc.document_id.clone(), nid("n1")),
                     (doc.document_id.clone(), nid("n2")),
                 ],
+                node_id: None,
             },
             &a1_authorship(),
         )
@@ -672,6 +673,7 @@ async fn update_fact_empty_citations_is_validation_error() {
             &UpdateFactRequest {
                 value: "Apache-2.0".to_string(),
                 citations: vec![],
+                node_id: None,
             },
             &a1_authorship(),
         )
@@ -697,6 +699,7 @@ async fn update_fact_unknown_fact_is_document_not_found() {
             &UpdateFactRequest {
                 value: "v".to_string(),
                 citations: vec![(doc.document_id.clone(), nid("n1"))],
+                node_id: None,
             },
             &a1_authorship(),
         )
@@ -1229,6 +1232,7 @@ async fn update_fact_empty_value_is_validation_error() {
             &UpdateFactRequest {
                 value: "".to_string(), // schema: empty value
                 citations: vec![(doc.document_id.clone(), nid("n1"))],
+                node_id: None,
             },
             &a1_authorship(),
         )
@@ -1267,6 +1271,7 @@ async fn update_fact_whitespace_value_is_validation_error() {
             &UpdateFactRequest {
                 value: "   ".to_string(), // schema: whitespace-only value
                 citations: vec![(doc.document_id.clone(), nid("n1"))],
+                node_id: None,
             },
             &a1_authorship(),
         )
@@ -1477,6 +1482,7 @@ async fn update_fact_unknown_wiki_is_wiki_not_found() {
             &UpdateFactRequest {
                 value: "MIT".to_string(),
                 citations: vec![(doc.document_id.clone(), nid("n1"))],
+                node_id: None,
             },
             &a1_authorship(),
         )

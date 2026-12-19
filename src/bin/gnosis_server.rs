@@ -1381,6 +1381,14 @@ async fn create_fact_handler(State(store): State<AppState>, body: String) -> Res
         Err(e) => return decode_error_response(&e),
     };
     let citations = args.citation_pairs();
+    // **M4 (B2)** — resolve the citation-wiki map **before** the commit. A
+    // failure refuses a request that has not landed; the post-commit projection
+    // below is pure and cannot turn a committed create into a token-less refusal.
+    let cited = gnosis::facts::citation_documents_of(&citations);
+    let cited_wikis = match store.wiki_ids_for_documents(&cited).await {
+        Ok(map) => map,
+        Err(e) => return create_fact_error_response(&e),
+    };
     let authorship: gnosis::Authorship = args.authorship.into();
     match store
         .create_fact_changed(
@@ -1396,19 +1404,15 @@ async fn create_fact_handler(State(store): State<AppState>, body: String) -> Res
     {
         Ok((fact, seq)) => {
             // The response body is the E1 read's item projection, built from the
-            // just-committed fact (never a second fact read): the same batched
-            // citation-wiki lookup and the same pure projection.
-            match fact_view_of(&store, &args.wiki_id, &fact).await {
-                Ok(view) => {
-                    let result = override_result_value(&view);
-                    (
-                        StatusCode::OK,
-                        Json(encode_create_fact_response_with_token(result, seq)),
-                    )
-                        .into_response()
-                }
-                Err(e) => create_fact_error_response(&e),
-            }
+            // just-committed fact (never a second fact read) and the map resolved
+            // above.
+            let view = gnosis::facts::project_fact(&args.wiki_id, &cited_wikis, &fact);
+            let result = override_result_value(&view);
+            (
+                StatusCode::OK,
+                Json(encode_create_fact_response_with_token(result, seq)),
+            )
+                .into_response()
         }
         Err(e) => create_fact_error_response(&e),
     }
@@ -1424,19 +1428,6 @@ fn create_fact_error_response(e: &StoreError) -> Response {
         Json(env),
     )
         .into_response()
-}
-
-/// The E1 item projection for one just-mutated fact: the same batched
-/// citation-wiki lookup and the same pure projection both read routes serve, so
-/// the create/update/delete responses are byte-identical to a read's item.
-async fn fact_view_of(
-    store: &AppState,
-    scoped: &WikiId,
-    fact: &gnosis::Fact,
-) -> Result<gnosis::facts::FactView, StoreError> {
-    let cited = gnosis::facts::citation_documents(std::slice::from_ref(fact));
-    let cited_wikis = store.wiki_ids_for_documents(&cited).await?;
-    Ok(gnosis::facts::project_fact(scoped, &cited_wikis, fact))
 }
 
 /// The lifecycle routes' refusal envelope (`updateFact`/`deleteFact`): the §11
@@ -1486,9 +1477,17 @@ async fn update_fact_handler(
         Err(e) => return fact_lifecycle_error_response(UPDATE_FACT_METHOD, &e),
     };
     let citations = args.citation_pairs();
+    // **M4 (B2)** — pre-commit citation-wiki resolution (the request's citation
+    // set is the post-update set), so the response projection is pure.
+    let cited = gnosis::facts::citation_documents_of(&citations);
+    let cited_wikis = match store.wiki_ids_for_documents(&cited).await {
+        Ok(map) => map,
+        Err(e) => return fact_lifecycle_error_response(UPDATE_FACT_METHOD, &e),
+    };
     let request = gnosis::UpdateFactRequest {
         value: args.value,
         citations,
+        node_id: args.node_id,
     };
     let authorship: gnosis::Authorship = args.authorship.into();
     let wiki = args.wiki_id;
@@ -1496,8 +1495,9 @@ async fn update_fact_handler(
         .update_fact_changed(&wiki, &fact_key, &request, &authorship, precondition)
         .await
     {
-        Ok((fact, seq)) => match fact_view_of(&store, &wiki, &fact).await {
-            Ok(view) => (
+        Ok((fact, seq)) => {
+            let view = gnosis::facts::project_fact(&wiki, &cited_wikis, &fact);
+            (
                 StatusCode::OK,
                 Json(encode_fact_action_response_with_token(
                     UPDATE_FACT_METHOD,
@@ -1505,9 +1505,8 @@ async fn update_fact_handler(
                     seq,
                 )),
             )
-                .into_response(),
-            Err(e) => fact_lifecycle_error_response(UPDATE_FACT_METHOD, &e),
-        },
+                .into_response()
+        }
         Err(e) => fact_lifecycle_error_response(UPDATE_FACT_METHOD, &e),
     }
 }
@@ -1539,9 +1538,24 @@ async fn delete_fact_handler(
         Err(e) => return fact_lifecycle_error_response(DELETE_FACT_METHOD, &e),
     };
     let wiki = args.wiki_id;
+    // **M4 (B2)** — read the fact and resolve its citation-wiki map **before**
+    // the delete. A failed pre-read refuses a request that landed nothing; the
+    // post-commit projection is pure. (A concurrent citation change between the
+    // pre-read and the delete can only degrade a projection cell to
+    // `wiki_id: null`, never lose the token.)
+    let before = match store.get_fact(&wiki, &fact_key).await {
+        Ok(fact) => fact,
+        Err(e) => return fact_lifecycle_error_response(DELETE_FACT_METHOD, &e),
+    };
+    let cited = gnosis::facts::citation_documents_of(&before.citations);
+    let cited_wikis = match store.wiki_ids_for_documents(&cited).await {
+        Ok(map) => map,
+        Err(e) => return fact_lifecycle_error_response(DELETE_FACT_METHOD, &e),
+    };
     match store.delete_fact(&wiki, &fact_key, precondition).await {
-        Ok((retired, seq)) => match fact_view_of(&store, &wiki, &retired).await {
-            Ok(view) => (
+        Ok((retired, seq)) => {
+            let view = gnosis::facts::project_fact(&wiki, &cited_wikis, &retired);
+            (
                 StatusCode::OK,
                 Json(encode_fact_action_response_with_token(
                     DELETE_FACT_METHOD,
@@ -1549,9 +1563,8 @@ async fn delete_fact_handler(
                     seq,
                 )),
             )
-                .into_response(),
-            Err(e) => fact_lifecycle_error_response(DELETE_FACT_METHOD, &e),
-        },
+                .into_response()
+        }
         Err(e) => fact_lifecycle_error_response(DELETE_FACT_METHOD, &e),
     }
 }

@@ -1234,6 +1234,7 @@ async fn p_sm5_ghost_wiki() {
                 &UpdateFactRequest {
                     value: "v".to_string(),
                     citations: vec![(doc.document_id.clone(), nid("n1"))],
+                    node_id: None,
                 },
                 &a1_authorship(),
             )
@@ -1420,6 +1421,7 @@ async fn p_im1_blank_inputs() {
                 &UpdateFactRequest {
                     value: b.to_string(),
                     citations: good_cite(),
+                    node_id: None,
                 },
                 &a1_authorship(),
             )
@@ -1616,6 +1618,7 @@ async fn p_tp1_upd_idem() {
         let req = UpdateFactRequest {
             value: value.clone(),
             citations: req_cites.clone(),
+            node_id: None,
         };
         let upd = match store.update_fact(&w, &key, &req, &a1_authorship()).await {
             Ok(u) => u,
@@ -1694,6 +1697,7 @@ async fn p_tp1_upd_idem() {
                 &UpdateFactRequest {
                     value: "v".to_string(),
                     citations: vec![(doc.document_id.clone(), nid("n1"))],
+                    node_id: None,
                 },
                 &a1_authorship(),
             )
@@ -1937,6 +1941,7 @@ async fn audit_update_dangling_citation() {
             &UpdateFactRequest {
                 value: "new".into(),
                 citations: vec![(doc.document_id.clone(), nid("gone"))],
+                node_id: None,
             },
             &a1_authorship(),
         )
@@ -1993,6 +1998,7 @@ async fn audit_update_empty_citations() {
             &UpdateFactRequest {
                 value: "v".into(),
                 citations: vec![],
+                node_id: None,
             },
             &a1_authorship(),
         )
@@ -2086,6 +2092,7 @@ async fn audit_non_blank_lossless_round_trip() {
             &UpdateFactRequest {
                 value: "  c  ".into(),
                 citations: vec![n1.clone()],
+                node_id: None,
             },
             &a1_authorship(),
         )

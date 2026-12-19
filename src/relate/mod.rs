@@ -217,13 +217,20 @@ impl RelateEngine {
         // M1 (§6.3): a fresh record is created at the base format with an empty
         // migration log; `ON CREATE` never touches an existing node, so a
         // migrated store keeps its bumped format and its log.
+        // **R9 (2026-12-18)** — "the base format" is the CURRENT format
+        // (`REGISTRY_SCHEMA_VERSION_CURRENT`), not the legacy floor: a fresh
+        // durable store is born at 3 and therefore owes no migration record
+        // (before R9 it was created at 1 and every first durable open rewrote a
+        // format it had just written, logging a `labelScope` move over an empty
+        // legacy set). An older store's recorded value is untouched here and
+        // migrates 1/2 → 3 with its record.
         c.query(&format!(
             "MERGE (m:Meta {{name: '{}'}}) ON CREATE SET m.version = {}, \
              m.registry_schema_version = {}, m.types = '[]', m.properties = '[]', \
              m.constraints = '[]', m.versions = '[]', m.migrations = '[]'",
             crate::ontology::REGISTRY_META_NAME,
             crate::ontology::INITIAL_ONTOLOGY_VERSION,
-            crate::ontology::REGISTRY_SCHEMA_VERSION
+            crate::ontology::REGISTRY_SCHEMA_VERSION_CURRENT
         ))?;
         // Kept only for the D-6(b) comparison (`bm25_relate`); the port does not
         // use relate FTS (it is a scan).

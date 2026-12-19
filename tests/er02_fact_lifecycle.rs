@@ -438,6 +438,7 @@ fn update_replaces_value_and_citations_and_keeps_the_key() {
             &UpdateFactRequest {
                 value: "Apache-2.0".into(),
                 citations: vec![(home.clone(), nid("n2"))],
+                node_id: None,
             },
             &agent_authorship(),
             None,
@@ -526,6 +527,7 @@ fn update_refusals_are_validation_errors_and_write_nothing() {
             UpdateFactRequest {
                 value: "v".into(),
                 citations: vec![],
+                node_id: None,
             },
         ),
         (
@@ -533,6 +535,7 @@ fn update_refusals_are_validation_errors_and_write_nothing() {
             UpdateFactRequest {
                 value: "v".into(),
                 citations: vec![(home.clone(), nid("no-such-node"))],
+                node_id: None,
             },
         ),
         (
@@ -540,6 +543,7 @@ fn update_refusals_are_validation_errors_and_write_nothing() {
             UpdateFactRequest {
                 value: "  ".into(),
                 citations: vec![(home.clone(), nid("n1"))],
+                node_id: None,
             },
         ),
     ];
@@ -581,6 +585,7 @@ fn a_stale_precondition_is_conflict_and_writes_nothing() {
     let request = UpdateFactRequest {
         value: "Apache-2.0".into(),
         citations: vec![(home.clone(), nid("n1"))],
+        node_id: None,
     };
     let (_, update_token) = store
         .update_fact_changed(
@@ -596,6 +601,7 @@ fn a_stale_precondition_is_conflict_and_writes_nothing() {
     let stale = UpdateFactRequest {
         value: "GPL-3.0".into(),
         citations: vec![(home.clone(), nid("n2"))],
+        node_id: None,
     };
     let err = store
         .update_fact_changed(
@@ -645,6 +651,7 @@ fn a_forced_update_commit_failure_leaves_the_fact_unchanged_and_no_row() {
             &UpdateFactRequest {
                 value: "Apache-2.0".into(),
                 citations: vec![(home.clone(), nid("n2"))],
+                node_id: None,
             },
             &agent_authorship(),
             None,
@@ -1133,6 +1140,7 @@ fn a_rewrite_that_would_remove_a_cited_node_is_refused_until_the_fact_is_repoint
     let request = UpdateFactRequest {
         value: "cites n1".to_string(),
         citations: vec![(home.clone(), nid("n1"))],
+        node_id: None,
     };
     store
         .update_fact_changed(&wiki, "cite-n2", &request, &agent_authorship(), None)

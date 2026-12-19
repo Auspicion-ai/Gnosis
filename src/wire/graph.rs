@@ -303,6 +303,12 @@ pub struct UpdateFactArgs {
     pub wiki_id: WikiId,
     pub value: String,
     pub citations: Vec<CreateFactCitationArgs>,
+    /// **A3 (B2)** — the optional new home node. It must resolve inside the
+    /// fact's **existing** home document (and therefore its wiki); a node of
+    /// another document is `400 validation_error`. The document itself never
+    /// moves. Absent, the stored home stands.
+    #[serde(rename = "nodeId", default)]
+    pub node_id: Option<NodeId>,
     /// **C4** — the decimal `commitToken` the caller last saw; absent, the write
     /// is unconditional.
     #[serde(default)]
@@ -352,9 +358,23 @@ impl DeleteFactArgs {
 pub fn parse_precondition(raw: Option<&str>) -> Result<Option<u64>, StoreError> {
     match raw {
         None => Ok(None),
-        Some(text) => text.trim().parse::<u64>().map(Some).map_err(|_| {
-            StoreError::ValidationError("precondition must be a decimal commit token".to_string())
-        }),
+        Some(text) => {
+            let value = text.trim().parse::<u64>().map_err(|_| {
+                StoreError::ValidationError(
+                    "precondition must be a decimal commit token".to_string(),
+                )
+            })?;
+            // **L1 (B2)** — `0` is the lib-only-write sentinel, never a wire
+            // token (the change counter starts at 1). Refusing it stops it from
+            // matching `last_seq = 0` on a fact whose latest write has no feed
+            // row. A non-decimal value stays the landed validation_error.
+            if value == 0 {
+                return Err(StoreError::ValidationError(
+                    "precondition must be a positive commit token".to_string(),
+                ));
+            }
+            Ok(Some(value))
+        }
     }
 }
 

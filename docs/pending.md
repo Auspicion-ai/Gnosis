@@ -295,7 +295,7 @@ unreachable"`), so all six items are now closed (1 by U10, 2 by U11, 3 by U9,
 4 by U8, 5–6 by U9). The `OPEN` word in the heading above is kept as the row's
 dated record. The cutover record is `docs/specs/relate-cutover-spec.md` §23.**)*
 
-## `A2-ADVERSARIAL-FOLLOWUPS` — R1/R2 IN FORCE (2026-12-17); the rest future
+## `A2-ADVERSARIAL-FOLLOWUPS` — **CLOSED 2026-12-18: R1–R9 ALL LANDED** (the row's dated record; it read "R1/R2/B1 IN FORCE (2026-12-17/18); R8 CLOSED (2026-12-18); R4–R7 future")
 
 The adversarial review of the ontology + fact surfaces
 (`docs/specs/ontology-facts-adversarial-report.md`) found 0 CRITICAL / 3 HIGH /
@@ -314,7 +314,8 @@ update):
 Also deferred: **R3/A1b** (entity-scoped annotation labels, so a same-named node
 and relationship type have independent native constraints; the shared
 `Ont_<type>` label over-refuses cross-entity values and the owner's hard-remove
-drops the survivor's backstop), **R4** (fact home wiki must equal `wikiId`),
+drops the survivor's backstop) — **LANDED by B1 (2026-12-18; see the landing
+note below)** — **R4** (fact home wiki must equal `wikiId`),
 **R5** (fact mutation responses do no post-commit fallible work), **R6** (wire
 casing/`doc_in_use`), **R7** (`precondition:"0"`, total page, N+1 benches), and
 **R8** (the blind set + property register over the 33 candidate invariants in the
@@ -332,5 +333,139 @@ identities; a dirty flag revalidates the §6.4 findings on the next validity rea
 type/constraint/tombstone declarations and data writes set the dirty flag);
 `update_document` refuses
 (`DocumentInUse`/409 `doc_in_use`) when a committed fact's citation or home node
-would be removed. **Future:** R3–R8 and the batched-commits revisit. The A1 fix
+would be removed. **Future:** R4–R8 and the batched-commits revisit. The A1 fix
 and the report are on `fix/ontology-constraint-entity` (`e34977e`).
+
+**Landed by B1 (2026-12-18, `feat/ontology-entity-labels`):** **R3/A1b** —
+the annotation label is entity-scoped (`Ont_node_<type>` / `Ont_rel_<type>`,
+the A1 `node`/`rel` token; the wire token is unchanged), so a same-named node
+and relationship type have **independent** native constraints; the open-time
+**label-scope migration** re-labels a pre-B1 store's shared `:Ont_<type>` rows,
+drops/recreates the constraints on the scoped labels, reconciles a pre-A1 served
+name (**L5**) and logs it with the type (**L6**), bumping `registrySchemaVersion`
+2 → 3 with a dated `labelScope` record (idempotent, fail-closed, after the load
+and before the boot validator). M1/M2/L5/L6 are closed; the four-cell matrix, the
+survivor-enforcement and the migration tests are in
+`tests/ontology_surface_conformance.rs`. **Still owed:** R4–R7 and the
+batched-commits revisit.
+
+**Landed by `R8` (2026-12-18) — the blind set + the property gate; the R8 row is
+CLOSED.** **`R8a`** (blind, `feat/a2-blind` at `987312a`): `tests/blind_ontology_facts_greens.rs`,
+35 cells over report §3.2 items 1–33, 34 green / 1 red (the supplied-null
+instance write; fixed in `bd86bb2`), with five sub-legs skipped as unreachable
+from the wire. **`R8b`** (PBT, `feat/a2-pbt` off `bd86bb2`): the three typed
+registers and their executed layers —
+`docs/specs/ontology-property-register.md` + `tests/props_ontology.rs` (8 rows,
+Σ caps 400, 8/8 HELD), `docs/specs/er-01-property-register.md` +
+`tests/props_er01.rs` (8 rows, Σ 325, 6 HELD / 2 BROKEN), and
+`docs/specs/er-02-property-register.md` + `tests/props_er02.rs` (7 rows, Σ 290,
+7/7 HELD). The R8a skips are covered or mapped (the 256-entry truncation, the
+pre-A1 legacy durable fixture, the percent-encoded key, the kind-set census, and
+the two undriven races; the route-count census stays with `P-TP-9`). **Two
+findings, filed not fixed** (`docs/defects.md`): **`R8B-CREATE-DELETE-DANGLE`**
+(MEDIUM — `createFact` × `deleteDocument` both land, leaving a dangling fact
+home) and **`R8B-NONASCII-KEY-DECODE`** (LOW — a non-ASCII percent-encoded fact
+key answers 404). A **pre-existing** red is disclosed with them:
+`props_a2::p_tp_9` pins 11 census sites against the tree's 13 (it fails on the
+pristine base; the new layers add none).
+
+**Landed by `R8c` (2026-12-18, `feat/a2-pbt` off `845f479`) — the two `R8b`
+findings are CLOSED and the property layer is fully green.** `R8c` is the
+host-side fix pass the `R8b` findings were filed for, and it changes **no**
+property row, invariant, strategy, cap or assertion:
+
+- **`R8B-CREATE-DELETE-DANGLE` (MEDIUM, `P-TP-17`) — CLOSED.** `src/relate/store.rs`
+  gains the store-level **`fact_home_lock`** (the `ontology_lock` pattern,
+  poison-tolerant), held across each participating **whole** transaction
+  including its commit by the fact create/update paths (`create_fact_inner`,
+  `try_update_fact`, `update_fact_changed`) and by the document paths that can
+  remove a fact home or a cited node (`delete_document_inner`'s committed-fact
+  gate, `try_update_document_meta`'s rewrite fact gate); order under
+  `change_lock` is fixed (`change_lock` → `fact_home_lock`). The create also
+  re-runs its home check **inside** its transaction (`verify_fact_home_on`:
+  document exists, belongs to the fact's wiki, a presented node still resolves)
+  — the legacy store's `reference_lock` + in-write-re-verify precedent.
+  `p_er01_tp17_leg_create_document_delete_race` is green over **20/20 rounds**
+  (re-run 5×); the sequential gates (`DocumentNotFound` / `DocumentInUse`) and
+  the `P-SM-19`/`P-TP-17` corpora are unchanged.
+- **`R8B-NONASCII-KEY-DECODE` (LOW, `P-IM-63`) — CLOSED.** `src/relate/wire.rs`'s
+  `percent_decode` now collects the decoded **bytes** and converts once with
+  `String::from_utf8_lossy`; the hex pair is read off the bytes, so a `%` before
+  a non-ASCII byte cannot split a char (a latent panic in the old form).
+  **Defined invalid-UTF-8 behaviour: lossy** — every invalid run becomes U+FFFD,
+  i.e. an ordinary string that matches no stored key and answers the pinned
+  `404 fact_not_found` (never a 500). ASCII/cursor/query decoding is
+  byte-identical. `p_er01_im63_leg_percent_encoded_path` is green (`%C3%BC`
+  addresses `ü`).
+- **The `p_tp_9` census red — RESOLVED.** Re-derived on this tree: `13 = 5 + 8`
+  was correct arithmetic over the **wrong scope**, not a double-count and not a
+  stale pin — both extra sites live in `tests/blind_ontology_facts_greens.rs`, a
+  file the `R8a` pass **added** (absent on `main` and on `987312a`), i.e. a
+  post-A2 file. It now joins the probe's `EXCLUDED` scope definition by name (the
+  `AUTH`/O1/U5 precedent) with a dated `R8c` note; the pinned figures stay
+  `11 = 4 + 7` (`13 raw − 2 new-file sites = 11`) and the row is green.
+- **Green state:** `props_ontology` 13/13, `props_er01` 12/12 (8 rows + 4 legs),
+  `props_er02` 8/8; the full suite is green with **0 failed** (R8b base: 1095 / 3
+  / 3, the three reds now zero). `docs/defects.md` §FIXED carries both closures
+  with the evidence; the report's §5/§6 records them.
+
+### `A2-ADVERSARIAL-FOLLOWUPS` — CLOSED (2026-12-18, unit `R9`)
+
+**Every follow-up the adversarial report filed is landed, and this row is
+closed.** The report's eight units map to landed work as follows, with no item
+outstanding:
+
+| report unit | finding(s) | landed as | state |
+| --- | --- | --- | --- |
+| A2-R1 | H1 (a required-property declaration locking the write path) | `A2` integrity R1/R2 | **lands** |
+| A2-R2 | H3 (a rewrite dangling a committed fact's grounding) | `A2` integrity R1/R2 | **lands** |
+| A2-R3 | M1/M2/L5/L6 (the shared-label residual) | `B1` (+ the A1 rename) | **lands** |
+| A2-R4 | M3 (the fact's home wiki) | `B2` | **lands** |
+| A2-R5 | M4 (post-commit fallible response reads) | `B2` | **lands** |
+| A2-R6 | L3–L7 (wire casing / the `doc_in_use` spelling) | `B3`/`B4` (+ `R8b`'s L6 log fields) | **lands** |
+| A2-R7 | L1/L2/L8/L9 (`precondition:"0"`, the total page, the boot bench, the batched citations) | `B2`/`B3`/`B4` | **lands** |
+| A2-R8 | the blind set + the property gate, including the missing concurrency and post-commit-fault rows | `R8a` (blind), `R8b` (three registers + executed layers), `R8c` (the two findings' host fixes + the census re-derivation) | **lands** |
+| A2-R9 | the `R8c` residuals: the lock's excluded paths, the fresh-store record format, the tracker/doc reconciliation | `R9` | **lands** |
+
+**What `R9` closed (the last two technical residuals):**
+
+- **The `R8c` lock note.** `delete_fact` now takes `fact_home_lock` across its
+  whole transaction (it deletes a committed `:Fact` row — the row the document
+  delete/rewrite fact gates scan — so outside the lock a fact delete committing
+  inside a delete's window could make that delete answer `DocumentInUse` about a
+  fact that was already gone). **Both merge paths join as well** (`merge_facts`,
+  `merge_facts_checked`): they rewrite the canonical row's `citations` column,
+  which the gates scan, and the unchecked form holds no `change_lock`. Merge was
+  **evaluated and included** on that ground, with the evaluation stated: a merge
+  cannot create or move a home and cannot remove a citation, so it was never an
+  integrity hole — the lock closes the interleave class. Fixed order kept
+  (`change_lock` → `fact_home_lock`), one guard per function, no nesting. The
+  lock is **in-process by design** (the adapter is the single writer for its
+  store) — documented, not changed. Evidence:
+  `tests/a2_residual_cleanup.rs`'s two race cells (20 and 15 rounds) plus the
+  source census cell that pins the guard's exact member set (falsifiable —
+  dropping a guard reddens it).
+- **The fresh/in-memory registry format.** A new record is created at
+  `REGISTRY_SCHEMA_VERSION_CURRENT` (3), in-memory and fresh durable alike, so a
+  store this build creates reads 3 with **no** migration record; the legacy
+  constant is renamed `REGISTRY_SCHEMA_VERSION_LEGACY` (1 — the readable floor
+  and the migration source) and the migration path is unchanged (`1/2 → 3` with
+  one dated `labelScope` record). Evidence: the two R9 format cells (fresh
+  in-memory + fresh durable + reopen; hand-built 1 and 2 stores migrating), plus
+  the moved pinned expectations (§3.1 body literal, the O1/O3 reads, the
+  hard-remove/rename record cells, the blind `bo01`/`bo16`, `P-TP-15` and the
+  `P-IM-59` legacy leg), each with a dated note.
+
+**Defect verification:** the A2 pass filed exactly two rows in
+`docs/defects.md` (`R8B-CREATE-DELETE-DANGLE`, `R8B-NONASCII-KEY-DECODE`), both
+moved to §FIXED by `R8c`; `R9` re-read the file and **no A2-pass row remains
+open** (the only other `A2-`-named row, `A2-ADV-1` — a community-summary
+restore race — belongs to the earlier override-routes unit, keeps its own owner
+and trigger, and is untouched here). No package/foundation
+finding was filed by the pass, so no `docs/HANDOFF.md` row is owed.
+
+**Totals:** full suite **1098 / 0 / 3 → 1103 / 0 / 3** (+5; one new integration
+target — 73 result lines = 67 integration + 5 unit targets + the doctest run);
+property targets unchanged; `build` clean, `clippy --all-targets` 0 errors,
+`fmt --check` exit 0. The report's §6 carries the dated R9 table; the
+`ontology-surface-spec.md` §6.1/§6.3 carry the current-format amendment.
