@@ -367,6 +367,18 @@ target and every other fact-bearing target move only by the mechanical
 
 ### 9.7 What remains
 
+***(C4 cross-reference, 2026-12-19 — `docs/specs/commit-batched-writes-review.md`
+§12 decision 2.)*** A fiat approval (`approveFact`, a **batch** op only — no
+route) materializes an **attestation document** in the fact's wiki and re-points
+the fact's invalidated home (or one named citation) to its content node. The
+fact **read** gains the additive `attestation: {document_id, node_id, reason,
+authorship, at}` block for a coordinate that is an attestation; the single-write
+fact mutation responses keep their byte-frozen E1 body (no fallible post-commit
+read is added — the M4 rule), and the fact value type gains no field (A1's
+prohibition stands). A later re-point supersedes the attestation; there is no
+revocation op, and a fiat approval never satisfies a future `should have`
+requirement (§12.2). Nothing in §9.1–§9.6's lifecycle contract moves.
+
 - **The canonical ask** (`createFact(nodeId)`, `updateFact`, `deleteFact`, the
   precondition, the kind, the home gate) is filed upstream in
   `docs/HANDOFF.md`; the engine's half is landed.

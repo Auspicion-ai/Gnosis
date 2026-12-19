@@ -509,3 +509,54 @@ Both legs are within the stated ceiling; the earlier 2.4–2.5 s samples were bo
 variance, not a reproducible crossing. **E3's trigger (a reproducible crossing or
 a consumer report) is therefore not fired**: the O(facts) scan stays, the derived
 `Cites` edge and fact change rows remain parked, and no code changes here.
+
+## 14. Additive exposure: the fiat attestation (C4, 2026-12-19)
+
+**Authority:** `docs/specs/commit-batched-writes-review.md` §12 decision 2 and
+its C4 landing record. The E1 item gains **one optional key**:
+
+```
+attestation?: { document_id, node_id, reason, authorship, caller, at, replaced }
+```
+
+- It is present **iff this fact's coordinate was set by `approveFact` for this
+  fact** — i.e. the attestation document carries the approval's stored binding
+  `attests_wiki` + `attests_fact` equal to **this fact's** `(wiki, fact_key)` —
+  and the current **home** (else the first attested citation in stored order) is
+  that bound coordinate. The match is never on the `attestation` tag alone and
+  never on a `(document_id, node_id)` pair alone (**C4b/H1**): a caller-created
+  document carrying the tag is inert, and fact B citing fact A's attested
+  coordinate does not inherit A's record. Only `approveFact` writes the binding.
+- The block names the coordinate (the attestation document's content node), the
+  operator's recorded reason, the **stored** approving `authorship` and `caller`
+  (**C4b/M2** — a later `updateFact` moves the fact row, never the record), the
+  attestation document's `created_at` (`at`) and the `replaced` old
+  `(document_id, node_id)` pair (**C4b/M3**).
+- It is **absent** on every ordinary fact and serializes **no key** (the landed
+  E1 bytes are unmoved). A later re-point/approval supersedes the coordinate; the
+  block then follows the new coordinate or disappears, and the superseded
+  attestation document remains as the audit record. Attestation documents are
+  **ordinary deletable documents** (**C4b/L5**), subject to the usual
+  `DocumentInUse` gate while the coordinate is live: a delete can destroy a
+  **superseded** audit record, so a consumer that needs the record must copy it
+  (the engine offers no retention guarantee beyond the document's own lifetime).
+- The lookup is **batched**: one `IN $docs` query for the page's distinct
+  home+citation documents — **always-on** for a non-empty candidate set, the one
+  additive document lookup on this otherwise frozen read surface (**C4b/L13**) —
+  and, **only when at least one document carries the binding**, one `IN $docs`
+  node query (`PortStore::attestations_at` /
+  `RelateStore::attestations_at`). The E2 batching law is otherwise unchanged.
+- The single-write fact **mutation** responses keep their landed body (no
+  fallible post-commit read is added — the M4 rule); a consumer reads the block
+  from this read surface. A fiat approval never counts toward a future
+  `should have` requirement (§12.2 — not implemented).
+
+**C6 pin (2026-12-19).** The blind set's `bb23`
+(`tests/blind_batch_greens.rs`) pins this section's **exact seven-key block**
+(`document_id`, `node_id`, `reason`, `authorship`, `caller`, `at`, `replaced`)
+end to end against the spawned server, including **`at` == the attestation
+document's `created_at`** and the stored `authorship`/`caller`; `bb24` pins the
+inert-tag rule; `bb25` pins supersession and the surviving audit document. The
+two fact-read routes are **bin-served**; the lib dispatcher is an internal test
+seam (documented in `ontology-facts-blind-report.md` §2), so the read cells use
+the real server. The consumer-facing guide is `docs/consumer-batch-guide.md`.

@@ -352,7 +352,39 @@ impl DeleteFactArgs {
     }
 }
 
-/// **C4** — a decimal `precondition` (the response's `commitToken` spelling) or
+/// **C4** — the `approveFact` batch op's method token. It is **not** a route:
+/// the op exists only inside `POST /batch` (the removal and the approval must
+/// commit in one transaction), so there is no `ENDPOINT_*` row for it and
+/// `route_bijection()` is unmoved.
+pub const APPROVE_FACT_METHOD: &str = "approveFact";
+
+/// `approveFact`'s args (`docs/specs/commit-batched-writes-review.md` §12
+/// decision 2): `caller` and the A1 `authorship` are REQUIRED, `wikiId` +
+/// `factKey` are the fact's pair (a batch has no path), and `reason` is the
+/// operator's recorded justification. The coordinate is `replaces`:
+///
+/// ```text
+/// "replaces": absent | null | "home"                 → the fact's home (default)
+/// "replaces": { "citation": { "documentId": …, "nodeId": … } }  → one citation
+/// ```
+///
+/// `replaces` is decoded separately (`src/wire/batch.rs`) so an ill-formed
+/// value is a 400 at that op's index with a message naming the accepted shapes.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct ApproveFactArgs {
+    /// The operator identity the engine **records** (the attestation document's
+    /// `author`) — it is not a policy input; the shell authorizes (A1).
+    pub caller: String,
+    /// The recorded provenance — REQUIRED, never defaulted.
+    pub authorship: OverrideAuthorship,
+    #[serde(rename = "wikiId")]
+    pub wiki_id: WikiId,
+    #[serde(rename = "factKey")]
+    pub fact_key: String,
+    pub reason: String,
+}
+
+/// A decimal `precondition` (the response's `commitToken` spelling) or
 /// `None`. A non-decimal token is `validation_error` (400), never silently
 /// dropped: a guard the engine cannot evaluate must not be treated as absent.
 pub fn parse_precondition(raw: Option<&str>) -> Result<Option<u64>, StoreError> {
@@ -525,6 +557,19 @@ pub fn decode_update_fact_request(env: &Envelope) -> Result<UpdateFactArgs, Deco
 /// envelope (`deleteFact`): `caller` required, `precondition` optional.
 pub fn decode_delete_fact_request(env: &Envelope) -> Result<DeleteFactArgs, DecodeError> {
     let args = decode_fact_action_args(env, DELETE_FACT_METHOD)?;
+    serde_json::from_value(args).map_err(|e| DecodeError::InvalidEnvelope(e.to_string()))
+}
+
+/// **C4** — decode the `approveFact` batch op's args through a synthesized
+/// envelope (the batch seam, exactly as the other fact ops). The transport
+/// checks and the method token are the fact family's; every args failure — an
+/// absent `caller`, an absent/malformed `authorship`, an unknown
+/// `source`/`authority` token, a missing `wikiId`/`factKey`/`reason` — is the
+/// same 400 `invalid_envelope` a single write's args refusal is. `replaces` is
+/// deliberately not part of the serde body; `src/wire/batch.rs` decodes its
+/// closed shape so an ill-formed value can name the accepted forms.
+pub fn decode_approve_fact_request(env: &Envelope) -> Result<ApproveFactArgs, DecodeError> {
+    let args = decode_fact_action_args(env, APPROVE_FACT_METHOD)?;
     serde_json::from_value(args).map_err(|e| DecodeError::InvalidEnvelope(e.to_string()))
 }
 

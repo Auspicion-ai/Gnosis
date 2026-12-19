@@ -25,15 +25,15 @@ use crate::ontology::{
     REGISTRY_SCHEMA_VERSION_MIGRATED, REGISTRY_TYPES_FIELD, REGISTRY_VERSIONS_FIELD,
 };
 use crate::{
-    Alias, Authority, Authorship, AuthorshipSource, BlockedBy, CandidateFact, Community,
-    CommunityContext, CommunityId, CommunityState, ConsistencyReferenceReport,
-    DeclareCommunityOptions, DocState, Document, DocumentId, DocumentList, DocumentSummary, Edge,
-    EdgeIdRef, EdgeKind, EmbeddingProvider, EngineState, EngineStatus, EngineSubsystems,
-    EntityPair, Fact, FactList, GetTriplesFilter, Graph, GraphTraceStep, HybridTrace,
-    ListDocumentsFilter, ListFactsFilter, MergeFactsOptions, Node, NodeId, NodeKind,
-    ProfileSummary, ProposalOutcome, QueryAuditEntry, QueryAuditFilters, QueryMode,
-    QueryTriplesOptions, RagChunk, RagQueryOptions, RagResult, RagResultItem, RagStream, RagTrace,
-    ReferenceState, Rejection, ResolutionResult, ResolveEntitiesOptions, ResolveOptions,
+    Alias, Attestation, AttestationCoordinate, Authority, Authorship, AuthorshipSource, BlockedBy,
+    CandidateFact, Community, CommunityContext, CommunityId, CommunityState,
+    ConsistencyReferenceReport, DeclareCommunityOptions, DocState, Document, DocumentId,
+    DocumentList, DocumentSummary, Edge, EdgeIdRef, EdgeKind, EmbeddingProvider, EngineState,
+    EngineStatus, EngineSubsystems, EntityPair, Fact, FactList, GetTriplesFilter, Graph,
+    GraphTraceStep, HybridTrace, ListDocumentsFilter, ListFactsFilter, MergeFactsOptions, Node,
+    NodeId, NodeKind, ProfileSummary, ProposalOutcome, QueryAuditEntry, QueryAuditFilters,
+    QueryMode, QueryTriplesOptions, RagChunk, RagQueryOptions, RagResult, RagResultItem, RagStream,
+    RagTrace, ReferenceState, Rejection, ResolutionResult, ResolveEntitiesOptions, ResolveOptions,
     ResolvedFact, Source, StoreError, TraceDescriptor, Triple, TripleDirection, TriplePattern,
     UpdateFactRequest, Wiki, WikiId,
 };
@@ -103,6 +103,11 @@ pub struct RelateStore {
     /// so a committed mutation's response can be proven to carry its token even
     /// when the citation wikis cannot be resolved.
     force_empty_citation_wikis: std::sync::atomic::AtomicBool,
+    /// **M4 (C4b)** — one-shot seam: fail the `n`th **lexical** post-commit
+    /// effect (1-based; `0` is disabled). The graph transaction has already
+    /// committed, so the refusal exercises the `applied:true` path and its op
+    /// attribution without changing production semantics.
+    lexical_fail_at: std::sync::atomic::AtomicUsize,
     /// The transport sets this when a NON-CORE subsystem (the embedding
     /// provider) is configured but unreachable: the landed `Degraded` state,
     /// distinct from `Unavailable` (nothing configured).
@@ -277,6 +282,219 @@ pub enum OntologyPropertyDeclareOutcome {
 pub struct OntologyInstanceWriteOutcome {
     pub instance: OntologyInstance,
     pub token: u64,
+}
+
+/// **C1** — one ordered mutation inside [`RelateStore::apply_batch`]. The typed
+/// arguments mirror the existing request surfaces; v1 deliberately excludes
+/// ontology declarations/migrations. **C4** adds [`BatchOp::ApproveFact`] (the
+/// fiat approval, §12 decision 2) — a batch-only operation (no route).
+#[derive(Debug, Clone, PartialEq)]
+pub enum BatchOp {
+    CreateDocument {
+        wiki_id: WikiId,
+        title: String,
+        tags: Vec<String>,
+        author: Option<String>,
+    },
+    UpdateDocument {
+        document_id: DocumentId,
+        graph: Graph,
+        vectors: Vec<(NodeId, Vec<f32>)>,
+        base_revision: u64,
+        title: Option<String>,
+        tags: Option<Vec<String>>,
+    },
+    DeleteDocument {
+        document_id: DocumentId,
+    },
+    CreateFact {
+        wiki_id: WikiId,
+        document_id: DocumentId,
+        node_id: Option<NodeId>,
+        fact_key: String,
+        value: String,
+        citations: Vec<(DocumentId, NodeId)>,
+        authorship: Authorship,
+    },
+    UpdateFact {
+        wiki_id: WikiId,
+        fact_key: String,
+        request: UpdateFactRequest,
+        authorship: Authorship,
+        precondition: Option<u64>,
+    },
+    DeleteFact {
+        wiki_id: WikiId,
+        fact_key: String,
+        precondition: Option<u64>,
+    },
+    AssignOntologyInstance {
+        entity: OntologyEntity,
+        type_name: String,
+        identity: OntologyIdentity,
+        supplied: BTreeMap<String, serde_json::Value>,
+    },
+    /// **C4** — the fiat approval (§12 decision 2): materialize an **attestation
+    /// document** in the fact's wiki and re-point the fact's invalidated
+    /// coordinate to it. `caller` is the operator identity the engine **records**
+    /// (the attestation document's `author`); it arbitrates nothing — who may
+    /// approve is the shell's policy (A1). `replaces` names the coordinate:
+    /// [`AttestationTarget::Home`] (the default) for the fact's home — together
+    /// with every citation that no longer resolves — or one named citation.
+    ApproveFact {
+        wiki_id: WikiId,
+        fact_key: String,
+        reason: String,
+        caller: String,
+        authorship: Authorship,
+        replaces: AttestationTarget,
+    },
+}
+
+/// **C4** — the fact coordinate an [`BatchOp::ApproveFact`] replaces with the
+/// attestation's `(document_id, node_id)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AttestationTarget {
+    /// The fact's **home** (the default). The home document may have been
+    /// deleted or the home node removed in the same batch; every citation that
+    /// no longer resolves at the approval's point is re-pointed with it, so the
+    /// fact's final grounding is the attestation.
+    Home,
+    /// One named **citation** pair of the fact. The home is untouched; the pair
+    /// must be one of the fact's citations and must no longer resolve.
+    Citation {
+        document_id: DocumentId,
+        node_id: NodeId,
+    },
+}
+
+/// **C1** — one op's committed projection (the same types the single write
+/// returns), paired with its own `:Change` token in [`BatchOutcome`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum BatchResult {
+    Document(Document),
+    DocumentDeleted(DocumentId),
+    Fact(Fact),
+    FactDeleted(Fact),
+    OntologyInstance(OntologyInstance),
+    /// **C4** — the approved fact and the attestation it was re-pointed to. The
+    /// result body is the fact's E1 view carrying the additive `attestation`
+    /// block (the attestation's document id is the fact's new coordinate).
+    FactApproved {
+        fact: Fact,
+        attestation: Attestation,
+    },
+}
+
+/// **C1** — one op's outcome: the projection and the `seq` of the `:Change` row
+/// the op wrote in the batch transaction. `token` is `0` for an op that records
+/// no change row today (`assignOntologyInstance`; its single-write token is a
+/// relate bookmark, not a journal entry, so the wire token model stays C3's).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BatchOutcome {
+    pub result: BatchResult,
+    pub token: u64,
+}
+
+/// **C1/C2** — a refused batch: the failing op index, the post-state invariant
+/// (when the failure came from the validator), and whether the store committed
+/// before a post-commit side effect (lexical/community refresh) failed. An
+/// op/validator failure always leaves `applied == false`: the transaction was
+/// rolled back and nothing moved.
+#[derive(Debug)]
+pub struct BatchError {
+    pub failed_op: usize,
+    pub invariant: Option<&'static str>,
+    pub applied: bool,
+    pub error: SpikeError,
+}
+
+impl BatchError {
+    fn op(failed_op: usize, error: SpikeError) -> Self {
+        Self {
+            failed_op,
+            invariant: None,
+            applied: false,
+            error,
+        }
+    }
+
+    fn post_state(failed_op: usize, invariant: &'static str, detail: String) -> Self {
+        Self {
+            failed_op,
+            invariant: Some(invariant),
+            applied: false,
+            error: SpikeError::Store(StoreError::ValidationError(detail)),
+        }
+    }
+}
+
+/// **C2** — one post-state finding. The first violation refuses the batch.
+struct BatchViolation {
+    op: usize,
+    invariant: &'static str,
+    detail: String,
+}
+
+/// **C1** — op provenance for C2's attribution: which op last touched a fact,
+/// document or annotation identity, so a post-state finding names an op.
+#[derive(Default)]
+struct BatchProvenance {
+    fact: HashMap<(String, String), usize>,
+    doc: HashMap<String, usize>,
+    annotation: HashMap<String, usize>,
+    last: usize,
+}
+
+impl BatchProvenance {
+    /// Best-effort attribution for a §6.4 finding: the annotation identity it
+    /// names, else a document it names, else the last op.
+    fn attribute(&self, detail: &str) -> usize {
+        let mut op = None;
+        for (key, index) in &self.annotation {
+            if detail.contains(key.as_str()) {
+                op = Some(*index);
+            }
+        }
+        for (key, index) in &self.doc {
+            if detail.contains(key.as_str()) {
+                op = Some(op.map_or(*index, |current: usize| current.max(*index)));
+            }
+        }
+        op.unwrap_or(self.last)
+    }
+}
+
+/// **C1** — one post-commit side effect a batch applies in op order after the
+/// single relate commit (the lexical sidecar and the community-staleness flag
+/// are not part of the graph transaction; they are derived/annotative).
+enum BatchPostEffect {
+    Lexical {
+        op: usize,
+        wiki: String,
+        doc: String,
+        pairs: Vec<(String, String)>,
+    },
+    LexicalClear {
+        op: usize,
+        doc: String,
+    },
+    Communities {
+        op: usize,
+        locs: Vec<String>,
+    },
+}
+
+impl BatchPostEffect {
+    /// **M4 (C4b)** — the **op** that emitted this effect (an op can emit more
+    /// than one, so the effect's flat index is not the op index).
+    fn op(&self) -> usize {
+        match self {
+            BatchPostEffect::Lexical { op, .. }
+            | BatchPostEffect::LexicalClear { op, .. }
+            | BatchPostEffect::Communities { op, .. } => *op,
+        }
+    }
 }
 
 /// O4 — the outcome of a constraint declaration (spec §3.4/§5.4). Applied is a
@@ -563,6 +781,7 @@ impl RelateStore {
             change_uid: std::sync::atomic::AtomicU64::new(1),
             fail_next_commit: std::sync::atomic::AtomicBool::new(false),
             force_empty_citation_wikis: std::sync::atomic::AtomicBool::new(false),
+            lexical_fail_at: std::sync::atomic::AtomicUsize::new(0),
             status_degraded: std::sync::atomic::AtomicBool::new(false),
             status_unusable: std::sync::atomic::AtomicBool::new(false),
             status_incompatible: std::sync::atomic::AtomicBool::new(false),
@@ -603,6 +822,7 @@ impl RelateStore {
             change_uid: std::sync::atomic::AtomicU64::new(1),
             fail_next_commit: std::sync::atomic::AtomicBool::new(false),
             force_empty_citation_wikis: std::sync::atomic::AtomicBool::new(false),
+            lexical_fail_at: std::sync::atomic::AtomicUsize::new(0),
             status_degraded: std::sync::atomic::AtomicBool::new(false),
             status_unusable: std::sync::atomic::AtomicBool::new(false),
             status_incompatible: std::sync::atomic::AtomicBool::new(false),
@@ -3270,6 +3490,42 @@ impl RelateStore {
         if self.ontology_invalid() {
             return Err(SpikeError::Store(StoreError::EngineUnavailable));
         }
+        let mut c = self.engine.connection()?;
+        c.begin()?;
+        let instance =
+            match self.assign_ontology_instance_tx(&mut c, entity, type_name, identity, supplied) {
+                Ok(instance) => instance,
+                Err(e) => {
+                    let _ = c.rollback();
+                    return Err(e);
+                }
+            };
+        let bookmark = self.commit(&mut c)?;
+        self.engine.record_bookmark(bookmark.clone());
+        // **A2-R1b (H1b)** — the instance set changed; revalidate on the
+        // next validity read (one scan per burst of writes, never on the
+        // write itself).
+        self.mark_ontology_dirty();
+        let token = bookmark
+            .as_deref()
+            .and_then(RelateEngine::commit_seq_of)
+            // Defensive: a committed write should publish a bookmark;
+            // never a feed cursor (§3.4).
+            .unwrap_or(0);
+        Ok(OntologyInstanceWriteOutcome { instance, token })
+    }
+
+    /// C1 — the transaction-aware instance write (the validation + MERGE body
+    /// without the lock/commit/dirty mark). Every existence/constraint read runs
+    /// on `c`, so a batch can annotate a node or edge an earlier op created.
+    fn assign_ontology_instance_tx(
+        &self,
+        c: &mut relate::Connection,
+        entity: OntologyEntity,
+        type_name: &str,
+        identity: &OntologyIdentity,
+        supplied: &BTreeMap<String, serde_json::Value>,
+    ) -> SpikeResult<OntologyInstance> {
         if identity.entity() != entity {
             return Err(SpikeError::Store(StoreError::ValidationError(
                 "the ontology instance identity does not match the request entity".into(),
@@ -3299,14 +3555,18 @@ impl RelateStore {
                 document_id,
                 node_id,
             } => {
-                if !self.node_exists(&DocumentId(document_id.clone()), &NodeId(node_id.clone()))? {
+                if !self.node_exists_on(
+                    c,
+                    &DocumentId(document_id.clone()),
+                    &NodeId(node_id.clone()),
+                )? {
                     return Err(SpikeError::Store(StoreError::ValidationError(format!(
                         "ontology instance node {document_id}/{node_id} does not exist"
                     ))));
                 }
             }
             OntologyIdentity::Relationship(edge) => {
-                if !self.edge_identity_exists(edge)? {
+                if !self.edge_identity_exists_on(c, edge)? {
                     return Err(SpikeError::Store(StoreError::ValidationError(
                         "ontology instance edge identity does not exist".into(),
                     )));
@@ -3363,7 +3623,7 @@ impl RelateStore {
         // 6. O4's constraint hook. O4 compiles `unique`/`exists`/`key` into
         // label-scoped relate constraints; O3 keeps the boundary here so the
         // write path does not move when that unit lands.
-        self.check_ontology_constraints(entity, type_name, identity, &materialized)?;
+        self.check_ontology_constraints_on(c, entity, type_name, identity, &materialized)?;
 
         let label = annotation_label(entity, type_name);
         let mut params = BTreeMap::new();
@@ -3446,51 +3706,23 @@ impl RelateStore {
             query.push_str(&format!(" REMOVE {}", removes.join(", ")));
         }
 
-        let mut c = self.engine.connection()?;
-        c.begin()?;
-        let outcome = (|| -> SpikeResult<()> {
-            self.engine
-                .write(&mut c, &query, params)
-                .map_err(map_constraint_write_error)?;
-            Ok(())
-        })();
-        match outcome {
-            Ok(()) => {
-                let bookmark = self.commit(&mut c)?;
-                self.engine.record_bookmark(bookmark.clone());
-                // **A2-R1b (H1b)** — the instance set changed; revalidate on the
-                // next validity read (one scan per burst of writes, never on the
-                // write itself).
-                self.mark_ontology_dirty();
-                let token = bookmark
-                    .as_deref()
-                    .and_then(RelateEngine::commit_seq_of)
-                    // Defensive: a committed write should publish a bookmark;
-                    // never a feed cursor (§3.4).
-                    .unwrap_or(0);
-                let mut properties = BTreeMap::new();
-                for declaration in &declarations {
-                    let value = materialized
-                        .iter()
-                        .find(|(d, _)| d.name == declaration.name)
-                        .map(|(_, v)| v.clone())
-                        .unwrap_or(serde_json::Value::Null);
-                    properties.insert(declaration.name.clone(), value);
-                }
-                Ok(OntologyInstanceWriteOutcome {
-                    instance: OntologyInstance {
-                        identity: identity.clone(),
-                        type_name: type_name.to_string(),
-                        properties,
-                    },
-                    token,
-                })
-            }
-            Err(e) => {
-                let _ = c.rollback();
-                Err(e)
-            }
+        self.engine
+            .write(c, &query, params)
+            .map_err(map_constraint_write_error)?;
+        let mut properties = BTreeMap::new();
+        for declaration in &declarations {
+            let value = materialized
+                .iter()
+                .find(|(d, _)| d.name == declaration.name)
+                .map(|(_, v)| v.clone())
+                .unwrap_or(serde_json::Value::Null);
+            properties.insert(declaration.name.clone(), value);
         }
+        Ok(OntologyInstance {
+            identity: identity.clone(),
+            type_name: type_name.to_string(),
+            properties,
+        })
     }
 
     /// O3 — the paged instance read (spec §3.1 row 27/§4.5). One scan of the
@@ -3806,8 +4038,11 @@ impl RelateStore {
     /// `key` constraints are enforced twice — this pre-write check produces the
     /// deterministic `400 validation_error`, and the compiled label-scoped
     /// relate constraint is the atomic backstop inside relate's write path.
-    fn check_ontology_constraints(
+    /// The O4 constraint hook on the caller's connection, so the uniqueness leg
+    /// sees an earlier batch op's annotation rows.
+    fn check_ontology_constraints_on(
         &self,
+        c: &mut relate::Connection,
         entity: OntologyEntity,
         type_name: &str,
         identity: &OntologyIdentity,
@@ -3868,7 +4103,6 @@ impl RelateStore {
                             }
                         };
                         params.insert("entity".to_string(), Value::String(entity.as_str().into()));
-                        let mut c = self.engine.connection()?;
                         // B1: the label is entity-scoped and the discriminator is
                         // filtered too, so a node write can never be refused by a
                         // relationship row's value (M1's pre-check leg).
@@ -3877,7 +4111,7 @@ impl RelateStore {
                              AND {identity_filter} RETURN count(v) AS n",
                             constraint.property
                         );
-                        let r = self.engine.write(&mut c, &query, params)?;
+                        let r = self.engine.write(c, &query, params)?;
                         let partners = r.rows.first().and_then(|row| as_i64(&row[0])).unwrap_or(0);
                         if partners > 0 {
                             return Err(SpikeError::Store(StoreError::ValidationError(format!(
@@ -3990,16 +4224,30 @@ impl RelateStore {
     }
 
     fn collect_ontology_validation_errors(&self) -> SpikeResult<Vec<String>> {
+        let mut c = self.engine.connection()?;
+        self.collect_ontology_validation_errors_on(&mut c)
+    }
+
+    /// [`Self::collect_ontology_validation_errors`] on the caller's connection
+    /// (C2: the post-state pass must see the batch's own uncommitted writes).
+    /// The declared labels are unioned into the scanned label set because
+    /// relate's catalog may not expose a label the open transaction created.
+    fn collect_ontology_validation_errors_on(
+        &self,
+        c: &mut relate::Connection,
+    ) -> SpikeResult<Vec<String>> {
         let types = self.ontology_types();
         let properties = self.ontology_properties();
         let mut errors: Vec<String> = Vec::new();
-        let mut c = self.engine.connection()?;
         let labels = self.engine.write(
-            &mut c,
+            c,
             "CALL db.labels() YIELD label RETURN label",
             BTreeMap::new(),
         )?;
         let mut labels: Vec<String> = labels.rows.iter().filter_map(|r| as_str(&r[0])).collect();
+        for declaration in &types {
+            labels.push(annotation_label(declaration.entity, &declaration.name));
+        }
         labels.sort();
         labels.dedup();
         for label in labels {
@@ -4050,7 +4298,7 @@ impl RelateStore {
                 projection.push(format!("v.{name} AS p{index}"));
             }
             let rows = self.engine.write(
-                &mut c,
+                c,
                 &format!("MATCH (v:{label}) RETURN {}", projection.join(", ")),
                 BTreeMap::new(),
             )?;
@@ -4089,7 +4337,7 @@ impl RelateStore {
                     ),
                 );
                 let r = self.engine.write(
-                    &mut c,
+                    c,
                     "MATCH (n:N) WHERE n.doc_id IN $docs \
                      RETURN n.doc_id AS doc, n.node_id AS node",
                     p,
@@ -4143,7 +4391,7 @@ impl RelateStore {
                     ),
                 );
                 let r = self.engine.write(
-                    &mut c,
+                    c,
                     "MATCH (e:Edge) WHERE e.src_doc IN $docs AND e.tgt_doc IN $docs \
                      RETURN e.src_doc AS sd, e.src_node AS sn, e.tgt_doc AS td, \
                             e.tgt_node AS tn, e.kind AS kind, e.relation_type AS rt",
@@ -4274,8 +4522,13 @@ impl RelateStore {
             .collect()
     }
 
-    fn edge_identity_exists(&self, edge: &EdgeIdRef) -> SpikeResult<bool> {
-        let mut c = self.engine.connection()?;
+    /// The edge-identity existence predicate on the caller's connection (an
+    /// open batch transaction sees an edge an earlier op created).
+    fn edge_identity_exists_on(
+        &self,
+        c: &mut relate::Connection,
+        edge: &EdgeIdRef,
+    ) -> SpikeResult<bool> {
         let mut p = BTreeMap::new();
         p.insert(
             "sd".to_string(),
@@ -4305,7 +4558,7 @@ impl RelateStore {
             None => "e.relation_type IS NULL",
         };
         let r = self.engine.write(
-            &mut c,
+            c,
             &format!(
                 "MATCH (e:Edge {{src_doc: $sd, src_node: $sn, tgt_doc: $td, \
                  tgt_node: $tn, kind: $kind}}) WHERE {relation} RETURN 1 AS ok"
@@ -4398,6 +4651,14 @@ impl RelateStore {
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
+    /// **M4 (C4b)** — one-shot seam: the `n`th lexical post-commit effect
+    /// (1-based) fails after the graph transaction has committed. `0` disables.
+    #[doc(hidden)]
+    pub fn fail_lexical_effects_for_test(&self, fail_at: usize) {
+        self.lexical_fail_at
+            .store(fail_at, std::sync::atomic::Ordering::Release);
+    }
+
     fn next_change_req(&self, spec: ChangeSpec) -> ChangeReq {
         // U1c parity: the change cursor is a **journal-entry counter**, stepping
         // by exactly one per recorded change (the wire contract's `(floor, head]`
@@ -4406,15 +4667,24 @@ impl RelateStore {
         // would leave holes in the feed. The row is still written inside the
         // mutation's own transaction (C-3); only the number it carries changes.
         // Every caller holds `change_lock`, so the read-modify-write is serial.
+        self.change_req_at(
+            spec,
+            self.change_epoch
+                .load(std::sync::atomic::Ordering::Acquire)
+                .saturating_add(1),
+        )
+    }
+
+    /// Build one change request at an **explicit** predicted sequence. A batch
+    /// numbers each op's row in order from the same base (C1), so the whole
+    /// transaction's rows are contiguous `(base, base + n]` journal entries.
+    fn change_req_at(&self, spec: ChangeSpec, predicted: u64) -> ChangeReq {
         ChangeReq {
             spec,
             uid: self
                 .change_uid
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            predicted: self
-                .change_epoch
-                .load(std::sync::atomic::Ordering::Acquire)
-                .saturating_add(1),
+            predicted,
         }
     }
 
@@ -4570,10 +4840,20 @@ impl RelateStore {
     /// The wiki that owns a document, if it exists (a read; commits nothing).
     fn doc_wiki_of(&self, doc: &DocumentId) -> SpikeResult<Option<String>> {
         let mut c = self.engine.connection()?;
+        self.doc_wiki_on(&mut c, doc)
+    }
+
+    /// [`Self::doc_wiki_of`] on the caller's connection (an open batch
+    /// transaction sees its own earlier document writes).
+    fn doc_wiki_on(
+        &self,
+        c: &mut relate::Connection,
+        doc: &DocumentId,
+    ) -> SpikeResult<Option<String>> {
         let mut p = BTreeMap::new();
         p.insert("doc".to_string(), Value::String(doc.0.as_str().into()));
         let r = self.engine.write(
-            &mut c,
+            c,
             "MATCH (d:Doc {doc_id: $doc}) RETURN d.wiki_id AS wiki",
             p,
         )?;
@@ -4724,67 +5004,16 @@ impl RelateStore {
         author: Option<&str>,
         change: Option<ChangeReq>,
     ) -> SpikeResult<(Document, u64)> {
-        self.require_wiki(wiki_id)?;
-        if title.is_empty() || title.chars().count() > 200 {
-            return Err(SpikeError::Store(StoreError::ValidationError(
-                "title must be non-empty and at most 200 chars".into(),
-            )));
-        }
-        let now = now();
         let mut c = self.engine.connection()?;
         c.begin()?;
-        let outcome = (|| -> SpikeResult<String> {
-            let n = self.engine.next_id_on(&mut c, "id")?;
-            let doc_id = format!("doc-{n}");
-            let mut p = BTreeMap::new();
-            p.insert("doc".to_string(), Value::String(doc_id.as_str().into()));
-            p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
-            p.insert("title".to_string(), Value::String(title.into()));
-            let r = self.engine.write(
-                &mut c,
-                "MATCH (w:Wiki {wiki_id: $wiki}) \
-                 CREATE (d:Doc {doc_id: $doc, wiki_id: $wiki, title: $title, \
-                                revision: 0, state: 'Draft'}) \
-                 RETURN d.doc_id AS id",
-                p,
-            )?;
-            if r.rows.is_empty() {
-                return Err(SpikeError::Store(StoreError::WikiNotFound));
-            }
-            let mut p = BTreeMap::new();
-            p.insert("doc".to_string(), Value::String(doc_id.as_str().into()));
-            p.insert(
-                "tags".to_string(),
-                Value::List(
-                    tags.iter()
-                        .map(|t| Value::String(t.as_str().into()))
-                        .collect::<Vec<_>>()
-                        .into(),
-                ),
-            );
-            p.insert(
-                "author".to_string(),
-                Value::String(author.unwrap_or("").into()),
-            );
-            p.insert("now".to_string(), Value::String(now.as_str().into()));
-            self.engine.write(
-                &mut c,
-                "MATCH (d:Doc {doc_id: $doc}) \
-                 SET d.tags = $tags, d.author = $author, d.created_at = $now, d.updated_at = $now",
-                p,
-            )?;
-            Ok(doc_id)
-        })();
-        let doc_id = match outcome {
-            Ok(v) => v,
-            Err(e) => {
-                let _ = c.rollback();
-                return Err(e);
-            }
-        };
-        if let Some(r) = change.as_ref() {
-            self.write_change_on(&mut c, r)?;
-        }
+        let (doc, _) =
+            match self.create_document_tx(&mut c, wiki_id, title, tags, author, change.clone()) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = c.rollback();
+                    return Err(e);
+                }
+            };
         let cut = match change.as_ref() {
             Some(r) => self.trim_changes_on(&mut c, r.predicted)?,
             None => None,
@@ -4797,8 +5026,75 @@ impl RelateStore {
                 0
             }
         };
+        Ok((doc, seq))
+    }
+
+    /// C1 — the transaction-aware `createDocument`. The caller owns the
+    /// transaction, the locks and the commit; this writes the document and its
+    /// `:Change` row (when one was requested) on `c` and returns the
+    /// transaction's own projection of the new document.
+    fn create_document_tx(
+        &self,
+        c: &mut relate::Connection,
+        wiki_id: &WikiId,
+        title: &str,
+        tags: &[String],
+        author: Option<&str>,
+        mut change: Option<ChangeReq>,
+    ) -> SpikeResult<(Document, u64)> {
+        self.require_wiki_on(c, wiki_id)?;
+        if title.is_empty() || title.chars().count() > 200 {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "title must be non-empty and at most 200 chars".into(),
+            )));
+        }
+        let now = now();
+        let n = self.engine.next_id_on(c, "id")?;
+        let doc_id = format!("doc-{n}");
+        let mut p = BTreeMap::new();
+        p.insert("doc".to_string(), Value::String(doc_id.as_str().into()));
+        p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
+        p.insert("title".to_string(), Value::String(title.into()));
+        let r = self.engine.write(
+            c,
+            "MATCH (w:Wiki {wiki_id: $wiki}) \
+             CREATE (d:Doc {doc_id: $doc, wiki_id: $wiki, title: $title, \
+                            revision: 0, state: 'Draft'}) \
+             RETURN d.doc_id AS id",
+            p,
+        )?;
+        if r.rows.is_empty() {
+            return Err(SpikeError::Store(StoreError::WikiNotFound));
+        }
+        let mut p = BTreeMap::new();
+        p.insert("doc".to_string(), Value::String(doc_id.as_str().into()));
+        p.insert(
+            "tags".to_string(),
+            Value::List(
+                tags.iter()
+                    .map(|t| Value::String(t.as_str().into()))
+                    .collect::<Vec<_>>()
+                    .into(),
+            ),
+        );
+        p.insert(
+            "author".to_string(),
+            Value::String(author.unwrap_or("").into()),
+        );
+        p.insert("now".to_string(), Value::String(now.as_str().into()));
+        self.engine.write(
+            c,
+            "MATCH (d:Doc {doc_id: $doc}) \
+             SET d.tags = $tags, d.author = $author, d.created_at = $now, d.updated_at = $now",
+            p,
+        )?;
+        if let Some(r) = change.as_mut() {
+            r.spec.wiki_id = Some(wiki_id.0.clone());
+            self.write_change_on(c, r)?;
+        }
+        let seq = change.as_ref().map(|r| r.predicted).unwrap_or(0);
         let doc = self
-            .get_document(&DocumentId(doc_id))?
+            .get_document_on(c, &DocumentId(doc_id))?
             .ok_or(SpikeError::Store(StoreError::DocumentNotFound))?;
         Ok((doc, seq))
     }
@@ -4897,13 +5193,102 @@ impl RelateStore {
         // longer land between the scan and the commit.
         let _guard = self.lock_fact_home();
         let mut c = self.engine.connection()?;
+        c.begin()?;
+        let (doc, _) = match self.update_document_tx(
+            &mut c,
+            document_id,
+            graph,
+            vectors,
+            base_revision,
+            title,
+            tags,
+            change.clone(),
+            false,
+            true,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = c.rollback();
+                return Err(e);
+            }
+        };
+        let cut = match change.as_ref() {
+            Some(r) => self.trim_changes_on(&mut c, r.predicted)?,
+            None => None,
+        };
+        let bookmark = self.commit(&mut c)?;
+        let seq = match change.as_ref() {
+            Some(r) => Some(self.finish_change(r, bookmark, cut)?),
+            None => {
+                self.engine.record_bookmark(bookmark);
+                None
+            }
+        };
+        // **A2-R1b (H1b/H2)** — the rewrite changed the identity set and pruned
+        // any vanished annotations; revalidate on the next validity read so the
+        // status cannot lag the committed graph.
+        self.mark_ontology_dirty();
+
+        // The landed lexical leg indexes the document's title/tags as part of
+        // every node's text (a doc is retrievable by its title).
+        let doc_tags = doc.tags.join(" ");
+        let pairs: Vec<(String, String)> = graph
+            .nodes
+            .iter()
+            .map(|n| {
+                let value = n.value.clone().unwrap_or_default();
+                (
+                    n.node_id.0.clone(),
+                    format!("{value} {} {doc_tags}", doc.title)
+                        .trim()
+                        .to_string(),
+                )
+            })
+            .collect();
+        self.engine
+            .replace_lexical_doc(&doc.wiki_id.0, &document_id.0, &pairs)?;
+
+        // §4.4.1a on-community-member-change: every new node of this document
+        // that is a community member flips that community STALE (the landed
+        // `member_locs` predicate uses the updated graph's node set).
+        let member_locs: Vec<String> = graph
+            .nodes
+            .iter()
+            .map(|n| loc_key(document_id, &n.node_id))
+            .collect();
+        self.mark_communities_stale(&member_locs)?;
+
+        let doc = self
+            .get_document(document_id)?
+            .ok_or(SpikeError::Store(StoreError::DocumentNotFound))?;
+        Ok((doc, seq))
+    }
+
+    /// C1 — the transaction-aware `updateDocument` (the `try_update_document_meta`
+    /// body without the lock/commit/side-effects). `defer_fact_gate` skips the
+    /// H3 committed-fact scan for a batch's intermediate states; the C2
+    /// post-state pass validates the final graph instead.
+    #[allow(clippy::too_many_arguments)]
+    fn update_document_tx(
+        &self,
+        c: &mut relate::Connection,
+        document_id: &DocumentId,
+        graph: &Graph,
+        vectors: &[(NodeId, Vec<f32>)],
+        base_revision: u64,
+        title: Option<&str>,
+        tags: Option<&[String]>,
+        mut change: Option<ChangeReq>,
+        defer_fact_gate: bool,
+        bump_revision: bool,
+    ) -> SpikeResult<(Document, u64)> {
         let mut p = BTreeMap::new();
         p.insert(
             "doc".to_string(),
             Value::String(document_id.0.as_str().into()),
         );
         let head = self.engine.write(
-            &mut c,
+            c,
             "MATCH (d:Doc {doc_id: $doc}) RETURN d.revision AS rev, d.wiki_id AS wiki",
             p.clone(),
         )?;
@@ -4927,7 +5312,7 @@ impl RelateStore {
             (DocumentId, NodeId, DocumentId, NodeId, EdgeKind),
             ReferenceState,
         > = if reconcile {
-            match self.get_document(document_id)? {
+            match self.get_document_on(c, document_id)? {
                 Some(current) => current
                     .graph
                     .edges
@@ -4989,7 +5374,7 @@ impl RelateStore {
             if relation_edge_is_pruned(edge, document_id, &graph.nodes) {
                 continue;
             }
-            let mut state = self.derive_edge_state(edge, document_id, &node_map)?;
+            let mut state = self.derive_edge_state(c, edge, document_id, &node_map)?;
             if let Some(s) = reconciled_states.get(&(
                 edge.source.0.clone(),
                 edge.source.1.clone(),
@@ -5106,7 +5491,6 @@ impl RelateStore {
             }
         }
 
-        c.begin()?;
         let outcome = (|| -> SpikeResult<()> {
             // **A2-R2 (H3, decision A) — refuse a rewrite that would dangle a
             // committed fact's citation or home.** The check runs before any
@@ -5117,10 +5501,14 @@ impl RelateStore {
             // cross-wiki citations included. Only nodes the current document
             // actually has and the new graph drops are "removed"; a synthetic
             // home that never resolved is not this rewrite's doing.
+            //
+            // **C1 — the batch deferral.** A batch skips this pre-state gate for
+            // its intermediate states and validates the final state in C2 (a
+            // re-point in the same transaction makes the removal valid).
             let new_node_ids: HashSet<&str> =
                 graph.nodes.iter().map(|n| n.node_id.0.as_str()).collect();
             let current = self.engine.write(
-                &mut c,
+                c,
                 "MATCH (n:N {doc_id: $doc}) RETURN n.node_id AS node_id",
                 p.clone(),
             )?;
@@ -5130,9 +5518,9 @@ impl RelateStore {
                 .filter_map(|row| as_str(&row[0]))
                 .filter(|node| !new_node_ids.contains(node.as_str()))
                 .collect();
-            if !removed.is_empty() {
+            if !defer_fact_gate && !removed.is_empty() {
                 let facts = self.engine.write(
-                    &mut c,
+                    c,
                     "MATCH (f:Fact) RETURN f.citations AS cites, f.document_id AS home_doc, \
                             f.node_id AS home_node",
                     BTreeMap::new(),
@@ -5155,19 +5543,16 @@ impl RelateStore {
                 }
             }
             self.engine
-                .write(&mut c, "MATCH (e:Edge {doc_id: $doc}) DELETE e", p.clone())?;
-            self.engine.write(
-                &mut c,
-                "MATCH (n:N {doc_id: $doc}) DETACH DELETE n",
-                p.clone(),
-            )?;
+                .write(c, "MATCH (e:Edge {doc_id: $doc}) DELETE e", p.clone())?;
+            self.engine
+                .write(c, "MATCH (n:N {doc_id: $doc}) DETACH DELETE n", p.clone())?;
             let mut pw = p.clone();
             pw.insert("wiki".to_string(), Value::String(wiki_id.as_str().into()));
             if !with_vec.is_empty() {
                 let mut pw = pw.clone();
                 pw.insert("rows".to_string(), Value::List(with_vec.clone().into()));
                 self.engine.write(
-                    &mut c,
+                    c,
                     &format!(
                         "UNWIND $rows AS r \
                          CREATE (n:N {{key: r.key, wiki_id: $wiki, doc_id: $doc, node_id: r.nid, \
@@ -5184,7 +5569,7 @@ impl RelateStore {
                 let mut pw = pw.clone();
                 pw.insert("rows".to_string(), Value::List(without_vec.clone().into()));
                 self.engine.write(
-                    &mut c,
+                    c,
                     "UNWIND $rows AS r \
                      CREATE (n:N {key: r.key, wiki_id: $wiki, doc_id: $doc, node_id: r.nid, \
                                   kind: r.kind, value: r.value, fact_key: r.fk, \
@@ -5214,7 +5599,7 @@ impl RelateStore {
                 pe.insert("wiki".to_string(), Value::String(wiki_id.as_str().into()));
                 pe.insert("edges".to_string(), Value::List(edge_rows.clone().into()));
                 self.engine.write(
-                    &mut c,
+                    c,
                     "UNWIND $edges AS e \
                      CREATE (:Edge {edge_id: e.id, doc_id: $doc, wiki_id: $wiki, \
                                     src_doc: e.sd, src_node: e.sn, tgt_doc: e.td, \
@@ -5231,14 +5616,14 @@ impl RelateStore {
             // predicate is reused, so the prune and the §6.4 check cannot
             // disagree. Both run inside the rewrite's transaction.
             self.engine.write(
-                &mut c,
+                c,
                 "MATCH (v) WHERE any(l IN labels(v) WHERE l STARTS WITH 'Ont_') AND \
                     v.entity = 'node' AND v.doc_id = $doc AND NOT v.node_id IN $nodes \
                  DELETE v",
                 pk,
             )?;
             self.engine.write(
-                &mut c,
+                c,
                 "MATCH (v) WHERE any(l IN labels(v) WHERE l STARTS WITH 'Ont_') AND \
                     v.entity = 'relationship' AND (v.src_doc = $doc OR v.tgt_doc = $doc) \
                  OPTIONAL MATCH (e:Edge {src_doc: v.src_doc, src_node: v.src_node, \
@@ -5251,11 +5636,18 @@ impl RelateStore {
             )?;
             let mut pn = p.clone();
             pn.insert("now".to_string(), Value::String(now().as_str().into()));
-            self.engine.write(
-                &mut c,
-                "MATCH (d:Doc {doc_id: $doc}) SET d.revision = d.revision + 1, d.updated_at = $now",
-                pn.clone(),
-            )?;
+            // **C4b (L4)** — a fresh creation's own graph takes no revision
+            // bump: the create *is* the record, and an `update_document` row
+            // would break the approval's two-row story. `base_revision` stays
+            // sane because the fresh document is revision `0` both before and
+            // after.
+            if bump_revision {
+                self.engine.write(
+                    c,
+                    "MATCH (d:Doc {doc_id: $doc}) SET d.revision = d.revision + 1, d.updated_at = $now",
+                    pn.clone(),
+                )?;
+            }
             if title.is_some() || tags.is_some() {
                 let mut pm = pn.clone();
                 pm.insert(
@@ -5278,7 +5670,7 @@ impl RelateStore {
                     },
                 );
                 self.engine.write(
-                    &mut c,
+                    c,
                     "MATCH (d:Doc {doc_id: $doc}) \
                      SET d.title = coalesce($title, d.title), d.tags = coalesce($tags, d.tags)",
                     pm,
@@ -5286,97 +5678,46 @@ impl RelateStore {
             }
             Ok(())
         })();
-        if let Some(r) = change.as_ref() {
-            self.write_change_on(&mut c, r)?;
+        outcome?;
+        if let Some(r) = change.as_mut() {
+            r.spec.wiki_id = Some(wiki_id.clone());
+            self.write_change_on(c, r)?;
         }
-        let cut = match change.as_ref() {
-            Some(r) => self.trim_changes_on(&mut c, r.predicted)?,
-            None => None,
-        };
-        let bookmark = match outcome {
-            Ok(()) => self.commit(&mut c)?,
-            Err(e) => {
-                let _ = c.rollback();
-                return Err(e);
-            }
-        };
-        let seq = match change.as_ref() {
-            Some(r) => Some(self.finish_change(r, bookmark, cut)?),
-            None => {
-                self.engine.record_bookmark(bookmark);
-                None
-            }
-        };
-        // **A2-R1b (H1b/H2)** — the rewrite changed the identity set and pruned
-        // any vanished annotations; revalidate on the next validity read so the
-        // status cannot lag the committed graph.
-        self.mark_ontology_dirty();
-
-        // The landed lexical leg indexes the document's title/tags as part of
-        // every node's text (a doc is retrievable by its title).
-        let (doc_title, doc_tags) = {
-            let mut c = self.engine.connection()?;
-            let mut p = BTreeMap::new();
-            p.insert(
-                "doc".to_string(),
-                Value::String(document_id.0.as_str().into()),
-            );
-            let r = self.engine.write(
-                &mut c,
-                "MATCH (d:Doc {doc_id: $doc}) RETURN d.title AS title, d.tags AS tags",
-                p,
-            )?;
-            match r.rows.first() {
-                Some(row) => (
-                    as_str(&row[0]).unwrap_or_default(),
-                    as_str_list(&row[1]).join(" "),
-                ),
-                None => (String::new(), String::new()),
-            }
-        };
-        let pairs: Vec<(String, String)> = graph
-            .nodes
-            .iter()
-            .map(|n| {
-                let value = n.value.clone().unwrap_or_default();
-                (
-                    n.node_id.0.clone(),
-                    format!("{value} {doc_title} {doc_tags}").trim().to_string(),
-                )
-            })
-            .collect();
-        self.engine
-            .replace_lexical_doc(&wiki_id, &document_id.0, &pairs)?;
-
-        // §4.4.1a on-community-member-change: every new node of this document
-        // that is a community member flips that community STALE (the landed
-        // `member_locs` predicate uses the updated graph's node set).
-        let member_locs: Vec<String> = graph
-            .nodes
-            .iter()
-            .map(|n| loc_key(document_id, &n.node_id))
-            .collect();
-        self.mark_communities_stale(&member_locs)?;
-
+        let seq = change.as_ref().map(|r| r.predicted).unwrap_or(0);
         let doc = self
-            .get_document(document_id)?
+            .get_document_on(c, document_id)?
             .ok_or(SpikeError::Store(StoreError::DocumentNotFound))?;
         Ok((doc, seq))
     }
 
     pub fn get_document(&self, document_id: &DocumentId) -> SpikeResult<Option<Document>> {
         let mut c = self.engine.connection()?;
+        self.get_document_on(&mut c, document_id)
+    }
+
+    /// [`Self::get_document`] on the caller's connection (an open batch
+    /// transaction sees the document state its earlier ops produced).
+    fn get_document_on(
+        &self,
+        c: &mut relate::Connection,
+        document_id: &DocumentId,
+    ) -> SpikeResult<Option<Document>> {
         let mut p = BTreeMap::new();
         p.insert(
             "doc".to_string(),
             Value::String(document_id.0.as_str().into()),
         );
         let head = self.engine.write(
-            &mut c,
+            c,
             "MATCH (d:Doc {doc_id: $doc}) \
              RETURN d.wiki_id AS wiki, d.title AS title, d.revision AS rev, d.state AS state, \
                     d.tags AS tags, d.author AS author, d.created_at AS created, \
-                    d.updated_at AS updated",
+                    d.updated_at AS updated, d.attests_wiki AS aw, d.attests_fact AS af, \
+                    d.attests_caller AS ac, d.attests_authorship_source AS asrc, \
+                    d.attests_authorship_authority AS aauth, \
+                    d.attests_replaced_document AS rd, d.attests_replaced_node AS rn, \
+                    d.attests_prior_source AS ps, d.attests_prior_authority AS pa, \
+                    d.attests_reason AS ar",
             p.clone(),
         )?;
         if head.rows.is_empty() {
@@ -5384,14 +5725,14 @@ impl RelateStore {
         }
         let row = &head.rows[0];
         let nodes = self.engine.write(
-            &mut c,
+            c,
             "MATCH (n:N {doc_id: $doc}) \
              RETURN n.node_id AS id, n.kind AS kind, n.value AS value, n.fact_key AS fk, \
                     n.target_doc AS td, n.target_node AS tn ORDER BY n.ord",
             p.clone(),
         )?;
         let edges = self.engine.write(
-            &mut c,
+            c,
             "MATCH (e:Edge {doc_id: $doc}) \
              RETURN e.src_doc AS sd, e.src_node AS sn, e.tgt_doc AS td, e.tgt_node AS tn, \
                     e.kind AS kind, e.state AS state, e.cross_wiki AS cross, \
@@ -5416,6 +5757,16 @@ impl RelateStore {
             updated_at: as_str(&row[7]).unwrap_or_default(),
             tags: as_str_list(&row[4]),
             author: Some(as_str(&row[5]).unwrap_or_default()).filter(|s| !s.is_empty()),
+            attests_wiki: as_str(&row[8]),
+            attests_fact: as_str(&row[9]),
+            attests_caller: as_str(&row[10]),
+            attests_authorship_source: as_str(&row[11]),
+            attests_authorship_authority: as_str(&row[12]),
+            attests_replaced_document: as_str(&row[13]),
+            attests_replaced_node: as_str(&row[14]),
+            attests_prior_source: as_str(&row[15]),
+            attests_prior_authority: as_str(&row[16]),
+            attests_reason: as_str(&row[17]),
         }))
     }
 
@@ -5961,119 +6312,9 @@ impl RelateStore {
         let _guard = self.lock_fact_home();
         let mut c = self.engine.connection()?;
         c.begin()?;
-        let outcome = (|| -> SpikeResult<()> {
-            let mut p = BTreeMap::new();
-            p.insert(
-                "doc".to_string(),
-                Value::String(document_id.0.as_str().into()),
-            );
-            let exists = self.engine.write(
-                &mut c,
-                "MATCH (d:Doc {doc_id: $doc}) RETURN 1 AS ok",
-                p.clone(),
-            )?;
-            if exists.rows.is_empty() {
-                return Err(SpikeError::Store(StoreError::DocumentNotFound));
-            }
-            let incoming = self.engine.write(
-                &mut c,
-                "MATCH (e:Edge {tgt_doc: $doc}) \
-                 WHERE e.doc_id <> $doc AND e.kind IN ['Link', 'Embed', 'Crosslink'] \
-                 RETURN count(e) AS n",
-                p.clone(),
-            )?;
-            let n = incoming
-                .rows
-                .first()
-                .and_then(|r| as_i64(&r[0]))
-                .unwrap_or(0);
-            if n > 0 {
-                return Err(SpikeError::Store(StoreError::DocumentInUse));
-            }
-            // A committed fact citing a node of this document blocks the delete
-            // (the landed delete gate scans the fact store, not only edges).
-            //
-            // **ER-02 W4 — option A (2026-12-17): the gate covers the fact's
-            // HOME too.** A fact homed in this document but citing elsewhere would
-            // otherwise survive with a dangling home (the E1 list's
-            // `MATCH (d:Doc {doc_id: f.document_id})` join would drop it while
-            // `get_fact` still served it). The fact delete (`delete_fact`) is the
-            // documented way to lift the refusal; `P-SM-4`'s text is amended to
-            // "cites **or homes**".
-            let prefix = format!("{}\u{1f}", document_id.0);
-            let facts = self.engine.write(
-                &mut c,
-                "MATCH (f:Fact) RETURN f.citations AS cites, f.document_id AS home",
-                BTreeMap::new(),
-            )?;
-            for row in &facts.rows {
-                if as_str(&row[1]).as_deref() == Some(document_id.0.as_str())
-                    || as_str_list(&row[0]).iter().any(|c| c.starts_with(&prefix))
-                {
-                    return Err(SpikeError::Store(StoreError::DocumentInUse));
-                }
-            }
-            // **A2-R1b (H2, decision A) — cascade the annotations whose home is
-            // this document** in the same transaction. A node annotation lives at
-            // `(doc_id, node_id)` when `doc_id == D`; an edge annotation's identity
-            // references D through either endpoint document. Neither can survive
-            // the delete, and leaving them would orphan the registry (the next
-            // open would read `valid:false` and 503 every instance write). The
-            // delete is label-agnostic (`labels(v)`), so a hand-edited orphan label
-            // is swept too; the status is revalidated by the dirty flag below.
-            let mut pa = BTreeMap::new();
-            pa.insert(
-                "doc".to_string(),
-                Value::String(document_id.0.as_str().into()),
-            );
-            self.engine.write(
-                &mut c,
-                "MATCH (v) WHERE any(l IN labels(v) WHERE l STARTS WITH 'Ont_') AND \
-                    ((v.entity = 'node' AND v.doc_id = $doc) OR \
-                     (v.entity = 'relationship' AND (v.src_doc = $doc OR v.tgt_doc = $doc))) \
-                 DELETE v",
-                pa,
-            )?;
-            // An edge annotation whose identity is an edge **owned by** D must go
-            // too, even when both endpoints live in other documents (the edge row
-            // is deleted below, and the annotation carries no owning-document
-            // column). Match the six-term identity against D's `:Edge` rows before
-            // the delete, so no such annotation can survive as an orphan.
-            let mut pa = BTreeMap::new();
-            pa.insert(
-                "doc".to_string(),
-                Value::String(document_id.0.as_str().into()),
-            );
-            self.engine.write(
-                &mut c,
-                "MATCH (v) WHERE any(l IN labels(v) WHERE l STARTS WITH 'Ont_') AND \
-                    v.entity = 'relationship' \
-                 MATCH (e:Edge {doc_id: $doc, src_doc: v.src_doc, src_node: v.src_node, \
-                    tgt_doc: v.tgt_doc, tgt_node: v.tgt_node, kind: v.kind}) \
-                 WHERE (v.relation_type IS NULL AND e.relation_type IS NULL) OR \
-                       e.relation_type = v.relation_type \
-                 DELETE v",
-                pa,
-            )?;
-            self.engine
-                .write(&mut c, "MATCH (e:Edge {doc_id: $doc}) DELETE e", p.clone())?;
-            self.engine.write(
-                &mut c,
-                "MATCH (n:N {doc_id: $doc}) DETACH DELETE n",
-                p.clone(),
-            )?;
-            self.engine
-                .write(&mut c, "MATCH (k:Known {doc_id: $doc}) DELETE k", p.clone())?;
-            self.engine
-                .write(&mut c, "MATCH (d:Doc {doc_id: $doc}) DELETE d", p)?;
-            Ok(())
-        })();
-        if let Err(e) = outcome {
+        if let Err(e) = self.delete_document_tx(&mut c, document_id, false, change.clone()) {
             let _ = c.rollback();
             return Err(e);
-        }
-        if let Some(r) = change.as_ref() {
-            self.write_change_on(&mut c, r)?;
         }
         let cut = match change.as_ref() {
             Some(r) => self.trim_changes_on(&mut c, r.predicted)?,
@@ -6092,6 +6333,131 @@ impl RelateStore {
         self.mark_ontology_dirty();
         self.engine.replace_lexical_doc("", &document_id.0, &[])?;
         Ok(seq)
+    }
+
+    /// C1 — the transaction-aware `deleteDocument` (the `delete_document_inner`
+    /// body without the lock/commit/side-effects). `defer_fact_gate` skips the
+    /// pre-state committed-fact scan for a batch's intermediate states; C2
+    /// validates the final state instead.
+    fn delete_document_tx(
+        &self,
+        c: &mut relate::Connection,
+        document_id: &DocumentId,
+        defer_fact_gate: bool,
+        mut change: Option<ChangeReq>,
+    ) -> SpikeResult<u64> {
+        let mut p = BTreeMap::new();
+        p.insert(
+            "doc".to_string(),
+            Value::String(document_id.0.as_str().into()),
+        );
+        let exists = self.engine.write(
+            c,
+            "MATCH (d:Doc {doc_id: $doc}) RETURN d.wiki_id AS wiki",
+            p.clone(),
+        )?;
+        let Some(wiki) = exists.rows.first().and_then(|row| as_str(&row[0])) else {
+            return Err(SpikeError::Store(StoreError::DocumentNotFound));
+        };
+        let incoming = self.engine.write(
+            c,
+            "MATCH (e:Edge {tgt_doc: $doc}) \
+             WHERE e.doc_id <> $doc AND e.kind IN ['Link', 'Embed', 'Crosslink'] \
+             RETURN count(e) AS n",
+            p.clone(),
+        )?;
+        let n = incoming
+            .rows
+            .first()
+            .and_then(|r| as_i64(&r[0]))
+            .unwrap_or(0);
+        if n > 0 {
+            return Err(SpikeError::Store(StoreError::DocumentInUse));
+        }
+        // A committed fact citing a node of this document blocks the delete
+        // (the landed delete gate scans the fact store, not only edges).
+        //
+        // **ER-02 W4 — option A (2026-12-17): the gate covers the fact's
+        // HOME too.** A fact homed in this document but citing elsewhere would
+        // otherwise survive with a dangling home (the E1 list's
+        // `MATCH (d:Doc {doc_id: f.document_id})` join would drop it while
+        // `get_fact` still served it). The fact delete (`delete_fact`) is the
+        // documented way to lift the refusal; `P-SM-4`'s text is amended to
+        // "cites **or homes**".
+        //
+        // **C1 — the batch deferral.** A batch skips this pre-state gate for its
+        // intermediate states and validates the final state in C2 (a fact retire
+        // in the same transaction makes the delete valid).
+        if !defer_fact_gate {
+            let prefix = format!("{}\u{1f}", document_id.0);
+            let facts = self.engine.write(
+                c,
+                "MATCH (f:Fact) RETURN f.citations AS cites, f.document_id AS home",
+                BTreeMap::new(),
+            )?;
+            for row in &facts.rows {
+                if as_str(&row[1]).as_deref() == Some(document_id.0.as_str())
+                    || as_str_list(&row[0]).iter().any(|c| c.starts_with(&prefix))
+                {
+                    return Err(SpikeError::Store(StoreError::DocumentInUse));
+                }
+            }
+        }
+        // **A2-R1b (H2, decision A) — cascade the annotations whose home is
+        // this document** in the same transaction. A node annotation lives at
+        // `(doc_id, node_id)` when `doc_id == D`; an edge annotation's identity
+        // references D through either endpoint document. Neither can survive
+        // the delete, and leaving them would orphan the registry (the next
+        // open would read `valid:false` and 503 every instance write). The
+        // delete is label-agnostic (`labels(v)`), so a hand-edited orphan label
+        // is swept too; the status is revalidated by the dirty flag below.
+        let mut pa = BTreeMap::new();
+        pa.insert(
+            "doc".to_string(),
+            Value::String(document_id.0.as_str().into()),
+        );
+        self.engine.write(
+            c,
+            "MATCH (v) WHERE any(l IN labels(v) WHERE l STARTS WITH 'Ont_') AND \
+                ((v.entity = 'node' AND v.doc_id = $doc) OR \
+                 (v.entity = 'relationship' AND (v.src_doc = $doc OR v.tgt_doc = $doc))) \
+             DELETE v",
+            pa,
+        )?;
+        // An edge annotation whose identity is an edge **owned by** D must go
+        // too, even when both endpoints live in other documents (the edge row
+        // is deleted below, and the annotation carries no owning-document
+        // column). Match the six-term identity against D's `:Edge` rows before
+        // the delete, so no such annotation can survive as an orphan.
+        let mut pa = BTreeMap::new();
+        pa.insert(
+            "doc".to_string(),
+            Value::String(document_id.0.as_str().into()),
+        );
+        self.engine.write(
+            c,
+            "MATCH (v) WHERE any(l IN labels(v) WHERE l STARTS WITH 'Ont_') AND \
+                v.entity = 'relationship' \
+             MATCH (e:Edge {doc_id: $doc, src_doc: v.src_doc, src_node: v.src_node, \
+                tgt_doc: v.tgt_doc, tgt_node: v.tgt_node, kind: v.kind}) \
+             WHERE (v.relation_type IS NULL AND e.relation_type IS NULL) OR \
+                   e.relation_type = v.relation_type \
+             DELETE v",
+            pa,
+        )?;
+        self.engine
+            .write(c, "MATCH (e:Edge {doc_id: $doc}) DELETE e", p.clone())?;
+        self.engine
+            .write(c, "MATCH (n:N {doc_id: $doc}) DETACH DELETE n", p.clone())?;
+        self.engine
+            .write(c, "MATCH (k:Known {doc_id: $doc}) DELETE k", p.clone())?;
+        self.engine
+            .write(c, "MATCH (d:Doc {doc_id: $doc}) DELETE d", p)?;
+        if let Some(r) = change.as_mut() {
+            r.spec.wiki_id = Some(wiki);
+            self.write_change_on(c, r)?;
+        }
+        Ok(change.as_ref().map(|r| r.predicted).unwrap_or(0))
     }
 
     /// §4.4.2 — a targeted reference-state edit (`FRESH`/`STALE`/`RESOLVED`/`BROKEN`).
@@ -6301,9 +6667,22 @@ impl RelateStore {
         node_id: Option<&NodeId>,
         fact_key: &str,
     ) -> SpikeResult<String> {
+        let mut c = self.engine.connection()?;
+        self.resolve_fact_home_on(&mut c, document_id, node_id, fact_key)
+    }
+
+    /// [`Self::resolve_fact_home`] on the caller's connection (a batch sees a
+    /// home node an earlier op created).
+    fn resolve_fact_home_on(
+        &self,
+        c: &mut relate::Connection,
+        document_id: &DocumentId,
+        node_id: Option<&NodeId>,
+        fact_key: &str,
+    ) -> SpikeResult<String> {
         match node_id {
             Some(node) => {
-                if !self.node_exists(document_id, node)? {
+                if !self.node_exists_on(c, document_id, node)? {
                     return Err(SpikeError::Store(StoreError::ValidationError(
                         "fact home node does not resolve in the home document".into(),
                     )));
@@ -6378,15 +6757,18 @@ impl RelateStore {
     /// inside the fact's **existing home document** (and therefore its wiki), or
     /// the stored home is kept. A node of another document is the citation-miss
     /// `ValidationError`; the document itself never moves.
-    fn resolve_rehome(
+    /// The A3 re-home rule on the caller's connection (a batch update may
+    /// re-point to a node an earlier op created).
+    fn resolve_rehome_on(
         &self,
+        c: &mut relate::Connection,
         document_id: &DocumentId,
         node_id: Option<&NodeId>,
         current: &NodeId,
     ) -> SpikeResult<NodeId> {
         match node_id {
             Some(node) => {
-                if !self.node_exists(document_id, node)? {
+                if !self.node_exists_on(c, document_id, node)? {
                     return Err(SpikeError::Store(StoreError::ValidationError(
                         "fact home node does not resolve in the home document".into(),
                     )));
@@ -6414,47 +6796,87 @@ impl RelateStore {
         &self,
         citations: &[(DocumentId, NodeId)],
     ) -> SpikeResult<Vec<(DocumentId, NodeId)>> {
+        let mut c = self.engine.connection()?;
+        self.resolve_citations_on(&mut c, citations)
+    }
+
+    /// [`Self::resolve_citations`] on the caller's connection (an open batch
+    /// transaction resolves citations against its own earlier writes).
+    fn resolve_citations_on(
+        &self,
+        c: &mut relate::Connection,
+        citations: &[(DocumentId, NodeId)],
+    ) -> SpikeResult<Vec<(DocumentId, NodeId)>> {
         let deduped = dedup(citations);
         if deduped.is_empty() {
             return Err(SpikeError::Store(StoreError::ValidationError(
                 "fact requires at least one citation".into(),
             )));
         }
+        if self.first_unresolved_citation_on(c, &deduped)?.is_some() {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "citation does not resolve".into(),
+            )));
+        }
+        Ok(deduped)
+    }
+
+    /// The L9 citation predicate (one batched `IN $docs` lookup) shared by
+    /// [`Self::resolve_citations_on`] and the C2 post-state validator. Returns
+    /// the first unique citation that names no live `:N` row.
+    fn first_unresolved_citation_on(
+        &self,
+        c: &mut relate::Connection,
+        citations: &[(DocumentId, NodeId)],
+    ) -> SpikeResult<Option<(DocumentId, NodeId)>> {
+        if citations.is_empty() {
+            return Ok(None);
+        }
+        let resolved = self.resolved_citation_keys_on(c, citations)?;
+        Ok(citations
+            .iter()
+            .find(|(doc, node)| !resolved.contains(&loc_key(doc, node)))
+            .cloned())
+    }
+
+    /// The L9 predicate's positive half: the `loc_key` set of the citations that
+    /// resolve to a live `:N` row, in **one** batched `IN $docs` query. One
+    /// implementation, three callers — the citation gate
+    /// ([`Self::first_unresolved_citation_on`]), the C2 post-state validator
+    /// (through it) and the C4 approval (which needs *every* unresolved citation
+    /// of the home form, not just the first).
+    fn resolved_citation_keys_on(
+        &self,
+        c: &mut relate::Connection,
+        citations: &[(DocumentId, NodeId)],
+    ) -> SpikeResult<HashSet<String>> {
+        if citations.is_empty() {
+            return Ok(HashSet::new());
+        }
         // One query, the E2 read's `IN $docs` shape: fetch the nodes of every
         // cited document, then filter the unique (doc, node) pairs in one pass.
-        let docs: Vec<Value> = deduped
+        let docs: Vec<Value> = citations
             .iter()
             .map(|(document_id, _)| document_id)
             .collect::<BTreeSet<_>>()
             .into_iter()
             .map(|document_id| Value::String(document_id.0.as_str().into()))
             .collect();
-        let mut c = self.engine.connection()?;
         let mut p = BTreeMap::new();
         p.insert("docs".to_string(), Value::List(docs.into()));
         let r = self.engine.write(
-            &mut c,
+            c,
             "MATCH (n:N) WHERE n.doc_id IN $docs \
              RETURN n.doc_id AS doc, n.node_id AS node",
             p,
         )?;
-        let resolved: HashSet<String> = r
-            .rows
+        Ok(r.rows
             .iter()
             .filter_map(|row| match (as_str(&row[0]), as_str(&row[1])) {
                 (Some(doc), Some(node)) => Some(format!("{doc}\u{1f}{node}")),
                 _ => None,
             })
-            .collect();
-        if deduped
-            .iter()
-            .any(|(doc, node)| !resolved.contains(&loc_key(doc, node)))
-        {
-            return Err(SpikeError::Store(StoreError::ValidationError(
-                "citation does not resolve".into(),
-            )));
-        }
-        Ok(deduped)
+            .collect())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6473,123 +6895,25 @@ impl RelateStore {
         // transaction (the commit included), so a concurrent delete/rewrite of
         // the home cannot interleave with the checks below.
         let _guard = self.lock_fact_home();
-        self.require_wiki(wiki_id)?;
-        if fact_key.trim().is_empty() || value.trim().is_empty() {
-            return Err(SpikeError::Store(StoreError::ValidationError(
-                "fact key and value must be non-empty".into(),
-            )));
-        }
-        if citations.is_empty() {
-            return Err(SpikeError::Store(StoreError::ValidationError(
-                "fact requires at least one citation".into(),
-            )));
-        }
-        // **L9 (B2)** — dedup before resolution and resolve the unique set in
-        // one batched query (not one `node_exists` connection per citation).
-        let deduped = self.resolve_citations(citations)?;
-        // **ER-01W W1 + M3 (B2)** — the home document must exist **and belong to
-        // the fact's wiki**. Without the existence check a fact could be created
-        // with a dangling home, and the list join (`MATCH (d:Doc {doc_id:
-        // f.document_id})`) would then drop it silently. Without the wiki check a
-        // fact under wiki A could be homed in a document of wiki B (P-SM-1: facts
-        // are wiki-scoped). A missing document stays the landed
-        // `DocumentNotFound`; a foreign-wiki home is `validation_error`.
-        match self.doc_wiki_of(document_id)? {
-            None => return Err(SpikeError::Store(StoreError::DocumentNotFound)),
-            Some(wiki) if wiki != wiki_id.0 => {
-                return Err(SpikeError::Store(StoreError::ValidationError(
-                    "fact home document does not belong to the fact's wiki".into(),
-                )));
-            }
-            Some(_) => {}
-        }
-        // **ER-02 W2 (C1)** — the presented home node must resolve *inside* the
-        // home document (the citation-miss validation class).
-        let home = self.resolve_fact_home(document_id, node_id, fact_key)?;
-        // **ER-02 W3 (C4)** — the fact's latest change sequence: the row this
-        // transaction writes, or `0` when the caller records no change row.
-        let last_seq = change.as_ref().map(|r| r.predicted).unwrap_or(0);
-        let now = now();
         let mut c = self.engine.connection()?;
         c.begin()?;
-        let outcome = (|| -> SpikeResult<()> {
-            // **R8c — the home re-check inside the transaction.** The
-            // pre-transaction checks above (`doc_wiki_of` + `resolve_fact_home`)
-            // are now backed by two things: `fact_home_lock`, which keeps the
-            // document delete/rewrite gates out of this window, and this
-            // re-verification in the create's own transaction, which closes it
-            // even for a path that does not take the lock. A home that vanished
-            // in between is `DocumentNotFound`, never a committed dangling home.
-            self.verify_fact_home_on(&mut c, wiki_id, document_id, node_id)?;
-            let mut p = BTreeMap::new();
-            p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
-            p.insert(
-                "key".to_string(),
-                Value::String(fact_key.to_string().as_str().into()),
-            );
-            let existing = self.engine.write(
-                &mut c,
-                "MATCH (f:Fact {wiki_id: $wiki, fact_key: $key}) RETURN f.fact_key AS k",
-                p,
-            )?;
-            if !existing.rows.is_empty() {
-                return Err(SpikeError::Store(StoreError::ConflictError));
-            }
-            let mut p = BTreeMap::new();
-            p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
-            p.insert(
-                "key".to_string(),
-                Value::String(fact_key.to_string().as_str().into()),
-            );
-            p.insert(
-                "value".to_string(),
-                Value::String(value.to_string().as_str().into()),
-            );
-            p.insert(
-                "doc".to_string(),
-                Value::String(document_id.0.as_str().into()),
-            );
-            p.insert("node".to_string(), Value::String(home.as_str().into()));
-            p.insert(
-                "uid".to_string(),
-                Value::String(format!("{}\u{1f}{}", wiki_id.0, fact_key).as_str().into()),
-            );
-            p.insert("now".to_string(), Value::String(now.as_str().into()));
-            p.insert("cites".to_string(), citations_value(&deduped));
-            p.insert("last_seq".to_string(), Value::Int(last_seq as i64));
-            p.insert(
-                "auth_source".to_string(),
-                Value::String(authorship_source_str(authorship.source).into()),
-            );
-            p.insert(
-                "auth_authority".to_string(),
-                Value::String(authorship_authority_str(authorship.authority).into()),
-            );
-            let created = self.engine.write(
-                &mut c,
-                "CREATE (f:Fact {uid: $uid, wiki_id: $wiki, fact_key: $key, value: $value, \
-                                 document_id: $doc, node_id: $node, updated_at: $now, \
-                                 citations: $cites, last_seq: $last_seq, auth_source: $auth_source, \
-                                 auth_authority: $auth_authority})",
-                p,
-            );
-            if let Err(e) = created {
-                let conflicted = matches!(e, SpikeError::Relate(relate::Error::Conflict))
-                    || e.to_string().to_lowercase().contains("constraint");
-                if conflicted {
-                    return Err(SpikeError::Store(StoreError::ConflictError));
-                }
+        let (fact, _) = match self.create_fact_tx(
+            &mut c,
+            wiki_id,
+            document_id,
+            node_id,
+            fact_key,
+            value,
+            citations,
+            authorship,
+            change.clone(),
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = c.rollback();
                 return Err(e);
             }
-            Ok(())
-        })();
-        if let Err(e) = outcome {
-            let _ = c.rollback();
-            return Err(e);
-        }
-        if let Some(r) = change.as_ref() {
-            self.write_change_on(&mut c, r)?;
-        }
+        };
         let cut = match change.as_ref() {
             Some(r) => self.trim_changes_on(&mut c, r.predicted)?,
             None => None,
@@ -6602,7 +6926,135 @@ impl RelateStore {
                 0
             }
         };
-        // **M4 (B2)** — the response is built from the just-committed values, not
+        Ok((fact, seq))
+    }
+
+    /// C1 — the transaction-aware `createFact` (the `create_fact_inner` body
+    /// without the lock/commit). Every read (wiki, home, citations, duplicate
+    /// key) runs on `c`, so a batch sees its own earlier document/node writes.
+    #[allow(clippy::too_many_arguments)]
+    fn create_fact_tx(
+        &self,
+        c: &mut relate::Connection,
+        wiki_id: &WikiId,
+        document_id: &DocumentId,
+        node_id: Option<&NodeId>,
+        fact_key: &str,
+        value: &str,
+        citations: &[(DocumentId, NodeId)],
+        authorship: &Authorship,
+        mut change: Option<ChangeReq>,
+    ) -> SpikeResult<(Fact, u64)> {
+        self.require_wiki_on(c, wiki_id)?;
+        if fact_key.trim().is_empty() || value.trim().is_empty() {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "fact key and value must be non-empty".into(),
+            )));
+        }
+        if citations.is_empty() {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "fact requires at least one citation".into(),
+            )));
+        }
+        // **L9 (B2)** — dedup before resolution and resolve the unique set in
+        // one batched query (not one `node_exists` connection per citation).
+        let deduped = self.resolve_citations_on(c, citations)?;
+        // **ER-01W W1 + M3 (B2)** — the home document must exist **and belong to
+        // the fact's wiki**. Without the existence check a fact could be created
+        // with a dangling home, and the list join (`MATCH (d:Doc {doc_id:
+        // f.document_id})`) would then drop it silently. Without the wiki check a
+        // fact under wiki A could be homed in a document of wiki B (P-SM-1: facts
+        // are wiki-scoped). A missing document stays the landed
+        // `DocumentNotFound`; a foreign-wiki home is `validation_error`.
+        match self.doc_wiki_on(c, document_id)? {
+            None => return Err(SpikeError::Store(StoreError::DocumentNotFound)),
+            Some(wiki) if wiki != wiki_id.0 => {
+                return Err(SpikeError::Store(StoreError::ValidationError(
+                    "fact home document does not belong to the fact's wiki".into(),
+                )));
+            }
+            Some(_) => {}
+        }
+        // **ER-02 W2 (C1)** — the presented home node must resolve *inside* the
+        // home document (the citation-miss validation class).
+        let home = self.resolve_fact_home_on(c, document_id, node_id, fact_key)?;
+        // **ER-02 W3 (C4)** — the fact's latest change sequence: the row this
+        // transaction writes, or `0` when the caller records no change row.
+        let last_seq = change.as_ref().map(|r| r.predicted).unwrap_or(0);
+        let now = now();
+        // **R8c — the home re-check inside the transaction.** The checks above
+        // plus this re-verification in the create's own transaction close the
+        // window even for a path that does not hold `fact_home_lock`. A home that
+        // vanished in between is `DocumentNotFound`, never a committed dangling
+        // home.
+        self.verify_fact_home_on(c, wiki_id, document_id, node_id)?;
+        let mut p = BTreeMap::new();
+        p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
+        p.insert(
+            "key".to_string(),
+            Value::String(fact_key.to_string().as_str().into()),
+        );
+        let existing = self.engine.write(
+            c,
+            "MATCH (f:Fact {wiki_id: $wiki, fact_key: $key}) RETURN f.fact_key AS k",
+            p,
+        )?;
+        if !existing.rows.is_empty() {
+            return Err(SpikeError::Store(StoreError::ConflictError));
+        }
+        let mut p = BTreeMap::new();
+        p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
+        p.insert(
+            "key".to_string(),
+            Value::String(fact_key.to_string().as_str().into()),
+        );
+        p.insert(
+            "value".to_string(),
+            Value::String(value.to_string().as_str().into()),
+        );
+        p.insert(
+            "doc".to_string(),
+            Value::String(document_id.0.as_str().into()),
+        );
+        p.insert("node".to_string(), Value::String(home.as_str().into()));
+        p.insert(
+            "uid".to_string(),
+            Value::String(format!("{}\u{1f}{}", wiki_id.0, fact_key).as_str().into()),
+        );
+        p.insert("now".to_string(), Value::String(now.as_str().into()));
+        p.insert("cites".to_string(), citations_value(&deduped));
+        p.insert("last_seq".to_string(), Value::Int(last_seq as i64));
+        p.insert(
+            "auth_source".to_string(),
+            Value::String(authorship_source_str(authorship.source).into()),
+        );
+        p.insert(
+            "auth_authority".to_string(),
+            Value::String(authorship_authority_str(authorship.authority).into()),
+        );
+        let created = self.engine.write(
+            c,
+            "CREATE (f:Fact {uid: $uid, wiki_id: $wiki, fact_key: $key, value: $value, \
+                             document_id: $doc, node_id: $node, updated_at: $now, \
+                             citations: $cites, last_seq: $last_seq, auth_source: $auth_source, \
+                             auth_authority: $auth_authority})",
+            p,
+        );
+        if let Err(e) = created {
+            let conflicted = matches!(e, SpikeError::Relate(relate::Error::Conflict))
+                || e.to_string().to_lowercase().contains("constraint");
+            if conflicted {
+                return Err(SpikeError::Store(StoreError::ConflictError));
+            }
+            return Err(e);
+        }
+        if let Some(r) = change.as_mut() {
+            r.spec.wiki_id = Some(wiki_id.0.clone());
+            r.spec.node_ids = vec![home.clone()];
+            self.write_change_on(c, r)?;
+        }
+        let seq = change.as_ref().map(|r| r.predicted).unwrap_or(0);
+        // **M4 (B2)** — the response is built from the just-written values, not
         // a post-commit store read: a read fault can no longer turn a committed
         // create into a token-less refusal.
         let fact = Fact {
@@ -6770,107 +7222,30 @@ impl RelateStore {
         // into a document a concurrent delete is about to remove, so it takes
         // the same serialization point as the create and the delete gate.
         let _home_guard = self.lock_fact_home();
-        self.require_wiki(wiki_id)?;
-        // **L1 (B2)** — `0` is the lib-only-write sentinel, never a wire token.
-        // Refusing it here keeps the in-process and wire paths identical.
-        if precondition == Some(0) {
-            return Err(SpikeError::Store(StoreError::ValidationError(
-                "precondition must be a positive commit token".into(),
-            )));
-        }
-        let deduped = self.validate_fact_update(request)?;
-        // The row's home and the re-home target must be known before the change
-        // row is numbered. This read is pre-commit (nothing has landed yet).
-        let pre = self.get_fact(wiki_id, fact_key)?;
-        let home = self.resolve_rehome(&pre.document_id, request.node_id.as_ref(), &pre.node_id)?;
         let req = self.next_change_req(ChangeSpec {
             kind: "update_fact".to_string(),
             wiki_id: Some(wiki_id.0.clone()),
-            node_ids: vec![home.0.clone()],
+            node_ids: Vec::new(),
             edge_ids: Vec::new(),
         });
         let mut c = self.engine.connection()?;
         c.begin()?;
-        let updated = {
-            let outcome = (|| -> SpikeResult<Fact> {
-                let existing = self.get_fact_on(&mut c, wiki_id, fact_key)?;
-                let stored = self.fact_last_seq_on(&mut c, wiki_id, fact_key)?;
-                if let Some(presented) = precondition {
-                    if Some(presented) != stored {
-                        // C4: the stale token is the conflict; nothing is written.
-                        return Err(SpikeError::Store(StoreError::ConflictError));
-                    }
-                }
-                // **A3 (B2)** — re-point the home *inside the fact's existing home
-                // document*; the document itself never moves.
-                let home = self.resolve_rehome(
-                    &existing.document_id,
-                    request.node_id.as_ref(),
-                    &existing.node_id,
-                )?;
-                // The register's non-decreasing rule: `max(now, previous)`.
-                let updated_at = std::cmp::max(now(), existing.updated_at.clone());
-                let mut p = BTreeMap::new();
-                p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
-                p.insert(
-                    "key".to_string(),
-                    Value::String(fact_key.to_string().as_str().into()),
-                );
-                p.insert(
-                    "value".to_string(),
-                    Value::String(request.value.as_str().into()),
-                );
-                p.insert("cites".to_string(), citations_value(&deduped));
-                p.insert("now".to_string(), Value::String(updated_at.as_str().into()));
-                p.insert("node".to_string(), Value::String(home.0.as_str().into()));
-                p.insert("last_seq".to_string(), Value::Int(req.predicted as i64));
-                p.insert(
-                    "auth_source".to_string(),
-                    Value::String(authorship_source_str(authorship.source).into()),
-                );
-                p.insert(
-                    "auth_authority".to_string(),
-                    Value::String(authorship_authority_str(authorship.authority).into()),
-                );
-                self.engine.write(
-                    &mut c,
-                    "MATCH (f:Fact {wiki_id: $wiki, fact_key: $key}) \
-                     SET f.value = $value, f.citations = $cites, f.updated_at = $now, \
-                         f.node_id = $node, f.last_seq = $last_seq, \
-                         f.auth_source = $auth_source, f.auth_authority = $auth_authority",
-                    p,
-                )?;
-                // **M4 (B2)** — the staleness/community propagation runs **inside**
-                // the mutation's transaction, not after the commit: a propagation
-                // fault rolls the whole update back instead of leaving a committed
-                // write whose response is refused. A re-home marks both the old
-                // and the new location.
-                self.propagate_fact_staleness_on(&mut c, &existing.document_id, &existing.node_id)?;
-                let mut locs = vec![loc_key(&existing.document_id, &existing.node_id)];
-                if home != existing.node_id {
-                    self.propagate_fact_staleness_on(&mut c, &existing.document_id, &home)?;
-                    locs.push(loc_key(&existing.document_id, &home));
-                }
-                self.mark_communities_stale_on(&mut c, &locs)?;
-                Ok(Fact {
-                    fact_key: fact_key.to_string(),
-                    value: request.value.clone(),
-                    document_id: existing.document_id,
-                    node_id: home,
-                    updated_at,
-                    citations: deduped.clone(),
-                    authorship: *authorship,
-                })
-            })();
-            match outcome {
-                Ok(updated) => updated,
-                Err(e) => {
-                    let _ = c.rollback();
-                    return Err(e);
-                }
+        let (updated, _) = match self.update_fact_tx(
+            &mut c,
+            wiki_id,
+            fact_key,
+            request,
+            authorship,
+            Some(req.clone()),
+            precondition,
+            None,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = c.rollback();
+                return Err(e);
             }
         };
-        self.write_change_on(&mut c, &req)?;
         let cut = self.trim_changes_on(&mut c, req.predicted)?;
         let bookmark = self.commit(&mut c)?;
         let seq = self.finish_change(&req, bookmark, cut)?;
@@ -6879,11 +7254,126 @@ impl RelateStore {
         Ok((updated, seq))
     }
 
+    /// C1 — the transaction-aware `updateFact` (the shared body of the changed
+    /// and plain paths): every read (wiki, current fact, `last_seq`, citations,
+    /// re-home target) runs on `c`, so a batch sees its own earlier writes.
+    /// `change = None` is the plain in-process path, whose stored `last_seq` is
+    /// the sentinel `0`.
+    #[allow(clippy::too_many_arguments)]
+    fn update_fact_tx(
+        &self,
+        c: &mut relate::Connection,
+        wiki_id: &WikiId,
+        fact_key: &str,
+        request: &UpdateFactRequest,
+        authorship: &Authorship,
+        mut change: Option<ChangeReq>,
+        precondition: Option<u64>,
+        pre_batch_last_seq: Option<Option<u64>>,
+    ) -> SpikeResult<(Fact, u64)> {
+        self.require_wiki_on(c, wiki_id)?;
+        // **L1 (B2)** — `0` is the lib-only-write sentinel, never a wire token.
+        // Refusing it here keeps the in-process and wire paths identical.
+        if precondition == Some(0) {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "precondition must be a positive commit token".into(),
+            )));
+        }
+        let deduped = self.validate_fact_update_on(c, request)?;
+        let existing = self.get_fact_on(c, wiki_id, fact_key)?;
+        // **M1 (C4b)** — a batch passes the pre-batch snapshot; a single write
+        // reads the live stored value (the pre-batch state of its one op).
+        let stored = match pre_batch_last_seq {
+            Some(snapshot) => snapshot,
+            None => self.fact_last_seq_on(c, wiki_id, fact_key)?,
+        };
+        if let Some(presented) = precondition {
+            if Some(presented) != stored {
+                // C4: the stale token is the conflict; nothing is written.
+                return Err(SpikeError::Store(StoreError::ConflictError));
+            }
+        }
+        // **A3 (B2)** — re-point the home *inside the fact's existing home
+        // document*; the document itself never moves.
+        let home = self.resolve_rehome_on(
+            c,
+            &existing.document_id,
+            request.node_id.as_ref(),
+            &existing.node_id,
+        )?;
+        // The register's non-decreasing rule: `max(now, previous)`.
+        let updated_at = std::cmp::max(now(), existing.updated_at.clone());
+        let last_seq = change.as_ref().map(|r| r.predicted).unwrap_or(0);
+        let mut p = BTreeMap::new();
+        p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
+        p.insert(
+            "key".to_string(),
+            Value::String(fact_key.to_string().as_str().into()),
+        );
+        p.insert(
+            "value".to_string(),
+            Value::String(request.value.as_str().into()),
+        );
+        p.insert("cites".to_string(), citations_value(&deduped));
+        p.insert("now".to_string(), Value::String(updated_at.as_str().into()));
+        p.insert("node".to_string(), Value::String(home.0.as_str().into()));
+        p.insert("last_seq".to_string(), Value::Int(last_seq as i64));
+        p.insert(
+            "auth_source".to_string(),
+            Value::String(authorship_source_str(authorship.source).into()),
+        );
+        p.insert(
+            "auth_authority".to_string(),
+            Value::String(authorship_authority_str(authorship.authority).into()),
+        );
+        self.engine.write(
+            c,
+            "MATCH (f:Fact {wiki_id: $wiki, fact_key: $key}) \
+             SET f.value = $value, f.citations = $cites, f.updated_at = $now, \
+                 f.node_id = $node, f.last_seq = $last_seq, \
+                 f.auth_source = $auth_source, f.auth_authority = $auth_authority",
+            p,
+        )?;
+        // **M4 (B2)** — the staleness/community propagation runs **inside**
+        // the mutation's transaction, not after the commit: a propagation
+        // fault rolls the whole update back instead of leaving a committed
+        // write whose response is refused. A re-home marks both the old
+        // and the new location.
+        self.propagate_fact_staleness_on(c, &existing.document_id, &existing.node_id)?;
+        let mut locs = vec![loc_key(&existing.document_id, &existing.node_id)];
+        if home != existing.node_id {
+            self.propagate_fact_staleness_on(c, &existing.document_id, &home)?;
+            locs.push(loc_key(&existing.document_id, &home));
+        }
+        self.mark_communities_stale_on(c, &locs)?;
+        if let Some(r) = change.as_mut() {
+            r.spec.wiki_id = Some(wiki_id.0.clone());
+            r.spec.node_ids = vec![home.0.clone()];
+            self.write_change_on(c, r)?;
+        }
+        Ok((
+            Fact {
+                fact_key: fact_key.to_string(),
+                value: request.value.clone(),
+                document_id: existing.document_id,
+                node_id: home,
+                updated_at,
+                citations: deduped,
+                authorship: *authorship,
+            },
+            last_seq,
+        ))
+    }
+
     /// The register's C2 rules, shared by both update paths: a non-empty value, a
     /// non-empty citation list, every citation resolving. Returns the **deduped**
     /// citation array (**L9** — dedup before the one batched resolution).
-    fn validate_fact_update(
+    /// The register's C2 rules on the caller's connection: a non-empty value, a
+    /// non-empty citation list, every citation resolving. Returns the **deduped**
+    /// citation array (**L9** — dedup before the one batched resolution).
+    fn validate_fact_update_on(
         &self,
+        c: &mut relate::Connection,
         request: &UpdateFactRequest,
     ) -> SpikeResult<Vec<(DocumentId, NodeId)>> {
         if request.value.trim().is_empty() {
@@ -6896,7 +7386,7 @@ impl RelateStore {
                 "fact requires at least one citation".into(),
             )));
         }
-        self.resolve_citations(&request.citations)
+        self.resolve_citations_on(c, &request.citations)
     }
 
     fn try_update_fact(
@@ -6910,86 +7400,15 @@ impl RelateStore {
         // point (see `create_fact_inner`); `retry_on_conflict` re-acquires it on
         // each attempt, which is harmless because nothing nests it.
         let _guard = self.lock_fact_home();
-        self.require_wiki(wiki_id)?;
-        let deduped = self.validate_fact_update(request)?;
-        let existing = self.get_fact(wiki_id, fact_key)?;
-        // **A3 (B2)** — the same re-home rule on the plain path; the pre-read also
-        // catches an unknown fact before anything is written.
-        self.resolve_rehome(
-            &existing.document_id,
-            request.node_id.as_ref(),
-            &existing.node_id,
-        )?;
         let mut c = self.engine.connection()?;
         c.begin()?;
-        let updated = {
-            let outcome = (|| -> SpikeResult<Fact> {
-                let live = self.get_fact_on(&mut c, wiki_id, fact_key)?;
-                let home = self.resolve_rehome(
-                    &live.document_id,
-                    request.node_id.as_ref(),
-                    &live.node_id,
-                )?;
-                // The register's non-decreasing rule: `max(now, previous)`.
-                let updated_at = std::cmp::max(now(), live.updated_at.clone());
-                let mut p = BTreeMap::new();
-                p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
-                p.insert(
-                    "key".to_string(),
-                    Value::String(fact_key.to_string().as_str().into()),
-                );
-                p.insert(
-                    "value".to_string(),
-                    Value::String(request.value.as_str().into()),
-                );
-                p.insert("cites".to_string(), citations_value(&deduped));
-                p.insert("now".to_string(), Value::String(updated_at.as_str().into()));
-                p.insert("node".to_string(), Value::String(home.0.as_str().into()));
-                p.insert(
-                    "auth_source".to_string(),
-                    Value::String(authorship_source_str(authorship.source).into()),
-                );
-                p.insert(
-                    "auth_authority".to_string(),
-                    Value::String(authorship_authority_str(authorship.authority).into()),
-                );
-                // **ER-02 W3 (C4)** — the plain in-process path records **no**
-                // change row, so its recorded sequence resets to the sentinel
-                // `0`: an outstanding wire token can no longer match, and a
-                // precondition is never satisfied by a write the change feed
-                // cannot show.
-                self.engine.write(
-                    &mut c,
-                    "MATCH (f:Fact {wiki_id: $wiki, fact_key: $key}) \
-                     SET f.value = $value, f.citations = $cites, f.updated_at = $now, \
-                         f.node_id = $node, f.last_seq = 0, \
-                         f.auth_source = $auth_source, f.auth_authority = $auth_authority",
-                    p,
-                )?;
-                // **M4 (B2)** — propagation is inside the same transaction.
-                self.propagate_fact_staleness_on(&mut c, &live.document_id, &live.node_id)?;
-                let mut locs = vec![loc_key(&live.document_id, &live.node_id)];
-                if home != live.node_id {
-                    self.propagate_fact_staleness_on(&mut c, &live.document_id, &home)?;
-                    locs.push(loc_key(&live.document_id, &home));
-                }
-                self.mark_communities_stale_on(&mut c, &locs)?;
-                Ok(Fact {
-                    fact_key: fact_key.to_string(),
-                    value: request.value.clone(),
-                    document_id: live.document_id,
-                    node_id: home,
-                    updated_at,
-                    citations: deduped.clone(),
-                    authorship: *authorship,
-                })
-            })();
-            match outcome {
-                Ok(updated) => updated,
-                Err(e) => {
-                    let _ = c.rollback();
-                    return Err(e);
-                }
+        let (updated, _) = match self.update_fact_tx(
+            &mut c, wiki_id, fact_key, request, authorship, None, None, None,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = c.rollback();
+                return Err(e);
             }
         };
         let bookmark = self.commit(&mut c)?;
@@ -7090,7 +7509,47 @@ impl RelateStore {
         // can tell from the true one. Under the lock the scan sees only committed
         // states, so `DocumentInUse` is always true at the moment it is served.
         let _home_guard = self.lock_fact_home();
-        self.require_wiki(wiki_id)?;
+        let req = self.next_change_req(ChangeSpec {
+            kind: "delete_fact".to_string(),
+            wiki_id: Some(wiki_id.0.clone()),
+            node_ids: Vec::new(),
+            edge_ids: Vec::new(),
+        });
+        let mut c = self.engine.connection()?;
+        c.begin()?;
+        let (retired, _) = match self.delete_fact_tx(
+            &mut c,
+            wiki_id,
+            fact_key,
+            Some(req.clone()),
+            precondition,
+            None,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = c.rollback();
+                return Err(e);
+            }
+        };
+        let cut = self.trim_changes_on(&mut c, req.predicted)?;
+        let bookmark = self.commit(&mut c)?;
+        let seq = self.finish_change(&req, bookmark, cut)?;
+        Ok((retired, seq))
+    }
+
+    /// C1 — the transaction-aware `deleteFact` (the body without the lock and
+    /// commit). The retired projection is read on `c`, so a batch can retire a
+    /// fact an earlier op created.
+    fn delete_fact_tx(
+        &self,
+        c: &mut relate::Connection,
+        wiki_id: &WikiId,
+        fact_key: &str,
+        mut change: Option<ChangeReq>,
+        precondition: Option<u64>,
+        pre_batch_last_seq: Option<Option<u64>>,
+    ) -> SpikeResult<(Fact, u64)> {
+        self.require_wiki_on(c, wiki_id)?;
         if fact_key.trim().is_empty() {
             return Err(SpikeError::Store(StoreError::ValidationError(
                 "fact key must be non-empty".into(),
@@ -7103,52 +7562,1238 @@ impl RelateStore {
                 "precondition must be a positive commit token".into(),
             )));
         }
-        // The retired home node names the change row, so the fact is read before
-        // the row is numbered; the transaction re-reads it (a concurrent delete is
-        // the transaction's `DocumentNotFound`).
-        let existing = self.get_fact(wiki_id, fact_key)?;
-        let req = self.next_change_req(ChangeSpec {
-            kind: "delete_fact".to_string(),
-            wiki_id: Some(wiki_id.0.clone()),
-            node_ids: vec![existing.node_id.0.clone()],
-            edge_ids: Vec::new(),
-        });
-        let mut c = self.engine.connection()?;
-        c.begin()?;
-        let outcome = (|| -> SpikeResult<()> {
-            let live = self.get_fact_on(&mut c, wiki_id, fact_key)?;
-            let stored = self.fact_last_seq_on(&mut c, wiki_id, fact_key)?;
-            if let Some(presented) = precondition {
-                if Some(presented) != stored {
-                    return Err(SpikeError::Store(StoreError::ConflictError));
+        let live = self.get_fact_on(c, wiki_id, fact_key)?;
+        // **M1 (C4b)** — the batch passes the pre-batch snapshot.
+        let stored = match pre_batch_last_seq {
+            Some(snapshot) => snapshot,
+            None => self.fact_last_seq_on(c, wiki_id, fact_key)?,
+        };
+        if let Some(presented) = precondition {
+            if Some(presented) != stored {
+                return Err(SpikeError::Store(StoreError::ConflictError));
+            }
+        }
+        self.mark_fact_references_broken_on(c, &live.document_id, &live.node_id)?;
+        let mut p = BTreeMap::new();
+        p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
+        p.insert(
+            "key".to_string(),
+            Value::String(fact_key.to_string().as_str().into()),
+        );
+        self.engine.write(
+            c,
+            "MATCH (f:Fact {wiki_id: $wiki, fact_key: $key}) DELETE f",
+            p,
+        )?;
+        // **M4 (B2)** — §4.4.1a's community staleness is part of the delete's
+        // transaction, not a post-commit fallible step.
+        self.mark_communities_stale_on(c, &[loc_key(&live.document_id, &live.node_id)])?;
+        if let Some(r) = change.as_mut() {
+            r.spec.wiki_id = Some(wiki_id.0.clone());
+            r.spec.node_ids = vec![live.node_id.0.clone()];
+            self.write_change_on(c, r)?;
+        }
+        let seq = change.as_ref().map(|r| r.predicted).unwrap_or(0);
+        Ok((live, seq))
+    }
+
+    // ------------------------------------------------------------------
+    // C4 — the fiat approval (the attestation document + the re-point)
+    // ------------------------------------------------------------------
+
+    /// **C4 — `approveFact`** (`docs/specs/commit-batched-writes-review.md` §12
+    /// decision 2): materialize the attestation document and re-point the fact's
+    /// invalidated coordinate to it, all on the batch's shared transaction.
+    ///
+    /// The order is the recorded one: the **attestation document** (`:Doc` +
+    /// a minimal valid graph — one `doc-head`, one `doc-end`, one content node
+    /// whose value is the reason) is created in the fact's wiki first, then the
+    /// fact's `update_fact` row re-points the coordinate. Two rows are written in
+    /// the batch transaction, mirroring §12.1: the `create_document` row (the
+    /// attestation's creation; its graph is written as part of that creation and
+    /// takes no separate `update_document` row) and the `update_fact` row (the
+    /// re-point). The op's returned token is the **fact row's** seq — the row a
+    /// consumer chains its next precondition on.
+    ///
+    /// **Preconditions (structural, inside the transaction):** the fact exists;
+    /// `reason` is non-empty; the named coordinate is **invalid at this op's
+    /// point in the batch** (a home document that is gone or a home node that no
+    /// longer resolves; a named citation that is one of the fact's citations and
+    /// no longer resolves). A coordinate that still resolves is
+    /// `validation_error` — a fiat attestation is for an invalidated coordinate,
+    /// never a silent substitution for a real re-point/retire (§3 item 4).
+    ///
+    /// **No policy check:** the caller/authorship are **recorded** (the document's
+    /// `author` is the caller) and never arbitrated — who may approve is the
+    /// shell's rule (A1). **No revocation:** a later re-point/approval supersedes
+    /// this coordinate; the document stays as the audit record.
+    #[allow(clippy::too_many_arguments)]
+    fn approve_fact_tx(
+        &self,
+        c: &mut relate::Connection,
+        wiki_id: &WikiId,
+        fact_key: &str,
+        reason: &str,
+        caller: &str,
+        authorship: &Authorship,
+        replaces: &AttestationTarget,
+        create_change: Option<ChangeReq>,
+        update_change: Option<ChangeReq>,
+    ) -> SpikeResult<(Fact, Attestation)> {
+        self.require_wiki_on(c, wiki_id)?;
+        if reason.trim().is_empty() {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "an attestation requires a non-empty reason".into(),
+            )));
+        }
+        let existing = self.get_fact_on(c, wiki_id, fact_key)?;
+        // The named coordinate must be invalid at this point in the batch.
+        match replaces {
+            AttestationTarget::Home => {
+                let home_doc_exists = self.doc_wiki_on(c, &existing.document_id)?.is_some();
+                // The derived `fact-<key>` home is a legal synthetic coordinate
+                // (the C2 validator's rule), so it counts as resolved even though
+                // no `:N` row carries it; a missing home document is invalid.
+                let derived = existing.node_id.0 == format!("fact-{fact_key}");
+                let home_resolves = home_doc_exists
+                    && (derived
+                        || self.node_exists_on(c, &existing.document_id, &existing.node_id)?);
+                if home_resolves {
+                    return Err(SpikeError::Store(StoreError::ValidationError(
+                        "the fact's home still resolves: a fiat approval is only for an \
+                         invalidated coordinate (use updateFact to re-point a live one)"
+                            .into(),
+                    )));
                 }
             }
-            self.mark_fact_references_broken_on(&mut c, &live.document_id, &live.node_id)?;
-            let mut p = BTreeMap::new();
-            p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
-            p.insert(
-                "key".to_string(),
-                Value::String(fact_key.to_string().as_str().into()),
-            );
-            self.engine.write(
-                &mut c,
-                "MATCH (f:Fact {wiki_id: $wiki, fact_key: $key}) DELETE f",
-                p,
-            )?;
-            // **M4 (B2)** — §4.4.1a's community staleness is part of the delete's
-            // transaction, not a post-commit fallible step.
-            self.mark_communities_stale_on(&mut c, &[loc_key(&live.document_id, &live.node_id)])?;
-            Ok(())
-        })();
-        if let Err(e) = outcome {
-            let _ = c.rollback();
-            return Err(e);
+            AttestationTarget::Citation {
+                document_id,
+                node_id,
+            } => {
+                if !existing
+                    .citations
+                    .iter()
+                    .any(|(doc, node)| doc == document_id && node == node_id)
+                {
+                    return Err(SpikeError::Store(StoreError::ValidationError(
+                        "the named citation is not one of the fact's citations".into(),
+                    )));
+                }
+                if self.node_exists_on(c, document_id, node_id)? {
+                    return Err(SpikeError::Store(StoreError::ValidationError(
+                        "the named citation still resolves: a fiat approval is only for an \
+                         invalidated coordinate (use updateFact to re-point a live one)"
+                            .into(),
+                    )));
+                }
+            }
         }
-        self.write_change_on(&mut c, &req)?;
-        let cut = self.trim_changes_on(&mut c, req.predicted)?;
-        let bookmark = self.commit(&mut c)?;
-        let seq = self.finish_change(&req, bookmark, cut)?;
-        Ok((existing, seq))
+
+        // **C4b (M3)** — the coordinate this approval replaces: the old home for
+        // the home form, or the named citation. Stored on the record so the old
+        // pair stays recoverable after its document/node is gone.
+        let replaced_pair = match replaces {
+            AttestationTarget::Home => (existing.document_id.clone(), existing.node_id.clone()),
+            AttestationTarget::Citation {
+                document_id,
+                node_id,
+            } => (document_id.clone(), node_id.clone()),
+        };
+
+        // 1. The attestation document: a real `:Doc` in the fact's wiki whose
+        //    title names the fact + the reason, authored by the caller.
+        let title = attestation_title(fact_key, reason);
+        let (doc, _) = self.create_document_tx(
+            c,
+            wiki_id,
+            &title,
+            &[
+                ATTESTATION_TAG.to_string(),
+                ATTESTATION_ASSERTION_TAG.to_string(),
+            ],
+            Some(caller),
+            create_change,
+        )?;
+        // 2. Its minimal valid graph: the one content node holds the reason (the
+        //    attestation itself); the doc-head/doc-end pair makes it a document.
+        let att_node = NodeId(ATTESTATION_NODE_ID.to_string());
+        let graph = Graph {
+            nodes: vec![Node {
+                document_id: doc.document_id.clone(),
+                node_id: att_node.clone(),
+                kind: NodeKind::Content,
+                value: Some(reason.to_string()),
+                fact_key: None,
+                target: None,
+            }],
+            edges: vec![
+                Edge {
+                    source: (doc.document_id.clone(), NodeId("ROOT".to_string())),
+                    target: (doc.document_id.clone(), att_node.clone()),
+                    kind: EdgeKind::DocHead,
+                    state: None,
+                    cross_wiki: false,
+                    relation_type: None,
+                },
+                Edge {
+                    source: (doc.document_id.clone(), att_node.clone()),
+                    target: (doc.document_id.clone(), NodeId("END".to_string())),
+                    kind: EdgeKind::DocEnd,
+                    state: None,
+                    cross_wiki: false,
+                    relation_type: None,
+                },
+            ],
+        };
+        // The fresh document is at revision 0; its graph is the create's own
+        // content, so it takes no separate `update_document` row (§12.1's two
+        // rows: `create_document` + `update_fact`).
+        self.update_document_tx(
+            c,
+            &doc.document_id,
+            &graph,
+            &[],
+            0,
+            None,
+            None,
+            None,
+            true,
+            false,
+        )?;
+        // **C4b (H1/M2/M3)** — the binding and the audit record are written on
+        // the attestation `:Doc` itself. Only this function writes them, so a
+        // caller cannot manufacture a binding through the ordinary document
+        // routes. The stored `authorship`/`caller` are the approval's own; the
+        // `prior` pair is the replaced row's provenance.
+        let mut pd = BTreeMap::new();
+        pd.insert(
+            "doc".to_string(),
+            Value::String(doc.document_id.0.as_str().into()),
+        );
+        pd.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
+        pd.insert(
+            "key".to_string(),
+            Value::String(fact_key.to_string().as_str().into()),
+        );
+        pd.insert(
+            "caller".to_string(),
+            Value::String(caller.to_string().as_str().into()),
+        );
+        pd.insert(
+            "asrc".to_string(),
+            Value::String(authorship_source_str(authorship.source).into()),
+        );
+        pd.insert(
+            "aauth".to_string(),
+            Value::String(authorship_authority_str(authorship.authority).into()),
+        );
+        pd.insert(
+            "rd".to_string(),
+            Value::String(replaced_pair.0 .0.as_str().into()),
+        );
+        pd.insert(
+            "rn".to_string(),
+            Value::String(replaced_pair.1 .0.as_str().into()),
+        );
+        pd.insert(
+            "ps".to_string(),
+            Value::String(authorship_source_str(existing.authorship.source).into()),
+        );
+        pd.insert(
+            "pa".to_string(),
+            Value::String(authorship_authority_str(existing.authorship.authority).into()),
+        );
+        pd.insert(
+            "reason".to_string(),
+            Value::String(reason.to_string().as_str().into()),
+        );
+        self.engine.write(
+            c,
+            "MATCH (d:Doc {doc_id: $doc}) \
+             SET d.attests_wiki = $wiki, d.attests_fact = $key, d.attests_caller = $caller, \
+                 d.attests_authorship_source = $asrc, d.attests_authorship_authority = $aauth, \
+                 d.attests_replaced_document = $rd, d.attests_replaced_node = $rn, \
+                 d.attests_prior_source = $ps, d.attests_prior_authority = $pa, \
+                 d.attests_reason = $reason",
+            pd,
+        )?;
+        let attestation = Attestation {
+            document_id: doc.document_id.clone(),
+            node_id: att_node.clone(),
+            reason: reason.to_string(),
+            at: doc.created_at.clone(),
+            wiki_id: wiki_id.clone(),
+            fact_key: fact_key.to_string(),
+            caller: caller.to_string(),
+            authorship: *authorship,
+            replaced: Some(AttestationCoordinate {
+                document_id: replaced_pair.0.clone(),
+                node_id: replaced_pair.1.clone(),
+            }),
+        };
+
+        // 3. The re-point. The home target replaces the home *and* every citation
+        //    that no longer resolves at this point (the home's document may have
+        //    vanished with them); the citation target replaces exactly the named
+        //    pair and keeps the home.
+        let resolved = self.resolved_citation_keys_on(c, &existing.citations)?;
+        let (home, citations) = match replaces {
+            AttestationTarget::Home => {
+                let citations: Vec<(DocumentId, NodeId)> = existing
+                    .citations
+                    .iter()
+                    .map(|(document_id, node_id)| {
+                        if resolved.contains(&loc_key(document_id, node_id)) {
+                            (document_id.clone(), node_id.clone())
+                        } else {
+                            (attestation.document_id.clone(), att_node.clone())
+                        }
+                    })
+                    .collect();
+                (
+                    (attestation.document_id.clone(), att_node.clone()),
+                    dedup(&citations),
+                )
+            }
+            AttestationTarget::Citation {
+                document_id,
+                node_id,
+            } => {
+                let citations: Vec<(DocumentId, NodeId)> = existing
+                    .citations
+                    .iter()
+                    .map(|(doc, node)| {
+                        if doc == document_id && node == node_id {
+                            (attestation.document_id.clone(), att_node.clone())
+                        } else {
+                            (doc.clone(), node.clone())
+                        }
+                    })
+                    .collect();
+                (
+                    (existing.document_id.clone(), existing.node_id.clone()),
+                    dedup(&citations),
+                )
+            }
+        };
+        // The register's non-decreasing rule (`updateFact`'s own).
+        let updated_at = std::cmp::max(now(), existing.updated_at.clone());
+        let last_seq = update_change.as_ref().map(|r| r.predicted).unwrap_or(0);
+        let mut p = BTreeMap::new();
+        p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
+        p.insert(
+            "key".to_string(),
+            Value::String(fact_key.to_string().as_str().into()),
+        );
+        p.insert(
+            "value".to_string(),
+            Value::String(existing.value.as_str().into()),
+        );
+        p.insert("cites".to_string(), citations_value(&citations));
+        p.insert("now".to_string(), Value::String(updated_at.as_str().into()));
+        p.insert("doc".to_string(), Value::String(home.0 .0.as_str().into()));
+        p.insert("node".to_string(), Value::String(home.1 .0.as_str().into()));
+        p.insert("last_seq".to_string(), Value::Int(last_seq as i64));
+        p.insert(
+            "auth_source".to_string(),
+            Value::String(authorship_source_str(authorship.source).into()),
+        );
+        p.insert(
+            "auth_authority".to_string(),
+            Value::String(authorship_authority_str(authorship.authority).into()),
+        );
+        self.engine.write(
+            c,
+            "MATCH (f:Fact {wiki_id: $wiki, fact_key: $key}) \
+             SET f.value = $value, f.citations = $cites, f.updated_at = $now, \
+                 f.document_id = $doc, f.node_id = $node, f.last_seq = $last_seq, \
+                 f.auth_source = $auth_source, f.auth_authority = $auth_authority",
+            p,
+        )?;
+        // The staleness/community propagation runs in the same transaction (M4).
+        // **C4b (L6)** — the citation form touches only the replaced citation:
+        // the home did not move, so it is neither staled nor propagated. The
+        // home form marks the old home and the new attestation coordinate.
+        let locs = match replaces {
+            AttestationTarget::Home => {
+                self.propagate_fact_staleness_on(c, &existing.document_id, &existing.node_id)?;
+                let mut locs = vec![loc_key(&existing.document_id, &existing.node_id)];
+                if home.0 != existing.document_id || home.1 != existing.node_id {
+                    self.propagate_fact_staleness_on(c, &home.0, &home.1)?;
+                    locs.push(loc_key(&home.0, &home.1));
+                }
+                locs
+            }
+            AttestationTarget::Citation { .. } => {
+                self.propagate_fact_staleness_on(c, &replaced_pair.0, &replaced_pair.1)?;
+                vec![loc_key(&replaced_pair.0, &replaced_pair.1)]
+            }
+        };
+        self.mark_communities_stale_on(c, &locs)?;
+        let mut update_change = update_change;
+        if let Some(r) = update_change.as_mut() {
+            r.spec.wiki_id = Some(wiki_id.0.clone());
+            r.spec.node_ids = vec![home.1 .0.clone()];
+            self.write_change_on(c, r)?;
+        }
+        Ok((
+            Fact {
+                fact_key: fact_key.to_string(),
+                value: existing.value,
+                document_id: home.0,
+                node_id: home.1,
+                updated_at,
+                citations,
+                authorship: *authorship,
+            },
+            attestation,
+        ))
+    }
+
+    /// **C4 / C4b (H1/L9)** — the attestation records at the given coordinates:
+    /// the read projection's one batched lookup.
+    ///
+    /// A coordinate is an attestation **iff its document carries the approval's
+    /// binding** — `attests_wiki` + `attests_fact`, written only by
+    /// [`Self::approve_fact_tx`] — and its node resolves there. The `attestation`
+    /// tag is cosmetic: a caller-created document carrying it is **not** an
+    /// attestation. The record's reason/`at`/caller/authorship/replaced pair come
+    /// from the document's stored fields (the node value is the fallback reason),
+    /// so a later fact-row write cannot rewrite the record.
+    ///
+    /// The first lookup (the document rows) is **always-on** for a non-empty
+    /// candidate set; the second (the node values) runs only when at least one
+    /// document is bound. A coordinate whose document/binding/node is absent is
+    /// simply not in the map (a normal fact coordinate), never a refusal.
+    pub fn attestations_at(
+        &self,
+        coordinates: &[(DocumentId, NodeId)],
+    ) -> SpikeResult<HashMap<(DocumentId, NodeId), Attestation>> {
+        if coordinates.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut c = self.engine.connection()?;
+        self.attestations_at_on(&mut c, coordinates)
+    }
+
+    /// [`Self::attestations_at`] on the caller's connection (an open batch
+    /// transaction sees the attestation its own op created).
+    fn attestations_at_on(
+        &self,
+        c: &mut relate::Connection,
+        coordinates: &[(DocumentId, NodeId)],
+    ) -> SpikeResult<HashMap<(DocumentId, NodeId), Attestation>> {
+        struct Bound {
+            created: String,
+            wiki: String,
+            fact: String,
+            caller: String,
+            source: String,
+            authority: String,
+            replaced_document: Option<String>,
+            replaced_node: Option<String>,
+            reason: Option<String>,
+        }
+
+        let docs: Vec<Value> = coordinates
+            .iter()
+            .map(|(document_id, _)| document_id.0.clone())
+            .collect::<BTreeSet<String>>()
+            .into_iter()
+            .map(|document_id| Value::String(document_id.as_str().into()))
+            .collect();
+        let mut p = BTreeMap::new();
+        p.insert("docs".to_string(), Value::List(docs.into()));
+        let r = self.engine.write(
+            c,
+            "MATCH (d:Doc) WHERE d.doc_id IN $docs \
+             RETURN d.doc_id AS doc, d.created_at AS created, \
+                    d.attests_wiki AS wiki, d.attests_fact AS fact, \
+                    d.attests_caller AS caller, d.attests_authorship_source AS asrc, \
+                    d.attests_authorship_authority AS aauth, \
+                    d.attests_replaced_document AS rd, d.attests_replaced_node AS rn, \
+                    d.attests_reason AS reason",
+            p,
+        )?;
+        let mut bound: HashMap<String, Bound> = HashMap::new();
+        for row in &r.rows {
+            let Some(doc) = as_str(&row[0]) else { continue };
+            // **The binding is the gate.** Tag-only documents are inert, and a
+            // binding without both halves is not an approval this pass wrote.
+            let (Some(wiki), Some(fact)) = (as_str(&row[2]), as_str(&row[3])) else {
+                continue;
+            };
+            bound.insert(
+                doc,
+                Bound {
+                    created: as_str(&row[1]).unwrap_or_default(),
+                    wiki,
+                    fact,
+                    caller: as_str(&row[4]).unwrap_or_default(),
+                    source: as_str(&row[5]).unwrap_or_default(),
+                    authority: as_str(&row[6]).unwrap_or_default(),
+                    replaced_document: as_str(&row[7]),
+                    replaced_node: as_str(&row[8]),
+                    reason: as_str(&row[9]),
+                },
+            );
+        }
+        if bound.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let wanted: HashMap<(String, String), (DocumentId, NodeId)> = coordinates
+            .iter()
+            .filter(|(document_id, _)| bound.contains_key(&document_id.0))
+            .map(|(document_id, node_id)| {
+                (
+                    (document_id.0.clone(), node_id.0.clone()),
+                    (document_id.clone(), node_id.clone()),
+                )
+            })
+            .collect();
+        let docs: Vec<Value> = bound
+            .keys()
+            .map(|doc| Value::String(doc.as_str().into()))
+            .collect();
+        let mut p = BTreeMap::new();
+        p.insert("docs".to_string(), Value::List(docs.into()));
+        let r = self.engine.write(
+            c,
+            "MATCH (n:N) WHERE n.doc_id IN $docs \
+             RETURN n.doc_id AS doc, n.node_id AS node, n.value AS value",
+            p,
+        )?;
+        let mut out = HashMap::new();
+        for row in &r.rows {
+            let (Some(doc), Some(node)) = (as_str(&row[0]), as_str(&row[1])) else {
+                continue;
+            };
+            let Some((document_id, node_id)) = wanted.get(&(doc.clone(), node)) else {
+                continue;
+            };
+            let Some(record) = bound.get(&doc) else {
+                continue;
+            };
+            let replaced = match (
+                record.replaced_document.clone(),
+                record.replaced_node.clone(),
+            ) {
+                (Some(document_id), Some(node_id)) => Some(AttestationCoordinate {
+                    document_id: DocumentId(document_id),
+                    node_id: NodeId(node_id),
+                }),
+                _ => None,
+            };
+            out.insert(
+                (document_id.clone(), node_id.clone()),
+                Attestation {
+                    document_id: document_id.clone(),
+                    node_id: node_id.clone(),
+                    reason: record
+                        .reason
+                        .clone()
+                        .or_else(|| as_str(&row[2]))
+                        .unwrap_or_default(),
+                    at: record.created.clone(),
+                    wiki_id: WikiId(record.wiki.clone()),
+                    fact_key: record.fact.clone(),
+                    caller: record.caller.clone(),
+                    authorship: Authorship {
+                        source: parse_authorship_source(&record.source),
+                        authority: parse_authorship_authority(&record.authority),
+                    },
+                    replaced,
+                },
+            );
+        }
+        Ok(out)
+    }
+
+    // ------------------------------------------------------------------
+    // C1/C2 — the ordered batch executor + the post-state validator
+    // ------------------------------------------------------------------
+
+    /// **C1** — commit an ordered batch of existing mutations in **one** relate
+    /// transaction, validating the **final** state once before the commit
+    /// (C2). Every op reuses its single-write per-op checks; the two pre-state
+    /// gates that refuse an otherwise-valid intermediate state (`DocumentInUse`
+    /// from the delete/rewrite fact scan) are deferred, and the annotation
+    /// cascade/prune still runs in the transaction.
+    ///
+    /// Locks are taken **once**, in the fixed order `change_lock →
+    /// fact_home_lock → ontology_lock`, and never re-acquired (no nesting).
+    /// Each op that records a `:Change` row today writes it in this same
+    /// transaction with a contiguous sequence; the returned [`BatchOutcome`]
+    /// carries that row's token (`0` for `assignOntologyInstance`, which records
+    /// no row). Any per-op failure or post-state violation rolls the single
+    /// transaction back and returns a [`BatchError`] naming the op (and the
+    /// violated invariant, for C2); nothing is applied.
+    ///
+    /// Approvals are C4's (`approveFact`); the wire route, the op/size limits
+    /// and the `dryRun` mode are C3's; `dryRun` is
+    /// [`RelateStore::validate_batch`]. **M1 (C4b):** every presented
+    /// `precondition` is compared against the fact's **pre-batch** `last_seq`,
+    /// snapshotted once before the first op.
+    pub fn apply_batch(&self, ops: &[BatchOp]) -> Result<Vec<BatchOutcome>, BatchError> {
+        self.apply_batch_mode(ops, false)
+    }
+
+    /// **C3** — the `dryRun` half of the same executor: take the one fixed lock
+    /// order, run every op and the C2 post-state pass **on the transaction**, then
+    /// **roll back**. Nothing is committed: no `:Change` row, no document/fact
+    /// mutation, no bookmark, no epoch/floor move and **no post-commit side
+    /// effect** (the lexical sidecar and the community-staleness flag are
+    /// skipped). The returned outcomes are the preview (a created document's id
+    /// is the id the commit *would* have used; it does not exist afterwards) and
+    /// their `token` fields are **zero** — a preview is never a chainable token
+    /// (C4b/L7).
+    ///
+    /// A refusal is the same [`BatchError`] the committed path returns, with
+    /// `applied == false` (there is no post-commit stage to fail here).
+    pub fn validate_batch(&self, ops: &[BatchOp]) -> Result<Vec<BatchOutcome>, BatchError> {
+        self.apply_batch_mode(ops, true)
+    }
+
+    /// The executor body shared by [`RelateStore::apply_batch`] (commit) and
+    /// [`RelateStore::validate_batch`] (`dry_run`, rollback after validation).
+    fn apply_batch_mode(
+        &self,
+        ops: &[BatchOp],
+        dry_run: bool,
+    ) -> Result<Vec<BatchOutcome>, BatchError> {
+        if ops.is_empty() {
+            return Ok(Vec::new());
+        }
+        // The one fixed lock order. Nothing inside the loop re-acquires any of
+        // these (the tx variants take no locks).
+        let _change_guard = self.change_lock.lock().unwrap();
+        let _home_guard = self.lock_fact_home();
+        let _ontology_guard = match self.ontology_lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+
+        let mut next_seq = self.change_epoch.load(std::sync::atomic::Ordering::Acquire);
+        let mut c = self
+            .engine
+            .connection()
+            .map_err(|error| BatchError::op(0, error))?;
+        if let Err(error) = c.begin() {
+            return Err(BatchError::op(0, SpikeError::Relate(error)));
+        }
+
+        // **M1 (C4b)** — snapshot every touched fact's `last_seq` **once**, at
+        // the pre-batch state, before the first op. A precondition is a
+        // statement about the state the caller saw, not about an intermediate
+        // row this same batch wrote. A fact created earlier in this batch has no
+        // pre-batch entry (and no row): a precondition naming it is a conflict.
+        let mut pre_batch_fact_seq: HashMap<(String, String), Option<u64>> = HashMap::new();
+        for (index, op) in ops.iter().enumerate() {
+            let (wiki_id, fact_key) = match op {
+                BatchOp::UpdateFact {
+                    wiki_id, fact_key, ..
+                }
+                | BatchOp::DeleteFact {
+                    wiki_id, fact_key, ..
+                } => (wiki_id, fact_key),
+                _ => continue,
+            };
+            let key = (wiki_id.0.clone(), fact_key.clone());
+            if pre_batch_fact_seq.contains_key(&key) {
+                continue;
+            }
+            match self.fact_last_seq_on(&mut c, wiki_id, fact_key) {
+                Ok(seq) => {
+                    pre_batch_fact_seq.insert(key, seq);
+                }
+                Err(error) => {
+                    let _ = c.rollback();
+                    return Err(BatchError::op(index, error));
+                }
+            }
+        }
+
+        let mut outcomes: Vec<BatchOutcome> = Vec::with_capacity(ops.len());
+        let mut effects: Vec<BatchPostEffect> = Vec::new();
+        let mut provenance = BatchProvenance::default();
+        let mut touched_ontology = false;
+        let mut last_req: Option<ChangeReq> = None;
+
+        for (index, op) in ops.iter().enumerate() {
+            provenance.last = index;
+            let step = self.apply_batch_op(
+                &mut c,
+                op,
+                index,
+                &mut next_seq,
+                &mut provenance,
+                &pre_batch_fact_seq,
+                &mut effects,
+                &mut touched_ontology,
+            );
+            match step {
+                Ok((result, change)) => {
+                    let token = change.as_ref().map(|r| r.predicted).unwrap_or(0);
+                    if change.is_some() {
+                        last_req = change;
+                    }
+                    outcomes.push(BatchOutcome { result, token });
+                }
+                Err(error) => {
+                    let _ = c.rollback();
+                    return Err(BatchError::op(index, error));
+                }
+            }
+        }
+
+        // C2 — one validation pass on the transaction's final state.
+        let violations = match self.validate_batch_state_on(&mut c, &provenance) {
+            Ok(violations) => violations,
+            Err(error) => {
+                let _ = c.rollback();
+                return Err(BatchError::post_state(
+                    provenance.last,
+                    "validation_scan",
+                    format!("the batch post-state validation could not run: {error}"),
+                ));
+            }
+        };
+        if let Some(violation) = violations.into_iter().next() {
+            let _ = c.rollback();
+            return Err(BatchError::post_state(
+                violation.op,
+                violation.invariant,
+                violation.detail,
+            ));
+        }
+
+        // C3 — `dryRun`: the transaction now holds the batch's whole effect and
+        // has passed the post-state pass; roll it back and return the preview.
+        // The one commit, the retention trim, the bookmark/epoch/floor moves and
+        // every post-commit side effect below are skipped.
+        if dry_run {
+            let _ = c.rollback();
+            // **C4b (L7)** — a preview is not a token: nothing committed, so
+            // every outcome's token is `0` (the wire's `dryRun` body carries no
+            // `commitTokens`/`cursor` at all).
+            let mut preview = outcomes;
+            for outcome in &mut preview {
+                outcome.token = 0;
+            }
+            return Ok(preview);
+        }
+
+        // The retention trim runs once, in the same transaction, after the last
+        // row is numbered (so the prediction cannot be moved out from under it).
+        let cut = match last_req.as_ref() {
+            Some(req) => match self.trim_changes_on(&mut c, req.predicted) {
+                Ok(cut) => cut,
+                Err(error) => {
+                    let _ = c.rollback();
+                    return Err(BatchError::op(provenance.last, error));
+                }
+            },
+            None => None,
+        };
+        let bookmark = match self.commit(&mut c) {
+            Ok(bookmark) => bookmark,
+            Err(error) => return Err(BatchError::op(provenance.last, error)),
+        };
+        self.engine.record_bookmark(bookmark);
+        if let Some(cut) = cut {
+            self.change_floor
+                .store(cut, std::sync::atomic::Ordering::Release);
+        }
+        if let Some(req) = last_req.as_ref() {
+            self.change_epoch
+                .store(req.predicted, std::sync::atomic::Ordering::Release);
+        }
+        if touched_ontology {
+            self.mark_ontology_dirty();
+        }
+
+        // Derived/annotation side effects, in op order, after the one commit.
+        // A failure here is reported with `applied == true`: the graph
+        // transaction already landed. **M4 (C4b):** the refusal names the
+        // **emitting op**, never this loop's flattened effect index (one op can
+        // contribute several effects).
+        let mut lexical_calls = 0usize;
+        for effect in effects {
+            let failed_op = effect.op();
+            let result = match effect {
+                BatchPostEffect::Lexical {
+                    wiki, doc, pairs, ..
+                } => {
+                    lexical_calls += 1;
+                    let fail_at = self
+                        .lexical_fail_at
+                        .load(std::sync::atomic::Ordering::Acquire);
+                    if fail_at != 0 && fail_at == lexical_calls {
+                        self.lexical_fail_at
+                            .store(0, std::sync::atomic::Ordering::Release);
+                        Err(SpikeError::Store(StoreError::ValidationError(
+                            "forced lexical side-effect failure".into(),
+                        )))
+                    } else {
+                        self.engine.replace_lexical_doc(&wiki, &doc, &pairs)
+                    }
+                }
+                BatchPostEffect::LexicalClear { doc, .. } => {
+                    self.engine.replace_lexical_doc("", &doc, &[])
+                }
+                BatchPostEffect::Communities { locs, .. } => self.mark_communities_stale(&locs),
+            };
+            if let Err(error) = result {
+                return Err(BatchError {
+                    failed_op,
+                    invariant: None,
+                    applied: true,
+                    error,
+                });
+            }
+        }
+        Ok(outcomes)
+    }
+
+    /// **C1** — execute one op on the batch's shared transaction. The change
+    /// request it returns is the row it wrote (if any); the caller collects its
+    /// token.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_batch_op(
+        &self,
+        c: &mut relate::Connection,
+        op: &BatchOp,
+        index: usize,
+        next_seq: &mut u64,
+        provenance: &mut BatchProvenance,
+        pre_batch_fact_seq: &HashMap<(String, String), Option<u64>>,
+        effects: &mut Vec<BatchPostEffect>,
+        touched_ontology: &mut bool,
+    ) -> SpikeResult<(BatchResult, Option<ChangeReq>)> {
+        let mut next_req = |kind: &str, spec: ChangeSpec| {
+            *next_seq += 1;
+            let mut spec = spec;
+            spec.kind = kind.to_string();
+            self.change_req_at(spec, *next_seq)
+        };
+        match op {
+            BatchOp::CreateDocument {
+                wiki_id,
+                title,
+                tags,
+                author,
+            } => {
+                let req = next_req(
+                    "create_document",
+                    ChangeSpec {
+                        kind: String::new(),
+                        wiki_id: Some(wiki_id.0.clone()),
+                        node_ids: Vec::new(),
+                        edge_ids: Vec::new(),
+                    },
+                );
+                let (doc, _) = self.create_document_tx(
+                    c,
+                    wiki_id,
+                    title,
+                    tags,
+                    author.as_deref(),
+                    Some(req.clone()),
+                )?;
+                provenance.doc.insert(doc.document_id.0.clone(), index);
+                Ok((BatchResult::Document(doc), Some(req)))
+            }
+            BatchOp::UpdateDocument {
+                document_id,
+                graph,
+                vectors,
+                base_revision,
+                title,
+                tags,
+            } => {
+                let req = next_req(
+                    "update_document",
+                    ChangeSpec {
+                        kind: String::new(),
+                        wiki_id: None,
+                        node_ids: graph.nodes.iter().map(|n| n.node_id.0.clone()).collect(),
+                        edge_ids: graph
+                            .edges
+                            .iter()
+                            .map(|edge| crate::EdgeIdRef::of(edge).encode())
+                            .collect(),
+                    },
+                );
+                let (doc, _) = self.update_document_tx(
+                    c,
+                    document_id,
+                    graph,
+                    vectors,
+                    *base_revision,
+                    title.as_deref(),
+                    tags.as_deref(),
+                    Some(req.clone()),
+                    true,
+                    true,
+                )?;
+                let doc_tags = doc.tags.join(" ");
+                let pairs = doc
+                    .graph
+                    .nodes
+                    .iter()
+                    .map(|node| {
+                        let value = node.value.clone().unwrap_or_default();
+                        (
+                            node.node_id.0.clone(),
+                            format!("{value} {} {doc_tags}", doc.title)
+                                .trim()
+                                .to_string(),
+                        )
+                    })
+                    .collect();
+                effects.push(BatchPostEffect::Lexical {
+                    op: index,
+                    wiki: doc.wiki_id.0.clone(),
+                    doc: doc.document_id.0.clone(),
+                    pairs,
+                });
+                effects.push(BatchPostEffect::Communities {
+                    op: index,
+                    locs: doc
+                        .graph
+                        .nodes
+                        .iter()
+                        .map(|node| loc_key(&doc.document_id, &node.node_id))
+                        .collect(),
+                });
+                provenance.doc.insert(doc.document_id.0.clone(), index);
+                *touched_ontology = true;
+                Ok((BatchResult::Document(doc), Some(req)))
+            }
+            BatchOp::DeleteDocument { document_id } => {
+                let req = next_req(
+                    "delete_document",
+                    ChangeSpec {
+                        kind: String::new(),
+                        wiki_id: None,
+                        node_ids: Vec::new(),
+                        edge_ids: Vec::new(),
+                    },
+                );
+                self.delete_document_tx(c, document_id, true, Some(req.clone()))?;
+                effects.push(BatchPostEffect::LexicalClear {
+                    op: index,
+                    doc: document_id.0.clone(),
+                });
+                provenance.doc.insert(document_id.0.clone(), index);
+                *touched_ontology = true;
+                Ok((BatchResult::DocumentDeleted(document_id.clone()), Some(req)))
+            }
+            BatchOp::CreateFact {
+                wiki_id,
+                document_id,
+                node_id,
+                fact_key,
+                value,
+                citations,
+                authorship,
+            } => {
+                let req = next_req(
+                    "create_fact",
+                    ChangeSpec {
+                        kind: String::new(),
+                        wiki_id: Some(wiki_id.0.clone()),
+                        node_ids: Vec::new(),
+                        edge_ids: Vec::new(),
+                    },
+                );
+                let (fact, _) = self.create_fact_tx(
+                    c,
+                    wiki_id,
+                    document_id,
+                    node_id.as_ref(),
+                    fact_key,
+                    value,
+                    citations,
+                    authorship,
+                    Some(req.clone()),
+                )?;
+                provenance
+                    .fact
+                    .insert((wiki_id.0.clone(), fact_key.clone()), index);
+                Ok((BatchResult::Fact(fact), Some(req)))
+            }
+            BatchOp::UpdateFact {
+                wiki_id,
+                fact_key,
+                request,
+                authorship,
+                precondition,
+            } => {
+                let req = next_req(
+                    "update_fact",
+                    ChangeSpec {
+                        kind: String::new(),
+                        wiki_id: Some(wiki_id.0.clone()),
+                        node_ids: Vec::new(),
+                        edge_ids: Vec::new(),
+                    },
+                );
+                let snapshot = pre_batch_fact_seq
+                    .get(&(wiki_id.0.clone(), fact_key.clone()))
+                    .copied();
+                let (fact, _) = self.update_fact_tx(
+                    c,
+                    wiki_id,
+                    fact_key,
+                    request,
+                    authorship,
+                    Some(req.clone()),
+                    *precondition,
+                    snapshot,
+                )?;
+                provenance
+                    .fact
+                    .insert((wiki_id.0.clone(), fact_key.clone()), index);
+                Ok((BatchResult::Fact(fact), Some(req)))
+            }
+            BatchOp::DeleteFact {
+                wiki_id,
+                fact_key,
+                precondition,
+            } => {
+                let req = next_req(
+                    "delete_fact",
+                    ChangeSpec {
+                        kind: String::new(),
+                        wiki_id: Some(wiki_id.0.clone()),
+                        node_ids: Vec::new(),
+                        edge_ids: Vec::new(),
+                    },
+                );
+                let snapshot = pre_batch_fact_seq
+                    .get(&(wiki_id.0.clone(), fact_key.clone()))
+                    .copied();
+                let (fact, _) = self.delete_fact_tx(
+                    c,
+                    wiki_id,
+                    fact_key,
+                    Some(req.clone()),
+                    *precondition,
+                    snapshot,
+                )?;
+                provenance
+                    .fact
+                    .insert((wiki_id.0.clone(), fact_key.clone()), index);
+                Ok((BatchResult::FactDeleted(fact), Some(req)))
+            }
+            BatchOp::AssignOntologyInstance {
+                entity,
+                type_name,
+                identity,
+                supplied,
+            } => {
+                let instance =
+                    self.assign_ontology_instance_tx(c, *entity, type_name, identity, supplied)?;
+                let key = match identity {
+                    OntologyIdentity::Node {
+                        document_id,
+                        node_id,
+                    } => format!("{document_id}/{node_id}"),
+                    OntologyIdentity::Relationship(edge) => edge.encode(),
+                };
+                provenance.annotation.insert(key, index);
+                *touched_ontology = true;
+                // The single write's token is relate's bookmark, not a journal
+                // entry; the batch reports `0` until C3 fixes the wire model.
+                Ok((BatchResult::OntologyInstance(instance), None))
+            }
+            BatchOp::ApproveFact {
+                wiki_id,
+                fact_key,
+                reason,
+                caller,
+                authorship,
+                replaces,
+            } => {
+                // §12.1's two rows, in order: the attestation's
+                // `create_document` row, then the fact's `update_fact` row. The
+                // op's token is the **fact row's** seq (the row a chained
+                // precondition uses); the attestation's row keeps its own.
+                let create_req = next_req(
+                    "create_document",
+                    ChangeSpec {
+                        kind: String::new(),
+                        wiki_id: Some(wiki_id.0.clone()),
+                        node_ids: Vec::new(),
+                        edge_ids: Vec::new(),
+                    },
+                );
+                let update_req = next_req(
+                    "update_fact",
+                    ChangeSpec {
+                        kind: String::new(),
+                        wiki_id: Some(wiki_id.0.clone()),
+                        node_ids: Vec::new(),
+                        edge_ids: Vec::new(),
+                    },
+                );
+                let (fact, attestation) = self.approve_fact_tx(
+                    c,
+                    wiki_id,
+                    fact_key,
+                    reason,
+                    caller,
+                    authorship,
+                    replaces,
+                    Some(create_req.clone()),
+                    Some(update_req.clone()),
+                )?;
+                // The attestation document's derived/annotation side effects,
+                // in op order with the rest (a document write's own pair). The
+                // indexed text is the node value + the document's title + its
+                // tags — exactly the shape `rebuild_lexical` indexes.
+                let tags = [ATTESTATION_TAG, ATTESTATION_ASSERTION_TAG].join(" ");
+                let pairs = vec![(
+                    attestation.node_id.0.clone(),
+                    format!(
+                        "{reason} {title} {tags}",
+                        title = attestation_title(fact_key, reason),
+                    )
+                    .trim()
+                    .to_string(),
+                )];
+                effects.push(BatchPostEffect::Lexical {
+                    op: index,
+                    wiki: wiki_id.0.clone(),
+                    doc: attestation.document_id.0.clone(),
+                    pairs,
+                });
+                effects.push(BatchPostEffect::Communities {
+                    op: index,
+                    locs: vec![loc_key(&attestation.document_id, &attestation.node_id)],
+                });
+                provenance
+                    .fact
+                    .insert((wiki_id.0.clone(), fact_key.clone()), index);
+                provenance
+                    .doc
+                    .insert(attestation.document_id.0.clone(), index);
+                *touched_ontology = true;
+                Ok((
+                    BatchResult::FactApproved { fact, attestation },
+                    Some(update_req),
+                ))
+            }
+        }
+    }
+
+    /// **C2** — validate the transaction's final state. The invariants:
+    ///
+    /// 1. every fact's home document exists and belongs to the fact's wiki;
+    /// 2. every fact's home is a live node — or the derived `fact-<key>`
+    ///    synthetic location the create path has always allowed;
+    /// 3. every citation resolves to a live `:N` row (the L9 predicate, the
+    ///    same one `createFact`/`updateFact` use);
+    /// 4. every annotation identity still exists (§6.4's identity predicate,
+    ///    reused with the batch transaction so its own writes are visible).
+    ///
+    /// Native constraints and the reserved sets are enforced by relate during
+    /// apply (the batch has no declaration/migration ops in v1). Reference
+    /// states are intentionally **not** blocking: a `link` may be `Broken` and
+    /// an `embed` `Stale`; the consistency report names them (spec §3.3).
+    fn validate_batch_state_on(
+        &self,
+        c: &mut relate::Connection,
+        provenance: &BatchProvenance,
+    ) -> SpikeResult<Vec<BatchViolation>> {
+        let mut violations = Vec::new();
+        let facts = self.engine.write(
+            c,
+            "MATCH (f:Fact) RETURN f.wiki_id AS wiki, f.fact_key AS key, \
+                    f.document_id AS doc, f.node_id AS node, f.citations AS cites",
+            BTreeMap::new(),
+        )?;
+        for row in &facts.rows {
+            let wiki = as_str(&row[0]).unwrap_or_default();
+            let key = as_str(&row[1]).unwrap_or_default();
+            let document_id = DocumentId(as_str(&row[2]).unwrap_or_default());
+            let node_id = NodeId(as_str(&row[3]).unwrap_or_default());
+            let fact_op = provenance.fact.get(&(wiki.clone(), key.clone())).copied();
+            let op = fact_op
+                .or_else(|| provenance.doc.get(&document_id.0).copied())
+                .unwrap_or(provenance.last);
+
+            match self.doc_wiki_on(c, &document_id)? {
+                None => {
+                    violations.push(BatchViolation {
+                        op,
+                        invariant: "fact_home_document",
+                        detail: format!(
+                            "fact {wiki}/{key} is homed in document {} which does not exist",
+                            document_id.0
+                        ),
+                    });
+                    continue;
+                }
+                Some(home_wiki) if home_wiki != wiki => {
+                    violations.push(BatchViolation {
+                        op,
+                        invariant: "fact_home_wiki",
+                        detail: format!(
+                            "fact {wiki}/{key} is homed in document {} of wiki {home_wiki}",
+                            document_id.0
+                        ),
+                    });
+                    continue;
+                }
+                Some(_) => {}
+            }
+            // A presented home must still resolve; the derived `fact-<key>`
+            // location is the one synthetic home the create path allows.
+            if node_id.0 != format!("fact-{key}")
+                && !self.node_exists_on(c, &document_id, &node_id)?
+            {
+                violations.push(BatchViolation {
+                    op,
+                    invariant: "fact_home_node",
+                    detail: format!(
+                        "fact {wiki}/{key} is homed at {}/{} which does not exist",
+                        document_id.0, node_id.0
+                    ),
+                });
+                continue;
+            }
+            let citations = citations_from_value(&row[4]);
+            if let Some((cited_doc, cited_node)) =
+                self.first_unresolved_citation_on(c, &citations)?
+            {
+                let op = fact_op
+                    .or_else(|| provenance.doc.get(&cited_doc.0).copied())
+                    .unwrap_or(op);
+                violations.push(BatchViolation {
+                    op,
+                    invariant: "citation_resolves",
+                    detail: format!(
+                        "fact {wiki}/{key} cites {}/{} which does not resolve",
+                        cited_doc.0, cited_node.0
+                    ),
+                });
+            }
+        }
+
+        // The §6.4 scan is the one annotation-identity implementation (it also
+        // reports undeclared columns/required values, so the final state is
+        // fully valid). Run on the open transaction, not a fresh connection.
+        for detail in self.collect_ontology_validation_errors_on(c)? {
+            let op = provenance.attribute(&detail);
+            violations.push(BatchViolation {
+                op,
+                invariant: "annotation_identity",
+                detail,
+            });
+        }
+        Ok(violations)
     }
 
     /// **ER-02 W4 — decision 2 (mark broken).** Flip every committed edge that
@@ -10438,9 +12083,14 @@ impl RelateStore {
 
     fn require_wiki(&self, wiki_id: &WikiId) -> SpikeResult<()> {
         let mut c = self.engine.connection()?;
+        self.require_wiki_on(&mut c, wiki_id)
+    }
+
+    /// [`Self::require_wiki`] on the caller's connection.
+    fn require_wiki_on(&self, c: &mut relate::Connection, wiki_id: &WikiId) -> SpikeResult<()> {
         let mut p = BTreeMap::new();
         p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
-        let r = self.engine.write(&mut c, require_wiki_query(), p)?;
+        let r = self.engine.write(c, require_wiki_query(), p)?;
         if r.rows.is_empty() {
             return Err(SpikeError::Store(StoreError::WikiNotFound));
         }
@@ -10472,11 +12122,22 @@ impl RelateStore {
 
     fn node_exists(&self, doc: &DocumentId, node: &NodeId) -> SpikeResult<bool> {
         let mut c = self.engine.connection()?;
+        self.node_exists_on(&mut c, doc, node)
+    }
+
+    /// [`Self::node_exists`] on the caller's connection (an open batch
+    /// transaction sees nodes an earlier op created).
+    fn node_exists_on(
+        &self,
+        c: &mut relate::Connection,
+        doc: &DocumentId,
+        node: &NodeId,
+    ) -> SpikeResult<bool> {
         let mut p = BTreeMap::new();
         p.insert("doc".to_string(), Value::String(doc.0.as_str().into()));
         p.insert("node".to_string(), Value::String(node.0.as_str().into()));
         let r = self.engine.write(
-            &mut c,
+            c,
             "MATCH (n:N {doc_id: $doc, node_id: $node}) RETURN 1 AS ok",
             p,
         )?;
@@ -10520,17 +12181,28 @@ impl RelateStore {
     }
 
     fn target_is_live(&self, doc: &str, node: &str) -> SpikeResult<bool> {
+        let mut c = self.engine.connection()?;
+        self.target_is_live_on(&mut c, doc, node)
+    }
+
+    /// [`Self::target_is_live`] on the caller's connection (an open batch
+    /// transaction sees an earlier op's nodes and facts).
+    fn target_is_live_on(
+        &self,
+        c: &mut relate::Connection,
+        doc: &str,
+        node: &str,
+    ) -> SpikeResult<bool> {
         if doc.is_empty() || node.is_empty() {
             return Ok(false);
         }
-        let mut c = self.engine.connection()?;
         let mut p = BTreeMap::new();
         p.insert("td".to_string(), Value::String(doc.into()));
         p.insert("tn".to_string(), Value::String(node.into()));
         // A committed fact location is live even when the hosting graph carries
         // no such node (the landed `target_is_live` checks the fact map first).
         let fact = self.engine.write(
-            &mut c,
+            c,
             "MATCH (f:Fact {document_id: $td, node_id: $tn}) RETURN 1 AS live",
             p.clone(),
         )?;
@@ -10538,7 +12210,7 @@ impl RelateStore {
             return Ok(true);
         }
         let r = self.engine.write(
-            &mut c,
+            c,
             "MATCH (n:N {doc_id: $td, node_id: $tn}) MATCH (d:Doc {doc_id: $td}) \
              RETURN d.state AS state",
             p,
@@ -10551,11 +12223,21 @@ impl RelateStore {
 
     fn target_canonical(&self, doc: &str, node: &str) -> SpikeResult<Option<String>> {
         let mut c = self.engine.connection()?;
+        self.target_canonical_on(&mut c, doc, node)
+    }
+
+    /// [`Self::target_canonical`] on the caller's connection.
+    fn target_canonical_on(
+        &self,
+        c: &mut relate::Connection,
+        doc: &str,
+        node: &str,
+    ) -> SpikeResult<Option<String>> {
         let mut p = BTreeMap::new();
         p.insert("td".to_string(), Value::String(doc.into()));
         p.insert("tn".to_string(), Value::String(node.into()));
         let fact = self.engine.write(
-            &mut c,
+            c,
             "MATCH (f:Fact {document_id: $td, node_id: $tn}) RETURN f.value AS v",
             p.clone(),
         )?;
@@ -10563,7 +12245,7 @@ impl RelateStore {
             return Ok(as_str(&row[0]));
         }
         let r = self.engine.write(
-            &mut c,
+            c,
             "MATCH (n:N {doc_id: $td, node_id: $tn}) RETURN n.value AS v",
             p,
         )?;
@@ -10572,6 +12254,7 @@ impl RelateStore {
 
     fn derive_edge_state(
         &self,
+        c: &mut relate::Connection,
         edge: &Edge,
         self_doc: &DocumentId,
         nodes: &HashMap<NodeId, (Option<String>, NodeKind)>,
@@ -10594,8 +12277,8 @@ impl RelateStore {
             }
         } else {
             (
-                self.target_is_live(&edge.target.0 .0, &edge.target.1 .0)?,
-                self.target_canonical(&edge.target.0 .0, &edge.target.1 .0)?,
+                self.target_is_live_on(c, &edge.target.0 .0, &edge.target.1 .0)?,
+                self.target_canonical_on(c, &edge.target.0 .0, &edge.target.1 .0)?,
             )
         };
         let state = if is_embed {
@@ -10882,6 +12565,33 @@ fn fact_from_row(row: &[Value]) -> Fact {
             authority: parse_authorship_authority(&as_str(&row[7]).unwrap_or_default()),
         },
     }
+}
+
+/// **C4 / C4b (H1)** — the attestation document's marker tag. The tag is
+/// **cosmetic**: a coordinate is an attestation iff its document carries the
+/// approval's `attests_wiki`/`attests_fact` binding (written only by
+/// [`RelateStore::approve_fact_tx`]) and the node resolves there. A caller can
+/// create a document with this tag through the ordinary routes; it is inert.
+pub(crate) const ATTESTATION_TAG: &str = "attestation";
+
+/// **C4** — the second, cosmetic tag naming what the record is: an operator
+/// assertion by fiat, never a silently-healthy substitute for a real citation.
+pub(crate) const ATTESTATION_ASSERTION_TAG: &str = "operator-assertion";
+
+/// **C4** — the attestation content node's id inside its own document (unique
+/// per document; the document is per approval).
+pub(crate) const ATTESTATION_NODE_ID: &str = "attestation";
+
+/// The attestation document's title: the fact it attests and the operator's
+/// reason, capped at the document-title limit (200 chars) on a character
+/// boundary (a multi-byte reason is never split).
+fn attestation_title(fact_key: &str, reason: &str) -> String {
+    const MAX: usize = 200;
+    let prefix = format!("Attestation: {fact_key} - ");
+    let mut title: String = prefix.chars().take(MAX).collect();
+    let room = MAX.saturating_sub(title.chars().count());
+    title.extend(reason.chars().take(room));
+    title
 }
 
 fn authorship_source_str(s: AuthorshipSource) -> &'static str {

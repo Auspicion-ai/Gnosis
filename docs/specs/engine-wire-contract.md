@@ -2389,6 +2389,140 @@ payload.args   = { caller, wikiId, precondition? }
   in-memory pass), shared by create/update/proposal.
 *)***
 
+### 14.10 Appendix — the **commit-batched writes** surface (`POST /batch`, `C3`+`C4`, 2026-12-19)
+
+**Authority.** `docs/specs/commit-batched-writes-review.md` — **§3** (semantics),
+**§4** (the surface), **§5** (tokens / feed / preconditions), **§12** (the
+recorded decisions) — and the landed executor/validator (§8's `C1+C2` entry).
+This subsection is the consumer-facing half of the batch route. **Additive
+only:** it adds one route row (34), no §11 code, no `StoreError` variant, no
+`/changes` field, no `ENGINE_ENDPOINTS` row and no clause of §14.1–§14.9 moves.
+**Approvals (the `approveFact` op) are C4's** and are **not in C3's allowlist**;
+C4 (2026-12-19) appends them to the same route's allowlist (clauses 2/3/4/8
+below, amended by dated markers) — **no route, no code, no census row moves**.
+
+**The wire shape, stated once.**
+
+```
+POST /batch                                  (route_bijection() row 34, POST-only)
+{ schemaVersion: 1, idFormat: "opaque-string-v1",
+  payload: { operations: [ { method, args }, … ], atomic: true, dryRun?: bool } }
+
+→ 200 { results: [<per-op result>…], commitTokens: ["<seq>"…],
+        cursor: "<last seq>", valid: true }
+→ 200 { valid: true, results: [<per-op result>…] }                    (dryRun)
+→ 4xx/409 { failedOp: <index>, error: { code, message }, applied: false }
+```
+
+| # | clause | what the shell may rely on | cites |
+| --- | --- | --- | --- |
+| **1** | **THE ROUTE AND THE ENVELOPE** | `POST /batch` is the ordered, atomic batch surface (row **34**, appended after row 33). The payload is `{operations, atomic, dryRun?}`: `operations` is an **array** of `{method, args}`; `atomic` must be **`true` or absent** (`false` is **400 `validation_error`** — there is no non-atomic mode); `dryRun` is optional (default `false`) and a non-boolean value is **400 `invalid_envelope`**. A missing `operations`/`method`/`args`, a non-object op or an unknown/disallowed method is **400 at that op's index**. | `commit-batched-writes-review.md` §4, §12 decisions 1/6 |
+| **2** | **THE OP ALLOWLIST (v1, + C4)** | exactly **eight** methods, each with the **same args its single-write route takes**: `createDocument`, `updateDocument`, `deleteDocument` (the CRUD envelope args), `createFact`, `updateFact`, `deleteFact` (the fact args; `updateFact`/`deleteFact` carry `args.factKey`, because a batch has no path segment), `assignOntologyInstance` (the ontology instance args) and — **C4, appended** — `approveFact` (the fiat approval, its own args shape in clause 8; there is **no** approval route). Nothing else: no reads, no wiki ops, **no revocation op** and no ontology declarations/migrations. A later op may use an explicit id an earlier op created; there are no symbolic references. | `commit-batched-writes-review.md` §12 decisions 2/4; §14.8/§14.9 (the single-write args) |
+| **3** | **THE RESULTS** | `results[i]` is **the same body the corresponding single-write route returns**: a document body; `null` for `deleteDocument`; the E1 `FactView` for `createFact`/`updateFact`; the retired E1 `FactView` for `deleteFact`; the ontology instance body (`{identity, type, properties}`) for `assignOntologyInstance`; and — **C4** — the **approved fact's E1 `FactView` carrying the additive `attestation` block** for `approveFact` (clause 8). The executor commits every op in **one** relate transaction and validates the **final** state once, so an intermediate state a single write would refuse (a rewrite that removes a fact's home/citation, then re-points or retires it, or attests it) is legal iff the final state is valid. | `commit-batched-writes-review.md` §3, §7; §14.8 clause 2 (the fact projection) |
+| **4** | **TOKENS, CURSOR AND THE FEED** | `commitTokens[i]` is the decimal `seq` of that op's own `:Change` row (`token == row seq == the feed cursor`); a row-less op (`assignOntologyInstance`) returns **`"0"`**. **C4:** `approveFact` writes **two** rows in op order — the attestation's `create_document` row and the fact's `update_fact` row — and the op's token is the **fact row's** seq (the row whose `last_seq` a chained precondition uses); the `create_document` row keeps its own seq, framed by the feed. `cursor` is the batch's high-water mark — the **last row's** seq — and a batch that wrote no row leaves it at the prior cursor. `GET /changes?since=<prior>` then frames each op's row **in op order** with its own cursor; a cursor below the retained floor is the usual `resync_required`. The batch has **no token of its own**. | `commit-batched-writes-review.md` §5, §12.1 |
+| **5** | **PRECONDITIONS AND REFUSALS** | each op keeps its single-write preconditions (`updateFact`/`deleteFact` `precondition` vs the fact's `last_seq`; `updateDocument` `base_revision`), compared against the **pre-batch** state — every touched fact's `last_seq` is snapshotted once before the first op (**C4b/M1**), so a prior op in the same batch (including `approveFact`'s own `update_fact` row) cannot move the value a caller presented. A fact **created earlier in the same batch** has no pre-batch `last_seq`: a precondition naming it is **409 `conflict`** (the caller could not have observed a pre-batch token). A stale precondition fails the batch at its op with **409 `conflict`** and nothing applied. Any per-op failure or post-state violation is the failure shape at the op's index with the §11 status (400/404/409/503) and **no token**; `applied` is `false` (it is `true` only when the graph transaction landed and a post-commit side effect then failed, in which case `failedOp` is the **emitting op's** index, never the flattened effect index — C4b/M4). | `commit-batched-writes-review.md` §3, §5; §14.9 clause 4 |
+| **6** | **`dryRun` AND THE LIMITS** | `dryRun: true` runs the same executor and post-state pass, then **rolls back**: the response is `{valid: true, results}` with **no** `commitTokens`/`cursor`, and no row, document, fact, annotation, bookmark or feed frame persists (a preview `createDocument`/`approveFact` id does not exist afterwards; a preview approval approves nothing). **C4b/L7:** every previewed outcome's internal token is **zero** — a preview is never a chainable token. **C4b/L8:** the preview **body equals the committed body**; a re-pointed citation's `wiki_id` is the attestation document's wiki, never `null` merely because the preview document was rolled back. A refusal is the same failure shape with `applied:false`. A batch carries **at most 100 operations** and **at most 1 MiB** of request body; beyond either is **400 `validation_error`** naming the limit and the measured size. **The empty batch is the pinned no-op** (user decision, 2026-12-19 — Rule A, review §12.3): `operations: []` is a **valid** request answered `200 {results: [], commitTokens: [], cursor: <prior cursor>, valid: true}`, with nothing applied and no journal seq consumed; the shell must present it as "nothing was asked", not as a successful write. This is the **one** pinned minimum: zero. | `commit-batched-writes-review.md` §4, §12 decisions 5/6, §12.3 |
+| **7** | **THE TRANSPORT BOUNDARY** | the route requires the boot's Bearer token like every non-exempt row; a token-less request is the closed `401` (`code == "unauthenticated"`), not a §11 row and not a policy decision. Policy authorization (including **who may approve**, clause 8) stays shell-side. | §14.5 clauses 2/4–6; `commit-batched-writes-review.md` §3 item 4 |
+| **8** | **THE FIAT APPROVAL (`approveFact`, C4/C4b)** | `approveFact`'s args are `{caller, wikiId, factKey, reason, authorship, replaces?}`: `caller` and the A1 `authorship` are **required** (a missing/ill-formed one is **400 `invalid_envelope`** at the op's index), `reason` must be non-empty (**400 `validation_error`**), and `replaces` is **absent/`null`/`"home"`** (the default: the fact's home **and** every citation that no longer resolves at that op's point) or **exactly** `{citation: {documentId, nodeId}}` (one named citation; the home stays). **C4b/L10:** any mixed or extra-key shape (`{"citation": …, "home": true}`, an extra key inside `citation`, or `{"home": true}` alone) is **400 `invalid_envelope`** at the op's index, never a silent default. The named coordinate must be **invalid at that op's point** — a still-resolving home/citation is **400 `validation_error`**, and a pair that is not one of the fact's citations is the same refusal (a fiat attestation is for an invalidated coordinate, never a silent substitute for a real re-point/retire). The op materializes the **attestation document** in the fact's wiki (a real `:Doc`: title `Attestation: <factKey> - <reason>` capped at 200 chars on a character boundary, cosmetic tags `attestation`/`operator-assertion`, `author` = `caller`, one content node `attestation` holding the reason, a minimal doc-head/doc-end graph) and re-points the fact to it in the same transaction. **C4b/L4:** the document is **born at revision 0** — its graph is the creation's own content, so it takes no `update_document` row or revision bump (the two rows are `create_document` + `update_fact`). The record's **binding and audit fields** are written on the document by `approveFact` only: `attests_wiki` + `attests_fact` (the fact this record attests), `attests_caller`, `attests_authorship_source`/`_authority` (the approval's own provenance), `attests_replaced_document`/`_node` (the old coordinate), `attests_prior_source`/`_authority` (the replaced row's provenance) and `attests_reason`. **C4b/H1:** the tags are **not** the gate — a caller-created document carrying `attestation` is inert, and the read matches on the fact's own `(wiki, fact_key)` binding only. `result` is the approved fact's E1 view carrying `attestation: {document_id, node_id, reason, authorship, caller, at, replaced}` (the document id is the fact's new coordinate; `authorship`/`caller` are the **stored** approval values, never the live fact row's, C4b/M2; `replaced` is the old `{document_id, node_id}`, C4b/M3). The engine **records** the caller/authorship and enforces **no policy**; the shell decides who may approve. The read exposes the same block **iff this fact's coordinate was set by `approveFact` for this fact** (never merely "an attestation coordinate"); **a later re-point/approval supersedes** the coordinate (the block follows it; the old attestation document stays as the audit record — there is **no** revocation op). **C4b/L5:** the attestation document is an ordinary **deletable** document (the usual `DocumentInUse` gate still protects it while it is a live fact coordinate), so a delete can destroy a **superseded** audit record; a consumer that needs it must copy it. **A fiat approval does not satisfy a future `should have` requirement**: it clears the **hard** block and leaves the completeness signal pending (§12.2 — not implemented). | `commit-batched-writes-review.md` §12 decision 2, §12.1, §12.2 |
+
+**Count and census (as moved by C3):** `route_bijection()` 33 → **34**; live
+`router()` 30 → **31**; distinct paths 29 → **30**; non-exempt AUTH rows 32 →
+**33** (the batch row is a new request-encoding class of its own);
+`ENGINE_ENDPOINTS` **11** (unmoved); wire-code table **24** (unmoved);
+`StoreError` variants **24** (unmoved); A2's
+`OverrideMethod`/`OVERRIDE_ENDPOINTS` **4 / 4** (unmoved — the batch is not an
+A2 row and carries its own codec).
+
+**C4b (2026-12-19) moved no census row:** the batch allowlist stays **8**
+(`BATCH_METHODS`), and `route_bijection()` 34, live `router()` 31, distinct
+paths 30, non-exempt AUTH rows 33, `ENGINE_ENDPOINTS` 11, the §11 code table 24,
+`StoreError` variants 24 and the closed `kind` set 21 are all unmoved — the pass
+adds fields to the existing attestation document, not a route, method or kind.
+
+**C4's census move (2026-12-19):** the batch **allowlist 7 → 8** (`approveFact`);
+the closed `/changes` `kind` set stays **21** (the op reuses `create_document`
+and `update_fact`); `route_bijection()` **34**, live `router()` **31**, distinct
+paths **30**, non-exempt AUTH rows **33**, `ENGINE_ENDPOINTS` **11**, the §11
+code table **24** and `StoreError` variants **24** are all **unmoved** — there is
+no approval route, no revocation route and no should-have surface.
+
+**C5 (2026-12-19) — the wire/live battery; no clause moved.** Ten cells in
+`tests/batched_writes.rs` (target 39 ⇒ **49**) now pin the batch surface under
+concurrency and against the live server: one winner / the rest `409` on a
+same-fact precondition, a gap-free journal from the pre-round cursor, no false
+conflicts across facts, `failedOp` + no seq consumption on rollback, op-order
+feed framing (including `create_document` before `update_fact` inside
+`approveFact`), both auth refusals writing nothing, cross-wiki citations marked
+on the read while a mismatched `approveFact` `wikiId` is a fact-lookup `404
+not_found`, the 100-op / 1 MiB / allowlist / args-shape refusals, `dryRun` under
+load, and an end-to-end approval → chained supersession. **One open contract
+question was surfaced and is not decided here:** an empty `operations` array.
+Clause 1 defines `operations` as an array and clause 6 bounds it **above** at
+100; no clause requires a minimum, so the landed route answers `[]` with the
+batch no-op `200 {results:[], commitTokens:[], cursor:<prior>, valid:true}` and
+the C5 cell pins that. Whether a batch must carry at least one operation was
+left to the **user** as an open v1 shape decision — **and the user pinned Rule
+A on 2026-12-19 (DECIDED, below).**
+The battery was **mutation-tested** before being trusted: five temporary `src/`
+mutations (the batch locks, the rollback epoch, the `approveFact` effect order,
+the auth layer and `dryRun` purity) each made their cell red and were reverted,
+so the ten cells are not vacuous (review §8 C5).
+Census unmoved: allowlist **8**, route **34**, router **31**, paths **30**, AUTH
+**33**, `ENGINE_ENDPOINTS` **11**, code table **24**, `StoreError` **24**,
+kinds **21**.
+
+**C6 (2026-12-19) — the close-out; no clause moved.** The standalone consumer
+guide is **`docs/consumer-batch-guide.md`** (the shell-facing companion to this
+appendix); the canonical-contract ask is
+**`docs/specs/gnosis-batch-surface-ask.md`** (this repo's copied `gnosis.md` is
+**not** edited). The blind set `tests/blind_batch_greens.rs` is **27/27 green**
+and the executed property layer `tests/props_batch.rs` is **`P-BW-1`…`P-BW-5`**
+at caps **20/20/16/12/10 = Σ 78** (seed `0x0A17_0A17_0A17_5EED`). The blind
+writer's ambiguities are reconciled as follows, and **the text below is a
+clarification of the landed surface, not a new rule**: **(a)** an empty
+`operations` remains an **open user decision** (do not send one; §12.3 of the
+review); **(b)** a **blank** `reason` is 400 `validation_error` (clause 8),
+while an **absent** `reason` is a required-arg decode failure — the landed
+answer is **400 `invalid_envelope`** at the op's index; clause 8 does not name
+the absent case (open wording); **(c)** a **request-level** refusal (malformed
+envelope, a limit, a non-object `operations`) is the standard bare
+`{code,message}` shape with **no `failedOp`/`applied`**, while an **op-level**
+failure is the `{failedOp,error,applied}` shape of clause 5 — the asymmetry is
+real and open as contract wording; **(d)** a malformed op object is 400
+`invalid_envelope` at its index (clause 1); **(e)** preview equality (clause 6 /
+C4b/L8) is compared over **op effects** with the engine clock
+`updated_at`/`created_at`/`at` stripped, and a preview id is a would-be id,
+never a durable reference; **(f)** the block's exact key set and **(g)**
+`at == created_at` are those of clause 8 / `er-01-fact-read-surface-review.md`
+§14; **(h)** the two fact-read routes are **bin-served** (the lib dispatcher is
+an internal test seam, documented in `ontology-facts-blind-report.md` §2), not
+a router accident and not a defect. A fiat approval still does **not** satisfy a
+future `should have` requirement (clause 8; review §12.2).
+
+**Consumer guide (the approval's presentation, C4/C4b).** The shell may rely
+on: (a) `results[i].attestation` being **absent** on every unattested fact (the
+landed E1 bytes are unmoved) and **present iff this fact's coordinate was set by
+`approveFact` for this fact** — the document's `attests_wiki`/`attests_fact`
+binding matches the fact's own `(wiki, fact_key)`, so a caller-supplied tag and
+another fact's coordinate do not count (C4b/H1); (b) the block naming the
+**document id** so the shell can open the record (`GET /documents/:id`) and show
+the operator's reason, the timestamp and the `replaced` old coordinate (C4b/M3);
+(c) the block's `authorship` and `caller` being the **stored approval** values
+(C4b/M2) — never the live fact row's later writer — with the fact row's own
+`authorship` read from the normal E1 field; (d) the block
+disappearing/retargeting after a superseding `updateFact` or approval — the shell
+should treat the attestation as **a current coordinate, not a permanent flag**,
+and must never present it as completeness; (e) the batch response's
+`commitTokens[i]` being the fact row (chainable as the next `precondition`),
+while the attestation's own `create_document` row is available from the feed —
+note that this feed row's `node_ids` is **empty**, so it is **not correlatable
+by node**; use the block's `document_id` (C4b/L11); (f) the engine's
+**no-policy** stance: the shell's decision to allow the call is the authority,
+and the recording is the audit; (g) the attestation document being an ordinary
+**deletable** document (C4b/L5) — the `DocumentInUse` gate protects it only
+while it is a live fact coordinate — so a delete can destroy a **superseded**
+audit record; the shell must copy any record it needs to keep.
+
 ---
 
 ## 15. What the TestWriter derives (red-set readiness)

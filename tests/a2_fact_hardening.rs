@@ -928,9 +928,13 @@ fn concurrent_updates_same_precondition_one_winner_and_no_lost_update() {
         stored.node_id, winner.node_id,
         "the winner's home is stored"
     );
+    // The fact was created with the derived home (`fact-license`), so the
+    // `rehome` winner moves value and home together to BSD/`n2`, and the
+    // `keep_home` winner writes Apache while the home stays the unchanged
+    // derived location — never a mixed row.
     assert!(
         stored.value == "BSD" && stored.node_id == nid("n2")
-            || stored.value == "Apache" && stored.node_id == nid("n1"),
+            || stored.value == "Apache" && stored.node_id == nid("fact-license"),
         "value and home move together, never a mixed row"
     );
     assert_eq!(

@@ -319,9 +319,12 @@ const FACT_LIFECYCLE_ROWS: [(&str, &str); 2] = [
     ("POST /graph/facts/:fact_key/delete", "delete_fact_handler"),
 ];
 
+/// **C3 (2026-12-19):** the batch route's appended path (`route_bijection()` row 34).
+const BATCH_ROW: &str = "POST /batch";
+
 /// §2.3's arithmetic.
 const LANDED_ROWS: usize = 17;
-const IN_FORCE_ROWS: usize = 33;
+const IN_FORCE_ROWS: usize = 34;
 const ENGINE_ENDPOINT_ROWS: usize = 11;
 
 /// §3.3's token sets, in the §3.2 table's order.
@@ -680,7 +683,7 @@ fn scoped_test_files() -> Vec<PathBuf> {
     // falsifiability — a *second* such site appearing inside a pre-`A2` file still
     // fails it — is untouched. `AUTH` asserts the same two invariants in its own
     // register (`P-IM-44`'s route-table check, `P-TP-10`'s closed-set limb).
-    const EXCLUDED: [&str; 9] = [
+    const EXCLUDED: [&str; 10] = [
         "a2_override_routes_conformance.rs",
         "props_a2.rs",
         "blind_a2_override_routes_greens.rs",
@@ -721,6 +724,19 @@ fn scoped_test_files() -> Vec<PathBuf> {
         // `blind_p2_gnosis_server_greens.rs` and `blind_*`'s other targets predate
         // this unit and stay in scope.)
         "blind_ontology_facts_greens.rs",
+        // **C6 (commit-batched writes, 2026-12-19) — the batch blind target joins
+        // the exclusion by NAME, and the pinned `11 = 4 + 7` does NOT move.** The
+        // file is new (it does not exist on `main` or on the pre-`A2` corpus), so
+        // it is a post-`A2` file rather than a member of the set this census
+        // documents. Unregistered it contributes exactly ONE site — the class-1
+        // `rows.len(), 34` in `bb01_route_is_the_single_post_only_batch_row` (its
+        // `paths.len(), 30` line is not a census site: `paths` is not a receiver
+        // name and the line names no class) — and the sweep would read
+        // `12 = 5 + 7` against the pinned `11 = 4 + 7`. Registering it is the
+        // `AUTH`/O1/U5/R8a precedent and weakens nothing: a *second* such site in
+        // a pre-`A2` file still fails this probe. `tests/props_batch.rs` adds no
+        // `route_bijection()`/`ENGINE_ENDPOINTS` count, so it stays in scope.
+        "blind_batch_greens.rs",
     ];
     let dir = repo_root().join("tests");
     let mut files: Vec<PathBuf> = fs::read_dir(&dir)
@@ -1223,7 +1239,7 @@ fn p_im_38_route_rows_and_live_router_parity() {
     if table.len() != IN_FORCE_ROWS {
         push_cex!(
             cexes,
-            "§2.3: `route_bijection()` carries {} rows, expected 33 = 17 + 16",
+            "§2.3: `route_bijection()` carries {} rows, expected 34 = 17 + 17",
             table.len()
         );
     }
@@ -2945,10 +2961,12 @@ fn p_im_43_route_surface_closed() {
     // 32nd/33rd paths, so the closure stays exact.
     pinned.push(FACT_LIFECYCLE_ROWS[0].0);
     pinned.push(FACT_LIFECYCLE_ROWS[1].0);
+    // **C3 (2026-12-19):** the batch row is the appended 34th path.
+    pinned.push(BATCH_ROW);
     if pinned.len() != IN_FORCE_ROWS {
         push_cex!(
             cexes,
-            "§2.3: the pinned set is 33 paths, not {}",
+            "§2.3: the pinned set is 34 paths, not {}",
             pinned.len()
         );
     }
@@ -3377,8 +3395,8 @@ fn p_tp_9_count_census_and_reservation_probe() {
     // **`U5-INDEX-AVAILABILITY` RED STAGE (2026-09-27 — coupled edit (iii)):** the two
     // runtime-built needles move with the in-force literals (`22` / `17 + 5`), and so
     // does the in-force expectation prose below. `expected_class1` is NOT lowered.
-    let row_count = needle(&["3", "3"]); // 33 — the in-force `route_bijection()` row count
-    let arithmetic = needle(&["1", "7", " + ", "1", "6"]); // 17 + 16
+    let row_count = needle(&["3", "4"]); // 34 — the in-force `route_bijection()` row count
+    let arithmetic = needle(&["1", "7", " + ", "1", "7"]); // 17 + 17
     let endpoints = needle(&["1", "1"]); // 11 — the `ENGINE_ENDPOINTS` count
 
     // (i) the sweep.
@@ -3391,11 +3409,11 @@ fn p_tp_9_count_census_and_reservation_probe() {
     // executed count is unchanged.)
     {
         let len_needle = needle(&[".", "len", "()"]);
-        let one_line = ["    assert_eq!(rows.len(), 17 + 16, \"the in-force arithmetic\");"];
+        let one_line = ["    assert_eq!(rows.len(), 17 + 17, \"the in-force arithmetic\");"];
         let multi_line = [
             "    assert_eq!(",
             "        rows.len(),",
-            "        17 + 16,",
+            "        17 + 17,",
             "    );",
         ];
         for (label, lines) in [
@@ -3410,8 +3428,8 @@ fn p_tp_9_count_census_and_reservation_probe() {
             if condense(&read) != condense(&arithmetic) {
                 push_cex!(
                     cexes,
-                    "§13.1 P-TP-9(i)/N-8: {label} (`rows.len(), 17 + 16`) must read the WHOLE count \
-                     expression `17 + 16`, got `{read}` — a reader that stops at the first digit run \
+                    "§13.1 P-TP-9(i)/N-8: {label} (`rows.len(), 17 + 17`) must read the WHOLE count \
+                     expression `17 + 17`, got `{read}` — a reader that stops at the first digit run \
                      reports a conforming site STALE"
                 );
             }

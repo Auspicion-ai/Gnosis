@@ -233,6 +233,16 @@ impl PortStore {
             .map_err(store_error)
     }
 
+    /// **C4** — the batched attestation lookup behind the fact read's additive
+    /// block (§12 decision 2): one query pair for the page's candidate
+    /// coordinates. A coordinate that is not an attestation is simply absent.
+    pub async fn attestations_at(
+        &self,
+        coordinates: &[(DocumentId, NodeId)],
+    ) -> Result<HashMap<(DocumentId, NodeId), crate::Attestation>, StoreError> {
+        self.inner.attestations_at(coordinates).map_err(store_error)
+    }
+
     pub async fn update_fact(
         &self,
         wiki_id: &WikiId,
@@ -527,6 +537,30 @@ impl PortStore {
     /// The current feed cursor: the latest recorded change sequence.
     pub fn change_cursor(&self) -> Result<u64, StoreError> {
         self.inner.change_cursor().map_err(store_error)
+    }
+
+    // -----------------------------------------------------------------------
+    // C3 — the batch executor's two modes, reached by the served `POST /batch`
+    // handler. Neither is on the `RagStore` trait (the trait is the shell's
+    // single-write surface); the batch is an adapter call, so the handler
+    // reaches the store's own executor here.
+    // -----------------------------------------------------------------------
+
+    /// **C1/C2** — commit the ordered batch atomically (the store's executor).
+    pub fn apply_batch(
+        &self,
+        operations: &[crate::relate::BatchOp],
+    ) -> Result<Vec<crate::relate::BatchOutcome>, crate::relate::BatchError> {
+        self.inner.apply_batch(operations)
+    }
+
+    /// **C3** — the `dryRun` mode: run the batch and the post-state pass, then
+    /// roll back (nothing persists).
+    pub fn validate_batch(
+        &self,
+        operations: &[crate::relate::BatchOp],
+    ) -> Result<Vec<crate::relate::BatchOutcome>, crate::relate::BatchError> {
+        self.inner.validate_batch(operations)
     }
 
     /// The change head (used by the live feed's idle check): one atomic load.
@@ -1417,13 +1451,8 @@ impl RagStore for PortStore {
 }
 
 fn store_error(e: SpikeError) -> StoreError {
-    match e {
-        SpikeError::Store(s) => s,
-        // C-4: a relate fence is the landed persistence-unavailable class (503),
-        // never the 502 engine-error over-approximation.
-        SpikeError::Relate(relate::Error::Storage(_)) => StoreError::PersistenceUnavailable,
-        // A relate commit conflict is a domain concurrency conflict (409).
-        SpikeError::Relate(relate::Error::Conflict) => StoreError::ConflictError,
-        _ => StoreError::EngineError,
-    }
+    // C-4: the mapping's one home is the `SpikeError` → `StoreError` impl (a
+    // relate fence is 503 `persistence_unavailable`, a commit conflict 409,
+    // never the 502 engine-error over-approximation).
+    e.into()
 }

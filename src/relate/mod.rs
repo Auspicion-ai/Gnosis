@@ -31,8 +31,9 @@ mod wire;
 pub use lexical::LexicalIndex;
 pub use port::PortStore;
 pub use store::{
-    ChangeRow, OntologyConstraintDeclareOutcome, OntologyDeclareOutcome,
-    OntologyInstanceWriteOutcome, OntologyPropertyDeclareOutcome, RelateStore,
+    AttestationTarget, BatchError, BatchOp, BatchOutcome, BatchResult, ChangeRow,
+    OntologyConstraintDeclareOutcome, OntologyDeclareOutcome, OntologyInstanceWriteOutcome,
+    OntologyPropertyDeclareOutcome, RelateStore,
 };
 pub use wire::{
     change_frame, cursor_frame, handle as wire_handle, handle_async as wire_handle_async,
@@ -84,6 +85,26 @@ impl From<crate::StoreError> for SpikeError {
 impl From<std::io::Error> for SpikeError {
     fn from(e: std::io::Error) -> Self {
         Self::Io(e)
+    }
+}
+
+/// **C3** — the one `SpikeError` → `StoreError` projection (the C-4 rule): a
+/// relation **fence** (`Storage`) is the landed `PersistenceUnavailable` (503),
+/// never the 502 `EngineError` over-approximation; a relate commit conflict is
+/// the optimistic-concurrency `ConflictError` (409); every other relate failure
+/// is `EngineError`. The adapter's wire dispatcher and the served `POST /batch`
+/// handler both call it, so a batch refusal's status cannot drift from a single
+/// write's.
+impl From<SpikeError> for crate::StoreError {
+    fn from(e: SpikeError) -> Self {
+        match e {
+            SpikeError::Store(s) => s,
+            SpikeError::Relate(relate::Error::Storage(_)) => {
+                crate::StoreError::PersistenceUnavailable
+            }
+            SpikeError::Relate(relate::Error::Conflict) => crate::StoreError::ConflictError,
+            _ => crate::StoreError::EngineError,
+        }
     }
 }
 

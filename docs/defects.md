@@ -20,6 +20,22 @@ is fixed here.
 > **No row below is held by an authorization gap, and no row below is this unit's.** A fresh supervisor picking work up from
 > this file should read the rows' own triggers rather than treat the table as a priority list.
 
+**From the `C6` batch close-out (2026-12-19, `feat/batched-writes`).** **No
+defect row is filed and none is closed.** The C6 close-out changed no `src/`
+byte and found no production defect: the 27-cell blind set
+(`tests/blind_batch_greens.rs`) and the 5-row property layer
+(`tests/props_batch.rs`, Σ caps 78) are green. The blind writer's ambiguity
+list is a **contract-wording** list, not a defect list: the empty `operations`
+shape is an **open user decision** (review §12.3; `pending.md`), the
+absent-`reason` code and the request-level vs op-level failure-shape asymmetry
+are **open wording questions** (the landed behaviour is stated in the consumer
+guide and §14.10's C6 note), and the other items are settled by existing
+clauses. The fact-read routes being bin-level is a **documented test-seam
+fact** (`docs/specs/ontology-facts-blind-report.md` §2), not a router
+accident, so no row is filed. The only test-side bookkeeping is the `P-TP-9`
+census's `EXCLUDED` registration of the new blind target (the pinned
+`11 = 4 + 7` stands; unregistered it would read `12 = 5 + 7`).
+
 **From the `R8b` PBT pass (2026-12-18, `feat/a2-pbt`).** Two property rows broke;
 both are **host-side findings of this repo** and are filed here unfixed (the pass
 is tests/docs only — a failing row is the finding, never a weakened test). Neither

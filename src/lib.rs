@@ -227,18 +227,18 @@ pub use self::retrieval::{contextual_precision, contextual_recall, mrr_at_k, ndc
 // `gnosis::AuthorshipSource`. The read accessor (`entity_canonical_authorship`)
 // is a `RagStore` method and needs no separate re-export.
 pub use self::store::{
-    Alias, Authority, Authorship, AuthorshipSource, BlockedBy, CandidateFact, Community,
-    CommunityContext, CommunityId, CommunityState, CompressionMode, ConsistencyReferenceReport,
-    CreateDocumentRequest, CursorRetention, DeclareCommunityOptions, DocState, Document,
-    DocumentId, DocumentList, DocumentSummary, Edge, EdgeIdRef, EdgeKind, EmbeddingProvider,
-    EngineState, EngineStatus, EngineSubsystems, EntityPair, ExpandMode, Fact, FactList,
-    FirstPassOptions, GetTriplesFilter, Graph, GraphTraceStep, HybridTrace, ListDocumentsFilter,
-    ListFactsFilter, MergeFactsOptions, MultiQueryOptions, Node, NodeId, NodeKind, ProfileSummary,
-    ProposalOutcome, QueryAuditEntry, QueryAuditFilters, QueryMode, QueryTriplesOptions, RagChunk,
-    RagParent, RagQueryOptions, RagResult, RagResultItem, RagStore, RagStream, RagTrace,
-    ReferenceState, Rejection, ResolutionResult, ResolveEntitiesOptions, ResolveOptions,
-    ResolvedFact, Source, StoreError, SubTaskDagOptions, TraceDescriptor, Triple, TripleDirection,
-    TriplePattern, UpdateDocumentRequest, UpdateFactRequest, Wiki, WikiId,
+    Alias, Attestation, AttestationCoordinate, Authority, Authorship, AuthorshipSource, BlockedBy,
+    CandidateFact, Community, CommunityContext, CommunityId, CommunityState, CompressionMode,
+    ConsistencyReferenceReport, CreateDocumentRequest, CursorRetention, DeclareCommunityOptions,
+    DocState, Document, DocumentId, DocumentList, DocumentSummary, Edge, EdgeIdRef, EdgeKind,
+    EmbeddingProvider, EngineState, EngineStatus, EngineSubsystems, EntityPair, ExpandMode, Fact,
+    FactList, FirstPassOptions, GetTriplesFilter, Graph, GraphTraceStep, HybridTrace,
+    ListDocumentsFilter, ListFactsFilter, MergeFactsOptions, MultiQueryOptions, Node, NodeId,
+    NodeKind, ProfileSummary, ProposalOutcome, QueryAuditEntry, QueryAuditFilters, QueryMode,
+    QueryTriplesOptions, RagChunk, RagParent, RagQueryOptions, RagResult, RagResultItem, RagStore,
+    RagStream, RagTrace, ReferenceState, Rejection, ResolutionResult, ResolveEntitiesOptions,
+    ResolveOptions, ResolvedFact, Source, StoreError, SubTaskDagOptions, TraceDescriptor, Triple,
+    TripleDirection, TriplePattern, UpdateDocumentRequest, UpdateFactRequest, Wiki, WikiId,
 };
 
 // §5 U4 (`relate-cutover-spec.md`) — **the crate-root flip.** `gnosis::Store` is

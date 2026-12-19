@@ -162,6 +162,10 @@ pub fn handle(store: &RelateStore, verb: &str, path_and_query: &str, body: &str)
             | "/graph/entities/resolve"
             | "/graph/facts/merge",
         ) => handle_override(store, body),
+        // **C3** — the ordered atomic batch (`POST /batch`, route row 34). The
+        // one-transaction executor is C1/C2's; the envelope/allowlist/limits and
+        // the response shapes are `crate::wire::batch`'s.
+        ("POST", "/batch") => batch_response(store, body),
         _ => WireResponse::json(
             404,
             json!({"code": "not_found", "message": "no such route"}),
@@ -185,16 +189,7 @@ fn handle_envelope(store: &RelateStore, body: &str) -> WireResponse {
 /// landed `PersistenceUnavailable` (503), never the 502 `EngineError`
 /// over-approximation; a domain fail-state carries its own `StoreError`.
 fn spike_store_error(e: crate::relate::SpikeError) -> StoreError {
-    match e {
-        crate::relate::SpikeError::Store(s) => s,
-        crate::relate::SpikeError::Relate(relate::Error::Storage(_)) => {
-            StoreError::PersistenceUnavailable
-        }
-        // A write-write conflict detected by relate's commit is the landed
-        // optimistic-concurrency class (409 `conflict`), never 502.
-        crate::relate::SpikeError::Relate(relate::Error::Conflict) => StoreError::ConflictError,
-        _ => StoreError::EngineError,
-    }
+    e.into()
 }
 
 fn dispatch(store: &RelateStore, method: CrudMethod, args: CrudRequestArgs) -> WireResponse {
@@ -776,6 +771,56 @@ fn fact_action_error_response(method: &str, e: crate::relate::SpikeError) -> Wir
         status,
         content_type: JSON,
         body: payload.to_json().unwrap_or_default(),
+    }
+}
+
+/// **C3** — the lib dispatcher's `POST /batch` arm: the same envelope/allowlist
+/// decode, the same one-transaction store call and the same result/token/cursor
+/// rendering the served handler uses (`crate::wire::batch`).
+fn batch_response(store: &RelateStore, body: &str) -> WireResponse {
+    let request = match crate::wire::batch::decode_batch_request(body) {
+        Ok(request) => request,
+        Err(e) => return WireResponse::json(e.status, e.to_value()),
+    };
+    let prior = store.change_cursor().unwrap_or(0);
+    let executed = if request.dry_run {
+        store.validate_batch(&request.operations)
+    } else {
+        store.apply_batch(&request.operations)
+    };
+    let outcomes = match executed {
+        Ok(outcomes) => outcomes,
+        Err(error) => {
+            let applied = error.applied;
+            let failed_op = error.failed_op;
+            let store_err = spike_store_error(error.error);
+            let (status, _) = crate::server_status(&store_err).unwrap_or((500, "engine_error"));
+            let payload = crate::wire::batch::encode_batch_failure(
+                Some(failed_op),
+                store_err.wire_code(),
+                &store_err.to_string(),
+                applied,
+            );
+            return WireResponse::json(status, payload);
+        }
+    };
+    let cited = crate::wire::batch::cited_documents(&outcomes);
+    let cited_wikis = store.wiki_ids_for_documents(&cited).unwrap_or_default();
+    let envelope = if request.dry_run {
+        crate::wire::batch::encode_batch_dry_run(&request.operations, &outcomes, &cited_wikis)
+    } else {
+        let cursor = crate::wire::batch::batch_cursor(&outcomes, prior);
+        crate::wire::batch::encode_batch_success(
+            &request.operations,
+            &outcomes,
+            &cited_wikis,
+            cursor,
+        )
+    };
+    WireResponse {
+        status: 200,
+        content_type: JSON,
+        body: envelope.to_json().unwrap_or_default(),
     }
 }
 

@@ -250,7 +250,8 @@ const IN_FORCE_ROWS: usize = LANDED_ROWS
     + ONTOLOGY_INSTANCE_ROW_GROWTH
     + FACT_READ_ROW_GROWTH
     + FACT_WRITE_ROW_GROWTH
-    + FACT_LIFECYCLE_ROW_GROWTH; // 33
+    + FACT_LIFECYCLE_ROW_GROWTH
+    + BATCH_ROW_GROWTH; // 34
 
 /// The unit's appended row, in the table's own `(verb + path, handler)` spelling.
 const MAINTENANCE_ROWS: [(&str, &str); 1] =
@@ -299,6 +300,14 @@ const FACT_LIFECYCLE_ROWS: [(&str, &str); 2] = [
     ("POST /graph/facts/:fact_key/update", "update_fact_handler"),
     ("POST /graph/facts/:fact_key/delete", "delete_fact_handler"),
 ];
+
+/// **C3 (`COMMIT-BATCHED-WRITES`, 2026-12-19).** The batch route appends one
+/// POST row — `POST /batch` -> `batch_handler` — after the fact lifecycle rows,
+/// so the in-force count moves `33 ⇒ 34` and the path roster grows with it. It
+/// is **not** an `OverrideMethod` row (A2's family stays four) and it is
+/// POST-only (the `405` wrong-verb class).
+const BATCH_ROWS: [(&str, &str); 1] = [("POST /batch", "batch_handler")];
+const BATCH_ROW_GROWTH: usize = 1;
 
 /// §2.3 / §3.1: `ENGINE_ENDPOINTS` stays **11** (A2 adds no `CrudMethod`).
 const ENGINE_ENDPOINT_ROWS: usize = 11;
@@ -889,8 +898,8 @@ fn wrong_verb_expectation_is_the_three_way_split() {
         IN_FORCE_ROWS - A2_ROW_GROWTH - ENGINE_ENDPOINT_ROWS,
         "§13.1 P-IM-38(c): the retrieval trio + the 3 U4 rows + the unit's one \
          POST-only maintenance row + the ontology rows + ER-01 E1's two fact rows \
-         + ER-01W W1's one create row + ER-02's two lifecycle rows \
-         (33 − 4 − 11 = 18) answer 405"
+         + ER-01W W1's one create row + ER-02's two lifecycle rows + C3's batch row \
+         (34 − 4 − 11 = 19) answer 405"
     );
     assert_eq!(
         override_rows + crud_rows + other_rows,
@@ -950,6 +959,8 @@ fn route_surface_is_closed_at_the_21_pinned_rows() {
     pinned.extend(FACT_WRITE_ROWS.iter().map(|(vp, _)| *vp));
     // **ER-02 W3/W4:** the two lifecycle rows are the appended 32nd/33rd paths.
     pinned.extend(FACT_LIFECYCLE_ROWS.iter().map(|(vp, _)| *vp));
+    // **C3:** the batch row is the appended 34th path.
+    pinned.extend(BATCH_ROWS.iter().map(|(vp, _)| *vp));
     assert_eq!(
         pinned.len(),
         IN_FORCE_ROWS,
@@ -961,7 +972,7 @@ fn route_surface_is_closed_at_the_21_pinned_rows() {
     actual_sorted.sort_unstable();
     assert_eq!(
         actual_sorted, pinned_sorted,
-        "§13.1 P-IM-43: the table's path set equals the pinned 33-path set exactly \
+        "§13.1 P-IM-43: the table's path set equals the pinned 34-path set exactly \
          (no extra, no missing)"
     );
 

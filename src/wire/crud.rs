@@ -208,6 +208,13 @@ impl Serialize for CrudRequestArgs {
 }
 
 /// The typed CRUD result surface (§4.3).
+///
+/// **C4b** — `Document` carries the additive attestation audit fields, so it is
+/// now the enum's largest variant. Boxing it would ripple through every wire
+/// body constructor and test without changing a byte; a document-returning
+/// result is inherently the large arm, so the lint is allowed here rather than
+/// reshaping the frozen single-write surface.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum CrudResult {
     Document(Document),

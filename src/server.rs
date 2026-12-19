@@ -119,6 +119,13 @@ pub fn request_decode_status(e: &DecodeError) -> Option<u16> {
 /// identities. The table carries **28** rows and the live `router()` **25**
 /// registrations (the instances path carries two verbs). No drop route exists
 /// (§5.4).
+///
+/// **C3 (`COMMIT-BATCHED-WRITES`, 2026-12-19)** appends the **34th** row —
+/// `POST /batch` -> `batch_handler`, the ordered atomic batch surface
+/// (`docs/specs/commit-batched-writes-review.md` §4/§12 decision 1). Rows 1–33
+/// keep their positions and bytes; the live `router()` carries **31**
+/// registrations. `ENGINE_ENDPOINTS` stays **11** and the §11 code table stays
+/// **24**: the batch borrows its ops' codes and adds none of its own.
 pub fn route_bijection() -> &'static [(&'static str, &'static str)] {
     &[
         // 11 CRUD paths (verbatim from P1a `ENGINE_ENDPOINTS`).
@@ -230,5 +237,13 @@ pub fn route_bijection() -> &'static [(&'static str, &'static str)] {
         // args gain only the optional `nodeId`.
         ("POST /graph/facts/:fact_key/update", "update_fact_handler"),
         ("POST /graph/facts/:fact_key/delete", "delete_fact_handler"),
+        // **C3 (`docs/specs/commit-batched-writes-review.md` §4/§12,
+        // `docs/specs/engine-wire-contract.md` §14.10)** — the commit-batched
+        // write surface, APPENDED as the **34th** row so rows 1–33 keep their
+        // positions and bytes. POST-only, its own distinct handler
+        // (`batch_handler`), registered with one more `.route(` in the bin. The
+        // payload carries `{operations, atomic, dryRun?}`; results are the
+        // ops' own single-write bodies with per-op tokens and a cursor.
+        ("POST /batch", "batch_handler"),
     ]
 }

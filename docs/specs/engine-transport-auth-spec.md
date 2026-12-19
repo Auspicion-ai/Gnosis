@@ -69,7 +69,14 @@
   AUTH-R2-6 clause states; the superseded `49 ≤ 50` / `44 ≤ 45` pairings of this landing-time record are dated
   records). The superseded
   `187`/`350` pair and the superseded vector above are dated records; max `75 ≤ 100` and every case `≤` its own cap
-  hold unmoved.***)*** **The superseded readings are kept as dated records
+  hold unmoved.***)*** ***(`C3 CAP AMENDMENT, 2026-12-19 — the commit-batched-writes unit's `POST /batch` adds one
+  non-exempt row (`NON_EXEMPT_ROWS` `32 ⇒ 33`, after ER-01 E1's two fact reads, ER-01W W1's fact write and ER-02's
+  two lifecycle rows), so the two matrix rows — which walk **every** non-exempt row — each gain **two** cases. In
+  force the executed terms are **`75, 35, 8, 12, 70, 26, 13`, `Σ = 239`**, the cap vector **`[75, 40, 45, 75, 70,
+  40, 55]`, `Σ caps = 400 ≤ 400`**, and the tightest pairings **`P-IM-44` `75 ≤ 75`** and **`P-IM-48` `70 ≤ 70`**
+  (zero slack, priced by the same `33 × 2` matrix). The superseded `51`/`70`/`191`/`352` readings above stay as
+  their dated records; `tests/props_auth.rs`'s `pinned_caps` / `AUTH_EXECUTED_TOTAL` / `AUTH_CAP_TOTAL` are the
+  in-force instrument. This marker moves no route, no wire code and no §11 row.***)*** **The superseded readings are kept as dated records
   and are NOT in force:** the round-4 terms `43, 23, 8, 74, 43, 24, 12` (`Σ = 227`), `A-17`'s `P-IM-47` = `11` with
   `Σ = 164`, and the sibling targets' `250` window (`[49, 35, 8, 75, 44, 26, 13]`, which counted the `64` charset
   positions as cases). **Every printed term equals the runtime count the sibling `#[test]`s accumulate** — see §16.6,

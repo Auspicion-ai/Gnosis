@@ -5,11 +5,213 @@ constraints owned by the Auspicion Suite top-level architecture repo that Gnosis
 must respect; (b) DEFERRED — lower-value gaps parked until a use case surfaces;
 (c) SPECULATIVE — future features with their revisit conditions.
 
+## BATCHED WRITES — C1–C6 LANDED (2026-12-19)
+
+**C1+C2 (the internal half) are LANDED** — the ordered batch executor
+(`RelateStore::apply_batch`), the transaction-aware op variants, the deferred
+pre-state fact gates, the fixed `change_lock → fact_home_lock → ontology_lock`
+order, and the post-state validator. Evidence and the exact shape/totals are in
+`docs/specs/commit-batched-writes-review.md` §8 (C1+C2) and the §DONE row of
+`docs/next-steps.md`; the new target is `tests/batched_writes.rs` (7 cells).
+
+**C3 (the wire route) is LANDED** — `POST /batch` appended as
+`route_bijection()` row **34** (live `router()` 31 registrations; AUTH non-exempt
+rows 33; distinct paths 30), the F2 envelope around
+`{operations, atomic, dryRun?}`, the explicit op allowlist (seven methods at C3;
+**eight with C4's `approveFact`**), the per-op `commitTokens` + `cursor`, the
+`dryRun` rollback mode (`RelateStore::validate_batch`), and the ≤100 ops /
+1 MiB limits. The contract appendix is `engine-wire-contract.md` **§14.10**; the
+gate record is the review's §8 C3 entry.
+
+**C4 (the fiat approval) is LANDED** — `approveFact` is the batch allowlist's
+**eighth** method (§12 decision 2). It materializes a real **attestation
+document** in the fact's wiki (title naming the fact + the reason, tags
+`attestation`/`operator-assertion`, `author` = the caller, one content node
+holding the reason, a minimal doc-head/doc-end graph) and **re-points** the
+fact's invalidated home (the default, plus every citation that no longer
+resolves at that op's point) or one named citation to its content node, in the
+same transaction. The fact read exposes the coordinate additively as
+`attestation: {document_id, node_id, reason, authorship, at}`; the engine records
+the caller/authorship and enforces **no policy** (the shell authorizes); a later
+re-point/approval **supersedes** it (no revocation op). **C4b then binds the
+record to this fact's own `(wiki, key)` and adds the stored `caller` and the old
+`replaced` pair, so the landed block carries all seven keys** (see the C4b
+paragraph below). The op writes two rows —
+the attestation's `create_document` and the fact's `update_fact` — and its wire
+token is the **fact row's** seq. **No approval route, no `revokeApproval`, no
+`should have` layer**: a fiat approval clears the hard block and **does not**
+satisfy a future `should have` requirement (the completeness signal stays
+pending, unimplemented). `ENGINE_ENDPOINTS` stays **11**, the §11 code table
+stays **24**, the closed `kind` set stays **21**, and no single-write route or
+byte moved. Evidence: the review's §8 C4 entry, `engine-wire-contract.md`
+§14.10's amended clauses, and the 9 new cells in `tests/batched_writes.rs`
+(the target 16 ⇒ 25).
+
+**C4b (the C4 adversarial-fix pass) is LANDED** — the reviewer's **H1
+(blocking)** is cleared by **binding**, not by a tag: `approveFact` is the only
+writer of `attests_wiki`/`attests_fact` (plus the M2/M3 audit fields) on the
+attestation `:Doc`, and the read matches **this fact's** `(wiki, fact_key)`; the
+four-step forgery and a fact citing another fact's attested node read no
+`attestation` block. **M1:** preconditions compare against the fact's
+**pre-batch** `last_seq` (snapshotted once before the first op); a fact created
+earlier in the same batch has no snapshot, so a precondition naming it is a
+conflict. **M2:** the block's `authorship`/`caller` are stored at approval, not
+the live fact row's. **M3:** the replaced `{document_id, node_id}`, the replaced
+row's prior provenance and the reason are stored, and `replaced` is exposed.
+**M4:** a post-commit failure reports the emitting op, not the effect index. The
+L-set: revision 0 (L4), no home staleness on the citation form (L6), zero
+dry-run tokens (L7), preview = committed body (L8), the `attestations_at_on`
+comment (L9), strict `replaces` shapes (L10), the consumer-guide feed-row note
+(L11), the always-on document lookup note (L13) and the deletable-record note
+(L5). `tests/batched_writes.rs` moved 25 ⇒ **39** cells. **No census row moved**
+(allowlist 8; route 34, router 31, paths 30, AUTH 33, `ENGINE_ENDPOINTS` 11, code
+table 24, `StoreError` 24, kinds 21; `BATCH_METHODS` 8). Evidence: the C4b entry
+in `docs/specs/commit-batched-writes-review.md` §8 + §12 decision 2; the C4b row
+in `docs/next-steps.md`.
+
+**C5 (the wire/live battery) is LANDED** — ten cells appended to
+`tests/batched_writes.rs` (target **39 ⇒ 49**) proving, against the spawned
+server: same-fact concurrency (one winner, the rest `409`, the winner's token
+chains), gap-free journal seqs under concurrent writers (distinct tokens, each
+row once, `cursor` == the last row written), no false conflicts across facts,
+`failedOp` + no seq consumption on a 3-op rollback, op-order feed framing
+(including `create_document` before `update_fact` inside `approveFact`), both
+auth refusals writing nothing, cross-wiki citations marked on the read while a
+mismatched `approveFact` `wikiId` is a fact-lookup `404 not_found`, the
+limits/shapes refusals, `dryRun` under load, and the end-to-end approval →
+chained-supersession scenario. **First-run red set empty; five temporary `src/`
+mutations then went red and were reverted** (lock removal diagnosed the engine's
+underlying serialization; the precondition rule, the rollback epoch, the
+`approveFact` effect order, the auth layer and `dryRun` purity each produced a
+cell red — see review §8 C5), so the battery is not vacuous. **No production
+defect found; no landed `src/` change.** No census row moved (route 34, router
+31, paths 30, AUTH 33,
+`ENGINE_ENDPOINTS` 11, code table 24, `StoreError` 24, kinds 21,
+`BATCH_METHODS` 8). Evidence: the review's §8 C5 entry,
+`engine-wire-contract.md` §14.10's C5 note, and the C5 row in
+`docs/next-steps.md`.
+
+**C6 (the close-out) is LANDED** — the standalone consumer guide
+`docs/consumer-batch-guide.md`, the canonical-contract ask
+`docs/specs/gnosis-batch-surface-ask.md`, the blind set
+`tests/blind_batch_greens.rs` (**27 cells `bb01`–`bb27`, all green**), and the
+executed property layer `tests/props_batch.rs` (**`P-BW-1`…`P-BW-5`; caps
+**20 / 20 / 16 / 12 / 10 = Σ 78**; **5 property rows executed** — one `#[test]`
+per row, each looping its own capped case budget; pinned seed
+`0x0A17_0A17_0A17_5EED`; serial runtime **14.87 s**). The C6 ambiguity list is
+reconciled below. **No `src/` byte changed.** Test-side bookkeeping: the
+`P-TP-9` census (`tests/props_a2.rs`) registers `blind_batch_greens.rs` in its
+`EXCLUDED` set by name (the file is post-`A2` and contributes **one** class-1
+site, `rows.len() == 34`); the pinned **`11 = 4 + 7`** therefore **stands**
+(unregistered the sweep would read `12 = 5 + 7`), and `props_batch.rs`
+contributes no census site. Full suite **1152 / 0 / 3 ⇒ 1184 / 0 / 3** (+32;
+**76 result lines = 75 binaries + the doctest run**); moved targets
+(`scripts/test-relate.sh`, 16) **304 / 0 / 1** unchanged; `batched_writes`
+**49** cells unchanged; `cargo build` clean · `cargo clippy --all-targets` no
+new warnings · `cargo fmt --check` exit 0. Evidence: the review's §8 C6 entry,
+`engine-wire-contract.md` §14.10's C6 note, and the C6 row in
+`docs/next-steps.md`.
+
+**The `C6 PARKED` phrases in the C1–C5 in-pass records are dated records;
+C1–C6 are landed.** The live state is this section, the C6 DONE row, the
+review's §8 C6 entry and §14.10's C6 note.
+
+**Decided (2026-12-19) — recorded here so the open list does not re-open it.**
+
+0. **Empty `operations` — DECIDED 2026-12-19: Rule A (the 200 no-op).** The C5
+   brief asked for `[]` to be refused; §14.10 clause 1 defines `operations` as
+   an array and clause 6 bounds it **above** at 100, with no minimum stated.
+   The question was surfaced rather than decided, and the user pinned **Rule
+   A**: `operations: []` is a valid request answered `200 {results: [],
+   commitTokens: [], cursor: <prior>, valid: true}`, nothing applied, no journal
+   seq consumed. **Rule B (400 `validation_error`) was rejected** — it forces a
+   zero-case on every consumer building a batch from a filtered selection, for a
+   request that is not a mistake in itself. Landed with the decision: §14.10
+   clause 6 states the zero minimum and the exact shape; `bb13` was tightened
+   from "accepts either" to pinning the 200 no-op (required `cursor` = prior);
+   the C5 HTTP cell keeps its byte-level pin and now cites the decision; the
+   guide (§9, §11, §12 (a)) and review §12.3 record it. **No `src/` change** —
+   the route already behaved this way.
+
+**Open decisions / questions for the user (not decided by C6).**
+
+1. **The code for an absent `reason` (open contract wording; small).** Clause 8
+   pins a **blank** `reason` as 400 `validation_error` and states that a
+   missing/ill-formed `caller`/`authorship` is 400 `invalid_envelope`; it does
+   not name the absent-`reason` case. The landed decoder answers **400
+   `invalid_envelope`** (the required-arg decode rule; `bb21` pins the status
+   for both forms and accepts the contract-implied code for the absent one).
+   Candidate pins: **`invalid_envelope`** (consistent with the other required
+   args; cost: clause 8 must add `reason` to its required-arg sentence) or
+   **`validation_error`** (consistent with the blank-value rule; cost: the
+   decoder becomes more permissive and absent/blank are conflated).
+3. **The request-level vs op-level failure shape (open contract wording).**
+   The landed surface serves a **request-level** refusal (malformed envelope,
+   a limit, non-object `operations`) as the standard bare `{code,message}` with
+   **no `failedOp`/`applied`**, and an **op-level** failure as
+   `{failedOp,error,applied}`. Clause 5 pins only the op-level shape; the
+   asymmetry is real and is stated in the guide. Candidate pins: leave the
+   transport shape bare (the landed convention; cost: the shell must branch on
+   two shapes) or wrap every failure in the op-indexed shape with
+   `failedOp:null` (one shape; cost: a wire-shape change and a re-derivation of
+   the request-level cells). **Not a blocker; the guide documents both.**
+4. **The canonical contract ask (upstream).**
+   `docs/specs/gnosis-batch-surface-ask.md` requests an additive canonical
+   §4.7 + the §4.3/§4.4/§4.6/§6 cross-references. `docs/specs/gnosis.md` is the
+   copied canonical contract and was **not edited**. It must take the suite's
+   proposal-review path (validity ∥ critique → architecture review →
+   change-analysis → a passing review plus the user's go-ahead), after which the
+   copy is re-landed. Whether to make the minimal additive edit to the local
+   copy now (Option B) or wait for the upstream review (Option A, recommended)
+   is the user's decision; see the ask's §5.
+
+**Ambiguity reconciliation (the blind writer's list).**
+
+- **(a) empty `operations`** — open, item 1 above; `bb13` accepts either shape;
+  the guide says not to send one.
+- **(b) missing `reason`** — settled in behaviour (400 `invalid_envelope`, the
+  required-arg decode rule; blank ⇒ 400 `validation_error`, clause 8), open in
+  wording; item 2 above; `bb21` pins both statuses.
+- **(c) request-level bare vs op-level indexed** — real; clause 5 pins only the
+  op-level shape; stated in the guide §5/§8; item 3 above.
+- **(d) malformed op object** — settled by clause 1 (400 at the op's index) and
+  the batch's one op-decode code, `invalid_envelope` (`src/wire/batch.rs`;
+  `bb19`).
+- **(e) preview-vs-commit equality with the clock stripped** — settled by
+  clause 6 and C4b/L8: compare **op effects**, excluding `updated_at`,
+  `created_at` and `at` (a preview and the commit can straddle a tick); pinned
+  by `bb11` and `P-BW-3`. A preview id is a would-be id, never a durable
+  reference.
+- **(f) the block's exact keys** — settled by clause 8 / ER-01 §14: the **seven**
+  keys `document_id`, `node_id`, `reason`, `authorship`, `caller`, `at`,
+  `replaced`; pinned by `bb23`.
+- **(g) `at` == the attestation document's `created_at`** — settled by ER-01
+  §14; pinned by `bb23`.
+- **(h) fact-read routes are bin-level** — **not a defect; a documented seam
+  fact.** `GET /wikis/:id/facts[/:fact_key]` are `route_bijection()` rows 29/30
+  and the **bin's** router serves them; the lib dispatcher
+  `gnosis::relate::wire_handle` is an internal test seam that routes the
+  CRUD/A2 table, the fact **writes** and the batch arm, but **not** the two fact
+  reads (documented in `docs/specs/ontology-facts-blind-report.md` §2). The
+  shell talks to the server, so no consumer surface is affected; **no defect row
+  is filed.**
+
+**The future `should have` layer (`ONTOLOGY-SHOULD-HAVE`).** It stays a **future
+feature, not this pass**: a declaration may carry hard (`must`) and soft
+(`should`) requirements; an instance missing a `should` is **flagged
+incomplete**, not invalid, and the status/read surface would expose the flag
+(review §12.2). **A fiat approval does not satisfy a `should have`**: it clears
+the hard block and leaves the completeness signal pending the stronger
+grounding. No field of the attestation block or the fact read claims
+completeness, and no `must`/`should` vocabulary or `incomplete` flag is
+implemented.
+
 ## UPSTREAM (imported constraints)
 
 | Constraint | Source | What Gnosis does |
 | --- | --- | --- |
 | Honor the canonical contract `docs/specs/gnosis.md` | `../Auspicion Suite/docs/specs/gnosis.md` | Every behavior is derived from the contract; a change goes through the suite proposal-review gate. |
+| **Adopt the batched-writes surface into the canonical contract** | `docs/specs/gnosis-batch-surface-ask.md` (filed 2026-12-19, unit C6) | The canonical copy currently has **no** batch/approval surface. The ask proposes an additive **§4.7** (atomic batches, deferred gates + one post-state pass, per-op tokens + cursor, pre-batch preconditions, `dryRun`, 100-op/1 MiB limits, the fiat approval, the `should have` boundary) plus the §4.3/§4.4/§4.6/§6 cross-references; it must take validity ∥ critique → architecture review → change-analysis → a passing review + the user's go-ahead. **The copied `gnosis.md` is not edited here.** |
 | Gnosis is a pure backend — no MCP/GUI surface | spec §4.6.2 | Gnosis exposes its API to the shell; D4 parity applies at the shell. |
 | Incanter is archived as a prototype | decision GNOSIS-ENGINE | Gnosis supersedes Incanter; do not reuse Incanter as the production engine. |
 
