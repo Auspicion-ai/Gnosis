@@ -11,9 +11,11 @@
 //! Each `#[test]` is one conformance cell, named by the clause(s) it cites. A
 //! failing assertion is a finding (document/spec drift or an un-hardened
 //! regression); it is left red. The suite runs in-process against the lib
-//! dispatcher (`wire_handle`, the landed `/batch` arm) except `bb18`, which
-//! spawns the real `gnosis-server` because the `401` is a transport layer the
-//! in-process seam does not carry.
+//! dispatcher (`wire_handle`, the landed `/batch` arm) except the cells that
+//! need the transport: `bb18` spawns the real `gnosis-server` because the `401`
+//! is a transport layer the in-process seam does not carry, and `bb23`–`bb25`
+//! spawn it because the two fact-read routes are served by the bin's router
+//! rather than the lib seam (see `docs/consumer-batch-guide.md` §12 item (h)).
 //!
 //! **Contract ambiguity, recorded not invented.** The empty-`operations` case
 //! (C5 §8 / `docs/pending.md`'s open question) is left to whatever the route
