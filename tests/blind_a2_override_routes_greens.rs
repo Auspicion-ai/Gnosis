@@ -114,6 +114,15 @@ const FACT_LIFECYCLE_ROWS: [&str; 2] = [
 ];
 /// **C3 (2026-12-19):** the batch route, appended as the 34th path.
 const BATCH_ROWS: [&str; 1] = ["POST /batch"];
+/// `ONTOLOGY-SHOULD-HAVE` unit 1 — the six record rows appended after row 34.
+const SHOULD_ROWS: [&str; 6] = [
+    "POST /wikis/:id/rules",
+    "GET /wikis/:id/rules",
+    "POST /wikis/:id/rules/:rule_key/retire",
+    "POST /wikis/:id/waivers",
+    "GET /wikis/:id/waivers",
+    "POST /wikis/:id/waivers/retire",
+];
 
 fn a(source: AuthorshipSource, authority: Authority) -> Authorship {
     Authorship { source, authority }
@@ -236,10 +245,10 @@ fn a2g01_route_bijection_carries_the_21_pinned_rows_with_the_four_appended() {
     let table = route_bijection();
     assert_eq!(
         table.len(),
-        34,
-        "§2.3 / O4 / ER-01 E1 / ER-01W W1 / ER-02 W3/W4 / C3: route_bijection() carries \
-         17 + 4 + 1 + 1 + 1 + 1 + 1 + 2 + 2 + 1 + 2 + 1 = 34 rows (the pre-unit 27 is the dated \
-         record)"
+        40,
+        "§2.3 / O4 / ER-01 E1 / ER-01W W1 / ER-02 W3/W4 / C3 / SHOULD-HAVE U1: \
+         route_bijection() carries 17 + 4 + 1 + 1 + 1 + 1 + 1 + 2 + 2 + 1 + 2 + 1 + 6 = 40 rows \
+         (the pre-unit 27 is the dated record)"
     );
 
     let rows: Vec<&str> = table.iter().map(|(p, _)| *p).collect();
@@ -274,7 +283,7 @@ fn a2g01_route_bijection_carries_the_21_pinned_rows_with_the_four_appended() {
     sorted_rows.dedup();
     assert_eq!(
         sorted_rows.len(),
-        34,
+        40,
         "§13.1 P-IM-38 / O4 / ER-01 E1 / ER-01W W1 / ER-02 / C3: the table's rows stay pairwise \
          distinct"
     );
@@ -284,7 +293,7 @@ fn a2g01_route_bijection_carries_the_21_pinned_rows_with_the_four_appended() {
     sorted_handlers.dedup();
     assert_eq!(
         sorted_handlers.len(),
-        34,
+        40,
         "§2.2 note 2: every handler is reachable by exactly one path — the handler bijection \
          (§2.2's four rows may not share one generic handler)"
     );
@@ -314,12 +323,13 @@ fn a2g02_route_surface_is_closed_at_the_pinned_paths() {
     expected.extend(FACT_WRITE_ROWS.iter().map(|p| (*p).to_string()));
     expected.extend(FACT_LIFECYCLE_ROWS.iter().map(|p| (*p).to_string()));
     expected.extend(BATCH_ROWS.iter().map(|p| (*p).to_string()));
+    expected.extend(SHOULD_ROWS.iter().map(|p| (*p).to_string()));
     expected.sort();
     assert_eq!(
         expected.len(),
-        34,
-        "§2.3 / O4 / ER-01 E1 / ER-01W W1 / ER-02 / C3: 11 + 3 + 3 + 4 + 1 + 1 + 1 + 1 + 1 + 2 \
-         + 2 + 1 + 2 + 1 = 34 pinned paths"
+        40,
+        "§2.3 / O4 / ER-01 E1 / ER-01W W1 / ER-02 / C3 / SHOULD-HAVE U1: \
+         11 + 3 + 3 + 4 + 1 + 1 + 1 + 1 + 1 + 2 + 2 + 1 + 2 + 1 + 6 = 40 pinned paths"
     );
 
     let mut actual: Vec<String> = route_rows().iter().map(|p| (*p).to_string()).collect();
@@ -327,7 +337,7 @@ fn a2g02_route_surface_is_closed_at_the_pinned_paths() {
 
     assert_eq!(
         actual, expected,
-        "§13.1 P-IM-43: the table's path set equals the pinned 34-path set exactly — no extra, \
+        "§13.1 P-IM-43: the table's path set equals the pinned 40-path set exactly — no extra, \
          no missing (a read route or an excluded-override route would be an extra path; \
          ER-01W W1's createFact row, ER-02's two lifecycle rows and C3's batch row are pinned)"
     );

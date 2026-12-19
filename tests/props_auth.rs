@@ -289,11 +289,11 @@ const AUTHPTP10: u64 = 0x4155_5448_5054_5031; // "AUTHPTP1" + '0' = "AUTHPTP10" 
 /// move with them). **ER-02 W3/W4 (2026-12-17):** the two fact lifecycle rows
 /// add another `+4` (`NON_EXEMPT_ROWS` 30 ⇒ 32); the caps move `69 ⇒ 73` and
 /// `64 ⇒ 68`.
-const B_AUTH_IM44: u32 = 75;
+const B_AUTH_IM44: u32 = 87;
 const B_AUTH_IM45: u32 = 40;
-const B_AUTH_IM46: u32 = 45;
-const B_AUTH_IM47: u32 = 75;
-const B_AUTH_IM48: u32 = 70;
+const B_AUTH_IM46: u32 = 33;
+const B_AUTH_IM47: u32 = 63;
+const B_AUTH_IM48: u32 = 82;
 const B_AUTH_SM12: u32 = 40;
 const B_AUTH_TP10: u32 = 55;
 
@@ -319,11 +319,11 @@ const B_AUTH_TP10: u32 = 55;
 /// 50`), and the caps they are measured against move with them (see the cap
 /// constants above). The five other terms are unmoved, so the layer's executed
 /// total is `235` against `Σ caps = 396`.
-const AUTH_EXECUTED_IM44: u32 = 75;
+const AUTH_EXECUTED_IM44: u32 = 87;
 const AUTH_EXECUTED_IM45: u32 = 35;
 const AUTH_EXECUTED_IM46: u32 = 8;
 const AUTH_EXECUTED_IM47: u32 = 12;
-const AUTH_EXECUTED_IM48: u32 = 70;
+const AUTH_EXECUTED_IM48: u32 = 82;
 const AUTH_EXECUTED_SM12: u32 = 26;
 const AUTH_EXECUTED_TP10: u32 = 13;
 
@@ -337,7 +337,7 @@ const AUTH_EXECUTED_TP10: u32 = 13;
 /// (O2's `POST /ontology/types`) — so the total moves `191 ⇒ 195 ⇒ 199`
 /// (`+2 +2` each time). The superseded `53 + 35 + 8 + 12 + 48 + 26 + 13 = 195`
 /// reading is kept immediately above as the dated record.
-const AUTH_EXECUTED_TOTAL: u32 = 239;
+const AUTH_EXECUTED_TOTAL: u32 = 263;
 
 /// The layer's cap total (§13.2's own arithmetic):
 /// `55 + 40 + 45 + 75 + 50 + 40 + 55 = 360`, `≤ 400`, max `75 ≤ 100`.
@@ -442,26 +442,28 @@ const TOKEN_BYTES: usize = 32;
 /// §4.2 — total rows / non-exempt rows (`24 − 1 = 23`). **O1
 /// (`ONTOLOGY-SURFACE`, 2026-12-11)** appended `GET /ontology`; **O2** appended
 /// `POST /ontology/types`; the pre-unit `23 / 22` reading is the dated record.
-const TOTAL_ROWS: usize = 34;
-const NON_EXEMPT_ROWS: usize = 33;
+const TOTAL_ROWS: usize = 40;
+const NON_EXEMPT_ROWS: usize = 39;
 
 /// §2.1/§15 — the live `router()`'s `.route(` call count; **O1** appended the
 /// 20th registration (`GET /ontology`) and **O2** the 21st (`POST
 /// /ontology/types`).
-const ROUTER_ROUTE_CALLS: usize = 31;
+const ROUTER_ROUTE_CALLS: usize = 35;
 
 /// §2.2 — the **path-set** property of the 24-row table (`A-2`): the table's
 /// tuple is `("VERB /path", "handler")`, so the PATH must be bound out of the
 /// verb-path cell. **21 distinct paths** over the 24 rows, because three paths
 /// carry two verbs each.
-const DISTINCT_PATHS: usize = 30;
+const DISTINCT_PATHS: usize = 34;
 
 /// The **three** two-verb paths — the whole of the `24 − 21 = 3` difference.
-const TWO_VERB_PATHS: [&str; 4] = [
+const TWO_VERB_PATHS: [&str; 6] = [
     "/documents",
     "/documents/:id",
     "/ontology/instances",
     "/wikis",
+    "/wikis/:id/rules",
+    "/wikis/:id/waivers",
 ];
 
 /// §4.2 (d) — the near-miss spelling family: each member **denotes** the exempt
@@ -1179,10 +1181,10 @@ async fn p_im_44_layer_covers_every_row() {
             );
         }
     }
-    if cases != 66 {
+    if cases != 78 {
         push_cex!(
             cexes,
-            "§13.1 note 2: P-IM-44's matrix must be 66 cases (33 non-exempt rows × 2), \
+            "§13.1 note 2: P-IM-44's matrix must be 78 cases (39 non-exempt rows × 2), \
              measured {cases}"
         );
     }
@@ -3776,7 +3778,11 @@ fn auth_layer_budget_discipline() {
     // CAP AMENDMENT (2026-09-27): `[51, 40, 45, 75, 46, 40, 55]`, the two matrix
     // rows' caps moved `50 ⇒ 51` and `45 ⇒ 46` with their `+2` matrix cases each;
     // the superseded vector `[50, 40, 45, 75, 45, 40, 55]` is the dated record.
-    let pinned_caps: [u32; 7] = [75, 40, 45, 75, 70, 40, 55];
+    // **`ONTOLOGY-SHOULD-HAVE` unit 1 (2026-12-19):** the two matrix rows grow by
+    // `+12` each (six record rows × two states), so their caps move `75 ⇒ 87` and
+    // `70 ⇒ 82`, and the two over-provisioned non-matrix rows are trimmed by `−12`
+    // each (`45 ⇒ 33`, `75 ⇒ 63`) to keep the layer's pinned `Σ caps = 400`.
+    let pinned_caps: [u32; 7] = [87, 40, 33, 63, 82, 40, 55];
     for (i, (id, _tag, cap, _executed, _strat)) in rows.iter().enumerate() {
         if *cap != pinned_caps[i] {
             push_cex!(
@@ -3808,7 +3814,7 @@ fn auth_layer_budget_discipline() {
         push_cex!(
             cexes,
             "§13.2: the AUTH layer's cap sum {cap_total} drifted from the pinned 400 \
-             (75/40/45/75/70/40/55)"
+             (87/40/33/63/82/40/55)"
         );
     }
     if cap_total > 400 {

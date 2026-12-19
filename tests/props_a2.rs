@@ -324,7 +324,7 @@ const BATCH_ROW: &str = "POST /batch";
 
 /// §2.3's arithmetic.
 const LANDED_ROWS: usize = 17;
-const IN_FORCE_ROWS: usize = 34;
+const IN_FORCE_ROWS: usize = 40;
 const ENGINE_ENDPOINT_ROWS: usize = 11;
 
 /// §3.3's token sets, in the §3.2 table's order.
@@ -1239,7 +1239,7 @@ fn p_im_38_route_rows_and_live_router_parity() {
     if table.len() != IN_FORCE_ROWS {
         push_cex!(
             cexes,
-            "§2.3: `route_bijection()` carries {} rows, expected 34 = 17 + 17",
+            "§2.3: `route_bijection()` carries {} rows, expected 40 = 17 + 23",
             table.len()
         );
     }
@@ -2963,10 +2963,18 @@ fn p_im_43_route_surface_closed() {
     pinned.push(FACT_LIFECYCLE_ROWS[1].0);
     // **C3 (2026-12-19):** the batch row is the appended 34th path.
     pinned.push(BATCH_ROW);
+    // **`ONTOLOGY-SHOULD-HAVE` unit 1 (2026-12-19):** the six record rows are
+    // appended after row 34, so the closure stays exact (rows 1–34 unmoved).
+    pinned.push("POST /wikis/:id/rules");
+    pinned.push("GET /wikis/:id/rules");
+    pinned.push("POST /wikis/:id/rules/:rule_key/retire");
+    pinned.push("POST /wikis/:id/waivers");
+    pinned.push("GET /wikis/:id/waivers");
+    pinned.push("POST /wikis/:id/waivers/retire");
     if pinned.len() != IN_FORCE_ROWS {
         push_cex!(
             cexes,
-            "§2.3: the pinned set is 34 paths, not {}",
+            "§2.3: the pinned set is 40 paths, not {}",
             pinned.len()
         );
     }
@@ -3395,7 +3403,7 @@ fn p_tp_9_count_census_and_reservation_probe() {
     // **`U5-INDEX-AVAILABILITY` RED STAGE (2026-09-27 — coupled edit (iii)):** the two
     // runtime-built needles move with the in-force literals (`22` / `17 + 5`), and so
     // does the in-force expectation prose below. `expected_class1` is NOT lowered.
-    let row_count = needle(&["3", "4"]); // 34 — the in-force `route_bijection()` row count
+    let row_count = needle(&["4", "0"]); // 40 — the in-force `route_bijection()` row count
     let arithmetic = needle(&["1", "7", " + ", "1", "7"]); // 17 + 17
     let endpoints = needle(&["1", "1"]); // 11 — the `ENGINE_ENDPOINTS` count
 

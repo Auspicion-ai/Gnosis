@@ -24,6 +24,7 @@ pub mod graph;
 pub mod ontology;
 // §7.2 P2 U2 — the shared `ragQuery` decode seam (RED-stage stub).
 pub mod query;
+pub mod should;
 pub mod sse;
 pub mod status;
 
@@ -52,5 +53,13 @@ pub use self::query::{
     decode_query_request, encode_result_checked, request_decode_code, request_decode_message,
     resolve_compression_mode, resolve_expand_mode, resolve_query_mode, QueryDecodeError, QueryPath,
     SseParams,
+};
+// `ONTOLOGY-SHOULD-HAVE` unit 1 — the rule/waiver record family's decoder, the
+// applied/no-op/error envelope codecs and its method discriminator. A separate
+// family: `ENGINE_ENDPOINTS` stays 11 and `BATCH_METHODS` stays 8.
+pub use self::should::{
+    decode_should_request, encode_should_applied, encode_should_error, encode_should_noop,
+    should_refusal, should_result_value, DeclareRuleArgs, DeclareWaiverArgs, RetireRuleArgs,
+    RetireWaiverArgs, ShouldMethod, ShouldRequestArgs,
 };
 pub use self::status::HealthReport;

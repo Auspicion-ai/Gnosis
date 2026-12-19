@@ -251,7 +251,8 @@ const IN_FORCE_ROWS: usize = LANDED_ROWS
     + FACT_READ_ROW_GROWTH
     + FACT_WRITE_ROW_GROWTH
     + FACT_LIFECYCLE_ROW_GROWTH
-    + BATCH_ROW_GROWTH; // 34
+    + BATCH_ROW_GROWTH
+    + SHOULD_ROW_GROWTH; // 40
 
 /// The unit's appended row, in the table's own `(verb + path, handler)` spelling.
 const MAINTENANCE_ROWS: [(&str, &str); 1] =
@@ -308,6 +309,23 @@ const FACT_LIFECYCLE_ROWS: [(&str, &str); 2] = [
 /// POST-only (the `405` wrong-verb class).
 const BATCH_ROWS: [(&str, &str); 1] = [("POST /batch", "batch_handler")];
 const BATCH_ROW_GROWTH: usize = 1;
+
+/// **`ONTOLOGY-SHOULD-HAVE` unit 1 (2026-12-19).** The six **record** routes
+/// (`docs/specs/ontology-should-have-review.md` §5.1 rows 35–37/39–41) append
+/// after row 34, so the in-force count moves `34 ⇒ 40` and the path roster
+/// grows with them. The seventh route (`GET /wikis/:id/incomplete`) is unit 2.
+const SHOULD_ROWS: [(&str, &str); 6] = [
+    ("POST /wikis/:id/rules", "declare_rule_handler"),
+    ("GET /wikis/:id/rules", "list_rules_handler"),
+    (
+        "POST /wikis/:id/rules/:rule_key/retire",
+        "retire_rule_handler",
+    ),
+    ("POST /wikis/:id/waivers", "declare_waiver_handler"),
+    ("GET /wikis/:id/waivers", "list_waivers_handler"),
+    ("POST /wikis/:id/waivers/retire", "retire_waiver_handler"),
+];
+const SHOULD_ROW_GROWTH: usize = 6;
 
 /// §2.3 / §3.1: `ENGINE_ENDPOINTS` stays **11** (A2 adds no `CrudMethod`).
 const ENGINE_ENDPOINT_ROWS: usize = 11;
@@ -899,7 +917,7 @@ fn wrong_verb_expectation_is_the_three_way_split() {
         "§13.1 P-IM-38(c): the retrieval trio + the 3 U4 rows + the unit's one \
          POST-only maintenance row + the ontology rows + ER-01 E1's two fact rows \
          + ER-01W W1's one create row + ER-02's two lifecycle rows + C3's batch row \
-         (34 − 4 − 11 = 19) answer 405"
+         (40 − 4 − 11 = 25) answer 405"
     );
     assert_eq!(
         override_rows + crud_rows + other_rows,
@@ -961,6 +979,8 @@ fn route_surface_is_closed_at_the_21_pinned_rows() {
     pinned.extend(FACT_LIFECYCLE_ROWS.iter().map(|(vp, _)| *vp));
     // **C3:** the batch row is the appended 34th path.
     pinned.extend(BATCH_ROWS.iter().map(|(vp, _)| *vp));
+    // **`ONTOLOGY-SHOULD-HAVE` unit 1:** the six record rows append after row 34.
+    pinned.extend(SHOULD_ROWS.iter().map(|(vp, _)| *vp));
     assert_eq!(
         pinned.len(),
         IN_FORCE_ROWS,
@@ -972,7 +992,7 @@ fn route_surface_is_closed_at_the_21_pinned_rows() {
     actual_sorted.sort_unstable();
     assert_eq!(
         actual_sorted, pinned_sorted,
-        "§13.1 P-IM-43: the table's path set equals the pinned 34-path set exactly \
+        "§13.1 P-IM-43: the table's path set equals the pinned 40-path set exactly \
          (no extra, no missing)"
     );
 

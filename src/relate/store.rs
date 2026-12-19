@@ -40,6 +40,12 @@ use crate::{
 use relate::Value;
 use time::OffsetDateTime;
 
+use crate::relate::should::{
+    rule_content_hash, validate_new_rule, validate_new_waiver, validate_rule_key,
+    waiver_content_hash, Integrity, NewRule, NewWaiver, RetireStamp, RuleArm, RuleCounts, RulePage,
+    RuleSubject, RuleView, ShouldRegistry, ShouldRule, ShouldWaiver, ShouldWriteOutcome,
+    WaiverCounts, WaiverPage, WaiverView, SHOULD_MAX_LIVE_RULES, SHOULD_SEVERITY,
+};
 use crate::relate::{rrf, RelateEngine, SpikeError, SpikeResult};
 
 type GraphQueryOutcome = (
@@ -12298,6 +12304,981 @@ impl RelateStore {
         };
         Ok(Some(state))
     }
+}
+
+// ===========================================================================
+// `ONTOLOGY-SHOULD-HAVE` unit 1 — the rule and waiver records (§4.1/§4.6/§4.8)
+// ===========================================================================
+//
+// Contract: `docs/specs/ontology-should-have-review.md`. The **six record
+// routes** only: declare/list/retire for rules and waivers. There is **no**
+// evaluation, score, ordering or aggregate here (unit 2), and no `/changes`
+// row is written (§5.1's ontology-declaration token model: a declaration is a
+// committed bookmark, never a feed cursor).
+//
+// **Serialization (§4.8).** Uniqueness is enforced by the declare path, under
+// the store's declaration lock, in one transaction — there is no eighth native
+// constraint (`INIT_CONSTRAINTS` stays 7). The invariant is per record type:
+// a **rule** has one row per `(wiki, key)`; a **waiver** has at most one
+// **live** row per `(wiki, ruleKey, subjectKey)` and its retired rows are
+// history (SH-43/N-19).
+impl RelateStore {
+    /// The live registry facts a declare reads (SH-12/SH-44/SH-45). Read from
+    /// the same caches the ontology read surface serves; the declaration lock
+    /// is held by the caller so no declaration can interleave.
+    fn should_registry(&self) -> ShouldRegistry {
+        let types = match self.ontology_types.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        let properties = match self.ontology_properties.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        ShouldRegistry {
+            node_types: types
+                .into_iter()
+                .filter(|declaration| declaration.entity == OntologyEntity::Node)
+                .map(|declaration| (declaration.name, declaration.deprecated))
+                .collect(),
+            properties: properties
+                .into_iter()
+                .filter(|declaration| declaration.entity == OntologyEntity::Node)
+                .map(|declaration| {
+                    (
+                        declaration.type_name,
+                        declaration.name,
+                        declaration.value_type.as_str().to_string(),
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    /// The declaration lock (§4.8). It is the store's authored-record
+    /// serialization point (the same mutex the ontology declarations take), so
+    /// the check-then-insert cannot straddle a concurrent declaration.
+    fn lock_should_declarations(&self) -> std::sync::MutexGuard<'_, ()> {
+        match self.ontology_lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    fn should_rule_rows_on(
+        &self,
+        c: &mut relate::Connection,
+        wiki: &str,
+        only_key: Option<&str>,
+    ) -> SpikeResult<Vec<ShouldRule>> {
+        let query = match only_key {
+            Some(_) => SHOULD_RULE_ROW_QUERY_LIMITED,
+            None => SHOULD_RULE_ROW_QUERY,
+        };
+        let mut p = BTreeMap::new();
+        p.insert("wiki".to_string(), Value::String(wiki.into()));
+        if let Some(key) = only_key {
+            p.insert("key".to_string(), Value::String(key.into()));
+        }
+        let r = self.engine.write(c, query, p)?;
+        Ok(r.rows
+            .iter()
+            .filter_map(|row| should_rule_from_row(row, wiki))
+            .collect())
+    }
+
+    fn count_live_should_rules_on(
+        &self,
+        c: &mut relate::Connection,
+        wiki: &str,
+    ) -> SpikeResult<u64> {
+        let mut p = BTreeMap::new();
+        p.insert("wiki".to_string(), Value::String(wiki.into()));
+        let r = self.engine.write(
+            c,
+            "MATCH (r:ShouldRule {wiki_id: $wiki}) WHERE r.retired_at IS NULL \
+             RETURN count(r) AS n",
+            p,
+        )?;
+        Ok(r.rows
+            .first()
+            .and_then(|row| as_i64(&row[0]))
+            .filter(|n| *n >= 0)
+            .unwrap_or(0) as u64)
+    }
+
+    fn should_waiver_rows_on(
+        &self,
+        c: &mut relate::Connection,
+        wiki: &str,
+        rule_key: Option<&str>,
+        identity: Option<&RuleSubject>,
+    ) -> SpikeResult<Vec<ShouldWaiver>> {
+        let mut p = BTreeMap::new();
+        p.insert("wiki".to_string(), Value::String(wiki.into()));
+        let query = if let Some(subject) = identity {
+            if let Some(key) = rule_key {
+                p.insert("key".to_string(), Value::String(key.into()));
+            }
+            match subject {
+                RuleSubject::Node {
+                    document_id,
+                    node_id,
+                } => {
+                    p.insert(
+                        "doc".to_string(),
+                        Value::String(document_id.as_str().into()),
+                    );
+                    p.insert("node".to_string(), Value::String(node_id.as_str().into()));
+                    SHOULD_WAIVER_NODE_IDENTITY_QUERY
+                }
+                RuleSubject::Fact { wiki_id, fact_key } => {
+                    p.insert("swiki".to_string(), Value::String(wiki_id.as_str().into()));
+                    p.insert("fkey".to_string(), Value::String(fact_key.as_str().into()));
+                    SHOULD_WAIVER_FACT_IDENTITY_QUERY
+                }
+            }
+        } else if let Some(key) = rule_key {
+            p.insert("key".to_string(), Value::String(key.into()));
+            SHOULD_WAIVER_ROWS_BY_RULE_QUERY
+        } else {
+            SHOULD_WAIVER_ROWS_QUERY
+        };
+        let r = self.engine.write(c, query, p)?;
+        Ok(r.rows
+            .iter()
+            .filter_map(|row| should_waiver_from_row(row, wiki))
+            .collect())
+    }
+
+    /// SH-1/SH-34 — declare a rule. Identical live content is a no-op; changed
+    /// content under a live key is 409; a retired key is terminal (409); a new
+    /// key is inserted unless the wiki already holds SH-30's 32 live rules.
+    pub fn declare_should_rule(
+        &self,
+        wiki_id: &WikiId,
+        new: &NewRule,
+    ) -> SpikeResult<ShouldWriteOutcome<RuleView>> {
+        let _guard = self.lock_should_declarations();
+        let registry = self.should_registry();
+        let mut c = self.engine.connection()?;
+        c.begin()?;
+        let plan = (|| -> SpikeResult<ShouldRulePlan> {
+            self.require_wiki_on(&mut c, wiki_id)?;
+            let arm = validate_new_rule(new, &registry)?;
+            let hash = rule_content_hash(&arm, &new.kind, &new.params, SHOULD_SEVERITY);
+            let rows = self.should_rule_rows_on(&mut c, &wiki_id.0, Some(&new.rule_key))?;
+            if let Some(existing) = rows.first() {
+                if existing.retired_at.is_some() {
+                    return Ok(ShouldRulePlan::Conflict(format!(
+                        "rule key '{}' is retired; a rule key is terminal",
+                        new.rule_key
+                    )));
+                }
+                if existing.content_hash == hash {
+                    return Ok(ShouldRulePlan::Unchanged(existing.clone()));
+                }
+                return Ok(ShouldRulePlan::Conflict(format!(
+                    "rule key '{}' is already live with different content",
+                    new.rule_key
+                )));
+            }
+            let live = self.count_live_should_rules_on(&mut c, &wiki_id.0)?;
+            if live >= SHOULD_MAX_LIVE_RULES as u64 {
+                return Err(SpikeError::Store(StoreError::ValidationError(format!(
+                    "a wiki may hold at most {SHOULD_MAX_LIVE_RULES} live rules; this wiki has \
+                     {live} — retire one before declaring another"
+                ))));
+            }
+            let record = ShouldRule {
+                wiki_id: wiki_id.0.clone(),
+                rule_key: new.rule_key.clone(),
+                arm: arm.clone(),
+                kind: new.kind.clone(),
+                params: new.params.clone(),
+                severity: SHOULD_SEVERITY.to_string(),
+                authorship: new.authorship,
+                caller: new.caller.clone(),
+                created_at: now(),
+                retired_at: None,
+                retired_by: None,
+                content_hash: hash,
+            };
+            self.insert_should_rule_on(&mut c, &record)?;
+            Ok(ShouldRulePlan::Applied(record))
+        })();
+        match plan {
+            Ok(ShouldRulePlan::Unchanged(record)) => {
+                let _ = c.rollback();
+                Ok(ShouldWriteOutcome::Unchanged {
+                    record: record.view(&registry),
+                })
+            }
+            Ok(ShouldRulePlan::Conflict(message)) => {
+                let _ = c.rollback();
+                Ok(ShouldWriteOutcome::Conflict { message })
+            }
+            Ok(ShouldRulePlan::NotFound(message)) => {
+                let _ = c.rollback();
+                Ok(ShouldWriteOutcome::NotFound { message })
+            }
+            Ok(ShouldRulePlan::Applied(record)) => {
+                let token = self.commit_should_write(&mut c)?;
+                Ok(ShouldWriteOutcome::Applied {
+                    record: record.view(&registry),
+                    token,
+                })
+            }
+            Err(e) => {
+                let _ = c.rollback();
+                Err(e)
+            }
+        }
+    }
+
+    fn insert_should_rule_on(
+        &self,
+        c: &mut relate::Connection,
+        record: &ShouldRule,
+    ) -> SpikeResult<()> {
+        let mut p = should_rule_params(record);
+        p.insert("uid".to_string(), Value::String(record.uid().into()));
+        self.engine.write(c, SHOULD_RULE_INSERT, p)?;
+        Ok(())
+    }
+
+    /// SH-35 — retire a rule: a tombstone, never a delete. Retiring an already
+    /// retired rule is `applied:false`; an unknown key is 404.
+    pub fn retire_should_rule(
+        &self,
+        wiki_id: &WikiId,
+        rule_key: &str,
+        caller: &str,
+        authorship: &Authorship,
+    ) -> SpikeResult<ShouldWriteOutcome<RuleView>> {
+        let _guard = self.lock_should_declarations();
+        let registry = self.should_registry();
+        let mut c = self.engine.connection()?;
+        c.begin()?;
+        let plan = (|| -> SpikeResult<ShouldRulePlan> {
+            self.require_wiki_on(&mut c, wiki_id)?;
+            validate_rule_key(rule_key)?;
+            let rows = self.should_rule_rows_on(&mut c, &wiki_id.0, Some(rule_key))?;
+            let Some(existing) = rows.first() else {
+                return Ok(ShouldRulePlan::NotFound(format!(
+                    "rule '{rule_key}' not found in wiki {}",
+                    wiki_id.0
+                )));
+            };
+            if existing.retired_at.is_some() {
+                return Ok(ShouldRulePlan::Unchanged(existing.clone()));
+            }
+            let stamp = RetireStamp {
+                caller: caller.to_string(),
+                authorship: *authorship,
+            };
+            let at = now();
+            let mut p = BTreeMap::new();
+            p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
+            p.insert("key".to_string(), Value::String(rule_key.into()));
+            p.insert("at".to_string(), Value::String(at.as_str().into()));
+            p.insert("caller".to_string(), Value::String(caller.into()));
+            p.insert(
+                "src".to_string(),
+                Value::String(authorship_source_str(authorship.source).into()),
+            );
+            p.insert(
+                "auth".to_string(),
+                Value::String(authorship_authority_str(authorship.authority).into()),
+            );
+            self.engine.write(&mut c, SHOULD_RULE_RETIRE, p)?;
+            let mut retired = existing.clone();
+            retired.retired_at = Some(at);
+            retired.retired_by = Some(stamp);
+            Ok(ShouldRulePlan::Applied(retired))
+        })();
+        match plan {
+            Ok(ShouldRulePlan::Unchanged(record)) => {
+                let _ = c.rollback();
+                Ok(ShouldWriteOutcome::Unchanged {
+                    record: record.view(&registry),
+                })
+            }
+            Ok(ShouldRulePlan::NotFound(message)) => {
+                let _ = c.rollback();
+                Ok(ShouldWriteOutcome::NotFound { message })
+            }
+            Ok(ShouldRulePlan::Conflict(message)) => {
+                let _ = c.rollback();
+                Ok(ShouldWriteOutcome::Conflict { message })
+            }
+            Ok(ShouldRulePlan::Applied(record)) => {
+                let token = self.commit_should_write(&mut c)?;
+                Ok(ShouldWriteOutcome::Applied {
+                    record: record.view(&registry),
+                    token,
+                })
+            }
+            Err(e) => {
+                let _ = c.rollback();
+                Err(e)
+            }
+        }
+    }
+
+    /// §5.3 — the paged rule list. `counts` describes the wiki (E1-4), never
+    /// the page or the `includeRetired` filter; `rules` is `ruleKey` ascending.
+    pub fn list_should_rules(
+        &self,
+        wiki_id: &WikiId,
+        include_retired: bool,
+        limit: u64,
+        offset: u64,
+    ) -> SpikeResult<RulePage> {
+        self.require_wiki(wiki_id)?;
+        let mut c = self.engine.connection()?;
+        let rows = self.should_rule_rows_on(&mut c, &wiki_id.0, None)?;
+        let registry = self.should_registry();
+        let total = rows.len() as u64;
+        let retired = rows.iter().filter(|r| r.retired_at.is_some()).count() as u64;
+        let live = total.saturating_sub(retired);
+        let mut per_key: BTreeMap<&str, u64> = BTreeMap::new();
+        for row in &rows {
+            *per_key.entry(row.rule_key.as_str()).or_insert(0) += 1;
+        }
+        let duplicate_keys = per_key.values().filter(|n| **n > 1).count() as u64;
+        let rules: Vec<RuleView> = rows
+            .iter()
+            .filter(|row| include_retired || row.retired_at.is_none())
+            .skip(usize::try_from(offset).unwrap_or(usize::MAX))
+            .take(usize::try_from(limit).unwrap_or(usize::MAX))
+            .map(|row| row.view(&registry))
+            .collect();
+        Ok(RulePage {
+            wiki_id: wiki_id.0.clone(),
+            rules,
+            counts: RuleCounts {
+                live,
+                retired,
+                cap: SHOULD_MAX_LIVE_RULES as u64,
+                total,
+            },
+            limit,
+            offset,
+            integrity: Integrity { duplicate_keys },
+        })
+    }
+
+    /// SH-42/SH-43 — declare a waiver. Identity-addressed, not terminal: a live
+    /// row answers `applied:false` (same content) or 409 (different content); a
+    /// declare when only retired rows exist creates a **new live row**. No
+    /// subject-domain validation (E1-5) and no cap (SH-43).
+    pub fn declare_should_waiver(
+        &self,
+        wiki_id: &WikiId,
+        new: &NewWaiver,
+    ) -> SpikeResult<ShouldWriteOutcome<WaiverView>> {
+        let _guard = self.lock_should_declarations();
+        let mut c = self.engine.connection()?;
+        c.begin()?;
+        let plan = (|| -> SpikeResult<ShouldWaiverPlan> {
+            self.require_wiki_on(&mut c, wiki_id)?;
+            let subject = validate_new_waiver(new)?;
+            let hash = waiver_content_hash(&subject, &new.reason);
+            let rows = self.should_waiver_rows_on(
+                &mut c,
+                &wiki_id.0,
+                Some(&new.rule_key),
+                Some(&subject),
+            )?;
+            if let Some(live) = rows.iter().find(|row| row.retired_at.is_none()) {
+                if live.content_hash == hash {
+                    return Ok(ShouldWaiverPlan::Unchanged(live.clone()));
+                }
+                return Ok(ShouldWaiverPlan::Conflict(
+                    "a live waiver for this subject exists with different content".to_string(),
+                ));
+            }
+            let record = ShouldWaiver {
+                wiki_id: wiki_id.0.clone(),
+                rule_key: new.rule_key.clone(),
+                subject,
+                reason: new.reason.clone(),
+                authorship: new.authorship,
+                caller: new.caller.clone(),
+                created_at: now(),
+                retired_at: None,
+                retired_by: None,
+                content_hash: hash,
+            };
+            self.insert_should_waiver_on(&mut c, &record)?;
+            Ok(ShouldWaiverPlan::Applied(record))
+        })();
+        match plan {
+            Ok(ShouldWaiverPlan::Unchanged(record)) => {
+                let _ = c.rollback();
+                Ok(ShouldWriteOutcome::Unchanged {
+                    record: record.view(),
+                })
+            }
+            Ok(ShouldWaiverPlan::Conflict(message)) => {
+                let _ = c.rollback();
+                Ok(ShouldWriteOutcome::Conflict { message })
+            }
+            Ok(ShouldWaiverPlan::NotFound(message)) => {
+                let _ = c.rollback();
+                Ok(ShouldWriteOutcome::NotFound { message })
+            }
+            Ok(ShouldWaiverPlan::Applied(record)) => {
+                let token = self.commit_should_write(&mut c)?;
+                Ok(ShouldWriteOutcome::Applied {
+                    record: record.view(),
+                    token,
+                })
+            }
+            Err(e) => {
+                let _ = c.rollback();
+                Err(e)
+            }
+        }
+    }
+
+    fn insert_should_waiver_on(
+        &self,
+        c: &mut relate::Connection,
+        record: &ShouldWaiver,
+    ) -> SpikeResult<()> {
+        let mut p = should_waiver_params(record);
+        p.insert("uid".to_string(), Value::String(record.uid().into()));
+        self.engine.write(c, SHOULD_WAIVER_INSERT, p)?;
+        Ok(())
+    }
+
+    /// SH-43/SH-38 — retire the live row of an identity. A history-only
+    /// identity is `applied:false`; an identity with no row at all is 404.
+    pub fn retire_should_waiver(
+        &self,
+        wiki_id: &WikiId,
+        rule_key: &str,
+        subject: &RuleSubject,
+        caller: &str,
+        authorship: &Authorship,
+    ) -> SpikeResult<ShouldWriteOutcome<WaiverView>> {
+        let _guard = self.lock_should_declarations();
+        let mut c = self.engine.connection()?;
+        c.begin()?;
+        let plan = (|| -> SpikeResult<ShouldWaiverPlan> {
+            self.require_wiki_on(&mut c, wiki_id)?;
+            validate_rule_key(rule_key)?;
+            let rows =
+                self.should_waiver_rows_on(&mut c, &wiki_id.0, Some(rule_key), Some(subject))?;
+            let Some(existing) = rows.iter().find(|row| row.retired_at.is_none()) else {
+                return match rows.first() {
+                    Some(retired) => Ok(ShouldWaiverPlan::Unchanged(retired.clone())),
+                    None => Ok(ShouldWaiverPlan::NotFound(format!(
+                        "no waiver row for rule '{rule_key}' on subject '{}'",
+                        subject.describe()
+                    ))),
+                };
+            };
+            let stamp = RetireStamp {
+                caller: caller.to_string(),
+                authorship: *authorship,
+            };
+            let at = now();
+            let mut p = BTreeMap::new();
+            p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
+            p.insert("key".to_string(), Value::String(rule_key.into()));
+            match subject {
+                RuleSubject::Node {
+                    document_id,
+                    node_id,
+                } => {
+                    p.insert(
+                        "doc".to_string(),
+                        Value::String(document_id.as_str().into()),
+                    );
+                    p.insert("node".to_string(), Value::String(node_id.as_str().into()));
+                }
+                RuleSubject::Fact { wiki_id, fact_key } => {
+                    p.insert("swiki".to_string(), Value::String(wiki_id.as_str().into()));
+                    p.insert("fkey".to_string(), Value::String(fact_key.as_str().into()));
+                }
+            }
+            let query = match subject {
+                RuleSubject::Node { .. } => SHOULD_WAIVER_NODE_RETIRE,
+                RuleSubject::Fact { .. } => SHOULD_WAIVER_FACT_RETIRE,
+            };
+            p.insert("at".to_string(), Value::String(at.as_str().into()));
+            p.insert("caller".to_string(), Value::String(caller.into()));
+            p.insert(
+                "src".to_string(),
+                Value::String(authorship_source_str(authorship.source).into()),
+            );
+            p.insert(
+                "auth".to_string(),
+                Value::String(authorship_authority_str(authorship.authority).into()),
+            );
+            self.engine.write(&mut c, query, p)?;
+            let mut retired = existing.clone();
+            retired.retired_at = Some(at);
+            retired.retired_by = Some(stamp);
+            Ok(ShouldWaiverPlan::Applied(retired))
+        })();
+        match plan {
+            Ok(ShouldWaiverPlan::Unchanged(record)) => {
+                let _ = c.rollback();
+                Ok(ShouldWriteOutcome::Unchanged {
+                    record: record.view(),
+                })
+            }
+            Ok(ShouldWaiverPlan::NotFound(message)) => {
+                let _ = c.rollback();
+                Ok(ShouldWriteOutcome::NotFound { message })
+            }
+            Ok(ShouldWaiverPlan::Conflict(message)) => {
+                let _ = c.rollback();
+                Ok(ShouldWriteOutcome::Conflict { message })
+            }
+            Ok(ShouldWaiverPlan::Applied(record)) => {
+                let token = self.commit_should_write(&mut c)?;
+                Ok(ShouldWriteOutcome::Applied {
+                    record: record.view(),
+                    token,
+                })
+            }
+            Err(e) => {
+                let _ = c.rollback();
+                Err(e)
+            }
+        }
+    }
+
+    /// §5.6 — the paged waiver list: newest first by `createdAt`, optionally
+    /// filtered by `ruleKey`. `counts` describes the wiki (and its rule, when
+    /// given) — never the page or the filter (E1-4). `integrity.duplicateKeys`
+    /// counts identities with more than one **live** row only (§4.8/N-19).
+    pub fn list_should_waivers(
+        &self,
+        wiki_id: &WikiId,
+        rule_key: Option<&str>,
+        include_retired: bool,
+        limit: u64,
+        offset: u64,
+    ) -> SpikeResult<WaiverPage> {
+        self.require_wiki(wiki_id)?;
+        let mut c = self.engine.connection()?;
+        let rows = self.should_waiver_rows_on(&mut c, &wiki_id.0, rule_key, None)?;
+        let total = rows.len() as u64;
+        let retired = rows.iter().filter(|r| r.retired_at.is_some()).count() as u64;
+        let live = total.saturating_sub(retired);
+        let mut per_identity: BTreeMap<String, u64> = BTreeMap::new();
+        for row in rows.iter().filter(|row| row.retired_at.is_none()) {
+            *per_identity
+                .entry(format!(
+                    "{}\u{1f}{}",
+                    row.rule_key,
+                    row.subject.identity_key()
+                ))
+                .or_insert(0) += 1;
+        }
+        let duplicate_keys = per_identity.values().filter(|n| **n > 1).count() as u64;
+        let waivers: Vec<WaiverView> = rows
+            .iter()
+            .filter(|row| include_retired || row.retired_at.is_none())
+            .skip(usize::try_from(offset).unwrap_or(usize::MAX))
+            .take(usize::try_from(limit).unwrap_or(usize::MAX))
+            .map(ShouldWaiver::view)
+            .collect();
+        Ok(WaiverPage {
+            wiki_id: wiki_id.0.clone(),
+            waivers,
+            counts: WaiverCounts {
+                live,
+                retired,
+                total,
+            },
+            limit,
+            offset,
+            integrity: Integrity { duplicate_keys },
+        })
+    }
+
+    /// Commit a rule/waiver write and return its commit bookmark as a decimal
+    /// token (§5.1). No `/changes` row was written, so this is a bookmark and
+    /// never a feed cursor.
+    fn commit_should_write(&self, c: &mut relate::Connection) -> SpikeResult<u64> {
+        let bookmark = self.commit(c)?;
+        self.engine.record_bookmark(bookmark.clone());
+        Ok(bookmark
+            .as_deref()
+            .and_then(RelateEngine::commit_seq_of)
+            .unwrap_or(0))
+    }
+}
+
+/// The two in-transaction declaration plans. `Conflict`/`NotFound` carry the
+/// pinned message so the handler can render the §5.2/§5.4/§5.6 body without a
+/// new `StoreError` variant or wire code.
+enum ShouldRulePlan {
+    Applied(ShouldRule),
+    Unchanged(ShouldRule),
+    Conflict(String),
+    NotFound(String),
+}
+
+enum ShouldWaiverPlan {
+    Applied(ShouldWaiver),
+    Unchanged(ShouldWaiver),
+    Conflict(String),
+    NotFound(String),
+}
+
+impl ShouldRule {
+    fn uid(&self) -> String {
+        format!("{}\u{1f}{}", self.wiki_id, self.rule_key)
+    }
+}
+
+impl ShouldWaiver {
+    fn uid(&self) -> String {
+        format!(
+            "{}\u{1f}{}\u{1f}{}",
+            self.wiki_id,
+            self.rule_key,
+            self.subject.identity_key()
+        )
+    }
+}
+
+impl RuleSubject {
+    /// The in-row identity term (field-wise, never a path segment — SH-25's
+    /// field-wise discipline applied to storage).
+    fn identity_key(&self) -> String {
+        match self {
+            Self::Node {
+                document_id,
+                node_id,
+            } => format!("node\u{1f}{document_id}\u{1f}{node_id}"),
+            Self::Fact { wiki_id, fact_key } => format!("fact\u{1f}{wiki_id}\u{1f}{fact_key}"),
+        }
+    }
+}
+
+const SHOULD_RULE_ROW_QUERY: &str = "MATCH (r:ShouldRule {wiki_id: $wiki}) \
+     RETURN r.rule_key AS rule_key, r.applies_kind AS applies_kind, \
+            r.applies_type AS applies_type, r.kind AS kind, r.params AS params, \
+            r.severity AS severity, r.auth_source AS auth_source, \
+            r.auth_authority AS auth_authority, r.caller AS caller, \
+            r.created_at AS created_at, r.retired_at AS retired_at, \
+            r.retired_by_caller AS rb_caller, r.retired_by_source AS rb_source, \
+            r.retired_by_authority AS rb_authority, r.content_hash AS content_hash \
+     ORDER BY r.rule_key, r.created_at";
+
+const SHOULD_RULE_ROW_QUERY_LIMITED: &str =
+    "MATCH (r:ShouldRule {wiki_id: $wiki, rule_key: $key}) \
+     RETURN r.rule_key AS rule_key, r.applies_kind AS applies_kind, \
+            r.applies_type AS applies_type, r.kind AS kind, r.params AS params, \
+            r.severity AS severity, r.auth_source AS auth_source, \
+            r.auth_authority AS auth_authority, r.caller AS caller, \
+            r.created_at AS created_at, r.retired_at AS retired_at, \
+            r.retired_by_caller AS rb_caller, r.retired_by_source AS rb_source, \
+            r.retired_by_authority AS rb_authority, r.content_hash AS content_hash \
+     ORDER BY r.created_at";
+
+const SHOULD_RULE_INSERT: &str =
+    "CREATE (r:ShouldRule {uid: $uid, wiki_id: $wiki, rule_key: $key, \
+     applies_kind: $applies_kind, applies_type: $applies_type, kind: $kind, \
+     params: $params, severity: $severity, auth_source: $auth_source, \
+     auth_authority: $auth_authority, caller: $caller, created_at: $created_at, \
+     retired_at: null, retired_by_caller: null, retired_by_source: null, \
+     retired_by_authority: null, content_hash: $content_hash})";
+
+const SHOULD_RULE_RETIRE: &str =
+    "MATCH (r:ShouldRule {wiki_id: $wiki, rule_key: $key}) WHERE r.retired_at IS NULL \
+     SET r.retired_at = $at, r.retired_by_caller = $caller, \
+         r.retired_by_source = $src, r.retired_by_authority = $auth";
+
+const SHOULD_WAIVER_ROWS_QUERY: &str = "MATCH (w:ShouldWaiver {wiki_id: $wiki}) RETURN \
+     w.rule_key AS rule_key, w.subject_kind AS subject_kind, \
+     w.subject_wiki_id AS subject_wiki_id, w.subject_document_id AS subject_document_id, \
+     w.subject_node_id AS subject_node_id, w.subject_fact_key AS subject_fact_key, \
+     w.reason AS reason, w.auth_source AS auth_source, \
+     w.auth_authority AS auth_authority, w.caller AS caller, \
+     w.created_at AS created_at, w.retired_at AS retired_at, \
+     w.retired_by_caller AS rb_caller, w.retired_by_source AS rb_source, \
+     w.retired_by_authority AS rb_authority, w.content_hash AS content_hash \
+     ORDER BY w.created_at DESC, w.rule_key, w.subject_kind, \
+              w.subject_document_id, w.subject_node_id, w.subject_fact_key";
+
+const SHOULD_WAIVER_ROWS_BY_RULE_QUERY: &str =
+    "MATCH (w:ShouldWaiver {wiki_id: $wiki, rule_key: $key}) RETURN \
+     w.rule_key AS rule_key, w.subject_kind AS subject_kind, \
+     w.subject_wiki_id AS subject_wiki_id, w.subject_document_id AS subject_document_id, \
+     w.subject_node_id AS subject_node_id, w.subject_fact_key AS subject_fact_key, \
+     w.reason AS reason, w.auth_source AS auth_source, \
+     w.auth_authority AS auth_authority, w.caller AS caller, \
+     w.created_at AS created_at, w.retired_at AS retired_at, \
+     w.retired_by_caller AS rb_caller, w.retired_by_source AS rb_source, \
+     w.retired_by_authority AS rb_authority, w.content_hash AS content_hash \
+     ORDER BY w.created_at DESC, w.rule_key, w.subject_kind, \
+              w.subject_document_id, w.subject_node_id, w.subject_fact_key";
+
+const SHOULD_WAIVER_NODE_IDENTITY_QUERY: &str =
+    "MATCH (w:ShouldWaiver {wiki_id: $wiki, rule_key: $key, subject_kind: 'node', \
+     subject_document_id: $doc, subject_node_id: $node}) RETURN \
+     w.rule_key AS rule_key, w.subject_kind AS subject_kind, \
+     w.subject_wiki_id AS subject_wiki_id, w.subject_document_id AS subject_document_id, \
+     w.subject_node_id AS subject_node_id, w.subject_fact_key AS subject_fact_key, \
+     w.reason AS reason, w.auth_source AS auth_source, \
+     w.auth_authority AS auth_authority, w.caller AS caller, \
+     w.created_at AS created_at, w.retired_at AS retired_at, \
+     w.retired_by_caller AS rb_caller, w.retired_by_source AS rb_source, \
+     w.retired_by_authority AS rb_authority, w.content_hash AS content_hash \
+     ORDER BY w.created_at";
+
+const SHOULD_WAIVER_FACT_IDENTITY_QUERY: &str =
+    "MATCH (w:ShouldWaiver {wiki_id: $wiki, rule_key: $key, subject_kind: 'fact', \
+     subject_wiki_id: $swiki, subject_fact_key: $fkey}) RETURN \
+     w.rule_key AS rule_key, w.subject_kind AS subject_kind, \
+     w.subject_wiki_id AS subject_wiki_id, w.subject_document_id AS subject_document_id, \
+     w.subject_node_id AS subject_node_id, w.subject_fact_key AS subject_fact_key, \
+     w.reason AS reason, w.auth_source AS auth_source, \
+     w.auth_authority AS auth_authority, w.caller AS caller, \
+     w.created_at AS created_at, w.retired_at AS retired_at, \
+     w.retired_by_caller AS rb_caller, w.retired_by_source AS rb_source, \
+     w.retired_by_authority AS rb_authority, w.content_hash AS content_hash \
+     ORDER BY w.created_at";
+
+const SHOULD_WAIVER_INSERT: &str =
+    "CREATE (w:ShouldWaiver {uid: $uid, wiki_id: $wiki, rule_key: $key, \
+     subject_kind: $subject_kind, subject_wiki_id: $subject_wiki_id, \
+     subject_document_id: $subject_document_id, subject_node_id: $subject_node_id, \
+     subject_fact_key: $subject_fact_key, reason: $reason, \
+     auth_source: $auth_source, auth_authority: $auth_authority, caller: $caller, \
+     created_at: $created_at, retired_at: null, retired_by_caller: null, \
+     retired_by_source: null, retired_by_authority: null, content_hash: $content_hash})";
+
+const SHOULD_WAIVER_NODE_RETIRE: &str =
+    "MATCH (w:ShouldWaiver {wiki_id: $wiki, rule_key: $key, subject_kind: 'node', \
+     subject_document_id: $doc, subject_node_id: $node}) WHERE w.retired_at IS NULL \
+     SET w.retired_at = $at, w.retired_by_caller = $caller, \
+         w.retired_by_source = $src, w.retired_by_authority = $auth";
+
+const SHOULD_WAIVER_FACT_RETIRE: &str =
+    "MATCH (w:ShouldWaiver {wiki_id: $wiki, rule_key: $key, subject_kind: 'fact', \
+     subject_wiki_id: $swiki, subject_fact_key: $fkey}) WHERE w.retired_at IS NULL \
+     SET w.retired_at = $at, w.retired_by_caller = $caller, \
+         w.retired_by_source = $src, w.retired_by_authority = $auth";
+
+fn should_rule_params(record: &ShouldRule) -> BTreeMap<String, Value> {
+    let mut p = BTreeMap::new();
+    p.insert(
+        "wiki".to_string(),
+        Value::String(record.wiki_id.as_str().into()),
+    );
+    p.insert(
+        "key".to_string(),
+        Value::String(record.rule_key.as_str().into()),
+    );
+    p.insert(
+        "applies_kind".to_string(),
+        Value::String(record.arm.subject_kind().into()),
+    );
+    p.insert(
+        "applies_type".to_string(),
+        match record.arm.type_name() {
+            Some(name) => Value::String(name.into()),
+            None => Value::Null,
+        },
+    );
+    p.insert(
+        "kind".to_string(),
+        Value::String(record.kind.as_str().into()),
+    );
+    p.insert(
+        "params".to_string(),
+        Value::String(
+            serde_json::to_string(&record.params)
+                .unwrap_or_else(|_| "null".to_string())
+                .as_str()
+                .into(),
+        ),
+    );
+    p.insert(
+        "severity".to_string(),
+        Value::String(record.severity.as_str().into()),
+    );
+    p.insert(
+        "auth_source".to_string(),
+        Value::String(authorship_source_str(record.authorship.source).into()),
+    );
+    p.insert(
+        "auth_authority".to_string(),
+        Value::String(authorship_authority_str(record.authorship.authority).into()),
+    );
+    p.insert(
+        "caller".to_string(),
+        Value::String(record.caller.as_str().into()),
+    );
+    p.insert(
+        "created_at".to_string(),
+        Value::String(record.created_at.as_str().into()),
+    );
+    p.insert(
+        "content_hash".to_string(),
+        Value::String(record.content_hash.as_str().into()),
+    );
+    p
+}
+
+fn should_waiver_params(record: &ShouldWaiver) -> BTreeMap<String, Value> {
+    let mut p = BTreeMap::new();
+    p.insert(
+        "wiki".to_string(),
+        Value::String(record.wiki_id.as_str().into()),
+    );
+    p.insert(
+        "key".to_string(),
+        Value::String(record.rule_key.as_str().into()),
+    );
+    p.insert(
+        "subject_kind".to_string(),
+        Value::String(record.subject.subject_kind().into()),
+    );
+    let (swiki, doc, node, fkey) = match &record.subject {
+        RuleSubject::Node {
+            document_id,
+            node_id,
+        } => (
+            None,
+            Some(document_id.as_str()),
+            Some(node_id.as_str()),
+            None,
+        ),
+        RuleSubject::Fact { wiki_id, fact_key } => {
+            (Some(wiki_id.as_str()), None, None, Some(fact_key.as_str()))
+        }
+    };
+    p.insert(
+        "subject_wiki_id".to_string(),
+        swiki
+            .map(|s| Value::String(s.into()))
+            .unwrap_or(Value::Null),
+    );
+    p.insert(
+        "subject_document_id".to_string(),
+        doc.map(|s| Value::String(s.into())).unwrap_or(Value::Null),
+    );
+    p.insert(
+        "subject_node_id".to_string(),
+        node.map(|s| Value::String(s.into())).unwrap_or(Value::Null),
+    );
+    p.insert(
+        "subject_fact_key".to_string(),
+        fkey.map(|s| Value::String(s.into())).unwrap_or(Value::Null),
+    );
+    p.insert(
+        "reason".to_string(),
+        Value::String(record.reason.as_str().into()),
+    );
+    p.insert(
+        "auth_source".to_string(),
+        Value::String(authorship_source_str(record.authorship.source).into()),
+    );
+    p.insert(
+        "auth_authority".to_string(),
+        Value::String(authorship_authority_str(record.authorship.authority).into()),
+    );
+    p.insert(
+        "caller".to_string(),
+        Value::String(record.caller.as_str().into()),
+    );
+    p.insert(
+        "created_at".to_string(),
+        Value::String(record.created_at.as_str().into()),
+    );
+    p.insert(
+        "content_hash".to_string(),
+        Value::String(record.content_hash.as_str().into()),
+    );
+    p
+}
+
+fn retire_stamp_from_row(
+    caller: Option<String>,
+    source: Option<String>,
+    authority: Option<String>,
+) -> Option<RetireStamp> {
+    let caller = caller?;
+    Some(RetireStamp {
+        caller,
+        authorship: Authorship {
+            source: parse_authorship_source(source.as_deref().unwrap_or("")),
+            authority: parse_authorship_authority(authority.as_deref().unwrap_or("")),
+        },
+    })
+}
+
+fn should_rule_from_row(row: &[Value], wiki: &str) -> Option<ShouldRule> {
+    let rule_key = as_str(&row[0])?;
+    let applies_kind = as_str(&row[1]).unwrap_or_default();
+    let arm = if applies_kind == "fact" {
+        RuleArm::Fact
+    } else {
+        RuleArm::Node {
+            type_name: as_str(&row[2]).unwrap_or_default(),
+        }
+    };
+    Some(ShouldRule {
+        wiki_id: wiki.to_string(),
+        rule_key,
+        arm,
+        kind: as_str(&row[3]).unwrap_or_default(),
+        params: as_str(&row[4])
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or(serde_json::Value::Null),
+        severity: as_str(&row[5]).unwrap_or_else(|| SHOULD_SEVERITY.to_string()),
+        authorship: Authorship {
+            source: parse_authorship_source(&as_str(&row[6]).unwrap_or_default()),
+            authority: parse_authorship_authority(&as_str(&row[7]).unwrap_or_default()),
+        },
+        caller: as_str(&row[8]).unwrap_or_default(),
+        created_at: as_str(&row[9]).unwrap_or_default(),
+        retired_at: as_str(&row[10]),
+        retired_by: retire_stamp_from_row(as_str(&row[11]), as_str(&row[12]), as_str(&row[13])),
+        content_hash: as_str(&row[14]).unwrap_or_default(),
+    })
+}
+
+fn should_waiver_from_row(row: &[Value], wiki: &str) -> Option<ShouldWaiver> {
+    let rule_key = as_str(&row[0])?;
+    let subject_kind = as_str(&row[1]).unwrap_or_default();
+    let subject = match subject_kind.as_str() {
+        "fact" => RuleSubject::Fact {
+            wiki_id: as_str(&row[2]).unwrap_or_default(),
+            fact_key: as_str(&row[5]).unwrap_or_default(),
+        },
+        _ => RuleSubject::Node {
+            document_id: as_str(&row[3]).unwrap_or_default(),
+            node_id: as_str(&row[4]).unwrap_or_default(),
+        },
+    };
+    Some(ShouldWaiver {
+        wiki_id: wiki.to_string(),
+        rule_key,
+        subject,
+        reason: as_str(&row[6]).unwrap_or_default(),
+        authorship: Authorship {
+            source: parse_authorship_source(&as_str(&row[7]).unwrap_or_default()),
+            authority: parse_authorship_authority(&as_str(&row[8]).unwrap_or_default()),
+        },
+        caller: as_str(&row[9]).unwrap_or_default(),
+        created_at: as_str(&row[10]).unwrap_or_default(),
+        retired_at: as_str(&row[11]),
+        retired_by: retire_stamp_from_row(as_str(&row[12]), as_str(&row[13]), as_str(&row[14])),
+        content_hash: as_str(&row[15]).unwrap_or_default(),
+    })
 }
 
 /// §4.5.3a.3 — the resolved coarse-pass candidate-pool cap. `binaryCandidatePool`
