@@ -24,20 +24,24 @@
 //! **1 MiB request body**; beyond either is a 400 `validation_error` that names
 //! the limit and the measured size.
 //!
-//! ## The op allowlist (§12 decision 4)
+//! ## The op allowlist (§12 decision 4, + C4)
 //!
-//! The seven v1 methods — `createDocument`, `updateDocument`,
+//! The **eight** v1 methods — `createDocument`, `updateDocument`,
 //! `deleteDocument`, `createFact`, `updateFact`, `deleteFact`,
-//! `assignOntologyInstance` — decoded through the **existing** codecs: the CRUD
-//! envelope for the three document ops, the fact decoders for the three fact
-//! ops, the ontology instance decoder for the annotation op. Approvals (C4) and
-//! ontology declarations/migrations are **not** members; any other method token
-//! is a 400 at that op's index. There are no reads and no wikis in a batch.
+//! `assignOntologyInstance` and (C4) `approveFact` — decoded through the
+//! **existing** codecs: the CRUD envelope for the three document ops, the fact
+//! decoders for the three fact ops (and the approval's args, which are a batch
+//! op only — there is no approval route), the ontology instance decoder for the
+//! annotation op. Ontology declarations/migrations are **not** members; any
+//! other method token is a 400 at that op's index. There are no reads and no
+//! wikis in a batch.
 //!
 //! `updateFact`/`deleteFact` take the fact key from their `args.factKey`: the
 //! single-write routes carry it in the path, and a batch has no path, so the
 //! same decoder reads the same args object and the key is taken from it (the
-//! decoder itself ignores the sibling field).
+//! decoder itself ignores the sibling field). `approveFact` carries its key in
+//! the args for the same reason and its `replaces` shape is decoded here (the
+//! closed list is [`BATCH_METHODS`] below).
 //!
 //! ## The responses (§4/§5/§12.1)
 //!
@@ -64,13 +68,14 @@ use std::collections::{BTreeSet, HashMap};
 use serde_json::{json, Value};
 
 use crate::ontology::{parse_edge_key_wire, OntologyEntity, OntologyIdentity};
-use crate::relate::{BatchOp, BatchOutcome, BatchResult};
+use crate::relate::{AttestationTarget, BatchOp, BatchOutcome, BatchResult};
 use crate::store::{DocumentId, StoreError, UpdateFactRequest, WikiId};
 use crate::wire::crud::{decode_crud_request, CrudMethod, CrudRequestArgs};
 use crate::wire::decode::DecodeError;
 use crate::wire::envelope::{Envelope, CURRENT_SCHEMA_VERSION, ID_FORMAT_OPAQUE_STRING_V1};
 use crate::wire::graph::{
-    decode_create_fact_request, decode_delete_fact_request, decode_update_fact_request,
+    decode_approve_fact_request, decode_create_fact_request, decode_delete_fact_request,
+    decode_update_fact_request,
 };
 use crate::wire::ontology::{decode_ontology_request, OntologyRequestArgs};
 use crate::Authorship;
@@ -88,9 +93,10 @@ pub const MAX_BATCH_OPERATIONS: usize = 100;
 pub const MAX_BATCH_BODY_BYTES: usize = 1024 * 1024;
 
 /// §12 decision 4 — the v1 op allowlist, in the documented order. The list is
-/// closed: approvals (C4), ontology declarations/migrations and every read are
-/// absent by design.
-pub const BATCH_METHODS: [&str; 7] = [
+/// closed: ontology declarations/migrations and every read are absent by design.
+/// **C4** appends `approveFact` (the fiat approval, §12 decision 2) as the
+/// eighth member; it is a batch-only op — there is no approval route.
+pub const BATCH_METHODS: [&str; 8] = [
     "createDocument",
     "updateDocument",
     "deleteDocument",
@@ -98,6 +104,7 @@ pub const BATCH_METHODS: [&str; 7] = [
     "updateFact",
     "deleteFact",
     "assignOntologyInstance",
+    "approveFact",
 ];
 
 /// A decoded batch request: the ordered typed operations plus the `dryRun`
@@ -281,7 +288,7 @@ fn decode_batch_op(index: usize, operation: &Value) -> Result<BatchOp, BatchRequ
             index,
             format!(
                 "the method {method:?} is not on the batch allowlist {BATCH_METHODS:?} \
-                 (approvals and ontology declarations are not v1 batch operations)"
+                 (ontology declarations/migrations are not v1 batch operations)"
             ),
         ));
     }
@@ -340,7 +347,73 @@ fn decode_batch_op(index: usize, operation: &Value) -> Result<BatchOp, BatchRequ
                 precondition,
             })
         }
+        "approveFact" => {
+            let decoded = decode_approve_fact_request(&envelope)
+                .map_err(|e| BatchRequestError::op(index, decode_message(&e)))?;
+            let replaces = decode_attestation_target(index, args)?;
+            Ok(BatchOp::ApproveFact {
+                wiki_id: decoded.wiki_id,
+                fact_key: decoded.fact_key,
+                reason: decoded.reason,
+                caller: decoded.caller,
+                authorship: Authorship::from(decoded.authorship),
+                replaces,
+            })
+        }
         _ => decode_ontology_op(index, &envelope),
+    }
+}
+
+/// **C4** — the approval's `replaces` argument (§12 decision 2): absent, `null`
+/// or `"home"` is the fact's **home** (the default); `{"citation": {"documentId",
+/// "nodeId"}}` is one named citation. Any other value is a 400 at that op's
+/// index naming the accepted shapes — never a silent default.
+fn decode_attestation_target(
+    index: usize,
+    args: &Value,
+) -> Result<AttestationTarget, BatchRequestError> {
+    let Some(raw) = args.get("replaces").filter(|v| !v.is_null()) else {
+        return Ok(AttestationTarget::Home);
+    };
+    match raw {
+        Value::String(text) if text == "home" => Ok(AttestationTarget::Home),
+        Value::String(other) => Err(BatchRequestError::op(
+            index,
+            format!(
+                "approveFact's \"replaces\" is \"home\" or \
+                 {{\"citation\": {{\"documentId\", \"nodeId\"}}}}; {other:?} is neither"
+            ),
+        )),
+        Value::Object(map) => {
+            let citation = map
+                .get("citation")
+                .and_then(Value::as_object)
+                .ok_or_else(|| {
+                    BatchRequestError::op(
+                        index,
+                        "approveFact's \"replaces\" object must carry a \"citation\" object"
+                            .to_string(),
+                    )
+                })?;
+            let document_id = citation.get("documentId").and_then(Value::as_str);
+            let node_id = citation.get("nodeId").and_then(Value::as_str);
+            match (document_id, node_id) {
+                (Some(document_id), Some(node_id)) => Ok(AttestationTarget::Citation {
+                    document_id: DocumentId(document_id.to_string()),
+                    node_id: crate::NodeId(node_id.to_string()),
+                }),
+                _ => Err(BatchRequestError::op(
+                    index,
+                    "approveFact's \"replaces.citation\" requires string \"documentId\" and \
+                     \"nodeId\""
+                        .to_string(),
+                )),
+            }
+        }
+        other => Err(BatchRequestError::op(
+            index,
+            format!("approveFact's \"replaces\" is \"home\" or a citation object, not {other}"),
+        )),
     }
 }
 
@@ -490,8 +563,19 @@ pub fn batch_cursor(outcomes: &[BatchOutcome], prior: u64) -> u64 {
 pub fn cited_documents(outcomes: &[BatchOutcome]) -> Vec<DocumentId> {
     let mut unique: BTreeSet<DocumentId> = BTreeSet::new();
     for outcome in outcomes {
-        if let BatchResult::Fact(fact) | BatchResult::FactDeleted(fact) = &outcome.result {
-            unique.extend(crate::facts::citation_documents_of(&fact.citations));
+        match &outcome.result {
+            BatchResult::Fact(fact) | BatchResult::FactDeleted(fact) => {
+                unique.extend(crate::facts::citation_documents_of(&fact.citations));
+            }
+            // C4 — the approved fact's citations plus the attestation document
+            // itself (the projection's block reads its `at`/`created_at`).
+            BatchResult::FactApproved { fact, attestation } => {
+                unique.extend(crate::facts::citation_documents_of(&fact.citations));
+                unique.insert(attestation.document_id.clone());
+            }
+            BatchResult::Document(_)
+            | BatchResult::DocumentDeleted(_)
+            | BatchResult::OntologyInstance(_) => {}
         }
     }
     unique.into_iter().collect()
@@ -582,6 +666,21 @@ fn result_value(
             serde_json::to_value(crate::facts::project_fact(&wiki, cited_wikis, fact))
                 .unwrap_or(Value::Null)
         }
+        // **C4** — the approved fact's E1 view **plus** the additive
+        // `attestation` block (§12 decision 2: the read exposes the coordinate;
+        // its presence is the operator assertion, never a silently healthy
+        // substitution). The attestation's document id is the block's
+        // `document_id` — for the home form, the fact's own `document_id` too.
+        BatchResult::FactApproved { fact, attestation } => {
+            let wiki = fact_wiki(operation);
+            serde_json::to_value(crate::facts::project_fact_attested(
+                &wiki,
+                cited_wikis,
+                fact,
+                Some(attestation),
+            ))
+            .unwrap_or(Value::Null)
+        }
         BatchResult::OntologyInstance(instance) => instance.to_wire(),
     }
 }
@@ -594,7 +693,8 @@ fn fact_wiki(operation: Option<&BatchOp>) -> WikiId {
         Some(
             BatchOp::CreateFact { wiki_id, .. }
             | BatchOp::UpdateFact { wiki_id, .. }
-            | BatchOp::DeleteFact { wiki_id, .. },
+            | BatchOp::DeleteFact { wiki_id, .. }
+            | BatchOp::ApproveFact { wiki_id, .. },
         ) => wiki_id.clone(),
         _ => WikiId(String::new()),
     }

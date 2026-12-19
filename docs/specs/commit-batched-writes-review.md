@@ -12,6 +12,16 @@
   tokens/cursor, `dryRun`, the 100-op/1 MiB limits and the census move. No
   approval op (C4), no ontology declaration/migration op, no single-write route
   or byte changed. See §8's C3 entry and `engine-wire-contract.md` §14.10.
+- **Update (2026-12-19): C4 IS LANDED** (same branch). `approveFact` joins the
+  batch allowlist as its **eighth** method — the fiat approval of §12 decision 2:
+  it materializes a real **attestation document** in the fact's wiki and
+  re-points the invalidated home (or one named citation) to its content node, so
+  the fact has a valid, auditable coordinate. The fact read exposes the block
+  additively; the engine records the caller/authorship and enforces no policy;
+  a later re-point/approval supersedes it. **No approval route, no
+  `revokeApproval`, no `should have` layer** (the future flag stays a flag — a
+  fiat approval is a weak basis, §12.2). See §8's C4 entry and
+  `engine-wire-contract.md` §14.10's amended clauses.
 - **Request:** allow a client to submit an ordered batch of existing mutations
   that commits **atomically**, with the validity checks run once on the
   **post-commit state**, so an otherwise-blocking action proceeds iff the batch
@@ -174,8 +184,73 @@ transaction before commit. Single-writer process semantics unchanged.
   and the wire-code table **24** unmoved; the AUTH/A2 matrices and the
   reservation/live row counts move with the 34th row. **Not here:** C4's
   approvals.
-- **C4:** the `approve` op (caller/authorship/reason, storage/audit, the
-  post-state treatment, the authority rule).
+- **C4 — LANDED 2026-12-19.** The `approveFact` batch op — the **fiat
+  approval** of §12 decision 2. **Shape:** appending the **eighth** method to
+  the batch allowlist (no route; `route_bijection()` stays **34**, live
+  `router()` **31**, `ENGINE_ENDPOINTS` **11**, the §11 code table **24**, the
+  closed `kind` set **21** — the op reuses `create_document` and `update_fact`,
+  no new `kind`). Args:
+  `{ caller, wikiId, factKey, reason, authorship, replaces? }` where `replaces`
+  is absent/`null`/`"home"` (the **default**: the fact's home, plus every
+  citation that no longer resolves at the op's point in the batch) or
+  `{citation: {documentId, nodeId}}` (one named citation; the home stays).
+  `caller` and `authorship` are required (a missing/ill-formed one is 400
+  `invalid_envelope`, the fact family's rule), `reason` must be non-empty (400
+  `validation_error`) and the named coordinate must be **invalid at that op's
+  point** (a still-resolving home/citation is 400 `validation_error`: a fiat
+  attestation is for an invalidated coordinate, never a silent substitute for a
+  real re-point/retire — §3 item 4). **What it writes, in the batch transaction:**
+  (1) the **attestation document** — a real `:Doc` in the fact's wiki, title
+  `Attestation: <factKey> - <reason>` (≤200 chars on a character boundary), tags
+  `attestation` + `operator-assertion`, `author` = the `caller`, and a minimal
+  valid graph (one content node `attestation` whose value is the reason, one
+  `doc-head`, one `doc-end`) — with its `create_document` row; (2) the fact's
+  `update_fact` row and SET: the value is unchanged, the coordinate is the
+  attestation's `(documentId, nodeId)`, the citations are re-pointed, and
+  `updated_at`/`last_seq`/`auth_source`/`auth_authority` follow the update
+  rules (the non-decreasing `updated_at`, the row's own seq, the approval's
+  authorship). Two rows per op, mirroring §12.1; the op's wire token
+  (`commitTokens[i]`) is the **fact row's** seq (the row a chained precondition
+  uses) and the attestation's `create_document` row keeps its own. **The record
+  and the read:** the attestation document + node are the record (the engine
+  adds no fact field — `Fact` keeps A1's prohibition); the fact read
+  (`GET /wikis/:id/facts[...]`) projects an additive
+  `attestation: {document_id, node_id, reason, authorship, at}` block derived
+  from that document/node (the node's value = the reason, the doc's
+  `created_at` = `at`, the fact's recorded authorship = `authorship`), present
+  iff the fact's current home or citation is an attestation coordinate — its
+  presence is the operator-assertion marker, never a silently healthy fact. The
+  batch's `results[i]` for `approveFact` is the same E1 view carrying the block.
+  **Authority:** the engine records the `caller` (the document's `author`) and
+  the `authorship` (the fact row); it performs **no policy check** — who may
+  approve is the shell's rule (A1). **Supersession (no revocation op):** a later
+  `updateFact`/approval that replaces the fact's home/citation coordinate
+  supersedes the attestation — the read's block then names the new coordinate (or
+  disappears) and the superseded attestation document remains as the audit
+  record; `revokeApproval` stays deferred (§12 decision 2). **Not a waiver, and
+  not a `should have`:** the post-state validator sees a resolved coordinate, so
+  the fact is valid; the future `should have` flag (§12.2) is **not
+  implemented** and an approval must not satisfy it — the fact stays
+  conceptually pending the stronger basis. **Tests:** the C4 half of
+  `tests/batched_writes.rs` (9 cells: `[updateDocument` removing the cited node,
+  `approveFact(citation)]` with the doc/title/tags/author/node/block/rows; the
+  `home` form after `[deleteDocument, approveFact]`; supersession by a later real
+  re-point; the dry run approving nothing; the recorded authority + the
+  live-coordinate/blank-reason refusals; over HTTP the materialized attestation +
+  read exposure + tokens/feed, the deleted-home form, the dry run/refusal set,
+  and the allowlist admitting `approveFact` while `declareOntologyType` stays
+  out; plus the §12.2 doc assertion). **Census:** the batch allowlist 7 ⇒ **8**;
+  `route_bijection()` **34**, `router()` **31**, distinct paths **30**,
+  `ENGINE_ENDPOINTS` **11**, code table **24**, `StoreError` variants **24** and
+  the closed `kind` set **21** all unmoved. **Totals:** full suite
+  **1119 / 0 / 3 ⇒ 1128 / 0 / 3** (+9); moved targets **304 / 0 / 1** unchanged;
+  `cargo build` clean · `cargo clippy --all-targets` 0 warnings · `cargo fmt
+  --check` exit 0. **Not here:** C5 (the wire/live battery) and C6 (the
+  standalone consumer guide, the canonical `gnosis.md` ask, the blind/PBT
+  extension).
+- **C4 (pre-landing scope, kept as the dated record):** the `approve` op
+  (caller/authorship/reason, storage/audit, the post-state treatment, the
+  authority rule) — superseded in fact by the landed entry above.
 - **C5:** the wire scenarios, rollback/no-token, concurrency/preconditions, feed
   order, auth, census.
 - **C6:** the wire contract appendix, the consumer guide, the canonical
@@ -215,7 +290,7 @@ one contract, one validator, atomic auditable transitions.
 | # | Decision |
 | --- | --- |
 | 1 | **`POST /batch`, array-only** (`payload.operations`, `atomic`, `dryRun?`). |
-| 2 | **Approvals as recommended, with the fiat semantics**: an approval is not a waiver flag. When a fact's home/citation is invalidated, the `approveFact` operation **materializes a new relevant document** (an attestation record carrying the caller, authorship, reason, timestamp, and the waived invariants) and the fact's home or the unresolved citation is **re-pointed to that new relevant document/node**, so the fact has a valid, auditable coordinate — "the operator asserts the fact by fiat." The post-state validator treats that coordinate as resolved; the read exposes the attestation; the consistency surface can still name it as an operator assertion. The engine records, the shell enforces who may approve (the A1 rule); a later re-point supersedes the attestation; a `revokeApproval` is deferred unless the shell needs it. |
+| 2 | **Approvals as recommended, with the fiat semantics**: an approval is not a waiver flag. When a fact's home/citation is invalidated, the `approveFact` operation **materializes a new relevant document** (an attestation record carrying the caller, authorship, reason, timestamp, and the waived invariants) and the fact's home or the unresolved citation is **re-pointed to that new relevant document/node**, so the fact has a valid, auditable coordinate — "the operator asserts the fact by fiat." The post-state validator treats that coordinate as resolved; the read exposes the attestation; the consistency surface can still name it as an operator assertion. The engine records, the shell enforces who may approve (the A1 rule); a later re-point supersedes the attestation; a `revokeApproval` is deferred unless the shell needs it. ***(C4 LANDED 2026-12-19 — the shape, as built: args `{caller, wikiId, factKey, reason, authorship, replaces?}` on the batch allowlist (no route); `replaces` = `"home"` (default) or `{citation: {documentId, nodeId}}`; the attestation document is a real `:Doc` (title `Attestation: <factKey> - <reason>`, tags `attestation`/`operator-assertion`, `author` = caller, one content node `attestation` holding the reason, a valid doc-head/doc-end graph) created in the fact's wiki with a `create_document` row, and the fact takes its `update_fact` row (the approve op's wire token is the fact row's seq). The named coordinate must be invalid at that op's point (400 otherwise). The read projects `attestation: {document_id, node_id, reason, authorship, at}`; the engine records, never arbitrates. Supersession: a later re-point/approval replaces the coordinate (the read's block follows the new coordinate; the old attestation document stays as the audit record) — **no** revocation op. The "waived invariants" of this decision's prose are **not** a stored field: the attestation's existence and the fact's re-pointed coordinate are the record, and the validator only ever sees a resolved state.)*** |
 | 4 | **v1 operations: documents + facts + annotations**; no ontology declarations/migrations; an explicit allowlist (no arbitrary routes). |
 | 5 | **`dryRun` in v1** (locks + post-state validation, then rollback; a `valid`/blocker response). |
 | 6 | **Limits ≤100 ops / 1 MiB**; per-op preconditions; no nested batches; the explicit op allowlist. |
@@ -245,7 +320,13 @@ one contract, one validator, atomic auditable transitions.
 - **Approvals.** The `approveFact` operation materializes the attestation document
   (a `create_document` row) and re-points the fact (an `update_fact` row), so it
   carries per-op tokens like any other transition; the attestation's document id is
-  the fact's new relevant coordinate.
+  the fact's new relevant coordinate. ***(C4 LANDED 2026-12-19: the op's
+  `commitTokens[i]` is the **fact row's** seq — the row whose `last_seq` a
+  consumer chains its next `updateFact` precondition on — and the
+  `create_document` row keeps its own seq one below it, both framed by the feed
+  in op order. The graph of the attestation is written as part of that creation
+  (no separate `update_document` row), so §12.1's two-row enumeration is the
+  exact row set.)***
 - **Row-less operations.** `assignOntologyInstance` has no feed row and no cursor
   token; the ontology instance read is its surface. (If the shell later needs a
   token there, a contract unit can make the ontology instance writes record rows.)
@@ -266,3 +347,13 @@ requirement.** The attestation satisfies the **hard** requirement (the coordinat
 exists and is auditable), but it is a weak basis: the fact must still be **flagged
 as pending** the stronger grounding (the `should` citations/use cases) until a real
 one is acquired. The approval clears the block, not the completeness signal.
+
+***(C4 restatement, 2026-12-19 — no implementation.)** C4 implements the **hard**
+half only: the approval materializes the attestation and re-points the coordinate,
+and the read names it (`attestation`). The **`should have` layer is not
+implemented**: there is no `should`/`must` requirement vocabulary, no
+`incomplete` flag, and no field on the attestation block or the fact read that
+claims completeness. An approval therefore **clears the block and leaves the
+completeness signal pending** — exactly this note's rule — and the tests pin the
+note itself and the absence of a completeness field rather than a behavior that
+does not exist.***

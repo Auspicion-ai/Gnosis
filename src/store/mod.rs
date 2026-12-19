@@ -516,6 +516,35 @@ pub struct FactList {
     pub page_size: u64,
 }
 
+/// **C4 — the attestation record** a fiat approval materializes
+/// (`docs/specs/commit-batched-writes-review.md` §12 decision 2, §12.2).
+///
+/// An approval is **not** a waiver flag: it creates a real document (the
+/// attestation) in the fact's wiki and re-points the fact's invalidated home or
+/// citation to that document's content node, so the fact has a valid, auditable
+/// coordinate ("the operator asserts the fact by fiat"). The record is the
+/// document + its content node; this type is the **read projection** of that
+/// pair (the reason is the node's value, `at` the document's `created_at`), kept
+/// out of [`Fact`] so the fact value type gains no second vocabulary.
+///
+/// **A fiat approval does not satisfy a future `should have` requirement**
+/// (§12.2): the attestation clears the **hard** requirement (the coordinate
+/// exists and is auditable) and leaves the fact flagged as pending the stronger
+/// grounding, which this pass does not implement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attestation {
+    /// The attestation document (a real `:Doc` in the fact's wiki).
+    pub document_id: DocumentId,
+    /// The attestation content node inside that document — the fact's new
+    /// coordinate (its home, or the replaced citation).
+    pub node_id: NodeId,
+    /// The operator's stated reason (the content node's value; also in the
+    /// document's title).
+    pub reason: String,
+    /// The attestation document's `created_at` (the approval's timestamp).
+    pub at: String,
+}
+
 /// `updateFact(factKey, {value, citations})` input (§4.3.2). Updates the value +
 /// the (≥1) grounding set. The manual declaration still passes the deterministic
 /// gate (§4.3.2a.3) and refreshes `updatedAt`. Empty `citations` →

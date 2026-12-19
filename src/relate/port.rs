@@ -233,6 +233,16 @@ impl PortStore {
             .map_err(store_error)
     }
 
+    /// **C4** — the batched attestation lookup behind the fact read's additive
+    /// block (§12 decision 2): one query pair for the page's candidate
+    /// coordinates. A coordinate that is not an attestation is simply absent.
+    pub async fn attestations_at(
+        &self,
+        coordinates: &[(DocumentId, NodeId)],
+    ) -> Result<HashMap<(DocumentId, NodeId), crate::Attestation>, StoreError> {
+        self.inner.attestations_at(coordinates).map_err(store_error)
+    }
+
     pub async fn update_fact(
         &self,
         wiki_id: &WikiId,

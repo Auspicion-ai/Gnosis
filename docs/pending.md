@@ -5,7 +5,7 @@ constraints owned by the Auspicion Suite top-level architecture repo that Gnosis
 must respect; (b) DEFERRED — lower-value gaps parked until a use case surfaces;
 (c) SPECULATIVE — future features with their revisit conditions.
 
-## BATCHED WRITES — C1+C2 AND C3 LANDED; C4–C6 PARKED (2026-12-19)
+## BATCHED WRITES — C1–C4 LANDED; C5–C6 PARKED (2026-12-19)
 
 **C1+C2 (the internal half) are LANDED** — the ordered batch executor
 (`RelateStore::apply_batch`), the transaction-aware op variants, the deferred
@@ -17,31 +17,44 @@ order, and the post-state validator. Evidence and the exact shape/totals are in
 **C3 (the wire route) is LANDED** — `POST /batch` appended as
 `route_bijection()` row **34** (live `router()` 31 registrations; AUTH non-exempt
 rows 33; distinct paths 30), the F2 envelope around
-`{operations, atomic, dryRun?}`, the explicit seven-op allowlist
-(`createDocument`, `updateDocument`, `deleteDocument`, `createFact`,
-`updateFact`, `deleteFact`, `assignOntologyInstance` — no approvals, no
-ontology declarations/migrations), the per-op `commitTokens` + `cursor`, the
+`{operations, atomic, dryRun?}`, the explicit op allowlist (seven methods at C3;
+**eight with C4's `approveFact`**), the per-op `commitTokens` + `cursor`, the
 `dryRun` rollback mode (`RelateStore::validate_batch`), and the ≤100 ops /
 1 MiB limits. The contract appendix is `engine-wire-contract.md` **§14.10**; the
-gate record is the review's §8 C3 entry; the 10 new cells are the C3 half of
-`tests/batched_writes.rs`. `ENGINE_ENDPOINTS` stays **11**, the §11 code table
-stays **24**, and no single-write route or byte moved.
+gate record is the review's §8 C3 entry.
 
-**Parked — C4–C6:**
+**C4 (the fiat approval) is LANDED** — `approveFact` is the batch allowlist's
+**eighth** method (§12 decision 2). It materializes a real **attestation
+document** in the fact's wiki (title naming the fact + the reason, tags
+`attestation`/`operator-assertion`, `author` = the caller, one content node
+holding the reason, a minimal doc-head/doc-end graph) and **re-points** the
+fact's invalidated home (the default, plus every citation that no longer
+resolves at that op's point) or one named citation to its content node, in the
+same transaction. The fact read exposes the coordinate additively as
+`attestation: {document_id, node_id, reason, authorship, at}`; the engine records
+the caller/authorship and enforces **no policy** (the shell authorizes); a later
+re-point/approval **supersedes** it (no revocation op). The op writes two rows —
+the attestation's `create_document` and the fact's `update_fact` — and its wire
+token is the **fact row's** seq. **No approval route, no `revokeApproval`, no
+`should have` layer**: a fiat approval clears the hard block and **does not**
+satisfy a future `should have` requirement (the completeness signal stays
+pending, unimplemented). `ENGINE_ENDPOINTS` stays **11**, the §11 code table
+stays **24**, the closed `kind` set stays **21**, and no single-write route or
+byte moved. Evidence: the review's §8 C4 entry, `engine-wire-contract.md`
+§14.10's amended clauses, and the 9 new cells in `tests/batched_writes.rs`
+(the target 16 ⇒ 25).
 
-1. **C4:** the `approveFact` op — the fiat approval (§12 decision 2: it
-   materializes an attestation document and re-points the fact's home/citation),
-   caller/authorship/reason, the storage/audit record, the post-state treatment
-   and the authority rule (shell-enforced). **Not a batch op today** — the
-   allowlist refuses it at that op's index.
-2. **C5:** the remaining wire scenarios (concurrency/preconditions under load,
-   cross-wiki citations, the full live battery for the batch surface).
-3. **C6:** the consumer guide, the canonical `gnosis.md` ask, the tracker rows
-   and the blind/PBT extension for the batch surface.
+**Parked — C5–C6:**
 
-**Un-park trigger:** the user's go-ahead for C4's code (the approval authority
-question in §10 item 2 is settled by §12 decision 2; the op's shape is not
-authorized yet), then C5/C6.
+1. **C5:** the remaining wire scenarios (concurrency/preconditions under load,
+   cross-wiki citations, the full live battery for the batch surface including
+   the approval's authority paths, and the adversarial gate for the wire
+   surface).
+2. **C6:** the standalone consumer guide, the canonical `gnosis.md` ask, the
+   tracker rows and the blind/PBT extension for the batch surface.
+
+**Un-park trigger:** the user's go-ahead for C5's code (the batch surface's
+wire/live battery), then C6.
 
 ## UPSTREAM (imported constraints)
 

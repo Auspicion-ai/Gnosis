@@ -509,3 +509,30 @@ Both legs are within the stated ceiling; the earlier 2.4–2.5 s samples were bo
 variance, not a reproducible crossing. **E3's trigger (a reproducible crossing or
 a consumer report) is therefore not fired**: the O(facts) scan stays, the derived
 `Cites` edge and fact change rows remain parked, and no code changes here.
+
+## 14. Additive exposure: the fiat attestation (C4, 2026-12-19)
+
+**Authority:** `docs/specs/commit-batched-writes-review.md` §12 decision 2 and
+its C4 landing record. The E1 item gains **one optional key**:
+
+```
+attestation?: { document_id, node_id, reason, authorship, at }
+```
+
+- It is present **iff** the fact's current **home** — else one of its current
+  citations, in stored order — is an **attestation coordinate** (`approveFact`,
+  a batch-only op). The block names that coordinate (the attestation document's
+  content node), the operator's recorded reason, the fact's recorded authorship
+  and the attestation document's `created_at`.
+- It is **absent** on every ordinary fact and serializes **no key** (the landed
+  E1 bytes are unmoved). A later re-point/approval supersedes the coordinate; the
+  block then follows the new coordinate or disappears, and the superseded
+  attestation document remains as the audit record.
+- The lookup is **batched**: one `IN $docs` query for the page's distinct
+  home+citation documents and, **only when at least one is an attestation**, one
+  `IN $docs` node query (`PortStore::attestations_at` /
+  `RelateStore::attestations_at`). The E2 batching law is unchanged.
+- The single-write fact **mutation** responses keep their landed body (no
+  fallible post-commit read is added — the M4 rule); a consumer reads the block
+  from this read surface. A fiat approval never counts toward a future
+  `should have` requirement (§12.2 — not implemented).

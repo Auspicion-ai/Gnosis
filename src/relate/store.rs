@@ -25,8 +25,8 @@ use crate::ontology::{
     REGISTRY_SCHEMA_VERSION_MIGRATED, REGISTRY_TYPES_FIELD, REGISTRY_VERSIONS_FIELD,
 };
 use crate::{
-    Alias, Authority, Authorship, AuthorshipSource, BlockedBy, CandidateFact, Community,
-    CommunityContext, CommunityId, CommunityState, ConsistencyReferenceReport,
+    Alias, Attestation, Authority, Authorship, AuthorshipSource, BlockedBy, CandidateFact,
+    Community, CommunityContext, CommunityId, CommunityState, ConsistencyReferenceReport,
     DeclareCommunityOptions, DocState, Document, DocumentId, DocumentList, DocumentSummary, Edge,
     EdgeIdRef, EdgeKind, EmbeddingProvider, EngineState, EngineStatus, EngineSubsystems,
     EntityPair, Fact, FactList, GetTriplesFilter, Graph, GraphTraceStep, HybridTrace,
@@ -281,7 +281,8 @@ pub struct OntologyInstanceWriteOutcome {
 
 /// **C1** — one ordered mutation inside [`RelateStore::apply_batch`]. The typed
 /// arguments mirror the existing request surfaces; v1 deliberately excludes
-/// ontology declarations/migrations (C4/C6 own the approval op, C3 the route).
+/// ontology declarations/migrations. **C4** adds [`BatchOp::ApproveFact`] (the
+/// fiat approval, §12 decision 2) — a batch-only operation (no route).
 #[derive(Debug, Clone, PartialEq)]
 pub enum BatchOp {
     CreateDocument {
@@ -328,6 +329,38 @@ pub enum BatchOp {
         identity: OntologyIdentity,
         supplied: BTreeMap<String, serde_json::Value>,
     },
+    /// **C4** — the fiat approval (§12 decision 2): materialize an **attestation
+    /// document** in the fact's wiki and re-point the fact's invalidated
+    /// coordinate to it. `caller` is the operator identity the engine **records**
+    /// (the attestation document's `author`); it arbitrates nothing — who may
+    /// approve is the shell's policy (A1). `replaces` names the coordinate:
+    /// [`AttestationTarget::Home`] (the default) for the fact's home — together
+    /// with every citation that no longer resolves — or one named citation.
+    ApproveFact {
+        wiki_id: WikiId,
+        fact_key: String,
+        reason: String,
+        caller: String,
+        authorship: Authorship,
+        replaces: AttestationTarget,
+    },
+}
+
+/// **C4** — the fact coordinate an [`BatchOp::ApproveFact`] replaces with the
+/// attestation's `(document_id, node_id)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AttestationTarget {
+    /// The fact's **home** (the default). The home document may have been
+    /// deleted or the home node removed in the same batch; every citation that
+    /// no longer resolves at the approval's point is re-pointed with it, so the
+    /// fact's final grounding is the attestation.
+    Home,
+    /// One named **citation** pair of the fact. The home is untouched; the pair
+    /// must be one of the fact's citations and must no longer resolve.
+    Citation {
+        document_id: DocumentId,
+        node_id: NodeId,
+    },
 }
 
 /// **C1** — one op's committed projection (the same types the single write
@@ -339,6 +372,13 @@ pub enum BatchResult {
     Fact(Fact),
     FactDeleted(Fact),
     OntologyInstance(OntologyInstance),
+    /// **C4** — the approved fact and the attestation it was re-pointed to. The
+    /// result body is the fact's E1 view carrying the additive `attestation`
+    /// block (the attestation's document id is the fact's new coordinate).
+    FactApproved {
+        fact: Fact,
+        attestation: Attestation,
+    },
 }
 
 /// **C1** — one op's outcome: the projection and the `seq` of the `:Change` row
@@ -6738,6 +6778,27 @@ impl RelateStore {
         if citations.is_empty() {
             return Ok(None);
         }
+        let resolved = self.resolved_citation_keys_on(c, citations)?;
+        Ok(citations
+            .iter()
+            .find(|(doc, node)| !resolved.contains(&loc_key(doc, node)))
+            .cloned())
+    }
+
+    /// The L9 predicate's positive half: the `loc_key` set of the citations that
+    /// resolve to a live `:N` row, in **one** batched `IN $docs` query. One
+    /// implementation, three callers — the citation gate
+    /// ([`Self::first_unresolved_citation_on`]), the C2 post-state validator
+    /// (through it) and the C4 approval (which needs *every* unresolved citation
+    /// of the home form, not just the first).
+    fn resolved_citation_keys_on(
+        &self,
+        c: &mut relate::Connection,
+        citations: &[(DocumentId, NodeId)],
+    ) -> SpikeResult<HashSet<String>> {
+        if citations.is_empty() {
+            return Ok(HashSet::new());
+        }
         // One query, the E2 read's `IN $docs` shape: fetch the nodes of every
         // cited document, then filter the unique (doc, node) pairs in one pass.
         let docs: Vec<Value> = citations
@@ -6755,18 +6816,13 @@ impl RelateStore {
              RETURN n.doc_id AS doc, n.node_id AS node",
             p,
         )?;
-        let resolved: HashSet<String> = r
-            .rows
+        Ok(r.rows
             .iter()
             .filter_map(|row| match (as_str(&row[0]), as_str(&row[1])) {
                 (Some(doc), Some(node)) => Some(format!("{doc}\u{1f}{node}")),
                 _ => None,
             })
-            .collect();
-        Ok(citations
-            .iter()
-            .find(|(doc, node)| !resolved.contains(&loc_key(doc, node)))
-            .cloned())
+            .collect())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -7469,6 +7525,357 @@ impl RelateStore {
     }
 
     // ------------------------------------------------------------------
+    // C4 — the fiat approval (the attestation document + the re-point)
+    // ------------------------------------------------------------------
+
+    /// **C4 — `approveFact`** (`docs/specs/commit-batched-writes-review.md` §12
+    /// decision 2): materialize the attestation document and re-point the fact's
+    /// invalidated coordinate to it, all on the batch's shared transaction.
+    ///
+    /// The order is the recorded one: the **attestation document** (`:Doc` +
+    /// a minimal valid graph — one `doc-head`, one `doc-end`, one content node
+    /// whose value is the reason) is created in the fact's wiki first, then the
+    /// fact's `update_fact` row re-points the coordinate. Two rows are written in
+    /// the batch transaction, mirroring §12.1: the `create_document` row (the
+    /// attestation's creation; its graph is written as part of that creation and
+    /// takes no separate `update_document` row) and the `update_fact` row (the
+    /// re-point). The op's returned token is the **fact row's** seq — the row a
+    /// consumer chains its next precondition on.
+    ///
+    /// **Preconditions (structural, inside the transaction):** the fact exists;
+    /// `reason` is non-empty; the named coordinate is **invalid at this op's
+    /// point in the batch** (a home document that is gone or a home node that no
+    /// longer resolves; a named citation that is one of the fact's citations and
+    /// no longer resolves). A coordinate that still resolves is
+    /// `validation_error` — a fiat attestation is for an invalidated coordinate,
+    /// never a silent substitution for a real re-point/retire (§3 item 4).
+    ///
+    /// **No policy check:** the caller/authorship are **recorded** (the document's
+    /// `author` is the caller) and never arbitrated — who may approve is the
+    /// shell's rule (A1). **No revocation:** a later re-point/approval supersedes
+    /// this coordinate; the document stays as the audit record.
+    #[allow(clippy::too_many_arguments)]
+    fn approve_fact_tx(
+        &self,
+        c: &mut relate::Connection,
+        wiki_id: &WikiId,
+        fact_key: &str,
+        reason: &str,
+        caller: &str,
+        authorship: &Authorship,
+        replaces: &AttestationTarget,
+        create_change: Option<ChangeReq>,
+        update_change: Option<ChangeReq>,
+    ) -> SpikeResult<(Fact, Attestation)> {
+        self.require_wiki_on(c, wiki_id)?;
+        if reason.trim().is_empty() {
+            return Err(SpikeError::Store(StoreError::ValidationError(
+                "an attestation requires a non-empty reason".into(),
+            )));
+        }
+        let existing = self.get_fact_on(c, wiki_id, fact_key)?;
+        // The named coordinate must be invalid at this point in the batch.
+        match replaces {
+            AttestationTarget::Home => {
+                let home_doc_exists = self.doc_wiki_on(c, &existing.document_id)?.is_some();
+                // The derived `fact-<key>` home is a legal synthetic coordinate
+                // (the C2 validator's rule), so it counts as resolved even though
+                // no `:N` row carries it; a missing home document is invalid.
+                let derived = existing.node_id.0 == format!("fact-{fact_key}");
+                let home_resolves = home_doc_exists
+                    && (derived
+                        || self.node_exists_on(c, &existing.document_id, &existing.node_id)?);
+                if home_resolves {
+                    return Err(SpikeError::Store(StoreError::ValidationError(
+                        "the fact's home still resolves: a fiat approval is only for an \
+                         invalidated coordinate (use updateFact to re-point a live one)"
+                            .into(),
+                    )));
+                }
+            }
+            AttestationTarget::Citation {
+                document_id,
+                node_id,
+            } => {
+                if !existing
+                    .citations
+                    .iter()
+                    .any(|(doc, node)| doc == document_id && node == node_id)
+                {
+                    return Err(SpikeError::Store(StoreError::ValidationError(
+                        "the named citation is not one of the fact's citations".into(),
+                    )));
+                }
+                if self.node_exists_on(c, document_id, node_id)? {
+                    return Err(SpikeError::Store(StoreError::ValidationError(
+                        "the named citation still resolves: a fiat approval is only for an \
+                         invalidated coordinate (use updateFact to re-point a live one)"
+                            .into(),
+                    )));
+                }
+            }
+        }
+
+        // 1. The attestation document: a real `:Doc` in the fact's wiki whose
+        //    title names the fact + the reason, authored by the caller.
+        let title = attestation_title(fact_key, reason);
+        let (doc, _) = self.create_document_tx(
+            c,
+            wiki_id,
+            &title,
+            &[
+                ATTESTATION_TAG.to_string(),
+                ATTESTATION_ASSERTION_TAG.to_string(),
+            ],
+            Some(caller),
+            create_change,
+        )?;
+        // 2. Its minimal valid graph: the one content node holds the reason (the
+        //    attestation itself); the doc-head/doc-end pair makes it a document.
+        let att_node = NodeId(ATTESTATION_NODE_ID.to_string());
+        let graph = Graph {
+            nodes: vec![Node {
+                document_id: doc.document_id.clone(),
+                node_id: att_node.clone(),
+                kind: NodeKind::Content,
+                value: Some(reason.to_string()),
+                fact_key: None,
+                target: None,
+            }],
+            edges: vec![
+                Edge {
+                    source: (doc.document_id.clone(), NodeId("ROOT".to_string())),
+                    target: (doc.document_id.clone(), att_node.clone()),
+                    kind: EdgeKind::DocHead,
+                    state: None,
+                    cross_wiki: false,
+                    relation_type: None,
+                },
+                Edge {
+                    source: (doc.document_id.clone(), att_node.clone()),
+                    target: (doc.document_id.clone(), NodeId("END".to_string())),
+                    kind: EdgeKind::DocEnd,
+                    state: None,
+                    cross_wiki: false,
+                    relation_type: None,
+                },
+            ],
+        };
+        // The fresh document is at revision 0; its graph is the create's own
+        // content, so it takes no separate `update_document` row (§12.1's two
+        // rows: `create_document` + `update_fact`).
+        self.update_document_tx(c, &doc.document_id, &graph, &[], 0, None, None, None, true)?;
+        let attestation = Attestation {
+            document_id: doc.document_id.clone(),
+            node_id: att_node.clone(),
+            reason: reason.to_string(),
+            at: doc.created_at.clone(),
+        };
+
+        // 3. The re-point. The home target replaces the home *and* every citation
+        //    that no longer resolves at this point (the home's document may have
+        //    vanished with them); the citation target replaces exactly the named
+        //    pair and keeps the home.
+        let resolved = self.resolved_citation_keys_on(c, &existing.citations)?;
+        let (home, citations) = match replaces {
+            AttestationTarget::Home => {
+                let citations: Vec<(DocumentId, NodeId)> = existing
+                    .citations
+                    .iter()
+                    .map(|(document_id, node_id)| {
+                        if resolved.contains(&loc_key(document_id, node_id)) {
+                            (document_id.clone(), node_id.clone())
+                        } else {
+                            (attestation.document_id.clone(), att_node.clone())
+                        }
+                    })
+                    .collect();
+                (
+                    (attestation.document_id.clone(), att_node.clone()),
+                    dedup(&citations),
+                )
+            }
+            AttestationTarget::Citation {
+                document_id,
+                node_id,
+            } => {
+                let citations: Vec<(DocumentId, NodeId)> = existing
+                    .citations
+                    .iter()
+                    .map(|(doc, node)| {
+                        if doc == document_id && node == node_id {
+                            (attestation.document_id.clone(), att_node.clone())
+                        } else {
+                            (doc.clone(), node.clone())
+                        }
+                    })
+                    .collect();
+                (
+                    (existing.document_id.clone(), existing.node_id.clone()),
+                    dedup(&citations),
+                )
+            }
+        };
+        // The register's non-decreasing rule (`updateFact`'s own).
+        let updated_at = std::cmp::max(now(), existing.updated_at.clone());
+        let last_seq = update_change.as_ref().map(|r| r.predicted).unwrap_or(0);
+        let mut p = BTreeMap::new();
+        p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
+        p.insert(
+            "key".to_string(),
+            Value::String(fact_key.to_string().as_str().into()),
+        );
+        p.insert(
+            "value".to_string(),
+            Value::String(existing.value.as_str().into()),
+        );
+        p.insert("cites".to_string(), citations_value(&citations));
+        p.insert("now".to_string(), Value::String(updated_at.as_str().into()));
+        p.insert("doc".to_string(), Value::String(home.0 .0.as_str().into()));
+        p.insert("node".to_string(), Value::String(home.1 .0.as_str().into()));
+        p.insert("last_seq".to_string(), Value::Int(last_seq as i64));
+        p.insert(
+            "auth_source".to_string(),
+            Value::String(authorship_source_str(authorship.source).into()),
+        );
+        p.insert(
+            "auth_authority".to_string(),
+            Value::String(authorship_authority_str(authorship.authority).into()),
+        );
+        self.engine.write(
+            c,
+            "MATCH (f:Fact {wiki_id: $wiki, fact_key: $key}) \
+             SET f.value = $value, f.citations = $cites, f.updated_at = $now, \
+                 f.document_id = $doc, f.node_id = $node, f.last_seq = $last_seq, \
+                 f.auth_source = $auth_source, f.auth_authority = $auth_authority",
+            p,
+        )?;
+        // The staleness/community propagation runs in the same transaction (M4),
+        // at the old and the new coordinate (a home move marks both).
+        self.propagate_fact_staleness_on(c, &existing.document_id, &existing.node_id)?;
+        let mut locs = vec![loc_key(&existing.document_id, &existing.node_id)];
+        if home.0 != existing.document_id || home.1 != existing.node_id {
+            self.propagate_fact_staleness_on(c, &home.0, &home.1)?;
+            locs.push(loc_key(&home.0, &home.1));
+        }
+        self.mark_communities_stale_on(c, &locs)?;
+        let mut update_change = update_change;
+        if let Some(r) = update_change.as_mut() {
+            r.spec.wiki_id = Some(wiki_id.0.clone());
+            r.spec.node_ids = vec![home.1 .0.clone()];
+            self.write_change_on(c, r)?;
+        }
+        Ok((
+            Fact {
+                fact_key: fact_key.to_string(),
+                value: existing.value,
+                document_id: home.0,
+                node_id: home.1,
+                updated_at,
+                citations,
+                authorship: *authorship,
+            },
+            attestation,
+        ))
+    }
+
+    /// **C4** — the attestation records at the given coordinates: the read
+    /// projection's one batched lookup. A coordinate is an attestation iff its
+    /// document exists, carries the [`ATTESTATION_TAG`], and its node resolves
+    /// there; the reason is the node's value and `at` the document's
+    /// `created_at`. A coordinate whose document/tag/node is absent is simply
+    /// not in the map (a normal fact coordinate), never a refusal.
+    pub fn attestations_at(
+        &self,
+        coordinates: &[(DocumentId, NodeId)],
+    ) -> SpikeResult<HashMap<(DocumentId, NodeId), Attestation>> {
+        if coordinates.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut c = self.engine.connection()?;
+        self.attestations_at_on(&mut c, coordinates)
+    }
+
+    /// [`Self::attestations_at`] on the caller's connection (an open batch
+    /// transaction sees the attestation its own op created).
+    fn attestations_at_on(
+        &self,
+        c: &mut relate::Connection,
+        coordinates: &[(DocumentId, NodeId)],
+    ) -> SpikeResult<HashMap<(DocumentId, NodeId), Attestation>> {
+        let docs: Vec<Value> = coordinates
+            .iter()
+            .map(|(document_id, _)| document_id.0.clone())
+            .collect::<BTreeSet<String>>()
+            .into_iter()
+            .map(|document_id| Value::String(document_id.as_str().into()))
+            .collect();
+        let mut p = BTreeMap::new();
+        p.insert("docs".to_string(), Value::List(docs.into()));
+        let r = self.engine.write(
+            c,
+            "MATCH (d:Doc) WHERE d.doc_id IN $docs \
+             RETURN d.doc_id AS doc, d.tags AS tags, d.created_at AS created",
+            p,
+        )?;
+        let mut attested: HashMap<String, String> = HashMap::new();
+        for row in &r.rows {
+            let Some(doc) = as_str(&row[0]) else { continue };
+            if as_str_list(&row[1])
+                .iter()
+                .any(|tag| tag == ATTESTATION_TAG)
+            {
+                attested.insert(doc, as_str(&row[2]).unwrap_or_default());
+            }
+        }
+        if attested.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let wanted: HashMap<(String, String), (DocumentId, NodeId)> = coordinates
+            .iter()
+            .filter(|(document_id, _)| attested.contains_key(&document_id.0))
+            .map(|(document_id, node_id)| {
+                (
+                    (document_id.0.clone(), node_id.0.clone()),
+                    (document_id.clone(), node_id.clone()),
+                )
+            })
+            .collect();
+        let docs: Vec<Value> = attested
+            .keys()
+            .map(|doc| Value::String(doc.as_str().into()))
+            .collect();
+        let mut p = BTreeMap::new();
+        p.insert("docs".to_string(), Value::List(docs.into()));
+        let r = self.engine.write(
+            c,
+            "MATCH (n:N) WHERE n.doc_id IN $docs \
+             RETURN n.doc_id AS doc, n.node_id AS node, n.value AS value",
+            p,
+        )?;
+        let mut out = HashMap::new();
+        for row in &r.rows {
+            let (Some(doc), Some(node)) = (as_str(&row[0]), as_str(&row[1])) else {
+                continue;
+            };
+            let Some((document_id, node_id)) = wanted.get(&(doc.clone(), node)) else {
+                continue;
+            };
+            let reason = as_str(&row[2]).unwrap_or_default();
+            out.insert(
+                (document_id.clone(), node_id.clone()),
+                Attestation {
+                    document_id: document_id.clone(),
+                    node_id: node_id.clone(),
+                    reason,
+                    at: attested.get(&doc).cloned().unwrap_or_default(),
+                },
+            );
+        }
+        Ok(out)
+    }
+
+    // ------------------------------------------------------------------
     // C1/C2 — the ordered batch executor + the post-state validator
     // ------------------------------------------------------------------
 
@@ -7886,6 +8293,81 @@ impl RelateStore {
                 // The single write's token is relate's bookmark, not a journal
                 // entry; the batch reports `0` until C3 fixes the wire model.
                 Ok((BatchResult::OntologyInstance(instance), None))
+            }
+            BatchOp::ApproveFact {
+                wiki_id,
+                fact_key,
+                reason,
+                caller,
+                authorship,
+                replaces,
+            } => {
+                // §12.1's two rows, in order: the attestation's
+                // `create_document` row, then the fact's `update_fact` row. The
+                // op's token is the **fact row's** seq (the row a chained
+                // precondition uses); the attestation's row keeps its own.
+                let create_req = next_req(
+                    "create_document",
+                    ChangeSpec {
+                        kind: String::new(),
+                        wiki_id: Some(wiki_id.0.clone()),
+                        node_ids: Vec::new(),
+                        edge_ids: Vec::new(),
+                    },
+                );
+                let update_req = next_req(
+                    "update_fact",
+                    ChangeSpec {
+                        kind: String::new(),
+                        wiki_id: Some(wiki_id.0.clone()),
+                        node_ids: Vec::new(),
+                        edge_ids: Vec::new(),
+                    },
+                );
+                let (fact, attestation) = self.approve_fact_tx(
+                    c,
+                    wiki_id,
+                    fact_key,
+                    reason,
+                    caller,
+                    authorship,
+                    replaces,
+                    Some(create_req.clone()),
+                    Some(update_req.clone()),
+                )?;
+                // The attestation document's derived/annotation side effects,
+                // in op order with the rest (a document write's own pair). The
+                // indexed text is the node value + the document's title + its
+                // tags — exactly the shape `rebuild_lexical` indexes.
+                let tags = [ATTESTATION_TAG, ATTESTATION_ASSERTION_TAG].join(" ");
+                let pairs = vec![(
+                    attestation.node_id.0.clone(),
+                    format!(
+                        "{reason} {title} {tags}",
+                        title = attestation_title(fact_key, reason),
+                    )
+                    .trim()
+                    .to_string(),
+                )];
+                effects.push(BatchPostEffect::Lexical {
+                    wiki: wiki_id.0.clone(),
+                    doc: attestation.document_id.0.clone(),
+                    pairs,
+                });
+                effects.push(BatchPostEffect::Communities {
+                    locs: vec![loc_key(&attestation.document_id, &attestation.node_id)],
+                });
+                provenance
+                    .fact
+                    .insert((wiki_id.0.clone(), fact_key.clone()), index);
+                provenance
+                    .doc
+                    .insert(attestation.document_id.0.clone(), index);
+                *touched_ontology = true;
+                Ok((
+                    BatchResult::FactApproved { fact, attestation },
+                    Some(update_req),
+                ))
             }
         }
     }
@@ -11767,6 +12249,31 @@ fn fact_from_row(row: &[Value]) -> Fact {
             authority: parse_authorship_authority(&as_str(&row[7]).unwrap_or_default()),
         },
     }
+}
+
+/// **C4** — the attestation document's marker tag. A fact coordinate is an
+/// attestation iff its document carries this tag and the node resolves there
+/// ([`RelateStore::attestations_at`]); the document itself is the record.
+pub(crate) const ATTESTATION_TAG: &str = "attestation";
+
+/// **C4** — the second tag naming what the record is: an operator assertion by
+/// fiat, never a silently-healthy substitute for a real citation.
+pub(crate) const ATTESTATION_ASSERTION_TAG: &str = "operator-assertion";
+
+/// **C4** — the attestation content node's id inside its own document (unique
+/// per document; the document is per approval).
+pub(crate) const ATTESTATION_NODE_ID: &str = "attestation";
+
+/// The attestation document's title: the fact it attests and the operator's
+/// reason, capped at the document-title limit (200 chars) on a character
+/// boundary (a multi-byte reason is never split).
+fn attestation_title(fact_key: &str, reason: &str) -> String {
+    const MAX: usize = 200;
+    let prefix = format!("Attestation: {fact_key} - ");
+    let mut title: String = prefix.chars().take(MAX).collect();
+    let room = MAX.saturating_sub(title.chars().count());
+    title.extend(reason.chars().take(room));
+    title
 }
 
 fn authorship_source_str(s: AuthorshipSource) -> &'static str {

@@ -31,9 +31,9 @@ mod wire;
 pub use lexical::LexicalIndex;
 pub use port::PortStore;
 pub use store::{
-    BatchError, BatchOp, BatchOutcome, BatchResult, ChangeRow, OntologyConstraintDeclareOutcome,
-    OntologyDeclareOutcome, OntologyInstanceWriteOutcome, OntologyPropertyDeclareOutcome,
-    RelateStore,
+    AttestationTarget, BatchError, BatchOp, BatchOutcome, BatchResult, ChangeRow,
+    OntologyConstraintDeclareOutcome, OntologyDeclareOutcome, OntologyInstanceWriteOutcome,
+    OntologyPropertyDeclareOutcome, RelateStore,
 };
 pub use wire::{
     change_frame, cursor_frame, handle as wire_handle, handle_async as wire_handle_async,
