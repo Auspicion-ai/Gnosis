@@ -88,6 +88,26 @@ impl From<std::io::Error> for SpikeError {
     }
 }
 
+/// **C3** — the one `SpikeError` → `StoreError` projection (the C-4 rule): a
+/// relation **fence** (`Storage`) is the landed `PersistenceUnavailable` (503),
+/// never the 502 `EngineError` over-approximation; a relate commit conflict is
+/// the optimistic-concurrency `ConflictError` (409); every other relate failure
+/// is `EngineError`. The adapter's wire dispatcher and the served `POST /batch`
+/// handler both call it, so a batch refusal's status cannot drift from a single
+/// write's.
+impl From<SpikeError> for crate::StoreError {
+    fn from(e: SpikeError) -> Self {
+        match e {
+            SpikeError::Store(s) => s,
+            SpikeError::Relate(relate::Error::Storage(_)) => {
+                crate::StoreError::PersistenceUnavailable
+            }
+            SpikeError::Relate(relate::Error::Conflict) => crate::StoreError::ConflictError,
+            _ => crate::StoreError::EngineError,
+        }
+    }
+}
+
 pub type SpikeResult<T> = Result<T, SpikeError>;
 
 /// A node as the spike indexes it. `node_id` is Gnosis's external id

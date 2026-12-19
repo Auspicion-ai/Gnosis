@@ -341,7 +341,7 @@ fn route_bijection_has_17_rows() {
     // rows 25/27/28, and **O4** inserts row 26; **ER-01 E1** appends the two fact
     // read rows (29/30), **ER-01W W1** the fact write row (31) and **ER-02 W3/W4**
     // the two fact lifecycle rows (32/33), so the in-force count is **33**.
-    assert_eq!(table.len(), 33, "the routing table has exactly 33 rows");
+    assert_eq!(table.len(), 34, "the routing table has exactly 34 rows");
 }
 
 /// §5.2 — the 17 paths are pairwise distinct (a bijection: each path maps to

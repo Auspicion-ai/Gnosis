@@ -769,9 +769,9 @@ fn p_im_3_route_bijection() {
     let mut cexes: Vec<String> = Vec::new();
     for _ in 0..B_IM3 {
         let table = route_bijection();
-        if table.len() != 33 {
+        if table.len() != 34 {
             cexes.push(format!(
-                "routing table has {} rows, expected 33",
+                "routing table has {} rows, expected 34",
                 table.len()
             ));
         }
@@ -843,9 +843,9 @@ fn p_im_3_count_census_reconciled() {
     let table = route_bijection();
     assert_eq!(
         table.len(),
-        33,
-        "§3.1: the table carries 22 + 6 + 2 + 1 + 2 rows (ER-01W W1 appends the fact write \
-         row; ER-02 W3/W4 the two fact lifecycle rows)"
+        34,
+        "§3.1: the table carries 22 + 6 + 2 + 1 + 2 + 1 rows (ER-01W W1 appends the fact write \
+         row; ER-02 W3/W4 the two fact lifecycle rows; C3 the batch row)"
     );
 
     // Derived from the table (never re-spelled): 24 distinct paths, 4 of them
@@ -863,17 +863,17 @@ fn p_im_3_count_census_reconciled() {
             distinct_paths.push(path);
         }
     }
-    assert_eq!(distinct_paths.len(), 29, "33 rows carry 29 distinct paths");
+    assert_eq!(distinct_paths.len(), 30, "34 rows carry 30 distinct paths");
     assert_eq!(
         two_verb_paths.len(),
         4,
-        "the 33 − 29 = 4 difference is four two-verb paths"
+        "the 34 − 30 = 4 difference is four two-verb paths"
     );
-    assert_eq!(two_verb_paths.len() + distinct_paths.len(), 33);
+    assert_eq!(two_verb_paths.len() + distinct_paths.len(), 34);
     let live_registrations = distinct_paths.len() + 1;
     assert_eq!(
-        live_registrations, 30,
-        "the instances path is registered twice, so the live router has 30 calls"
+        live_registrations, 31,
+        "the instances path is registered twice, so the live router has 31 calls"
     );
 
     let tests_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
@@ -921,15 +921,15 @@ fn p_im_3_count_census_reconciled() {
     );
 
     // props_a2's own literal is the table length.
-    assert_eq!(usize_literal(&read("props_a2.rs"), "IN_FORCE_ROWS"), 33);
+    assert_eq!(usize_literal(&read("props_a2.rs"), "IN_FORCE_ROWS"), 34);
 
     // AUTH's and props_auth's matrices (both carry the same five pinned values).
     for file in ["auth_transport_conformance.rs", "props_auth.rs"] {
         let src = read(file);
-        assert_eq!(usize_literal(&src, "TOTAL_ROWS"), 33, "{file}: 33 rows");
+        assert_eq!(usize_literal(&src, "TOTAL_ROWS"), 34, "{file}: 34 rows");
         assert_eq!(
             usize_literal(&src, "NON_EXEMPT_ROWS"),
-            32,
+            33,
             "{file}: /engine/status is the one exempt row"
         );
         assert_eq!(

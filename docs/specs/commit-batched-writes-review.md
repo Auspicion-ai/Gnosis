@@ -7,6 +7,11 @@
   the merged A2 `main` `1d79ee3`; the gate-1 record `d9ebbcc` + the C1–C2 commit).
   No wire route, wire byte, approval, `dryRun`, limit or single-write behavior
   changed. See §8's C1+C2 entry for the landed shape, tests and totals.
+- **Update (2026-12-19): C3 IS LANDED** (same branch; the decisions in §12 are
+  in force). `POST /batch` (row 34) with the seven-op allowlist, the per-op
+  tokens/cursor, `dryRun`, the 100-op/1 MiB limits and the census move. No
+  approval op (C4), no ontology declaration/migration op, no single-write route
+  or byte changed. See §8's C3 entry and `engine-wire-contract.md` §14.10.
 - **Request:** allow a client to submit an ordered batch of existing mutations
   that commits **atomically**, with the validity checks run once on the
   **post-commit state**, so an otherwise-blocking action proceeds iff the batch
@@ -135,8 +140,40 @@ transaction before commit. Single-writer process semantics unchanged.
   **1103 / 0 / 3** + the 7 new cells); moved targets **304 / 0 / 1** unchanged;
   `cargo build` clean · `cargo clippy --all-targets` 0 warnings · `cargo fmt
   --check` exit 0. **Not here:** C3–C6.
-- **C3:** `POST /batch`, the envelope/results/tokens/cursor, `dryRun`, limits,
-  the route census.
+- **C3 — LANDED 2026-12-19.** `POST /batch` (a new row appended after the last;
+  never interleaved), the envelope/results/tokens/cursor, `dryRun`, the
+  100-op/1 MiB limits and the route census. **Shape:** the route row 34
+  (`route_bijection()` 33 ⇒ 34; the live `router()` 30 ⇒ 31 registrations), the
+  wire module `src/wire/batch.rs` (`decode_batch_request`, the seven-method
+  allowlist `BATCH_METHODS`, `MAX_BATCH_OPERATIONS = 100`,
+  `MAX_BATCH_BODY_BYTES = 1 MiB`, the two success renderings and the failure
+  body), the bin's `batch_handler` and the lib dispatcher's `/batch` arm.
+  **Decode:** the outer envelope is the landed F2/CRUD seam; each op is decoded
+  by **its single-write decoder** through a synthesized envelope (the CRUD
+  codec for the three document ops, the fact decoders for the three fact ops,
+  the ontology instance decoder for the annotation op). `atomic:false` is a
+  400 `validation_error`; an unknown/disallowed method (including every C4
+  approval and every ontology declaration) is a 400 at that op's index;
+  `updateFact`/`deleteFact` take the path-borne fact key from `args.factKey`.
+  **Store:** `RelateStore::validate_batch` is the `dryRun` mode of the same
+  executor (`apply_batch_mode(ops, dry_run)`): the one lock order, every op,
+  the C2 post-state pass, then **rollback** — no commit, no trim, no
+  bookmark/epoch/floor move and no post-commit side effect. The committed path
+  is byte-for-byte C1's. **Response:** `{results, commitTokens, cursor, valid}`
+  where `results[i]` is the single-write body, `commitTokens[i]` is the op's
+  `:Change` seq (`"0"` for the row-less assign) and `cursor` is the last row's
+  seq (the prior cursor when no row was written); `dryRun` returns
+  `{valid, results}` with no token/cursor; a refusal is
+  `{failedOp, error:{code,message}, applied:false}` at the §11 status and
+  carries **no token**. **Tests:** the C3 half of `tests/batched_writes.rs`
+  (10 new cells over the spawned server — split/re-point, delete/retire,
+  annotation move, dangling-citation rollback with the op index and an empty
+  feed, the valid/invalid `dryRun` with no state change, the limits/allowlist,
+  a stale precondition's 409 at its op, the token-less 401, the feed's
+  frames/cursors and the route census). **Census:** `ENGINE_ENDPOINTS` **11**
+  and the wire-code table **24** unmoved; the AUTH/A2 matrices and the
+  reservation/live row counts move with the 34th row. **Not here:** C4's
+  approvals.
 - **C4:** the `approve` op (caller/authorship/reason, storage/audit, the
   post-state treatment, the authority rule).
 - **C5:** the wire scenarios, rollback/no-token, concurrency/preconditions, feed

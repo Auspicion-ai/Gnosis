@@ -961,6 +961,8 @@ NEW-2 **transport-level** outcome (400/422, never 502, never a §11 row; §7.2 /
 
 The server does NOT invent or re-derive the CRUD paths — it consumes the P1a constants.
 
+***(`C3 AMENDMENT`, 2026-12-19 — the commit-batched-writes unit lands its one row under this section's amendment rule; ADDITIVE, and no superseded byte is deleted.)*** **The unit contract is `docs/specs/commit-batched-writes-review.md` (§4/§12), its consumer appendix is `engine-wire-contract.md` §14.10, and its own count line is there and in `src/server.rs`. The table grows `33 ⇒ 34`** — `POST /batch` ⇒ `batch_handler`, appended after the fact lifecycle rows so no pre-growth row moves. `ENGINE_ENDPOINTS` stays **11**, §11's map stays **24** rows, `StoreError` stays **24** variants, the live `router()` carries **31** registrations and the table carries **30** distinct paths (four paths carry two verbs). The batch borrows its ops' §11 codes and invents none; per the growth rule above, this marker records the growth and the counts, not a second copy of the table.
+
 ### 5.3 `POST /rag/query` — the pinned request/response contract (U1; **code LANDED in U2 — 2026-09-17**; the historical "code lands in U2" heading wording read LANDED per §U1's U2-landed bullet)
 
 **Authority.** gate-1 ruling 3 (`docs/specs/gnosis-gr-inbound-review.md`), with the GR-1 and GR-2

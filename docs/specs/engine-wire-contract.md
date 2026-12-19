@@ -2389,6 +2389,48 @@ payload.args   = { caller, wikiId, precondition? }
   in-memory pass), shared by create/update/proposal.
 *)***
 
+### 14.10 Appendix — the **commit-batched writes** surface (`POST /batch`, `C3`, 2026-12-19)
+
+**Authority.** `docs/specs/commit-batched-writes-review.md` — **§3** (semantics),
+**§4** (the surface), **§5** (tokens / feed / preconditions), **§12** (the
+recorded decisions) — and the landed executor/validator (§8's `C1+C2` entry).
+This subsection is the consumer-facing half of the batch route. **Additive
+only:** it adds one route row (34), no §11 code, no `StoreError` variant, no
+`/changes` field, no `ENGINE_ENDPOINTS` row and no clause of §14.1–§14.9 moves.
+**Approvals (the `approveFact` op) are C4's and are NOT in v1**; ontology
+declarations/migrations are not batch operations either.
+
+**The wire shape, stated once.**
+
+```
+POST /batch                                  (route_bijection() row 34, POST-only)
+{ schemaVersion: 1, idFormat: "opaque-string-v1",
+  payload: { operations: [ { method, args }, … ], atomic: true, dryRun?: bool } }
+
+→ 200 { results: [<per-op result>…], commitTokens: ["<seq>"…],
+        cursor: "<last seq>", valid: true }
+→ 200 { valid: true, results: [<per-op result>…] }                    (dryRun)
+→ 4xx/409 { failedOp: <index>, error: { code, message }, applied: false }
+```
+
+| # | clause | what the shell may rely on | cites |
+| --- | --- | --- | --- |
+| **1** | **THE ROUTE AND THE ENVELOPE** | `POST /batch` is the ordered, atomic batch surface (row **34**, appended after row 33). The payload is `{operations, atomic, dryRun?}`: `operations` is an **array** of `{method, args}`; `atomic` must be **`true` or absent** (`false` is **400 `validation_error`** — there is no non-atomic mode); `dryRun` is optional (default `false`) and a non-boolean value is **400 `invalid_envelope`**. A missing `operations`/`method`/`args`, a non-object op or an unknown/disallowed method is **400 at that op's index**. | `commit-batched-writes-review.md` §4, §12 decisions 1/6 |
+| **2** | **THE OP ALLOWLIST (v1)** | exactly seven methods, each with the **same args its single-write route takes**: `createDocument`, `updateDocument`, `deleteDocument` (the CRUD envelope args), `createFact`, `updateFact`, `deleteFact` (the fact args; `updateFact`/`deleteFact` carry `args.factKey`, because a batch has no path segment) and `assignOntologyInstance` (the ontology instance args). Nothing else: no reads, no wiki ops, **no approvals (C4)** and no ontology declarations/migrations. A later op may use an explicit id an earlier op created; there are no symbolic references. | `commit-batched-writes-review.md` §12 decision 4; §14.8/§14.9 (the single-write args) |
+| **3** | **THE RESULTS** | `results[i]` is **the same body the corresponding single-write route returns**: a document body; `null` for `deleteDocument`; the E1 `FactView` for `createFact`/`updateFact`; the retired E1 `FactView` for `deleteFact`; the ontology instance body (`{identity, type, properties}`) for `assignOntologyInstance`. The executor commits every op in **one** relate transaction and validates the **final** state once, so an intermediate state a single write would refuse (a rewrite that removes a fact's home/citation, then re-points or retires it) is legal iff the final state is valid. | `commit-batched-writes-review.md` §3, §7; §14.8 clause 2 (the fact projection) |
+| **4** | **TOKENS, CURSOR AND THE FEED** | `commitTokens[i]` is the decimal `seq` of that op's own `:Change` row (`token == row seq == the feed cursor`); a row-less op (`assignOntologyInstance`) returns **`"0"`**. `cursor` is the batch's high-water mark — the **last row's** seq — and a batch that wrote no row leaves it at the prior cursor. `GET /changes?since=<prior>` then frames each op's row **in op order** with its own cursor; a cursor below the retained floor is the usual `resync_required`. The batch has **no token of its own**. | `commit-batched-writes-review.md` §5, §12.1 |
+| **5** | **PRECONDITIONS AND REFUSALS** | each op keeps its single-write preconditions (`updateFact`/`deleteFact` `precondition` vs the fact's `last_seq`; `updateDocument` `base_revision`), compared against the **pre-batch** state; a stale one fails the batch at its op with **409 `conflict`** and nothing applied. Any per-op failure or post-state violation is the failure shape at the op's index with the §11 status (400/404/409/503) and **no token**; `applied` is `false` (it is `true` only when the graph transaction landed and a post-commit side effect then failed). | `commit-batched-writes-review.md` §3, §5; §14.9 clause 4 |
+| **6** | **`dryRun` AND THE LIMITS** | `dryRun: true` runs the same executor and post-state pass, then **rolls back**: the response is `{valid: true, results}` with **no** `commitTokens`/`cursor`, and no row, document, fact, annotation, bookmark or feed frame persists (a preview `createDocument` id does not exist afterwards). A refusal is the same failure shape with `applied:false`. A batch carries **at most 100 operations** and **at most 1 MiB** of request body; beyond either is **400 `validation_error`** naming the limit and the measured size. | `commit-batched-writes-review.md` §4, §12 decisions 5/6 |
+| **7** | **THE TRANSPORT BOUNDARY** | the route requires the boot's Bearer token like every non-exempt row; a token-less request is the closed `401` (`code == "unauthenticated"`), not a §11 row and not a policy decision. Policy authorization (including who may approve, C4) stays shell-side. | §14.5 clauses 2/4–6; `commit-batched-writes-review.md` §3 item 4 |
+
+**Count and census (as moved by C3):** `route_bijection()` 33 → **34**; live
+`router()` 30 → **31**; distinct paths 29 → **30**; non-exempt AUTH rows 32 →
+**33** (the batch row is a new request-encoding class of its own);
+`ENGINE_ENDPOINTS` **11** (unmoved); wire-code table **24** (unmoved);
+`StoreError` variants **24** (unmoved); A2's
+`OverrideMethod`/`OVERRIDE_ENDPOINTS` **4 / 4** (unmoved — the batch is not an
+A2 row and carries its own codec).
+
 ---
 
 ## 15. What the TestWriter derives (red-set readiness)

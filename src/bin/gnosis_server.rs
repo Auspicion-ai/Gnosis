@@ -35,6 +35,10 @@ use futures::StreamExt;
 
 use gnosis::relate::{change_frame, cursor_frame};
 use gnosis::store::{parse_cursor_token, CursorRetention};
+use gnosis::wire::batch::{
+    batch_cursor, cited_documents, decode_batch_request, encode_batch_dry_run,
+    encode_batch_failure, encode_batch_success,
+};
 use gnosis::wire::crud::{
     decode_crud_request, encode_crud_error, encode_crud_response_with_token, is_mutating,
     CrudMethod, CrudRequestArgs, CrudResult,
@@ -1569,6 +1573,92 @@ async fn delete_fact_handler(
     }
 }
 
+/// **C3** — `POST /batch` (route row 34): the ordered, atomic batch of the
+/// seven allowlisted single-write operations
+/// (`docs/specs/commit-batched-writes-review.md` §4/§12,
+/// `docs/specs/engine-wire-contract.md` §14.10).
+///
+/// The request is the F2 envelope around `{operations, atomic, dryRun?}`; the
+/// op allowance, the 100-op / 1 MiB limits and the per-op decode are
+/// `gnosis::wire::batch`'s. The executor is C1/C2's store call, called **once**
+/// (one relate transaction, one post-state pass): `apply_batch` commits,
+/// `validate_batch` rolls back. A success renders the per-op bodies with their
+/// own `:Change` tokens (`0` for `assignOntologyInstance`) and the batch's
+/// cursor; a `dryRun` renders `{valid, results}` and nothing else; a refusal
+/// names the failing op and carries **no token**.
+async fn batch_handler(State(store): State<AppState>, body: String) -> Response {
+    let request = match decode_batch_request(&body) {
+        Ok(request) => request,
+        Err(e) => {
+            return (
+                StatusCode::from_u16(e.status).unwrap_or(StatusCode::BAD_REQUEST),
+                Json(e.to_value()),
+            )
+                .into_response()
+        }
+    };
+    // The prior feed cursor is only the fallback for a batch that writes no row
+    // (a row-less `assignOntologyInstance`-only batch — §12.1).
+    let prior = store.change_cursor().unwrap_or(0);
+    let executed = if request.dry_run {
+        store.validate_batch(&request.operations)
+    } else {
+        store.apply_batch(&request.operations)
+    };
+    let outcomes = match executed {
+        Ok(outcomes) => outcomes,
+        Err(error) => {
+            // The §11 status/code are the op's own error; the body names the op
+            // and carries no token (`applied` is false for every ordinary
+            // refusal — the transaction rolled back).
+            let applied = error.applied;
+            let failed_op = error.failed_op;
+            let store_err: StoreError = error.error.into();
+            let (status, _) = server_status(&store_err).unwrap_or((500, ""));
+            let payload = encode_batch_failure(
+                Some(failed_op),
+                store_err.wire_code(),
+                &store_err.to_string(),
+                applied,
+            );
+            return (
+                StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                Json(payload),
+            )
+                .into_response();
+        }
+    };
+    // One batched citation-wiki read for the fact projections (M4/L9): an
+    // absent map degrades a citation cell to `wiki_id:null`, never a refusal.
+    let cited = cited_documents(&outcomes);
+    let cited_wikis = store
+        .wiki_ids_for_documents(&cited)
+        .await
+        .unwrap_or_default();
+    if request.dry_run {
+        return (
+            StatusCode::OK,
+            Json(encode_batch_dry_run(
+                &request.operations,
+                &outcomes,
+                &cited_wikis,
+            )),
+        )
+            .into_response();
+    }
+    let cursor = batch_cursor(&outcomes, prior);
+    (
+        StatusCode::OK,
+        Json(encode_batch_success(
+            &request.operations,
+            &outcomes,
+            &cited_wikis,
+            cursor,
+        )),
+    )
+        .into_response()
+}
+
 fn router(store: Arc<Store>) -> Router {
     Router::new()
         .route("/rag/query", post(rag_query_handler))
@@ -1662,6 +1752,13 @@ fn router(store: Arc<Store>) -> Router {
         // row's `seq` is that response's decimal commit stamp.
         .route("/graph/facts/:fact_key/update", post(update_fact_handler))
         .route("/graph/facts/:fact_key/delete", post(delete_fact_handler))
+        // **C3 (`docs/specs/commit-batched-writes-review.md` §4/§12)** — the
+        // commit-batched write route, APPENDED as the **31st** registration so
+        // no pre-growth registration moves (`route_bijection()` row 34). POST-only,
+        // its OWN distinct handler defined outside the counted span, so a
+        // wrong-verb probe answers **405** on a known path. The handler runs the
+        // store's one-transaction executor (or its `dryRun` rollback).
+        .route("/batch", post(batch_handler))
         .with_state(store)
 }
 

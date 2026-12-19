@@ -4,6 +4,7 @@
 //! versioned envelope layer for the Astrographrer-shell → Gnosis-engine proxy
 //! seam. Contract: `docs/specs/engine-wire-contract.md` (GREEN — 360 tests).
 
+pub mod batch;
 pub mod codecs;
 pub mod crud;
 pub mod decode;
@@ -26,6 +27,11 @@ pub mod query;
 pub mod sse;
 pub mod status;
 
+pub use self::batch::{
+    batch_cursor, cited_documents, decode_batch_request, encode_batch_dry_run,
+    encode_batch_failure, encode_batch_success, BatchRequest, BatchRequestError, BATCH_ENDPOINT,
+    BATCH_METHODS, MAX_BATCH_BODY_BYTES, MAX_BATCH_OPERATIONS,
+};
 pub use self::crud::{CrudMethod, CrudResponseError, CrudResult, CrudValidationFailure};
 pub use self::decode::{DecodeError, ValidationFailure};
 pub use self::envelope::Envelope;

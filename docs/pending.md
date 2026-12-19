@@ -5,7 +5,7 @@ constraints owned by the Auspicion Suite top-level architecture repo that Gnosis
 must respect; (b) DEFERRED — lower-value gaps parked until a use case surfaces;
 (c) SPECULATIVE — future features with their revisit conditions.
 
-## BATCHED WRITES — C1+C2 LANDED; C3–C6 PARKED (2026-12-18)
+## BATCHED WRITES — C1+C2 AND C3 LANDED; C4–C6 PARKED (2026-12-19)
 
 **C1+C2 (the internal half) are LANDED** — the ordered batch executor
 (`RelateStore::apply_batch`), the transaction-aware op variants, the deferred
@@ -13,27 +13,35 @@ pre-state fact gates, the fixed `change_lock → fact_home_lock → ontology_loc
 order, and the post-state validator. Evidence and the exact shape/totals are in
 `docs/specs/commit-batched-writes-review.md` §8 (C1+C2) and the §DONE row of
 `docs/next-steps.md`; the new target is `tests/batched_writes.rs` (7 cells).
-**No wire route, wire byte, approval, `dryRun`, limit or single-write behavior
-changed.**
 
-**Parked — C3–C6 await the six decisions the gate-1 record §10 left open:**
+**C3 (the wire route) is LANDED** — `POST /batch` appended as
+`route_bijection()` row **34** (live `router()` 31 registrations; AUTH non-exempt
+rows 33; distinct paths 30), the F2 envelope around
+`{operations, atomic, dryRun?}`, the explicit seven-op allowlist
+(`createDocument`, `updateDocument`, `deleteDocument`, `createFact`,
+`updateFact`, `deleteFact`, `assignOntologyInstance` — no approvals, no
+ontology declarations/migrations), the per-op `commitTokens` + `cursor`, the
+`dryRun` rollback mode (`RelateStore::validate_batch`), and the ≤100 ops /
+1 MiB limits. The contract appendix is `engine-wire-contract.md` **§14.10**; the
+gate record is the review's §8 C3 entry; the 10 new cells are the C3 half of
+`tests/batched_writes.rs`. `ENGINE_ENDPOINTS` stays **11**, the §11 code table
+stays **24**, and no single-write route or byte moved.
 
-1. **Surface:** `POST /batch` (recommended) vs `/transactions`; array-only vs
-   streaming.
-2. **Approval authority/scope:** who may approve (the shell's policy over the
-   transport auth + caller/authorship, recommended); the scope (a fact / a
-   citation / a home); revocation.
-3. **Token model:** per-op tokens + cursor (recommended) vs one batch token.
-4. **v1 op set:** documents + facts + annotations (recommended); no ontology
-   declarations/migrations.
-5. **`dryRun`:** v1 (recommended) or later.
-6. **Limits:** ≤100 ops / 1 MiB (recommended) and whether any write route may
-   appear in a batch.
+**Parked — C4–C6:**
 
-**Un-park trigger:** the user's decisions above, then C3 (the route/envelope),
-C4 (the `approve` op), C5 (the wire scenarios/rollback/no-token/concurrency/
-feed/auth/census) and C6 (the wire contract appendix, consumer guide, canonical
-`gnosis.md` ask, tracker rows, the blind/PBT extension).
+1. **C4:** the `approveFact` op — the fiat approval (§12 decision 2: it
+   materializes an attestation document and re-points the fact's home/citation),
+   caller/authorship/reason, the storage/audit record, the post-state treatment
+   and the authority rule (shell-enforced). **Not a batch op today** — the
+   allowlist refuses it at that op's index.
+2. **C5:** the remaining wire scenarios (concurrency/preconditions under load,
+   cross-wiki citations, the full live battery for the batch surface).
+3. **C6:** the consumer guide, the canonical `gnosis.md` ask, the tracker rows
+   and the blind/PBT extension for the batch surface.
+
+**Un-park trigger:** the user's go-ahead for C4's code (the approval authority
+question in §10 item 2 is settled by §12 decision 2; the op's shape is not
+authorized yet), then C5/C6.
 
 ## UPSTREAM (imported constraints)
 

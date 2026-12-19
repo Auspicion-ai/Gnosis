@@ -7488,8 +7488,33 @@ impl RelateStore {
     /// transaction back and returns a [`BatchError`] naming the op (and the
     /// violated invariant, for C2); nothing is applied.
     ///
-    /// Not here (C3–C6): the wire route, approvals, `dryRun`, op/size limits.
+    /// Not here (C4–C6): approvals. The wire route, the op/size limits and the
+    /// `dryRun` mode are C3's; `dryRun` is [`RelateStore::validate_batch`].
     pub fn apply_batch(&self, ops: &[BatchOp]) -> Result<Vec<BatchOutcome>, BatchError> {
+        self.apply_batch_mode(ops, false)
+    }
+
+    /// **C3** — the `dryRun` half of the same executor: take the one fixed lock
+    /// order, run every op and the C2 post-state pass **on the transaction**, then
+    /// **roll back**. Nothing is committed: no `:Change` row, no document/fact
+    /// mutation, no bookmark, no epoch/floor move and **no post-commit side
+    /// effect** (the lexical sidecar and the community-staleness flag are
+    /// skipped). The returned outcomes are the preview (a created document's id
+    /// is the id the commit *would* have used; it does not exist afterwards).
+    ///
+    /// A refusal is the same [`BatchError`] the committed path returns, with
+    /// `applied == false` (there is no post-commit stage to fail here).
+    pub fn validate_batch(&self, ops: &[BatchOp]) -> Result<Vec<BatchOutcome>, BatchError> {
+        self.apply_batch_mode(ops, true)
+    }
+
+    /// The executor body shared by [`RelateStore::apply_batch`] (commit) and
+    /// [`RelateStore::validate_batch`] (`dry_run`, rollback after validation).
+    fn apply_batch_mode(
+        &self,
+        ops: &[BatchOp],
+        dry_run: bool,
+    ) -> Result<Vec<BatchOutcome>, BatchError> {
         if ops.is_empty() {
             return Ok(Vec::new());
         }
@@ -7562,6 +7587,15 @@ impl RelateStore {
                 violation.invariant,
                 violation.detail,
             ));
+        }
+
+        // C3 — `dryRun`: the transaction now holds the batch's whole effect and
+        // has passed the post-state pass; roll it back and return the preview.
+        // The one commit, the retention trim, the bookmark/epoch/floor moves and
+        // every post-commit side effect below are skipped.
+        if dry_run {
+            let _ = c.rollback();
+            return Ok(outcomes);
         }
 
         // The retention trim runs once, in the same transaction, after the last
