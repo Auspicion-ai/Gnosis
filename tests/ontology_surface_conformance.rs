@@ -19,8 +19,9 @@ use gnosis::ontology::{
     OntologyConstraintDeclaration, OntologyConstraintDrop, OntologyConstraintDropOutcome,
     OntologyConstraintKind, OntologyCounts, OntologyEntity, OntologyIdentity,
     OntologyMigrationKind, OntologyStatus, OntologyValueType, MAX_VERSION_ENTRIES,
-    REGISTRY_SCHEMA_VERSION, REGISTRY_SCHEMA_VERSION_MIGRATED, RESERVED_EDGE_KINDS,
-    RESERVED_NODE_KINDS, RESERVED_ROUTE_COUNT, RESERVED_WIRE_CODE_COUNT,
+    REGISTRY_SCHEMA_VERSION_CURRENT, REGISTRY_SCHEMA_VERSION_LEGACY,
+    REGISTRY_SCHEMA_VERSION_MIGRATED, RESERVED_EDGE_KINDS, RESERVED_NODE_KINDS,
+    RESERVED_ROUTE_COUNT, RESERVED_WIRE_CODE_COUNT,
 };
 use gnosis::relate::{
     OntologyConstraintDeclareOutcome, OntologyDeclareOutcome, OntologyPropertyDeclareOutcome,
@@ -45,10 +46,16 @@ fn token<T: serde::Serialize>(value: &T) -> String {
 }
 
 /// The exact §3.1 body of an empty registry (camelCase, plain JSON).
+///
+/// **R9 (2026-12-18)** — `registrySchemaVersion` moves `1 → 3`: a new record is
+/// created at the CURRENT format (`REGISTRY_SCHEMA_VERSION_CURRENT`), so a
+/// fresh in-memory store is born at 3 and owes no migration record. The §3.1
+/// literal and this test were re-derived together (§6.1's dated amendment); no
+/// other key of the body moves.
 fn empty_registry_json() -> serde_json::Value {
     serde_json::json!({
         "version": 0,
-        "registrySchemaVersion": 1,
+        "registrySchemaVersion": 3,
         "valid": true,
         "errors": [],
         "builtins": {
@@ -77,9 +84,10 @@ fn empty_registry_json() -> serde_json::Value {
 }
 
 /// §7 O1 `ontology_read_empty_registry_is_version_zero` — a fresh in-memory
-/// store serves version 0, `registrySchemaVersion` 1, `valid:true`, no errors,
-/// empty declarations/counts/log, and the reserved built-ins. The whole body is
-/// compared to the §3.1 literal, key for key.
+/// store serves version 0, the CURRENT `registrySchemaVersion` (3 since R9,
+/// 2026-12-18), `valid:true`, no errors, empty declarations/counts/log, and the
+/// reserved built-ins. The whole body is compared to the §3.1 literal, key for
+/// key.
 #[test]
 fn ontology_read_empty_registry_is_version_zero() {
     let store = Store::open_memory(4).expect("the in-memory adapter opens");
@@ -87,10 +95,10 @@ fn ontology_read_empty_registry_is_version_zero() {
 
     assert_eq!(body.version, 0, "§6.1: a fresh registry is version 0");
     assert_eq!(
-        body.registry_schema_version, REGISTRY_SCHEMA_VERSION,
-        "§6.1: the record format is 1"
+        body.registry_schema_version, REGISTRY_SCHEMA_VERSION_CURRENT,
+        "§6.1: a new record is created at the current format (R9: 3)"
     );
-    assert_eq!(body.registry_schema_version, 1);
+    assert_eq!(body.registry_schema_version, 3);
     assert!(body.valid, "§6.4: an empty registry is valid");
     assert!(body.errors.is_empty());
     assert!(body.node_types.is_empty());
@@ -3197,10 +3205,16 @@ fn native_constraint_names(store: &RelateStore) -> Vec<String> {
 /// §7 O5/M1 `hard_remove_with_zero_instances_drops_the_constraint_and_bumps_schema`
 /// — the breaking migration, measured at the native layer: the compiled
 /// `ont_*` constraint is **gone from `SHOW CONSTRAINTS`**, the reserved seven
-/// survive, `GET /ontology` serves the bumped `registrySchemaVersion` and the
-/// zeroed counts, the dated migration record states old/new and each drop, and
-/// a fresh duplicate write is accepted afterwards — the drop is real, not
-/// `inert`.
+/// survive, `GET /ontology` serves the format claim and the zeroed counts, the
+/// dated migration record states old/new and each drop, and a fresh duplicate
+/// write is accepted afterwards — the drop is real, not `inert`.
+///
+/// **R9 (2026-12-18)** — the record now reads `3 → 3` here: the store is created
+/// at the current format, and §6.1's rule that a migration on the current format
+/// records the move without minting a new one is what the old `1 → 2` assertion
+/// used to exercise (a fresh format-1 store no longer exists). The legacy leg
+/// (`1/2 → 3`) is pinned separately by
+/// `legacy_shared_label_annotations_are_migrated_at_open` and the new R9 cells.
 #[test]
 fn hard_remove_with_zero_instances_drops_the_constraint_and_bumps_schema() {
     let (store, _wiki, doc) = fixture(&["n1", "n2"]);
@@ -3225,8 +3239,8 @@ fn hard_remove_with_zero_instances_drops_the_constraint_and_bumps_schema() {
     );
     assert_eq!(
         store.registry_schema_version(),
-        REGISTRY_SCHEMA_VERSION,
-        "§6.1: an un-migrated store carries the base record format"
+        REGISTRY_SCHEMA_VERSION_CURRENT,
+        "§6.1/R9: the store was created at the current record format, not the legacy floor"
     );
 
     store
@@ -3249,11 +3263,11 @@ fn hard_remove_with_zero_instances_drops_the_constraint_and_bumps_schema() {
         "§5.5: the reserved seven are never dropped by a migration"
     );
 
-    // (c)/(f) the served body reflects the bump, the counts and the log.
+    // (c)/(f) the served body reflects the format claim, the counts and the log.
     let body = store.ontology_registry();
     assert_eq!(
         body.registry_schema_version, REGISTRY_SCHEMA_VERSION_MIGRATED,
-        "§6.3: the migration bumps registrySchemaVersion by 1"
+        "§6.3/R9: the migration lands at this build's format (`3 → 3` on a store created at it)"
     );
     assert_eq!(body.counts.node_types, 0);
     assert_eq!(body.counts.properties, 0);
@@ -3277,7 +3291,10 @@ fn hard_remove_with_zero_instances_drops_the_constraint_and_bumps_schema() {
     );
     let record = &migrations[0];
     assert_eq!(record.kind, OntologyMigrationKind::HardRemove);
-    assert_eq!(record.schema_version_from, REGISTRY_SCHEMA_VERSION);
+    assert_eq!(
+        record.schema_version_from, REGISTRY_SCHEMA_VERSION_CURRENT,
+        "R9: a store created at the current format records the move it actually made"
+    );
     assert_eq!(record.schema_version_to, REGISTRY_SCHEMA_VERSION_MIGRATED);
     assert_eq!(
         record.version, body.version,
@@ -3383,7 +3400,7 @@ fn hard_remove_migration_record_is_durable() {
         body_version = store.ontology_registry().version;
     }
 
-    let reopened = RelateStore::open_path(path, 4).expect("a format-2 store reopens");
+    let reopened = RelateStore::open_path(path, 4).expect("a migrated store reopens");
     let body = reopened.ontology_registry();
     assert!(
         body.valid,
@@ -3392,7 +3409,7 @@ fn hard_remove_migration_record_is_durable() {
     );
     assert_eq!(
         body.registry_schema_version, REGISTRY_SCHEMA_VERSION_MIGRATED,
-        "§6.3: the durable reopen keeps the bumped record format"
+        "§6.3: the durable reopen keeps the store's record format"
     );
     assert_eq!(
         reopened.registry_schema_version(),
@@ -3404,17 +3421,13 @@ fn hard_remove_migration_record_is_durable() {
     let migrations = reopened.ontology_migrations();
     assert_eq!(
         migrations.len(),
-        2,
-        "§6.3: the open-time label-scope record plus the hard remove, and the \
+        1,
+        "§6.3/R9: the hard-remove record alone — the store was created at the \
+         current format, so no open-time label-scope record exists and the \
          reopen adds nothing (idempotent)"
     );
     assert_eq!(
-        migrations[0].kind,
-        OntologyMigrationKind::LabelScope,
-        "B1: the first record is the open-time label-scope migration"
-    );
-    assert_eq!(
-        migrations[1], record,
+        migrations[0], record,
         "§6.3: the migration record survives the reopen byte-identically"
     );
     let names = native_constraint_names(&reopened);
@@ -3426,8 +3439,8 @@ fn hard_remove_migration_record_is_durable() {
         assert!(names.contains(&name), "§5.5: {name:?} survives a reopen");
     }
 
-    // A second breaking migration on the already-migrated store: the format
-    // cannot move past what this build reads, so it records `2 → 2` and the
+    // A second breaking migration on the already-current store: the format
+    // cannot move past what this build reads, so it records `3 → 3` and the
     // store stays readable — the trap this rule exists to prevent.
     reopened
         .declare_ontology_type(OntologyEntity::Relationship, "Temporary")
@@ -3478,8 +3491,9 @@ fn hard_remove_migration_record_is_durable() {
     );
     assert_eq!(
         again.ontology_migrations().len(),
-        3,
-        "B1: labelScope + two hard removes; no extra record on the final reopen"
+        2,
+        "R9: two hard removes, no open-time labelScope record; no extra record \
+         on the final reopen"
     );
 }
 
@@ -4080,7 +4094,10 @@ fn a_format_beyond_this_build_is_data_inconsistency() {
         !body.valid,
         "§6.4: an unreadable record format is data inconsistency, not a silent accept"
     );
-    assert_eq!(body.registry_schema_version, REGISTRY_SCHEMA_VERSION);
+    assert_eq!(
+        body.registry_schema_version, REGISTRY_SCHEMA_VERSION_LEGACY,
+        "R9: an unreadable record is served as the legacy floor, never a minted format"
+    );
     assert!(
         body.errors
             .iter()
@@ -4408,8 +4425,13 @@ fn rename_record_is_durable() {
             .expect("the annotation lands");
         assert_eq!(
             store.registry_schema_version(),
-            REGISTRY_SCHEMA_VERSION_MIGRATED,
-            "B1: the open-time label-scope migration already advanced the format"
+            REGISTRY_SCHEMA_VERSION_CURRENT,
+            "R9: the store was created at the current format, so no open-time \
+             label-scope migration was needed"
+        );
+        assert!(
+            store.ontology_migrations().is_empty(),
+            "R9: a fresh store owes no migration record"
         );
         store
             .migrate_rename_ontology_type(OntologyEntity::Node, "Person", "Human")
@@ -4427,7 +4449,7 @@ fn rename_record_is_durable() {
         body_version = store.ontology_registry().version;
     }
 
-    let reopened = RelateStore::open_path(path, 4).expect("a format-2 store reopens");
+    let reopened = RelateStore::open_path(path, 4).expect("the renamed store reopens");
     let body = reopened.ontology_registry();
     assert!(
         body.valid,
@@ -4436,7 +4458,7 @@ fn rename_record_is_durable() {
     );
     assert_eq!(
         body.registry_schema_version, REGISTRY_SCHEMA_VERSION_MIGRATED,
-        "§6.3: the durable reopen keeps the bumped format"
+        "§6.3: the durable reopen keeps the store's format"
     );
     assert_eq!(body.version, body_version, "§6.1: the version is durable");
     assert_eq!(
@@ -4447,16 +4469,15 @@ fn rename_record_is_durable() {
     let migrations = reopened.ontology_migrations();
     assert_eq!(
         migrations.len(),
-        2,
-        "B1+§6.3: the label-scope record plus the rename; the reopen adds nothing"
+        1,
+        "R9+§6.3: the rename record alone; the reopen adds nothing"
     );
-    assert_eq!(migrations[0].kind, OntologyMigrationKind::LabelScope);
     assert_eq!(
-        migrations[1], record,
+        migrations[0], record,
         "§6.3: the rename record survives the reopen byte-identically"
     );
     assert_eq!(
-        migrations[1]
+        migrations[0]
             .renamed
             .as_ref()
             .expect("a rename payload")

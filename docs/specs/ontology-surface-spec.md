@@ -314,7 +314,7 @@ amendment rule (`docs/specs/p2-gnosis-server.md:936-960`;
 ```json
 {
   "version": 0,
-  "registrySchemaVersion": 1,
+  "registrySchemaVersion": 3,
   "valid": true,
   "errors": [],
   "builtins": {
@@ -333,9 +333,13 @@ amendment rule (`docs/specs/p2-gnosis-server.md:936-960`;
 
 The `counts` are **custom entries only**; the seven built-ins are always in
 `builtins.constraints` and are never counted as custom. `registrySchemaVersion`
-above is the **store's** recorded format (M1/B1, §6.1): **1** on a fresh
-in-memory store, **3** after a durable open's label-scope migration (or any
-breaking migration this build performs) — the literal block is the fresh
+above is the **store's** recorded format (M1/B1, §6.1): **3** on a store this
+build creates — in-memory and fresh durable alike (**R9, 2026-12-18**: a new
+record is born at `REGISTRY_SCHEMA_VERSION_CURRENT`; before R9 this literal read
+**1** and a fresh durable store only reached 3 through the open-time
+label-scope migration) — and 3 after any breaking migration this build performs
+(which records `3 → 3`). A legacy store reads its own older format until the
+open-time migration advances it (`1/2 → 3`). The literal block is the fresh
 in-memory store's body.
 
 `GET /ontology/instances` page shape: `{items,total,page,pageSize}` — the
@@ -486,9 +490,12 @@ present decimal `commitToken` (§3.2/§3.4).
 | 28 | `POST /ontology/instances` | envelope, `method:"assignOntologyInstance"`, args `{caller, entity, type, documentId, nodeId? \| edgeKey?, properties:{…}}` | envelope + token; result `{identity,type,properties}` — every declared property present, `null` when absent |
 
 **The read shape (route 23), camelCase.** `version` (`u64`, 0 for an empty
-registry), `registrySchemaVersion` (`u32`, **1** on a fresh store, **3** after
-the open-time label-scope migration — the store's own recorded format, §6.1: the
-range is `1..=3`), `valid` (bool), `errors`
+registry), `registrySchemaVersion` (`u32`, **3** on a store this build creates
+(**R9, 2026-12-18**: a new record is born at the current format, so a fresh
+store needs no migration record) and 3 after a breaking migration; a legacy
+store reads 1/2 until the open-time label-scope migration advances it — the
+store's own recorded format, §6.1: the readable range is `1..=3`), `valid`
+(bool), `errors`
 (array of strings), `builtins: {nodeKinds, edgeKinds, constraints}` (the four node
 kinds, nine edge kinds and the seven init-time constraint names, verbatim), the
 four declaration arrays (`nodeTypes`, `relationshipTypes`, `properties`,
@@ -790,25 +797,40 @@ default on those rows (§4.3).
 - `ontologyVersion: u64`, starting at **0** (no custom entries; the built-ins are
   always present and are not versioned).
 - `registrySchemaVersion: u32` — the record format; migrations are additive.
-  A fresh store is created at **1**; the **readable range** is `1..=3`, where 2
-  is the record format after the pre-B1 breaking migrations (M1's hard remove,
-  M2's rename; §6.3: the migration log and its typed `hardRemove`/`rename`
-  payloads) and **3** is the B1 format (the entity-scoped annotation-label
-  scheme plus the dated `labelScope` migration payload). A durable open below 3
-  runs the label-scope migration **after** the registry load and **before** the
-  boot validator; it advances the store to 3 once and appends one `labelScope`
-  record (zero counts when there was nothing legacy to move — the format move is
-  stated, not hidden), and a reopen at 3 is a no-op. A store's served
-  `registrySchemaVersion` is the highest format that has **written** it — 1 until
-  its first breaking/label migration, 3 after (a pre-B1 hard remove/rename on a
-  format-2 store also lands at 3). A value above the range is the §6.4 data
-  inconsistency (`valid:false`, the error naming the range), never a silent
-  accept. The constants are one pair (`REGISTRY_SCHEMA_VERSION = 1`,
-  `REGISTRY_SCHEMA_VERSION_MIGRATED = 3`), and a later migration on a store
-  already at 3 records `3 → 3`: the record shape it already carries is the one
-  that migration writes, so there is no format to mint. Minting a format above
-  what the build reads would make the store unreadable on the next open — the
-  trap the range rule exists to prevent.
+  **A new store is created at the CURRENT format, 3** (**R9, 2026-12-18**; before
+  R9 a fresh store was created at **1** in memory and only reached 3 by running
+  the label-scope migration over a store that carried nothing legacy). The
+  **readable range** is `1..=3`, where 2 is the record format after the pre-B1
+  breaking migrations (M1's hard remove, M2's rename; §6.3: the migration log
+  and its typed `hardRemove`/`rename` payloads) and **3** is the B1 format (the
+  entity-scoped annotation-label scheme plus the dated `labelScope` migration
+  payload), which is also the current format. So:
+  - a store this build **creates** — in-memory and fresh durable alike — is born
+    at 3 and carries **no** migration record (the record states moves that
+    happened; a store with nothing to move has none);
+  - a store recorded at an **older** format (1 or 2) is advanced at the durable
+    open by the label-scope migration, **after** the registry load and **before**
+    the boot validator; it moves `1/2 → 3` once and appends one `labelScope`
+    record (zero counts when there was nothing legacy to move — the format move
+    is stated, not hidden), and a reopen at 3 is a no-op;
+  - a store's served `registrySchemaVersion` is therefore the format its record
+    was **born** at or the format a migration **wrote**; a breaking migration on
+    a store already at 3 (a hard remove or a rename) records `3 → 3`: the record
+    shape it already carries is the one that migration writes, so there is no
+    format to mint. Minting a format above what the build reads would make the
+    store unreadable on the next open — the trap the range rule exists to
+    prevent.
+
+  A value above the range is the §6.4 data inconsistency (`valid:false`, the
+  error naming the range, and the served value is the legacy floor 1), never a
+  silent accept. There are **three** constants and each answers a different
+  question (**R9**): `REGISTRY_SCHEMA_VERSION_CURRENT = 3` is what a **new** record
+  is created with, `REGISTRY_SCHEMA_VERSION_MIGRATED = 3` is what a migration
+  **writes** (the same number today — kept apart because "born current" and
+  "moved to current" are different obligations), and
+  `REGISTRY_SCHEMA_VERSION_LEGACY = 1` is the oldest readable format and the
+  migration **source** (it was named `REGISTRY_SCHEMA_VERSION` before R9, when
+  that name wrongly claimed it was the fresh-store format).
 - Each **accepted new declaration** (type/property/constraint) bumps
   `ontologyVersion` by 1. A content-identical repeat does **not** (§3.4), except
   the one-time L5 repair: an identical redeclaration whose served name is still
@@ -845,7 +867,8 @@ means for custom entries too: no in-place redefine.
   (unchanged); **(b)** drops each compiled `ont_*` constraint for the type
   **first** — only the removed entity's entity-scoped label constraints, so a
   same-named other entity's native backstop is untouched (M2); **(c)** moves
-  `registrySchemaVersion` to this build's format (§6.1: `1/2 → 3`, `3 → 3`);
+  `registrySchemaVersion` to this build's format (§6.1: `1/2 → 3`, `3 → 3` — on a
+  store this build created, the move is the `3 → 3` record, **R9**);
   **(d)** appends a dated migration record to the registry's durable
   migration log; **(e)** removes the declaration plus its per-type
   properties/constraints (and deletes **no** graph data — the zero-instance gate

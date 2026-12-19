@@ -21,8 +21,8 @@ use crate::ontology::{
     OntologyMigrationRemovals, OntologyMigrationRename, OntologyOrphan,
     OntologyPropertyDeclaration, OntologyStatus, OntologyTypeDeclaration, OntologyValueType,
     OntologyVersionEntry, REGISTRY_CONSTRAINTS_FIELD, REGISTRY_MIGRATIONS_FIELD,
-    REGISTRY_PROPERTIES_FIELD, REGISTRY_SCHEMA_VERSION, REGISTRY_SCHEMA_VERSION_MIGRATED,
-    REGISTRY_TYPES_FIELD, REGISTRY_VERSIONS_FIELD,
+    REGISTRY_PROPERTIES_FIELD, REGISTRY_SCHEMA_VERSION_CURRENT, REGISTRY_SCHEMA_VERSION_LEGACY,
+    REGISTRY_SCHEMA_VERSION_MIGRATED, REGISTRY_TYPES_FIELD, REGISTRY_VERSIONS_FIELD,
 };
 use crate::{
     Alias, Authority, Authorship, AuthorshipSource, BlockedBy, CandidateFact, Community,
@@ -159,10 +159,12 @@ pub struct RelateStore {
     /// O2 — the append-only version log, loaded/refreshed with the declarations
     /// (spec §6.1).
     ontology_versions: std::sync::Mutex<Vec<OntologyVersionEntry>>,
-    /// M1 — the store's own recorded record format (§6.1/§6.3): 1 until a
-    /// breaking migration writes it, `REGISTRY_SCHEMA_VERSION_MIGRATED` after.
-    /// Loaded from the registry node and served as `GET /ontology`'s
-    /// `registrySchemaVersion`, so the read reflects the store, not the build.
+    /// M1 — the store's own recorded record format (§6.1/§6.3): the format the
+    /// record was created with — [`REGISTRY_SCHEMA_VERSION_CURRENT`] for every
+    /// store this build creates (R9, in-memory and fresh durable alike) — and
+    /// the migration target after a legacy store is advanced. Loaded from the
+    /// registry node and served as `GET /ontology`'s `registrySchemaVersion`, so
+    /// the read reflects the store, not the build.
     ontology_schema_version: std::sync::atomic::AtomicU32,
     /// M1 — the append-only migration log (§6.3), loaded at open and appended by
     /// a committed hard remove. A store-level operator record: no wire key and
@@ -184,6 +186,27 @@ pub struct RelateStore {
     /// additionally re-checks the home **inside** its own transaction (the
     /// legacy `reference_lock` + in-write re-verify shape). Order under
     /// `change_lock`: `change_lock` → `fact_home_lock`, never the reverse.
+    ///
+    /// **R9 (2026-12-18) — the residual members.** `R8c` deliberately left
+    /// `delete_fact` and the two merge paths outside the lock, noting neither can
+    /// create a dangling home. That holds, but a `delete_fact` racing a
+    /// `delete_document` could still make the delete's fact scan refuse
+    /// `DocumentInUse` over a fact that was gone by the time that scan's
+    /// transaction committed — a **spurious refusal** the caller cannot tell from
+    /// the true one. So `delete_fact` (which deletes a committed `:Fact` row the
+    /// document gates scan) and both merge paths (`merge_facts`,
+    /// `merge_facts_checked` — they rewrite the canonical row's `citations`
+    /// column, the very column the delete/rewrite gates scan, and the unchecked
+    /// form holds no `change_lock` at all) take the lock too. Every path that
+    /// **reads the facts the document gates scan and then writes a fact row**
+    /// therefore runs in one critical section with those gates.
+    ///
+    /// **Scope, by design (unchanged):** the lock is **in-process**. The adapter
+    /// is the single writer for its store (one process per durable store, one
+    /// lock set per `RelateStore`), so a second process on the same files is
+    /// already outside the supported contract; the lock maps a same-process
+    /// interleave onto the two defined winners instead of adding cross-process
+    /// coordination.
     fact_home_lock: std::sync::Mutex<()>,
 }
 
@@ -553,7 +576,9 @@ impl RelateStore {
             ontology_properties: std::sync::Mutex::new(Vec::new()),
             ontology_constraints: std::sync::Mutex::new(Vec::new()),
             ontology_versions: std::sync::Mutex::new(Vec::new()),
-            ontology_schema_version: std::sync::atomic::AtomicU32::new(REGISTRY_SCHEMA_VERSION),
+            ontology_schema_version: std::sync::atomic::AtomicU32::new(
+                REGISTRY_SCHEMA_VERSION_CURRENT,
+            ),
             ontology_migrations: std::sync::Mutex::new(Vec::new()),
             ontology_lock: std::sync::Mutex::new(()),
             fact_home_lock: std::sync::Mutex::new(()),
@@ -591,7 +616,9 @@ impl RelateStore {
             ontology_properties: std::sync::Mutex::new(Vec::new()),
             ontology_constraints: std::sync::Mutex::new(Vec::new()),
             ontology_versions: std::sync::Mutex::new(Vec::new()),
-            ontology_schema_version: std::sync::atomic::AtomicU32::new(REGISTRY_SCHEMA_VERSION),
+            ontology_schema_version: std::sync::atomic::AtomicU32::new(
+                REGISTRY_SCHEMA_VERSION_CURRENT,
+            ),
             ontology_migrations: std::sync::Mutex::new(Vec::new()),
             ontology_lock: std::sync::Mutex::new(()),
             fact_home_lock: std::sync::Mutex::new(()),
@@ -625,10 +652,16 @@ impl RelateStore {
     /// durable). A missing or unreadable node is **corruption**: the open
     /// refuses, the durable-store precedent (spec §6.4). A readable node whose
     /// `registry_schema_version` is outside this build's readable range
-    /// (`REGISTRY_SCHEMA_VERSION..=REGISTRY_SCHEMA_VERSION_MIGRATED`) is **data
-    /// inconsistency**: recorded in `errors` so the read surface answers
-    /// `valid:false`. A format-1 store (no `migrations` field) and a migrated
-    /// format-2 store are both readable — M1's delta is additive.
+    /// (`REGISTRY_SCHEMA_VERSION_LEGACY..=REGISTRY_SCHEMA_VERSION_MIGRATED`) is
+    /// **data inconsistency**: recorded in `errors` so the read surface answers
+    /// `valid:false`. A format-1 store (no `migrations` field), a pre-B1
+    /// format-2 store and the current format are all readable — every delta is
+    /// additive.
+    ///
+    /// **R9 (2026-12-18)** — a store this build creates is written at
+    /// `REGISTRY_SCHEMA_VERSION_CURRENT` by `init_schema`, so a fresh store reads
+    /// the current format here with **no** migration record; the range's lower
+    /// bound is the legacy floor only (the migration source).
     ///
     /// O2 adds the `types`/`versions` JSON-text fields; a malformed array is a
     /// registry that cannot be read at all, so it refuses the open (fail closed,
@@ -663,13 +696,14 @@ impl RelateStore {
                 ))
             })?;
         let mut errors: Vec<String> = Vec::new();
-        // M1: the readable range is `REGISTRY_SCHEMA_VERSION..=MIGRATED` — the
-        // pre-migration format and the one breaking migration this build
-        // performs are both readable. The store's own value is what the read
-        // surface serves, so a migrated store reports 2 and an O1–O6 store 1.
+        // M1/R9: the readable range is `LEGACY..=MIGRATED` — every format this
+        // build can still read (1, 2 and the current 3). The store's own value
+        // is what the read surface serves, so a legacy store reports 1/2 until
+        // the open-time migration advances it, and a store this build created
+        // reports 3 from its first read.
         let recorded_schema_version = match as_i64(&row[1]) {
             Some(rsv)
-                if rsv >= i64::from(REGISTRY_SCHEMA_VERSION)
+                if rsv >= i64::from(REGISTRY_SCHEMA_VERSION_LEGACY)
                     && rsv <= i64::from(REGISTRY_SCHEMA_VERSION_MIGRATED) =>
             {
                 rsv as u32
@@ -677,13 +711,15 @@ impl RelateStore {
             Some(rsv) => {
                 errors.push(format!(
                     "unsupported ontology registry schema version: expected {}..={}, found {rsv}",
-                    REGISTRY_SCHEMA_VERSION, REGISTRY_SCHEMA_VERSION_MIGRATED
+                    REGISTRY_SCHEMA_VERSION_LEGACY, REGISTRY_SCHEMA_VERSION_MIGRATED
                 ));
-                REGISTRY_SCHEMA_VERSION
+                // The served value for an unreadable record is the legacy floor:
+                // the read states a format it can name, never a minted one.
+                REGISTRY_SCHEMA_VERSION_LEGACY
             }
             None => {
                 errors.push("the ontology registry schema version is unreadable".to_string());
-                REGISTRY_SCHEMA_VERSION
+                REGISTRY_SCHEMA_VERSION_LEGACY
             }
         };
         let types: Vec<OntologyTypeDeclaration> =
@@ -750,11 +786,13 @@ impl RelateStore {
     /// transaction: a failure rolls back and refuses the open (fail closed).
     ///
     /// Idempotency: a store already at [`REGISTRY_SCHEMA_VERSION_MIGRATED`] is a
-    /// no-op. A store below it advances once and appends one dated
-    /// `{kind:"labelScope", …}` migration record — with zero counts when there
-    /// was nothing legacy to move, so the format move is stated, not hidden.
-    /// A recorded format the loader could not read (the §6.4 data inconsistency)
-    /// is never touched.
+    /// no-op — which is every store this build creates, since R9 writes a new
+    /// record at [`REGISTRY_SCHEMA_VERSION_CURRENT`] (**no** migration record on
+    /// a fresh store). A store below it (1 or 2) advances once and appends one
+    /// dated `{kind:"labelScope", …}` migration record — with zero counts when
+    /// there was nothing legacy to move, so the format move is stated, not
+    /// hidden. A recorded format the loader could not read (the §6.4 data
+    /// inconsistency) is never touched.
     fn migrate_legacy_annotation_labels(&self) -> SpikeResult<()> {
         // An unreadable/unsupported registry is the §6.4 data inconsistency;
         // leave it for the read surface and never rewrite it.
@@ -1141,10 +1179,11 @@ impl RelateStore {
         }
     }
 
-    /// M1 §6.1 — the record format **this store** carries: `1` until a breaking
-    /// migration writes it, `REGISTRY_SCHEMA_VERSION_MIGRATED` after. The same
-    /// value `GET /ontology` serves, so the accessor and the wire cannot
-    /// disagree.
+    /// M1 §6.1 — the record format **this store** carries: the format its record
+    /// was created with (`REGISTRY_SCHEMA_VERSION_CURRENT` for every store this
+    /// build creates — R9, in-memory and fresh durable) or the migration target
+    /// after a legacy store is advanced. The same value `GET /ontology` serves,
+    /// so the accessor and the wire cannot disagree.
     pub fn registry_schema_version(&self) -> u32 {
         self.ontology_schema_version
             .load(std::sync::atomic::Ordering::Acquire)
@@ -2152,9 +2191,10 @@ impl RelateStore {
     ///    `DependentConstraintManagedIndividually`) falls back to the
     ///    documented **inert** constraint, is recorded as inert, and is never
     ///    claimed as dropped;
-    /// 2. `registrySchemaVersion` moves to the migration format (`1 → 2`); a
-    ///    store already at 2 records `2 → 2` because no new record shape exists
-    ///    to version (§6.1's readable range);
+    /// 2. `registrySchemaVersion` moves to the migration format (§6.1:
+    ///    `1/2 → 3` on a legacy store, `3 → 3` on a store this build created —
+    ///    **R9, 2026-12-18**: a migration on the current format records the move
+    ///    because no newer record shape exists to version);
     /// 3. a dated migration record — the removed declaration, its properties,
     ///    its constraint declarations and each native constraint's fate — is
     ///    appended to the registry's durable migration log (§6.3);
@@ -2450,7 +2490,8 @@ impl RelateStore {
     ///    them) while its property declarations stay (the type still exists,
     ///    deprecated; §6.3's tombstone keeps the declaration).
     /// 5. **Format + record** — `registrySchemaVersion` moves to the migration
-    ///    format (§6.1; `2 → 2` on a store already there) and a dated
+    ///    format (§6.1; `1/2 → 3` on a legacy store and `3 → 3` on one already
+    ///    at the current format — R9) and a dated
     ///    `{kind:"rename", renamed:{from, to, moved, nativeConstraints[]}}`
     ///    record joins the durable migration log.
     ///
@@ -4513,6 +4554,12 @@ impl RelateStore {
     /// Poison-tolerant, like the ontology lock: a panicked holder must not wedge
     /// every later fact/document write; the transaction's own rollback is what
     /// makes a panic safe here.
+    ///
+    /// **R9** — the members are now every path that reads the facts the document
+    /// delete/rewrite gates scan and then writes a fact row: the create/update
+    /// paths, `delete_fact`, both merge paths, and the two document gates above
+    /// (see the field's own doc). The lock is **in-process by design**: the
+    /// adapter is the single writer for its store.
     fn lock_fact_home(&self) -> std::sync::MutexGuard<'_, ()> {
         match self.fact_home_lock.lock() {
             Ok(guard) => guard,
@@ -7033,6 +7080,16 @@ impl RelateStore {
         precondition: Option<u64>,
     ) -> SpikeResult<(Fact, u64)> {
         let _guard = self.change_lock.lock().unwrap();
+        // **R9 — the delete is a participant too** (`docs/specs/
+        // ontology-facts-adversarial-report.md` §6's R8c residual). This path
+        // deletes a committed `:Fact` row — the exact row `delete_document`'s and
+        // the rewrite's fact gates scan. Outside the lock, a `delete_fact` that
+        // commits while a `delete_document` is scanning makes the delete answer
+        // `DocumentInUse` over a fact that is gone by the time that transaction
+        // commits: a **spurious refusal** (a retry would succeed) that no caller
+        // can tell from the true one. Under the lock the scan sees only committed
+        // states, so `DocumentInUse` is always true at the moment it is served.
+        let _home_guard = self.lock_fact_home();
         self.require_wiki(wiki_id)?;
         if fact_key.trim().is_empty() {
             return Err(SpikeError::Store(StoreError::ValidationError(
@@ -7665,6 +7722,15 @@ impl RelateStore {
                 "canonicalKey must be among factKeys".into(),
             )));
         }
+        // **R9 — the unchecked merge joins the fact/home serialization point.**
+        // It rewrites the canonical row's `citations` (the column the document
+        // delete/rewrite gates scan) and, unlike `merge_facts_checked`, holds no
+        // `change_lock`, so without this guard its read-union-write cycle could
+        // straddle a document delete's scan. It cannot *create* a dangling home
+        // (no `CREATE`, no home write) and cannot *remove* a citation (the union
+        // is over committed member rows), which is why R8c left it out; the lock
+        // closes the residual interleave class, not an integrity hole.
+        let _home_guard = self.lock_fact_home();
         // §3.7 route 4 (A2): an unknown wiki is NOT `WikiNotFound` — the landed
         // contract pins the `fact_store` map's missing-wiki arm, 400
         // `validation_error` ("no facts exist in this wiki"), which the count
@@ -8824,6 +8890,14 @@ impl RelateStore {
         // check below answers. The legacy engine's measured behaviour.
         let mutated_at = now();
         let _guard = self.change_lock.lock().unwrap();
+        // **R9 — the checked merge takes the fact/home serialization point** on
+        // the same terms as `delete_fact`: it rewrites the canonical row's
+        // `citations` (the column the document gates scan), so it runs in one
+        // critical section with the delete/rewrite fact gates. `change_lock`
+        // already serializes it against every change-aware fact path; this guard
+        // extends that ordering to the unchecked document paths, which take only
+        // `fact_home_lock`. Order unchanged: `change_lock` → `fact_home_lock`.
+        let _home_guard = self.lock_fact_home();
         let mut req = self.next_change_req(ChangeSpec {
             kind: "merge_facts".to_string(),
             wiki_id: Some(options.wiki_id.0.clone()),

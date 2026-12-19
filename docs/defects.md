@@ -33,6 +33,15 @@ create's in-transaction home re-check), `src/relate/wire.rs` (the byte-then-UTF-
 percent decode) and `tests/props_a2.rs`'s census scope; the property assertions
 themselves were not touched.
 
+**Re-read at `R9` (2026-12-18): NO A2-PASS ROW IS LEFT OPEN HERE.** The
+ontology/facts adversarial pass filed exactly these two rows, and both are in
+§FIXED; `R9`'s own work (the lock's residual members — `delete_fact` and the two
+merge paths — and the fresh-store registry format) produced **no new defect
+row**, because it closed documented residuals rather than finding a broken
+assertion. The only other `A2-`-named row in this file is `A2-ADV-1` (a
+community-summary restore race from the earlier *override-routes* pass), which
+keeps its own owner and trigger and is untouched by this pass.
+
 - **`R8B-CREATE-DELETE-DANGLE` (MEDIUM, **CLOSED** 2026-12-18 by `R8c` — the
   item-17/33 concurrency hole).** `create_fact_changed` validates the home
   document **before** its transaction (`doc_wiki_of`, `src/relate/store.rs`'s

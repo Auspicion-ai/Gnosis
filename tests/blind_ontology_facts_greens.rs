@@ -35,7 +35,7 @@ use serde_json::{json, Value};
 
 use gnosis::ontology::{
     OntologyConstraintKind, OntologyEntity, OntologyIdentity, OntologyValueType, INIT_CONSTRAINTS,
-    MAX_VERSION_ENTRIES, REGISTRY_SCHEMA_VERSION, REGISTRY_SCHEMA_VERSION_MIGRATED,
+    MAX_VERSION_ENTRIES, REGISTRY_SCHEMA_VERSION_CURRENT, REGISTRY_SCHEMA_VERSION_MIGRATED,
     RESERVED_ROUTE_COUNT, RESERVED_WIRE_CODE_COUNT,
 };
 use gnosis::relate::{wire_handle, RelateStore, SpikeError, WireResponse};
@@ -1057,8 +1057,13 @@ fn bo01_registry_read_has_the_spec_key_set_and_builtins() {
     assert_eq!(body["errors"], json!([]));
     assert_eq!(
         body["registrySchemaVersion"],
-        json!(REGISTRY_SCHEMA_VERSION),
-        "§6.1: a fresh in-memory store is created at format 1"
+        json!(REGISTRY_SCHEMA_VERSION_CURRENT),
+        "§6.1/R9 (2026-12-18): a fresh in-memory store is created at the CURRENT \
+         format (3), not the legacy floor"
+    );
+    assert!(
+        store.ontology_migrations().is_empty(),
+        "§6.1/R9: a store born at the current format owes no migration record"
     );
     for array in [
         "nodeTypes",
@@ -2815,7 +2820,11 @@ fn bo16_tombstone_then_hard_remove_bumps_the_format_and_records_durably() {
         record.kind,
         gnosis::ontology::OntologyMigrationKind::HardRemove
     ));
-    assert_eq!(record.schema_version_from, REGISTRY_SCHEMA_VERSION);
+    assert_eq!(
+        record.schema_version_from, REGISTRY_SCHEMA_VERSION_CURRENT,
+        "R9: the store was created at the current format, so the record states \
+         the move it made (`3 → 3`)"
+    );
     assert_eq!(record.schema_version_to, REGISTRY_SCHEMA_VERSION_MIGRATED);
     let removed = record.removed.as_ref().expect("§6.3: the removed payload");
     assert_eq!(removed.removed_type.name, "Person");

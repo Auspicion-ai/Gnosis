@@ -39,8 +39,8 @@ use gnosis::ontology::{
     constraint_name, is_reserved_type_name, legacy_constraint_name, node_kind_tokens,
     parse_annotation_label, validate_property_name, validate_type_name, OntologyBuiltins,
     OntologyConstraintKind, OntologyEntity, OntologyIdentity, OntologyMigrationKind,
-    OntologyValueType, MAX_VERSION_ENTRIES, REGISTRY_SCHEMA_VERSION,
-    REGISTRY_SCHEMA_VERSION_MIGRATED,
+    OntologyValueType, MAX_VERSION_ENTRIES, REGISTRY_SCHEMA_VERSION_CURRENT,
+    REGISTRY_SCHEMA_VERSION_LEGACY, REGISTRY_SCHEMA_VERSION_MIGRATED,
 };
 use gnosis::relate::{
     OntologyConstraintDeclareOutcome, OntologyDeclareOutcome, OntologyInstanceWriteOutcome,
@@ -363,7 +363,7 @@ fn check_body(store: &RelateStore, ctx: &str, cex: &mut Vec<String>) -> bool {
     let rsv = b["registrySchemaVersion"]
         .as_u64()
         .expect("a numeric registrySchemaVersion") as u32;
-    if !(REGISTRY_SCHEMA_VERSION..=REGISTRY_SCHEMA_VERSION_MIGRATED).contains(&rsv) {
+    if !(REGISTRY_SCHEMA_VERSION_LEGACY..=REGISTRY_SCHEMA_VERSION_MIGRATED).contains(&rsv) {
         return flag(
             cex,
             format!("{ctx}: registrySchemaVersion {rsv} out of range"),
@@ -2701,11 +2701,11 @@ fn p_ont_im59_leg_pre_a1_durable_reconciliation() {
             OntologyConstraintKind::Unique,
         )
         .expect("the constraint lands");
-        // A durable open has already moved the format (B1's open-time label
-        // migration); the fixture restores the pre-A1 recorded format to 1 in
-        // the same hand-edit below, which is what makes the reopen a *legacy*
-        // reconciliation rather than a fresh-store no-op.
-        let _ = REGISTRY_SCHEMA_VERSION;
+        // R9: a durable open no longer moves a fresh store's format (it is
+        // created at the current one), so the fixture hand-edits the recorded
+        // format back to the LEGACY floor (1) below; that is what makes the
+        // reopen a *legacy* reconciliation rather than a current-format no-op.
+        let _ = REGISTRY_SCHEMA_VERSION_LEGACY;
 
         // Hand-build the pre-A1 shape: the legacy native constraint and the
         // type-scoped name in the persisted registry.
@@ -2778,7 +2778,7 @@ fn p_ont_im59_leg_pre_a1_durable_reconciliation() {
         .rev()
         .find(|m| m.kind == OntologyMigrationKind::LabelScope)
         .expect("a labelScope record");
-    assert_eq!(record.schema_version_from, REGISTRY_SCHEMA_VERSION);
+    assert_eq!(record.schema_version_from, REGISTRY_SCHEMA_VERSION_LEGACY);
     assert_eq!(record.schema_version_to, REGISTRY_SCHEMA_VERSION_MIGRATED);
     let scope = record.label_scope.as_ref().expect("the labelScope payload");
     assert!(
@@ -2945,9 +2945,15 @@ fn p_ont_tp15_migration_format() {
             );
         }
         let format = store.registry_schema_version();
-        if before_format == REGISTRY_SCHEMA_VERSION {
+        // R9: a store created at the current format keeps it on a hard remove
+        // (`3 → 3`); only a legacy store moves (and the P-TP-15 corpus is built
+        // on fresh stores, so this is the current-format branch).
+        if before_format == REGISTRY_SCHEMA_VERSION_CURRENT {
             if format != REGISTRY_SCHEMA_VERSION_MIGRATED {
-                record(&mut cex, format!("{ctx}: the format did not move 1 -> 2"));
+                record(
+                    &mut cex,
+                    format!("{ctx}: the current format moved to {format}"),
+                );
             }
         } else if format != before_format {
             record(

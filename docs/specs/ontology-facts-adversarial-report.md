@@ -647,7 +647,10 @@ hand-over line. Everything not reproduced is marked **UNVERIFIED**.
 **Ontology — registry and read**
 
 1. `GET /ontology` has the exact §3.1 key set; `counts` counts custom entries
-   only; `builtins` is verbatim; `registrySchemaVersion` is the store's 1/2;
+   only; `builtins` is verbatim; `registrySchemaVersion` is the store's own
+   recorded format (as written 2026-12-17: "the store's 1/2"; **R9,
+   2026-12-18** — a store this build creates is born at **3**, so the reading is
+   3 for a fresh store and 1/2 only for a legacy one, §6.1);
    `version` is monotonic and never moves on a read or a no-op.
 2. The version log is ≤ 256, `op ∈ {add,tombstone}`, one entry per accepted
    declaration, none on a no-op, and every entry identifies its declaration
@@ -1006,3 +1009,23 @@ invariant, strategy, observable, cap or assertion changed):
 rows + 4 explicit legs), `props_er02` **8/8**; full suite green with **0 failed**
 (the three pre-existing reds — R8b-1's leg, R8b-2's leg, and `p_tp_9` — are the
 zeros). `docs/defects.md` carries both closures in §FIXED.
+
+**Dated update (2026-12-18): `R9` closes the two residuals `R8c` recorded — the
+A2 branch is clean.** Both are **host-side** changes on `feat/a2-pbt` with no
+route, wire byte, `StoreError` variant or census row moved; the property rows'
+*invariants*, strategies, observables and caps are unchanged (the only property
+edits are the dated format-version expectations item 2 forces).
+
+| item | fix | evidence |
+| --- | --- | --- |
+| **the `R8c` lock note** (`delete_fact` and the merge paths left outside `fact_home_lock`) | `src/relate/store.rs`: **`delete_fact` joins the lock** — it deletes a committed `:Fact` row, the exact row the document delete/rewrite fact gates scan, so outside the lock a `delete_fact` committing inside a `delete_document`'s window could make that delete answer `DocumentInUse` about a fact that was already gone (a spurious refusal: a retry would silently succeed). **Both merge paths join too** (`merge_facts`, `merge_facts_checked`): they rewrite the canonical row's `citations` column — the column the gates scan — and the unchecked form holds no `change_lock` at all, so the lock gives it the serialization the checked form gets from `change_lock`. The member set is now *every path that reads the facts the gates scan and then writes a fact row*: `create_fact_inner`, `try_update_fact`, `update_fact_changed`, `delete_fact`, `merge_facts`, `merge_facts_checked` on the fact side; `delete_document_inner`'s committed-fact gate and `try_update_document_meta`'s rewrite gate on the document side. Fixed order kept (`change_lock` → `fact_home_lock`), one guard per function, **no nesting**. The merge evaluation, stated: a merge **cannot** create or move a home (`MATCH … SET` on an existing row; no `CREATE`, no home column, members' rows untouched) and **cannot remove** a citation (the union is over committed member rows), so it was not an integrity hole — the lock closes the residual **interleave** class, not a dangle | `tests/a2_residual_cleanup.rs`: `delete_fact_racing_delete_document_has_defined_outcomes` (20 rounds — the outcome set is exactly {both land, delete refuses + fact delete lands}, a refused delete leaves the document byte-identical and retry-able, no lost row, one `delete_fact` row per landed delete, distinct seqs, cursor == feed head), `delete_fact_racing_merge_keeps_one_row_per_mutation` (15 rounds — one `merge_facts` row per landed merge, one `delete_fact` row per landed delete, the non-canonical member always survives, no half-merged row), and `the_residual_fact_paths_take_the_home_lock` (the source census: the guard's member set is exactly the eight functions above, `change_lock` always precedes it, and no function takes it twice — **falsifiable**: dropping `delete_fact`'s guard reddens it). The residual is documented as **timing-only**: the two serial orders reach the same final states, so the interleave cells pin the defined partition and the accounting while the census cell pins the wiring |
+| **the fresh/in-memory registry format** (`REGISTRY_SCHEMA_VERSION = 1` initializing new stores while the record format was 3) | `src/ontology.rs` + `src/relate/mod.rs` + `src/relate/store.rs`: a new record is created at **`REGISTRY_SCHEMA_VERSION_CURRENT = 3`** — in-memory (`open_memory`'s `ontology_schema_version`) and fresh durable (`init_schema`'s `MERGE … ON CREATE SET`) alike — so a store this build creates **reads 3 with no migration record**. The legacy constant is renamed **`REGISTRY_SCHEMA_VERSION_LEGACY = 1`** (its old name claimed it was the fresh-store format; it is the readable floor and the migration source) and `REGISTRY_SCHEMA_VERSION_MIGRATED = 3` is kept as the format a *migration* writes (same number, different obligation: "born current" vs "moved to current"). The migration path is unchanged: a store recorded at 1 or 2 is advanced at the durable open, appending one dated `labelScope` record (`1/2 → 3`). A breaking migration on a current-format store records `3 → 3`, which is why the hard-remove/rename cells now pin `3 → 3` where they used to pin `1 → 2`/`2 → 2` | `tests/a2_residual_cleanup.rs`: `a_fresh_store_is_born_at_the_current_format_with_no_record` (in-memory 3 + no record; fresh durable 3 + no record; reopen still no record) and `a_legacy_format_store_migrates_to_the_current_format_with_one_record` (hand-built **1** and **2** stores both move to 3 with exactly one dated `labelScope` record naming `from`/`to`, declarations preserved, second open a no-op). Pinned expectations moved with dated notes: the §3.1 body literal and the O1/O3 read cells, the hard-remove and rename record cells, the blind set's `bo01`/`bo16`, the `P-TP-15` executed row and the `P-IM-59` legacy leg |
+
+**Totals:** full suite **1098 / 0 / 3 → 1103 / 0 / 3** (+5: the new
+`a2_residual_cleanup` target's five cells; **73 result lines** = 67 integration
+targets + 5 unit targets + the doctest run), the property targets
+unchanged (`props_ontology` 13/13, `props_er01` 12/12, `props_er02` 8/8,
+`props_a2` 9/9), `cargo build` clean, `cargo clippy --all-targets` 0 errors (the
+pre-existing `blind_ontology_facts_greens` dead-code warnings only),
+`cargo fmt --check` exit 0. No route, wire byte, wire code, `StoreError` variant
+or census row moved.

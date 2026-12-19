@@ -42,27 +42,44 @@ pub const REGISTRY_VERSIONS_FIELD: &str = "versions";
 /// §6.1: the change-retention default, `src/relate/store.rs:117`).
 pub const MAX_VERSION_ENTRIES: usize = 256;
 
-/// The record format a **fresh** store is created with, and the format every
-/// O1–O6 store carries (spec §6.1). Unmoved by M1: the §3.1 body literal and
-/// the fresh-registry golden keep reading `registrySchemaVersion: 1`.
-pub const REGISTRY_SCHEMA_VERSION: u32 = 1;
+/// The **oldest** record format this build reads and the format a store written
+/// before this build's migrations still carries (spec §6.1): the lower bound of
+/// the readable range and the `schemaVersionFrom` of a legacy store's migration
+/// record.
+///
+/// **R9 (2026-12-18)** — renamed from `REGISTRY_SCHEMA_VERSION`, which it was:
+/// that name claimed this constant was the format a **new** store is created
+/// with, and it was not (a fresh in-memory store served 1 while its labels were
+/// already entity-scoped, and a fresh durable store only reached 3 by running
+/// the label-scope migration over a store that had nothing legacy in it). A new
+/// record is born at [`REGISTRY_SCHEMA_VERSION_CURRENT`]; this constant is the
+/// migration **source** only.
+pub const REGISTRY_SCHEMA_VERSION_LEGACY: u32 = 1;
 
-/// M1/B1 — the record format **after** the breaking migrations this build can
-/// perform and read (§6.3): format 2 added the migration log with the hard
-/// remove/rename payloads (M1/M2); format 3 (**B1, 2026-12-18**) adds the
-/// entity-scoped annotation-label scheme and the dated `labelScope` migration
-/// payload. The deltas are additive — the registry gains
-/// [`REGISTRY_MIGRATIONS_FIELD`] at 2 and an entity-scoped label/record shape
-/// at 3, both `serde(default)`-readable — so the reader accepts
-/// `REGISTRY_SCHEMA_VERSION..=REGISTRY_SCHEMA_VERSION_MIGRATED`. A store's
-/// recorded version is the highest format that has **written** it: 1 until its
-/// first breaking migration, 2 after a pre-B1 hard remove/rename, 3 after the
-/// open-time label-scope migration or any breaking migration this build
-/// performs. A later breaking migration on a store already at 3 records `3 → 3`:
-/// the format carries the record shape already, so no new format is minted. A
-/// value above this constant is a format this build cannot read and stays the
+/// **R9 — the record format a NEW registry record is created with** (spec §6.1):
+/// in-memory and fresh durable alike. A new store is therefore born at the
+/// current format and owes **no** migration record; only a store recorded at an
+/// older format (1/2) is migrated, and that move is recorded (§6.3).
+pub const REGISTRY_SCHEMA_VERSION_CURRENT: u32 = 3;
+
+/// M1/B1 — the record format the breaking migrations this build can **perform**
+/// write, and the upper bound of the readable range (§6.1/§6.3): format 2 added
+/// the migration log with the hard remove/rename payloads (M1/M2); format 3
+/// (**B1, 2026-12-18**) adds the entity-scoped annotation-label scheme and the
+/// dated `labelScope` migration payload. The deltas are additive — the registry
+/// gains [`REGISTRY_MIGRATIONS_FIELD`] at 2 and an entity-scoped label/record
+/// shape at 3, both `serde(default)`-readable — so the reader accepts
+/// `REGISTRY_SCHEMA_VERSION_LEGACY..=REGISTRY_SCHEMA_VERSION_MIGRATED`.
+///
+/// **R9** — this is the same number as [`REGISTRY_SCHEMA_VERSION_CURRENT`]
+/// today, and the two names are deliberately kept apart: *current* is what a new
+/// record is **born** at, *migrated* is what a legacy store is **moved** to. A
+/// migration on a store already at the current format records `3 → 3` (the
+/// record shape it already carries is the one that migration writes, so there is
+/// no format to mint); minting a format above what the build reads would make
+/// the store unreadable on the next open. A value above this constant is the
 /// §6.4 data inconsistency (`valid:false`), never a silent accept.
-pub const REGISTRY_SCHEMA_VERSION_MIGRATED: u32 = 3;
+pub const REGISTRY_SCHEMA_VERSION_MIGRATED: u32 = REGISTRY_SCHEMA_VERSION_CURRENT;
 
 /// A fresh registry's `ontologyVersion` (spec §6.1: no custom entries yet; the
 /// built-ins are always present and are not versioned).
@@ -421,12 +438,14 @@ pub struct OntologyBody {
 }
 
 impl OntologyBody {
-    /// The empty registry's body: version 0, `registrySchemaVersion` 1, the
-    /// reserved built-ins, and zero custom entries in every array/count.
+    /// The empty registry's body: version 0, `registrySchemaVersion`
+    /// [`REGISTRY_SCHEMA_VERSION_CURRENT`] (R9: a new record is born at the
+    /// current format), the reserved built-ins, and zero custom entries in
+    /// every array/count.
     pub fn empty(version: u64, valid: bool, errors: Vec<String>) -> Self {
         Self::from_parts(
             version,
-            REGISTRY_SCHEMA_VERSION,
+            REGISTRY_SCHEMA_VERSION_CURRENT,
             valid,
             errors,
             &[],
