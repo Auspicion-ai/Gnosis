@@ -213,15 +213,19 @@ review's §8 C6 entry and §14.10's C6 note.
   shell talks to the server, so no consumer surface is affected; **no defect row
   is filed.**
 
-**The future `should have` layer (`ONTOLOGY-SHOULD-HAVE`).** It stays a **future
+**The future `should have` layer (`ONTOLOGY-SHOULD-HAVE`).** **AMENDED
+2026-12-19: this paragraph is the pre-landing record. The *record* half (unit 1,
+the six rule/waiver routes) is LANDED — see the paragraph below — and only the
+*view/evaluation* half (unit 2) remains.** The unit-2 half stays a **future
 feature, not this pass**: a declaration may carry hard (`must`) and soft
 (`should`) requirements; an instance missing a `should` is **flagged
 incomplete**, not invalid, and the status/read surface would expose the flag
 (review §12.2). **A fiat approval does not satisfy a `should have`**: it clears
 the hard block and leaves the completeness signal pending the stronger
 grounding. No field of the attestation block or the fact read claims
-completeness, and no `must`/`should` vocabulary or `incomplete` flag is
-implemented.
+completeness, and no `incomplete` flag or evaluation exists. The `should`
+**rule** vocabulary does exist since unit 1 (the `severity:"should"` record),
+but nothing consumes it yet; no `must` vocabulary is implemented.
 
 **`ONTOLOGY-SHOULD-HAVE` is now SPECIFIED, not merely a future note.** The
 gate-1 proposal `docs/specs/ontology-should-have-review.md` (branch
@@ -229,11 +233,19 @@ gate-1 proposal `docs/specs/ontology-should-have-review.md` (branch
 the shape: wiki-scoped consumer-authored rules (three kinds), per-node waivers
 as the §4.2.8 manual form, a derived incomplete-node view ranked by
 interconnectedness, and the invariant **a fiat approval does not satisfy a
-`should have`** (set-valued over every attestation bound to the fact). No code
-is authorized yet: the first unit is awaiting the user's go-ahead. Census the
-unit must move: route rows 34 → 41, paths 30 → 35, registrations 31 → 36 (or
-38), AUTH 33 → 40; `ENGINE_ENDPOINTS` 11, §11 24, `StoreError` 24, kinds 21,
-`BATCH_METHODS` 8, constraints 7, `registrySchemaVersion` 3 unmoved.
+`should have`** (set-valued over every attestation bound to the fact). **Unit 1
+landed 2026-12-19** (branch `feat/should-have-rules`, stacked on
+`docs/should-have-proposal`; review §13/§14): the **six record routes** are rows
+**35–40** (rules declare/list/retire; waivers declare/list/retire) over four
+paths, census **route rows 34 → 40, paths 30 → 34, live registrations 31 → 35,
+AUTH 33 → 39**; `ENGINE_ENDPOINTS` 11, §11 24, `StoreError` 24, kinds 21,
+`BATCH_METHODS` 8, constraints 7, `registrySchemaVersion` 3 all unmoved. The
+blind set is **28/28** and the unit suite **70/0**; the full suite is
+**1282 / 0 / 3** over 78 result lines. **Unit 2 — `GET /wikis/:id/incomplete`
+(the view, the evaluation, the score, the ordering and the aggregates; row 41)
+is NOT STARTED**; its clause set is review §13.1's 24 clauses. The eight blind
+readings are pinned as **errata E2** (review §14); the three package findings
+are `docs/defects.md`'s `SHOULD-P1/P2/P3`.
 
 **Future config — score-on-write (`ONTOLOGY-SHOULD-HAVE-SCORE-INDEX`).** v1
 evaluates and ranks the **whole candidate set on every request** (read-side);

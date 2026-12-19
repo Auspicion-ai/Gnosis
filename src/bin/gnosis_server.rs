@@ -65,6 +65,10 @@ use gnosis::wire::ontology::{
     decode_ontology_request, encode_ontology_applied, encode_ontology_error, encode_ontology_noop,
     ontology_result_value, OntologyMethod, OntologyRequestArgs,
 };
+use gnosis::wire::should::{
+    decode_should_request, encode_should_applied, encode_should_error, encode_should_noop,
+    should_result_value, DeclareRuleArgs, ShouldMethod, ShouldRequestArgs,
+};
 use gnosis::wire::sse::encode_event;
 use gnosis::wire::status::health;
 use gnosis::{
@@ -1672,6 +1676,284 @@ async fn batch_handler(State(store): State<AppState>, body: String) -> Response 
         .into_response()
 }
 
+// ---------------------------------------------------------------------------
+// `ONTOLOGY-SHOULD-HAVE` unit 1 (`docs/specs/ontology-should-have-review.md`
+// §5.1 rows 35–37/39–41; the seventh row, `GET /wikis/:id/incomplete`, is unit
+// 2). Six record routes over four paths:
+//
+//   POST|GET /wikis/:id/rules
+//   POST     /wikis/:id/rules/:rule_key/retire
+//   POST|GET /wikis/:id/waivers
+//   POST     /wikis/:id/waivers/retire
+//
+// Writes are the F2 envelope with the token-carrying applied shape or the
+// read-only no-op shape; reads are plain JSON. An engine refusal sits at
+// `payload.error` (E1-6); a transport refusal is top-level. No `/changes` row
+// is written (§5.1's declaration token model).
+// ---------------------------------------------------------------------------
+
+/// Render an engine refusal (`400 validation_error`/`409 conflict`/
+/// `404 not_found`/`404 wiki_not_found`/`503`) through the landed §11 map, at
+/// the family's `payload.error` placement (E1-6).
+fn should_engine_error_response(method: ShouldMethod, e: &StoreError) -> Response {
+    let (status, _) = server_status(e).unwrap_or((500, "engine_error"));
+    (
+        StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+        Json(encode_should_error(method, e.wire_code(), &e.to_string())),
+    )
+        .into_response()
+}
+
+/// Render one declaration outcome: applied (token) / no-op (`applied:false`) /
+/// the two record refusals (409 `conflict`, 404 `not_found`).
+fn should_write_response<T: serde::Serialize>(
+    method: ShouldMethod,
+    outcome: gnosis::relate::ShouldWriteOutcome<T>,
+) -> Response {
+    use gnosis::relate::ShouldWriteOutcome::*;
+    match outcome {
+        Applied { record, token } => (
+            StatusCode::OK,
+            Json(encode_should_applied(
+                method,
+                should_result_value(&record),
+                token,
+            )),
+        )
+            .into_response(),
+        Unchanged { record } => (
+            StatusCode::OK,
+            Json(encode_should_noop(method, should_result_value(&record))),
+        )
+            .into_response(),
+        Conflict { message } => (
+            StatusCode::CONFLICT,
+            Json(encode_should_error(method, "conflict", &message)),
+        )
+            .into_response(),
+        NotFound { message } => (
+            StatusCode::NOT_FOUND,
+            Json(encode_should_error(method, "not_found", &message)),
+        )
+            .into_response(),
+    }
+}
+
+/// §5.3/§5.6 (D3-5/SH-28/L-5) — the lists' shared window: `limit` 1..=100
+/// (default 50), `offset` ≥ 0, `includeRetired` exactly `true`/`false`
+/// (case-insensitive).
+fn parse_should_list_window(
+    params: &HashMap<String, String>,
+) -> Result<(bool, u64, u64), StoreError> {
+    let limit = match params.get("limit") {
+        None => gnosis::relate::should::SHOULD_LIST_LIMIT_DEFAULT,
+        Some(raw) => raw
+            .parse::<u64>()
+            .ok()
+            .filter(|v| (1..=gnosis::relate::should::SHOULD_LIST_LIMIT_MAX).contains(v))
+            .ok_or_else(|| StoreError::ValidationError("limit must be in 1..=100".to_string()))?,
+    };
+    let offset = match params.get("offset") {
+        None => 0,
+        Some(raw) => raw.parse::<u64>().map_err(|_| {
+            StoreError::ValidationError("offset must be a non-negative integer".to_string())
+        })?,
+    };
+    let include_retired = match params.get("includeRetired") {
+        None => false,
+        Some(raw) if raw.eq_ignore_ascii_case("true") => true,
+        Some(raw) if raw.eq_ignore_ascii_case("false") => false,
+        Some(_) => {
+            return Err(StoreError::ValidationError(
+                "includeRetired must be \"true\" or \"false\"".to_string(),
+            ))
+        }
+    };
+    Ok((include_retired, limit, offset))
+}
+
+fn rule_args_to_new(args: DeclareRuleArgs) -> gnosis::relate::NewRule {
+    gnosis::relate::NewRule {
+        rule_key: args.rule_key,
+        applies_to: args.applies_to,
+        kind: args.kind,
+        params: args.params,
+        severity: args.severity,
+        caller: args.caller,
+        authorship: args.authorship.into(),
+    }
+}
+
+/// `POST /wikis/:id/rules` — `declareRule` (§5.2/SH-34/SH-39).
+async fn declare_rule_handler(State(store): State<AppState>, body: String) -> Response {
+    let method = ShouldMethod::DeclareRule;
+    let env = match Envelope::from_json(&body) {
+        Ok(env) => env,
+        Err(e) => return decode_error_response(&e),
+    };
+    // L2 — the envelope echoes the **route's** method, never the declared
+    // one: a method/route mismatch is refused as this route's request.
+    let (_, args) = match decode_should_request(&env) {
+        Ok(x) => x,
+        Err(e) => return decode_error_response(&e),
+    };
+    let ShouldRequestArgs::DeclareRule(args) = args else {
+        return should_engine_error_response(
+            method,
+            &StoreError::ValidationError("the request method does not match the route".into()),
+        );
+    };
+    let wiki = WikiId(args.wiki_id.clone());
+    match store.declare_should_rule(&wiki, &rule_args_to_new(args)) {
+        Ok(outcome) => should_write_response(method, outcome),
+        Err(e) => should_engine_error_response(method, &e),
+    }
+}
+
+/// `GET /wikis/:id/rules` — the paged rule list (§5.3).
+async fn list_rules_handler(
+    State(store): State<AppState>,
+    Path(wiki): Path<String>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let (include_retired, limit, offset) = match parse_should_list_window(&params) {
+        Ok(window) => window,
+        Err(e) => return transport_error_response(&e),
+    };
+    match store.list_should_rules(&WikiId(wiki), include_retired, limit, offset) {
+        Ok(page) => (StatusCode::OK, Json(page)).into_response(),
+        Err(e) => transport_error_response(&e),
+    }
+}
+
+/// `POST /wikis/:id/rules/:rule_key/retire` — `retireRule` (§5.4/SH-35).
+async fn retire_rule_handler(
+    State(store): State<AppState>,
+    Path((_wiki, rule_key)): Path<(String, String)>,
+    body: String,
+) -> Response {
+    let method = ShouldMethod::RetireRule;
+    let env = match Envelope::from_json(&body) {
+        Ok(env) => env,
+        Err(e) => return decode_error_response(&e),
+    };
+    // L2 — the envelope echoes the **route's** method, never the declared
+    // one: a method/route mismatch is refused as this route's request.
+    let (_, args) = match decode_should_request(&env) {
+        Ok(x) => x,
+        Err(e) => return decode_error_response(&e),
+    };
+    let ShouldRequestArgs::RetireRule(args) = args else {
+        return should_engine_error_response(
+            method,
+            &StoreError::ValidationError("the request method does not match the route".into()),
+        );
+    };
+    let wiki = WikiId(args.wiki_id);
+    match store.retire_should_rule(&wiki, &rule_key, &args.caller, &args.authorship.into()) {
+        Ok(outcome) => should_write_response(method, outcome),
+        Err(e) => should_engine_error_response(method, &e),
+    }
+}
+
+/// `POST /wikis/:id/waivers` — `declareWaiver` (§5.6/SH-42/SH-43).
+async fn declare_waiver_handler(State(store): State<AppState>, body: String) -> Response {
+    let method = ShouldMethod::DeclareWaiver;
+    let env = match Envelope::from_json(&body) {
+        Ok(env) => env,
+        Err(e) => return decode_error_response(&e),
+    };
+    // L2 — the envelope echoes the **route's** method, never the declared
+    // one: a method/route mismatch is refused as this route's request.
+    let (_, args) = match decode_should_request(&env) {
+        Ok(x) => x,
+        Err(e) => return decode_error_response(&e),
+    };
+    let ShouldRequestArgs::DeclareWaiver(args) = args else {
+        return should_engine_error_response(
+            method,
+            &StoreError::ValidationError("the request method does not match the route".into()),
+        );
+    };
+    let new = gnosis::relate::NewWaiver {
+        rule_key: args.rule_key,
+        subject: args.subject,
+        reason: args.reason,
+        caller: args.caller,
+        authorship: args.authorship.into(),
+    };
+    match store.declare_should_waiver(&WikiId(args.wiki_id), &new) {
+        Ok(outcome) => should_write_response(method, outcome),
+        Err(e) => should_engine_error_response(method, &e),
+    }
+}
+
+/// `GET /wikis/:id/waivers` — the paged waiver list (§5.6).
+async fn list_waivers_handler(
+    State(store): State<AppState>,
+    Path(wiki): Path<String>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let (include_retired, limit, offset) = match parse_should_list_window(&params) {
+        Ok(window) => window,
+        Err(e) => return transport_error_response(&e),
+    };
+    match store.list_should_waivers(
+        &WikiId(wiki),
+        params.get("ruleKey").map(String::as_str),
+        include_retired,
+        limit,
+        offset,
+    ) {
+        Ok(page) => (StatusCode::OK, Json(page)).into_response(),
+        Err(e) => transport_error_response(&e),
+    }
+}
+
+/// `POST /wikis/:id/waivers/retire` — `retireWaiver` (§5.6/SH-43). The identity
+/// rides in the args (the A2 rule: a subject is never a path segment).
+async fn retire_waiver_handler(State(store): State<AppState>, body: String) -> Response {
+    let method = ShouldMethod::RetireWaiver;
+    let env = match Envelope::from_json(&body) {
+        Ok(env) => env,
+        Err(e) => return decode_error_response(&e),
+    };
+    // L2 — the envelope echoes the **route's** method, never the declared
+    // one: a method/route mismatch is refused as this route's request.
+    let (_, args) = match decode_should_request(&env) {
+        Ok(x) => x,
+        Err(e) => return decode_error_response(&e),
+    };
+    let ShouldRequestArgs::RetireWaiver(args) = args else {
+        return should_engine_error_response(
+            method,
+            &StoreError::ValidationError("the request method does not match the route".into()),
+        );
+    };
+    let subject = match gnosis::relate::should::parse_subject(&args.subject) {
+        Ok(subject) => subject,
+        Err(gnosis::relate::SpikeError::Store(e)) => {
+            return should_engine_error_response(method, &e)
+        }
+        Err(_) => {
+            return should_engine_error_response(
+                method,
+                &StoreError::ValidationError("waiver.subject is malformed".to_string()),
+            )
+        }
+    };
+    match store.retire_should_waiver(
+        &WikiId(args.wiki_id),
+        &args.rule_key,
+        &subject,
+        &args.caller,
+        &args.authorship.into(),
+    ) {
+        Ok(outcome) => should_write_response(method, outcome),
+        Err(e) => should_engine_error_response(method, &e),
+    }
+}
+
 fn router(store: Arc<Store>) -> Router {
     Router::new()
         .route("/rag/query", post(rag_query_handler))
@@ -1772,6 +2054,26 @@ fn router(store: Arc<Store>) -> Router {
         // wrong-verb probe answers **405** on a known path. The handler runs the
         // store's one-transaction executor (or its `dryRun` rollback).
         .route("/batch", post(batch_handler))
+        // `ONTOLOGY-SHOULD-HAVE` unit 1 (§5.1 rows 35–37/39–41) — the six record
+        // routes over four paths, APPENDED after row 34 so every pre-growth row
+        // keeps its position and bytes. One registration per path (the two-verb
+        // `/rules` and `/waivers` paths chain their verbs like `/documents`), so
+        // the live registration count is 35 and each path's handler is distinct.
+        // No `/changes` row is written (§5.1's declaration-bookmark model); the
+        // seventh route (`GET /wikis/:id/incomplete`) is unit 2.
+        .route(
+            "/wikis/:id/rules",
+            post(declare_rule_handler).get(list_rules_handler),
+        )
+        .route(
+            "/wikis/:id/rules/:rule_key/retire",
+            post(retire_rule_handler),
+        )
+        .route(
+            "/wikis/:id/waivers",
+            post(declare_waiver_handler).get(list_waivers_handler),
+        )
+        .route("/wikis/:id/waivers/retire", post(retire_waiver_handler))
         .with_state(store)
 }
 

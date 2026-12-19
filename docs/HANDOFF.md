@@ -574,3 +574,35 @@ copy is re-landed. Whether to make the minimal additive edit to the local copy
 now is the user's decision (the ask's §5). **No engine route, op, code, kind or
 single-write byte moves with the ask.**
 
+## Consumer notice — the should-have rule/waiver records (unit 1, filed 2026-12-19, `ONTOLOGY-SHOULD-HAVE`)
+
+**What landed.** Six record routes, appended after the batch row as **rows
+35–40**: `POST`/`GET /wikis/:id/rules`, `POST /wikis/:id/rules/:rule_key/retire`,
+`POST`/`GET /wikis/:id/waivers`, `POST /wikis/:id/waivers/retire`. A rule is a
+wiki-scoped consumer-authored soft requirement (`required_property` /
+`grounded_by` / `reference_state`), terminal once retired, capped at 32 live per
+wiki; a waiver is the §4.2.8 manual acceptance, identity-addressed
+`(wikiId, ruleKey, subjectKey)` with at most one live row and a readable
+tombstone history. The wire/consumer contract is
+`docs/specs/engine-wire-contract.md` **§14.11**; the authority is
+`docs/specs/ontology-should-have-review.md` §3–§5 with errata E1/E2. The
+record writes emit **no `/changes` row** and the closed 21-token kind set is
+untouched. **No evaluation is served** — see below.
+
+**What is next — unit 2 (NOT started).** `GET /wikis/:id/incomplete` (row 41):
+the three predicates, the interconnectedness score, the full ranking, the
+paging and aggregates (`total`/`candidates`/`waived`/`byType`), suppression and
+the cost bench. Its clause set is review §13.1's 24 clauses (SH-8–SH-10, SH-13,
+SH-14, SH-16–SH-29, SH-31, SH-32, SH-41, SH-46, SH-47). A `should` violation
+cannot refuse, delay, downgrade or annotate any write, and no unit-1 surface
+observes it.
+
+**Three recorded defects (package findings, not fixed here — `docs/defects.md`).**
+**`SHOULD-P1`** — a rule/waiver write's `commitToken` is the relate commit
+bookmark while a document/fact write's token is the change counter: two value
+spaces, indistinguishable on the wire. **`SHOULD-P2`** — the four record writes
+serialize on the store's `ontology_lock`, so they contend with `apply_batch`
+(correct, but coupled). **`SHOULD-P3`** — a rule's `params` is persisted as
+serialised JSON text, so no store query can filter on it; a later surface that
+needs a `params` predicate must filter in the engine.
+

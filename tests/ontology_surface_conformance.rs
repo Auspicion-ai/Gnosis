@@ -247,11 +247,11 @@ fn reserved_set_matches_the_tree() {
     );
     assert_eq!(
         routes.len(),
-        RESERVED_ROUTE_COUNT + 12,
+        RESERVED_ROUTE_COUNT + 18,
         "O1 appends GET /ontology; O2 appends POST /ontology/types; O3 appends rows 25/27/28; \
          O4 inserts row 26; ER-01 E1 appends the two fact read rows (29/30), ER-01W W1 the \
-         fact write row (31), ER-02 W3/W4 the two fact lifecycle rows (32/33) and C3 the batch \
-         row (34)"
+         fact write row (31), ER-02 W3/W4 the two fact lifecycle rows (32/33), C3 the batch \
+         row (34) and SHOULD-HAVE U1 the six record rows (35–40)"
     );
     assert_eq!(
         routes[RESERVED_ROUTE_COUNT],
@@ -3888,10 +3888,10 @@ fn route_bijection_appends_six_rows() {
     let table = route_bijection();
     assert_eq!(
         table.len(),
-        PRE_ONTOLOGY_ROWS.len() + ONTOLOGY_ROWS.len() + 2 + 1 + 2 + 1,
-        "§3.1: 22 + 6 + 2 + 1 + 2 + 1 = 34 rows (the ontology family, ER-01 E1's two fact read \
-         rows, ER-01W W1's fact write row, ER-02 W3/W4's two fact lifecycle rows and C3's batch \
-         row)"
+        PRE_ONTOLOGY_ROWS.len() + ONTOLOGY_ROWS.len() + 2 + 1 + 2 + 1 + 6,
+        "§3.1: 22 + 6 + 2 + 1 + 2 + 1 + 6 = 40 rows (the ontology family, ER-01 E1's two fact \
+         read rows, ER-01W W1's fact write row, ER-02 W3/W4's two fact lifecycle rows, C3's \
+         batch row and SHOULD-HAVE U1's six record rows)"
     );
 
     // Rows 1–22: exact, positional equality (order AND spelling).
@@ -3919,9 +3919,18 @@ fn route_bijection_appends_six_rows() {
             ("POST /graph/facts/:fact_key/update", "update_fact_handler"),
             ("POST /graph/facts/:fact_key/delete", "delete_fact_handler"),
             ("POST /batch", "batch_handler"),
+            ("POST /wikis/:id/rules", "declare_rule_handler"),
+            ("GET /wikis/:id/rules", "list_rules_handler"),
+            (
+                "POST /wikis/:id/rules/:rule_key/retire",
+                "retire_rule_handler"
+            ),
+            ("POST /wikis/:id/waivers", "declare_waiver_handler"),
+            ("GET /wikis/:id/waivers", "list_waivers_handler"),
+            ("POST /wikis/:id/waivers/retire", "retire_waiver_handler"),
         ],
-        "ER-01 E1 / ER-01W W1 / ER-02 / C3: rows 29/30 are the fact reads, 31 the fact write, \
-         32/33 the fact lifecycle actions, 34 the batch"
+        "ER-01 E1 / ER-01W W1 / ER-02 / C3 / SHOULD-HAVE U1: rows 29/30 are the fact reads, 31 \
+         the fact write, 32/33 the fact lifecycle actions, 34 the batch, 35–40 the six record rows"
     );
 
     // The handler bijection holds over the whole 28-row table.
@@ -3933,7 +3942,7 @@ fn route_bijection_appends_six_rows() {
         );
         handlers.push(handler);
     }
-    assert_eq!(handlers.len(), 34);
+    assert_eq!(handlers.len(), 40);
 
     // The six ontology handlers are pairwise distinct from each other and from
     // every landed handler (C-7's "pairwise distinct" clause).
@@ -3964,7 +3973,7 @@ fn route_bijection_appends_six_rows() {
 
     // §1.5's reserved count is still 22, and the ontology family is exactly 6.
     assert_eq!(RESERVED_ROUTE_COUNT, 22);
-    assert_eq!(table.len(), RESERVED_ROUTE_COUNT + 12);
+    assert_eq!(table.len(), RESERVED_ROUTE_COUNT + 18);
 
     // §5.4: no drop route, ever.
     for (verb_path, _) in table {

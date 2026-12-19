@@ -25,11 +25,16 @@ use relate::{Database, Value};
 
 mod lexical;
 mod port;
+pub mod should;
 mod store;
 mod wire;
 
 pub use lexical::LexicalIndex;
 pub use port::PortStore;
+pub use should::{
+    NewRule, NewWaiver, RuleArm, RuleCounts, RulePage, RuleSubject, RuleView, ShouldRegistry,
+    ShouldRule, ShouldWaiver, ShouldWriteOutcome, WaiverCounts, WaiverPage, WaiverView,
+};
 pub use store::{
     AttestationTarget, BatchError, BatchOp, BatchOutcome, BatchResult, ChangeRow,
     OntologyConstraintDeclareOutcome, OntologyDeclareOutcome, OntologyInstanceWriteOutcome,

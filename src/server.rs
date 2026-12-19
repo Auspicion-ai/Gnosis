@@ -126,6 +126,18 @@ pub fn request_decode_status(e: &DecodeError) -> Option<u16> {
 /// keep their positions and bytes; the live `router()` carries **31**
 /// registrations. `ENGINE_ENDPOINTS` stays **11** and the §11 code table stays
 /// **24**: the batch borrows its ops' codes and adds none of its own.
+///
+/// **`ONTOLOGY-SHOULD-HAVE` unit 1 (2026-12-19)** appends the six **record**
+/// rows — `POST|GET /wikis/:id/rules`, `POST /wikis/:id/rules/:rule_key/retire`,
+/// `POST|GET /wikis/:id/waivers`, `POST /wikis/:id/waivers/retire` — so the
+/// table carries **40** rows over **34** distinct paths and the live `router()`
+/// carries **35** registrations (one `.route(` per new path). Rows 1–34 keep
+/// their positions and bytes; `ENGINE_ENDPOINTS` stays **11**, the §11 code
+/// table **24**, `BATCH_METHODS` **8** and the `/changes` kind set **21**
+/// (`docs/specs/ontology-should-have-review.md` §5.1; E1-7 splits the seventh
+/// route, `GET /wikis/:id/incomplete`, into unit 2, and E1-11 records that the
+/// landed numbering is rows **35–40** — the spec table's plan numbers them
+/// 35–37 / 39–41).
 pub fn route_bijection() -> &'static [(&'static str, &'static str)] {
     &[
         // 11 CRUD paths (verbatim from P1a `ENGINE_ENDPOINTS`).
@@ -245,5 +257,24 @@ pub fn route_bijection() -> &'static [(&'static str, &'static str)] {
         // payload carries `{operations, atomic, dryRun?}`; results are the
         // ops' own single-write bodies with per-op tokens and a cursor.
         ("POST /batch", "batch_handler"),
+        // **`ONTOLOGY-SHOULD-HAVE` unit 1 (2026-12-19)** — the six **record**
+        // routes of `docs/specs/ontology-should-have-review.md` §5.1 (the spec
+        // table's rows 35–37 and 39–41; **in this table they land as 35–40**
+        // because the seventh, `GET /wikis/:id/incomplete`, is unit 2 — erratum
+        // E1-11), so rows 1–34 keep their positions and bytes and the table
+        // carries **40** rows over **34** distinct paths. The two-verb `/rules`
+        // and `/waivers` paths are each registered with ONE `.route(` chaining
+        // `.post().get()`, so the live router carries **35** registrations.
+        // `ENGINE_ENDPOINTS` stays **11**, the §11 code table stays **24**,
+        // `BATCH_METHODS` stays **8** and no `/changes` kind is added.
+        ("POST /wikis/:id/rules", "declare_rule_handler"),
+        ("GET /wikis/:id/rules", "list_rules_handler"),
+        (
+            "POST /wikis/:id/rules/:rule_key/retire",
+            "retire_rule_handler",
+        ),
+        ("POST /wikis/:id/waivers", "declare_waiver_handler"),
+        ("GET /wikis/:id/waivers", "list_waivers_handler"),
+        ("POST /wikis/:id/waivers/retire", "retire_waiver_handler"),
     ]
 }

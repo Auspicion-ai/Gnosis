@@ -2525,6 +2525,84 @@ and the recording is the audit; (g) the attestation document being an ordinary
 while it is a live fact coordinate — so a delete can destroy a **superseded**
 audit record; the shell must copy any record it needs to keep.
 
+### 14.11 Appendix — the `should`-have **rule and waiver records** (`ONTOLOGY-SHOULD-HAVE` unit 1, 2026-12-19)
+
+**Authority.** `docs/specs/ontology-should-have-review.md` — **§4.1/§4.2/§4.6**
+(the records and their params), **§4.8** (storage and uniqueness), **§5.1–§5.7**
+(the wire surface), **§13's errata E1** (the ten pinned points), and clauses
+**SH-1–SH-7, SH-11, SH-12, SH-15, SH-30, SH-33–SH-40, SH-42–SH-45**. This
+subsection is the consumer-facing half of **unit 1 only — the six record
+routes**. The seventh route (`GET /wikis/:id/incomplete`: the evaluation, the
+score, the ordering and the aggregates) is **unit 2** and is not described here.
+**Additive only:** six route rows (35–40), no §11 code, no `StoreError` variant,
+no `/changes` `kind`, no `ENGINE_ENDPOINTS` row, no batch method, and no clause
+of §14.1–§14.10 moves.
+
+**The wire shape, stated once.**
+
+```
+POST   /wikis/:id/rules                          (declare; F2 envelope)
+GET    /wikis/:id/rules?includeRetired=&limit=&offset=      (plain JSON page)
+POST   /wikis/:id/rules/:rule_key/retire         (retire; F2 envelope)
+POST   /wikis/:id/waivers                        (declare; F2 envelope)
+GET    /wikis/:id/waivers?ruleKey=&includeRetired=&limit=&offset=  (plain JSON page)
+POST   /wikis/:id/waivers/retire                 (retire; identity in args)
+
+→ 200 { schemaVersion: 1, idFormat: "opaque-string-v1",
+        payload: { method, resultVersion: 2, result: <RuleView|WaiverView>,
+                   commitToken: "<decimal>" } }
+→ 200 { … payload: { method, result: <view>, applied: false } }     (content no-op)
+→ 409 { … payload: { method, error: { code: "conflict", message } } }
+→ 400/404/503 { … payload: { method, error: { code, message } } }   (engine refusal)
+→ top-level { code, message }                                       (transport refusal)
+```
+
+| # | clause | what the shell may rely on | cites |
+| --- | --- | --- | --- |
+| **1** | **THE ROUTES AND THE PAGING IDIOM** | the six record routes are appended as rows **35–40** (rules declare/list/retire; waivers declare/list/retire) over four paths. The two lists share **one** paging idiom with the unit-2 view: `limit` is **1..=100, default 50**; `offset` is a non-negative integer, default 0; `offset + limit` past the end is a **200 with an empty array** and every `counts`/`integrity` object present — never 404/416/400. `includeRetired` is exactly `true` or `false` (case-insensitive); any other value is **400 `validation_error`** naming the parameter. This is a deliberate divergence from the landed fact page's `page`/`pageSize` (D3-5). | review §5.1, §5.3, §5.6, SH-28, L-5 |
+| **2** | **THE RULE RECORD AND ITS IDENTITY** | a rule is a first-class record scoped to exactly one wiki, identity **`(wikiId, ruleKey)`**: one row per key, no global registry and no cross-wiki rule. `ruleKey` matches **`^[a-z][a-z0-9_-]{0,63}$`** (E1-1 — deliberately not the type/property grammar; the hyphen is legal). `severity` has exactly one admissible value, **`"should"`** (any other is 400). `kind` is closed at **`required_property` / `grounded_by` / `reference_state`**. The `RuleView` carries exactly `{wikiId, ruleKey, appliesTo, kind, params, severity, authorship, caller, createdAt, retiredAt, retiredBy, contentHash}`; `retiredAt`/`retiredBy` are present-and-`null` before retirement. | SH-1, SH-2, SH-11, SH-34, SH-40, E1-1 |
+| **3** | **`appliesTo`, THE SUBJECT ARMS AND ENUMERABILITY** | `appliesTo` is exactly `{subjectKind:"node", type:T}` or `{subjectKind:"fact"}` (the fact arm carries **no** `type`). `T` is a **declared custom node type** or a built-in node token **`Content`/`Fact`/`Reference`**; **`Community` is refused (400)** because a declared community is a `:Community` row with no `(documentId,nodeId)` identity — and the general rule is **enumerate-or-400**: an absent/typo'd type is 400 at declare, never a silently inert rule. `required_property` is **custom-node-type only**; `grounded_by` and `reference_state` take both arms. The view's derived `appliesTo.resolvable` is `true` for a built-in token, `true`/`false` for a custom type (absent or `deprecated` ⇒ false), **`null`** on the fact arm; the `false` case has no v1 route (hard-remove is store-level). | SH-3, SH-12, SH-44, SH-45, D3-8, E1-2/E1-8 |
+| **4** | **PARAMS — AUTHORED, NEVER DEFAULT-EXPANDED** | `required_property`: `{property, nonEmpty?}`; `property` must be declared for the type (**400 naming it** otherwise) and `nonEmpty:true` needs a `string`/list declaration (**400** otherwise). `grounded_by`: `{minDistinctDocuments: integer 1..=1000, citingFilter?: {documentTag?}}`; `citingFilter.citingNodeType` is **deferred** — a declare carrying it is **400 naming it as deferred** (D3-9). `reference_state`: `{edgeKinds?: ("link"\|"crosslink"\|"embed")[]}`, default all three. Unknown keys inside `params` are **400**. **Defaults are evaluation defaults and are never materialised (E1-3):** the stored `params` and its `RuleView` echo **only the keys the caller authored**, and `contentHash` compares the authored form. **`params` is an OBJECT, never `null` (M4):** an omitted `params` and an explicit `params: null` both decode to `{}` and are stored/served as `{}` — SH-40 does not admit present-and-null for this field — so the two are **one** authored form for the idempotency branch. | SH-12, SH-13, SH-15, SH-16, E1-3, D3-9, M4 |
+| **5** | **LIFECYCLE, THE CAP AND THE WAIVER** | declare is idempotent **by content** for a **live** rule: same `(wiki,key)` + same `contentHash` ⇒ **200 `applied:false`** (no commit, no token, the same view); changed content under a live key ⇒ **409 `conflict`**; a **retired rule key is terminal** ⇒ **409**. Retire is a **tombstone** (keeps `createdAt`/authorship, adds `retiredAt`/`retiredBy`); retiring twice ⇒ **200 `applied:false`**; an unknown key ⇒ **404 `not_found`**. Declarations are capped at **32 live rules** per wiki; a retire frees the slot and the 33rd declare is **400 `validation_error`** with the pinned message `"a wiki may hold at most 32 live rules; this wiki has 32 — retire one before declaring another"`. **A waiver** is identity-addressed `(wikiId, ruleKey, subjectKey)` with **at most one live row**: identical live content ⇒ `applied:false`, different content ⇒ **409**, a declare when only retired rows exist **creates a new live row** (the tombstones stay, newest-first by `createdAt`); a retire with history but no live row ⇒ `applied:false`, no row at all ⇒ **404**. **No subject-domain validation (E1-5):** a waiver for a non-live node, a deleted fact or a mismatched arm is **accepted and inert** — never a 400 — because an acceptance must be declarable ahead of the thing it accepts. **No waiver may be produced by `approveFact`** and no batch method declares one (`BATCH_METHODS` stays **8**). A waiver's `reason` is non-empty (**400**). | SH-30, SH-34, SH-35, SH-42, SH-43, E1-5, E1-9, E1-10, D3-7 |
+| **6** | **THE LISTS, THE COUNTS AND `integrity`** | `GET /rules` returns `rules` ordered `ruleKey` ascending with `counts {live, retired, cap, total}`; `GET /waivers` returns `waivers` newest-first by `createdAt` with `counts {live, retired, total}` (no `cap`: no waiver cap). **`counts` describes the wiki (and, for waivers, the `ruleKey` filter) — not the page and not `includeRetired`** (E1-4); `includeRetired` filters only the returned array. `integrity.duplicateKeys` counts only rows that **violate** their record type's invariant: a rule key with more than one row, or a waiver identity with more than one **live** row; a retire→re-declare history is conforming and stays **0** (N-19). **The waiver array serves one row per identity (M1):** among an identity's live rows only the **lowest-`createdAt`** one is served (§4.8's winner), plus its retired rows when `includeRetired` is on — so a corrupt pair of live rows shows up in `integrity.duplicateKeys` and in `counts` (which counts **rows**), **never** as two rows of the page. | review §5.3, §5.6, §4.8, SH-43, E1-4, M1 |
+| **7** | **THE REFUSAL NESTING AND THE TRANSPORT BOUNDARY** | an **engine** refusal on the four write routes is `payload.error = {code, message}` inside the F2 envelope (the documents/facts/ontology-instance convention, E1-6); a list read's refusal follows the landed paged-read convention (the top-level `{code, message}`, like `GET /changes`/`GET /wikis/:id/nodes`); a **transport** refusal (malformed JSON/envelope, the two schema/id codes) is top-level `{code, message}`; an unknown method is the closed **422 `unknown_method`**. The batch's root `{failedOp, error, applied}` shape is **not** used, and `applied`/`failedOp` are batch-only. All six routes require the boot's Bearer token (only `GET /engine/status` is exempt); `caller` is a decode-layer presence check and `authorship` the A1 record — the engine records, never arbitrates. An unknown wiki is **404 `wiki_not_found`** on all six. **On the four write routes `args.wikiId` is authoritative and the path `:id` is decorative** (the `POST /documents` precedent), so a path/args mismatch is **not** a refusal — the record goes to the wiki the args name. **No `/changes` row is emitted** by any of these routes (§5.1's declaration-bookmark model). | SH-33, SH-37, SH-38, SH-39, SH-40, E1-6, E1-7, M6 |
+
+**Count and census (as moved by unit 1):** `route_bijection()` 34 → **40** (six
+rows appended after row 34); live `router()` 31 → **35** (one `.route(` per new
+path — the two-verb `/rules` and `/waivers` paths chain `.post().get()`, the
+pinned style); distinct paths 30 → **34** (the four new paths); non-exempt AUTH
+rows 33 → **39** (the six rows are non-exempt; `/engine/status` remains the one
+exemption; two new request-encoding classes: the two plain-JSON record reads and
+the four envelope record writes). **Unmoved:** `ENGINE_ENDPOINTS` **11**, the
+§11 code table **24**, `StoreError` variants **24**, the closed `/changes` `kind`
+set **21**, `BATCH_METHODS` **8**, `INIT_CONSTRAINTS` **7** and
+`registrySchemaVersion` **3**. The spec's §6.2 arithmetic is re-derived for
+**unit 1 only**: the seven-row proposal would have read 41 rows / 35 paths / 36
+registrations, but the unit boundary (E1-7) lands the six **record** routes now,
+and the seventh (`GET /wikis/:id/incomplete`) appends after row 40 in unit 2.
+
+**Recorded residuals (not contract, recorded so they are not rediscovered).**
+(a) **A re-declared waiver row shares its `uid` with its tombstone.** The `uid` is
+derived from `(wikiId, ruleKey, subjectKey)` — the **identity**, not the row — so a
+retire→re-declare writes a second `:ShouldWaiver` row carrying the same `uid` as the
+retired one. Nothing keys on `uid` today (the rows are addressed by their properties
+and the identity is the model), so this is a **latent identity collision for later
+units**, not a defect of this one; it is **not** redesigned here. (b) `commitToken`
+on these six routes comes from the **relate commit bookmark**, while the document and
+fact writes' tokens come from the **change counter** — two value spaces, so a consumer
+comparing a rule/waiver token with a document token is comparing different things
+(`docs/defects.md`, `SHOULD-P1`). (c) The four write routes serialize on the store's
+`ontology_lock` and therefore contend with `apply_batch` — a throughput coupling, not a
+semantics change (`SHOULD-P2`). (d) `params` is persisted as a **serialised JSON
+column**, so no query can filter on it (`SHOULD-P3`).
+
+**Unit-1 boundary, stated so nothing is pre-wired.** There is **no evaluation**
+here: no item, score, ordering, candidate enumeration, watermark or aggregate is
+served, and the record routes never consult a rule. A `should` violation
+therefore cannot refuse, delay, downgrade or annotate any write (SH-5), cannot
+enter the batch post-state validator (SH-6), and produces no feed row (SH-26) —
+unit 2 owns the read that observes it.
+
 ---
 
 ## 15. What the TestWriter derives (red-set readiness)

@@ -3811,7 +3811,11 @@ fn http_batch_route_census() {
     // The receivers are deliberately not named `rows`/`table`: the A2 census
     // sweep counts `route_bijection().len()`-shaped sites in this file set.
     let routes = gnosis::route_bijection();
-    assert_eq!(routes.len(), 34, "the batch row is the 34th");
+    assert_eq!(
+        routes.len(),
+        40,
+        "the batch row is still row 34; later units append after it"
+    );
     assert_eq!(routes[33], ("POST /batch", "batch_handler"));
     assert_eq!(
         routes

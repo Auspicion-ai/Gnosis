@@ -672,6 +672,86 @@ impl PortStore {
         self.inner.ontology_integrity().map_err(store_error)
     }
 
+    // -----------------------------------------------------------------------
+    // `ONTOLOGY-SHOULD-HAVE` unit 1 — the six record operations (§4.1/§4.6)
+    // -----------------------------------------------------------------------
+
+    /// SH-1/SH-34 — declare a rule (`POST /wikis/:id/rules`).
+    pub fn declare_should_rule(
+        &self,
+        wiki_id: &WikiId,
+        new: &crate::relate::NewRule,
+    ) -> Result<crate::relate::ShouldWriteOutcome<crate::relate::RuleView>, StoreError> {
+        self.inner
+            .declare_should_rule(wiki_id, new)
+            .map_err(store_error)
+    }
+
+    /// SH-35 — retire a rule (`POST /wikis/:id/rules/:rule_key/retire`).
+    pub fn retire_should_rule(
+        &self,
+        wiki_id: &WikiId,
+        rule_key: &str,
+        caller: &str,
+        authorship: &crate::Authorship,
+    ) -> Result<crate::relate::ShouldWriteOutcome<crate::relate::RuleView>, StoreError> {
+        self.inner
+            .retire_should_rule(wiki_id, rule_key, caller, authorship)
+            .map_err(store_error)
+    }
+
+    /// §5.3 — the paged rule list (`GET /wikis/:id/rules`).
+    pub fn list_should_rules(
+        &self,
+        wiki_id: &WikiId,
+        include_retired: bool,
+        limit: u64,
+        offset: u64,
+    ) -> Result<crate::relate::RulePage, StoreError> {
+        self.inner
+            .list_should_rules(wiki_id, include_retired, limit, offset)
+            .map_err(store_error)
+    }
+
+    /// SH-42/SH-43 — declare a waiver (`POST /wikis/:id/waivers`).
+    pub fn declare_should_waiver(
+        &self,
+        wiki_id: &WikiId,
+        new: &crate::relate::NewWaiver,
+    ) -> Result<crate::relate::ShouldWriteOutcome<crate::relate::WaiverView>, StoreError> {
+        self.inner
+            .declare_should_waiver(wiki_id, new)
+            .map_err(store_error)
+    }
+
+    /// SH-43 — retire a waiver (`POST /wikis/:id/waivers/retire`).
+    pub fn retire_should_waiver(
+        &self,
+        wiki_id: &WikiId,
+        rule_key: &str,
+        subject: &crate::relate::RuleSubject,
+        caller: &str,
+        authorship: &crate::Authorship,
+    ) -> Result<crate::relate::ShouldWriteOutcome<crate::relate::WaiverView>, StoreError> {
+        self.inner
+            .retire_should_waiver(wiki_id, rule_key, subject, caller, authorship)
+            .map_err(store_error)
+    }
+
+    /// §5.6 — the paged waiver list (`GET /wikis/:id/waivers`).
+    pub fn list_should_waivers(
+        &self,
+        wiki_id: &WikiId,
+        rule_key: Option<&str>,
+        include_retired: bool,
+        limit: u64,
+        offset: u64,
+    ) -> Result<crate::relate::WaiverPage, StoreError> {
+        self.inner
+            .list_should_waivers(wiki_id, rule_key, include_retired, limit, offset)
+            .map_err(store_error)
+    }
+
     /// O3 test seam — set an undeclared column on an existing annotation,
     /// standing in for a hand-edited store (the read must ignore it).
     #[doc(hidden)]
