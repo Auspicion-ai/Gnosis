@@ -4,8 +4,8 @@
   maintainers. This is the standalone companion to the wire contract, written
   because the batch surface is a transition API: it commits several writes as
   one ordered, atomic unit and judges validity on the **final** state.
-- **Status:** **LANDED 2026-12-19** on branch `feat/batched-writes` (C1–C6;
-  `main` untouched). Authority: `docs/specs/engine-wire-contract.md` **§14.10
+- **Status:** **MERGED 2026-12-19** — PR **#14** merged `feat/batched-writes`
+  (tip `bfeada7`) into `main` as merge commit `c25b51a` (C1–C6). Authority: `docs/specs/engine-wire-contract.md` **§14.10
   clauses 1–8**, `docs/specs/commit-batched-writes-review.md` **§3–§6 / §8 /
   §12** and `docs/specs/er-01-fact-read-surface-review.md` **§14**.
 - **Cites are clause-first.** Every rule below names the clause it comes from.

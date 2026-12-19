@@ -5,7 +5,7 @@ constraints owned by the Auspicion Suite top-level architecture repo that Gnosis
 must respect; (b) DEFERRED — lower-value gaps parked until a use case surfaces;
 (c) SPECULATIVE — future features with their revisit conditions.
 
-## BATCHED WRITES — C1–C6 LANDED (2026-12-19)
+## BATCHED WRITES — C1–C6 LANDED AND MERGED (2026-12-19)
 
 **C1+C2 (the internal half) are LANDED** — the ordered batch executor
 (`RelateStore::apply_batch`), the transaction-aware op variants, the deferred
@@ -113,7 +113,24 @@ new warnings · `cargo fmt --check` exit 0. Evidence: the review's §8 C6 entry,
 `docs/next-steps.md`.
 
 **The `C6 PARKED` phrases in the C1–C5 in-pass records are dated records;
-C1–C6 are landed.** The live state is this section, the C6 DONE row, the
+C1–C6 are landed and merged** (PR #14, merge commit `c25b51a`; branch tip
+`bfeada7`).
+
+**Known documentation staleness left out of the post-merge pass (recorded, not
+silently carried).** The 2026-12-19 post-merge reconcile corrected the
+*batched-writes* statements only (`HANDOFF.md`, `decisions.md`, `pending.md`,
+`next-steps.md`'s six C1–C6 rows, the consumer guide, the review header and
+`engine-wire-contract.md` §14.10). The **DONE rows for earlier units**
+(`ONTOLOGY-SURFACE`, `M1`, `M2`, `RELATE-CUTOVER`, `R9`, `R8a/b/c`, `B1`–`B4`,
+`A1`) still read **"nothing pushed" / "`main` untouched"**, and the dated reviews
+`relate-rebase-review.md`, `relate-cutover-spec.md` and `ontology-surface-spec.md`
+carry the same phrasing as historical record. Containment was checked for every
+commit those rows cite: **all of them are ancestors of `origin/main`**, so the
+phrasing is history rather than live state — but the rows were left verbatim
+because a truthful correction needs each unit's own merge reference, and guessing
+PR numbers would be worse than a dated record. A dedicated pass should add the
+real merge reference per row (`git rev-list --ancestry-path <sha>..origin/main
+--merges`) and re-word the three reviews as records. The live state is this section, the C6 DONE row, the
 review's §8 C6 entry and §14.10's C6 note.
 
 **Decided (2026-12-19) — recorded here so the open list does not re-open it.**

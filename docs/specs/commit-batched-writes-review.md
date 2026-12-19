@@ -3,9 +3,14 @@
 - **Status:** GATE-1 RECORD — **APPROVE-WITH-CONDITIONS**, 2026-12-18. This record
   authorizes the *shape* and the first **internal** unit (C1+C2, no wire change);
   the wire route (C3), approvals (C4) and the rest await the decisions below.
-  **IN FORCE (2026-12-19): C1–C6 are ALL LANDED** — the gate-1 sentence and each
+  **IN FORCE (2026-12-19): C1–C6 are ALL LANDED AND MERGED into `main`** (PR #14,
+  merge commit `c25b51a`; branch tip `bfeada7`) — the gate-1 sentence and each
   unit's "Not here" tail are the dated records; the landed entries below and the
   C6 DONE row are the live state.
+- **Update (2026-12-19): MERGED.** PR **#14** merged `feat/batched-writes` (tip
+  `bfeada7` — C6b, Rule A and the sweep script included) into `main` as merge
+  commit `c25b51a`. Every branch-only / "nothing pushed" phrase in this record
+  and in the C1–C6 DONE rows is now **history**, not live state.
 - **Update (2026-12-18): C1+C2 ARE LANDED** (branch `feat/batched-writes`, off
   the merged A2 `main` `1d79ee3`; the gate-1 record `d9ebbcc` + the C1–C2 commit).
   No wire route, wire byte, approval, `dryRun`, limit or single-write behavior
