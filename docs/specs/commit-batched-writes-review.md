@@ -223,3 +223,9 @@ instance that misses a `should` is **not invalid** — it is **flagged**
 incomplete work/next steps, and the status/read surface exposes the flag. This is
 a completeness signal, not a new fail-state; the approval-as-new-relevant (decision
 2) is one way an operator can satisfy a missing coordinate by fiat.
+
+**User note (2026-12-19): a fiat approval must NOT count toward a `should have`
+requirement.** The attestation satisfies the **hard** requirement (the coordinate
+exists and is auditable), but it is a weak basis: the fact must still be **flagged
+as pending** the stronger grounding (the `should` citations/use cases) until a real
+one is acquired. The approval clears the block, not the completeness signal.
