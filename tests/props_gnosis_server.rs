@@ -582,6 +582,16 @@ fn gen_doc(rng: &mut Rng, revision: u64, state: DocState) -> Document {
         } else {
             None
         },
+        attests_wiki: None,
+        attests_fact: None,
+        attests_caller: None,
+        attests_authorship_source: None,
+        attests_authorship_authority: None,
+        attests_replaced_document: None,
+        attests_replaced_node: None,
+        attests_prior_source: None,
+        attests_prior_authority: None,
+        attests_reason: None,
     }
 }
 

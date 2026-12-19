@@ -227,8 +227,8 @@ pub use self::retrieval::{contextual_precision, contextual_recall, mrr_at_k, ndc
 // `gnosis::AuthorshipSource`. The read accessor (`entity_canonical_authorship`)
 // is a `RagStore` method and needs no separate re-export.
 pub use self::store::{
-    Alias, Attestation, Authority, Authorship, AuthorshipSource, BlockedBy, CandidateFact,
-    Community, CommunityContext, CommunityId, CommunityState, CompressionMode,
+    Alias, Attestation, AttestationCoordinate, Authority, Authorship, AuthorshipSource, BlockedBy,
+    CandidateFact, Community, CommunityContext, CommunityId, CommunityState, CompressionMode,
     ConsistencyReferenceReport, CreateDocumentRequest, CursorRetention, DeclareCommunityOptions,
     DocState, Document, DocumentId, DocumentList, DocumentSummary, Edge, EdgeIdRef, EdgeKind,
     EmbeddingProvider, EngineState, EngineStatus, EngineSubsystems, EntityPair, ExpandMode, Fact,

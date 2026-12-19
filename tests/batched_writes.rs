@@ -43,8 +43,9 @@ use gnosis::relate::{
     AttestationTarget, BatchError, BatchOp, BatchResult, RelateStore, SpikeError,
 };
 use gnosis::{
-    Authority, Authorship, AuthorshipSource, Document, DocumentId, Graph, ListDocumentsFilter,
-    Node, NodeId, NodeKind, StoreError, UpdateFactRequest, WikiId,
+    AttestationCoordinate, Authority, Authorship, AuthorshipSource, Document, DocumentId, Graph,
+    ListDocumentsFilter, Node, NodeId, NodeKind, ReferenceState, StoreError, UpdateFactRequest,
+    WikiId,
 };
 
 // ---------------------------------------------------------------------------
@@ -670,7 +671,10 @@ fn approve_fact_repoints_an_removed_citation_to_the_attestation() {
     );
     assert!(attestation_doc.tags.iter().any(|tag| tag == "attestation"));
     assert_eq!(attestation_doc.author.as_deref(), Some("user:alice"));
-    assert_eq!(attestation_doc.revision, 1);
+    assert_eq!(
+        attestation_doc.revision, 0,
+        "the attestation's own graph is the create, not a revision bump"
+    );
     assert_eq!(
         doc_nodes(&attestation_doc),
         vec![attestation_node.0.clone()]
@@ -694,7 +698,7 @@ fn approve_fact_repoints_an_removed_citation_to_the_attestation() {
         &wiki,
         &std::collections::HashMap::new(),
         &fact,
-        gnosis::facts::attestation_of(&fact, &attestations),
+        gnosis::facts::attestation_of(&wiki, &fact, &attestations),
     );
     let block = view.attestation.expect("the read exposes the attestation");
     assert_eq!(block.document_id, attestation_id.0);
@@ -776,7 +780,7 @@ fn approve_fact_repoints_a_deleted_home_to_the_attestation() {
         .attestations_at(&gnosis::facts::attestation_candidates(&fact))
         .expect("the attestation lookup");
     assert!(
-        gnosis::facts::attestation_of(&fact, &attestations).is_some(),
+        gnosis::facts::attestation_of(&wiki, &fact, &attestations).is_some(),
         "the home coordinate reads as an attestation"
     );
 
@@ -867,7 +871,7 @@ fn a_later_repoint_supersedes_the_attestation() {
         .attestations_at(&gnosis::facts::attestation_candidates(&fact))
         .expect("the attestation lookup");
     assert!(
-        gnosis::facts::attestation_of(&fact, &attestations).is_none(),
+        gnosis::facts::attestation_of(&wiki, &fact, &attestations).is_none(),
         "the superseded coordinate no longer reads as an attestation"
     );
     assert!(
@@ -923,6 +927,10 @@ fn a_dry_run_approves_nothing() {
             },
         ])
         .expect("the dry run validates");
+    assert!(
+        preview.iter().all(|outcome| outcome.token == 0),
+        "a dry-run token is a preview: the outcomes carry zero tokens"
+    );
     let preview_attestation = match &preview[1].result {
         BatchResult::FactApproved { attestation, .. } => attestation.document_id.clone(),
         other => panic!("expected the previewed approval, got {other:?}"),
@@ -1095,13 +1103,1127 @@ fn approve_fact_records_authority_and_refuses_a_live_coordinate() {
         &wiki,
         &std::collections::HashMap::new(),
         &approved,
-        gnosis::facts::attestation_of(&approved, &attestations),
+        gnosis::facts::attestation_of(&wiki, &approved, &attestations),
     );
     let block = view.attestation.expect("the approved coordinate");
     assert_eq!(block.authorship, human);
     assert!(
         !block.at.is_empty(),
         "the attestation carries its timestamp"
+    );
+}
+
+// ===========================================================================
+// C4b — the binding, the pre-batch precondition and the audit record
+//
+// The adversarial pass' cells. H1: an attestation is bound to the fact its
+// approval re-pointed — a caller-supplied `attestation` tag is inert, and a
+// fact citing another fact's attested coordinate is not itself attested. M1:
+// a precondition compares against the **pre-batch** `last_seq`. M2: the block
+// reports the approval's stored authorship, never the live fact row's. L4: the
+// attestation's own graph takes no revision bump/`update_document` row. L6: a
+// citation-form approval does not stale the untouched home.
+// ===========================================================================
+
+/// **H1 (blocking) — the four-step forgery.** An ordinary `createDocument`
+/// carrying the `attestation`/`operator-assertion` tags, an operator-supplied
+/// reason node, and a fact that cites that node is **not** an approval: only
+/// `approveFact` writes the `(wiki, fact)` binding the read checks. The tags are
+/// cosmetic; the read exposes **no** `attestation` key.
+#[test]
+fn a_forged_attestation_tag_is_not_an_attestation() {
+    let store = RelateStore::open_memory(2).expect("adapter");
+    let (wiki, home) = seeded_wiki(&store, "w1");
+
+    // 1. The caller creates a document that *looks* like an attestation.
+    let forged = store
+        .create_document(
+            &wiki,
+            "Attestation: license - forged",
+            &["attestation".to_string(), "operator-assertion".to_string()],
+            Some("user:mallory"),
+        )
+        .expect("the ordinary create path accepts the tags");
+    // 2. The caller writes a reason-looking node into it.
+    store
+        .update_document_meta(
+            &forged.document_id,
+            &graph_with_nodes(&forged.document_id, &["attestation"]),
+            &[],
+            0,
+            None,
+            None,
+        )
+        .expect("the forged graph");
+    // 3. The caller cites the forged node from a fact.
+    store
+        .create_fact(
+            &wiki,
+            &home,
+            Some(&nid("n1")),
+            "license",
+            "MIT",
+            &[(forged.document_id.clone(), nid("attestation"))],
+            &agent_authorship(),
+        )
+        .expect("the fact cites the forged node");
+
+    // 4. The read must not report a fiat approval that never happened.
+    let fact = store.get_fact(&wiki, "license").expect("the fact");
+    let attestations = store
+        .attestations_at(&gnosis::facts::attestation_candidates(&fact))
+        .expect("the attestation lookup");
+    assert!(
+        gnosis::facts::attestation_of(&wiki, &fact, &attestations).is_none(),
+        "a caller-supplied tag is not an approval"
+    );
+    let view = gnosis::facts::project_fact_attested(
+        &wiki,
+        &std::collections::HashMap::new(),
+        &fact,
+        gnosis::facts::attestation_of(&wiki, &fact, &attestations),
+    );
+    assert!(
+        view.attestation.is_none(),
+        "the fact read exposes no attestation key: {view:?}"
+    );
+}
+
+/// **H1 (blocking) — the cross-fact citation.** Fact B cites fact A's attested
+/// coordinate. The record is bound to A's `(wiki, fact_key)`, so B's read does
+/// not inherit A's reason/timestamp: B is an ordinary fact.
+#[test]
+fn a_fact_citing_another_facts_attestation_is_not_attested_itself() {
+    let store = RelateStore::open_memory(2).expect("adapter");
+    let (wiki, doc) = seeded_wiki(&store, "w1");
+    store
+        .create_fact(
+            &wiki,
+            &doc,
+            Some(&nid("n2")),
+            "license_a",
+            "MIT",
+            &[(doc.clone(), nid("n1"))],
+            &agent_authorship(),
+        )
+        .expect("create fact A");
+    // A's citation is removed and attested by fiat.
+    let approved = store
+        .apply_batch(&[
+            BatchOp::UpdateDocument {
+                document_id: doc.clone(),
+                graph: graph_with_nodes(&doc, &["n2"]),
+                vectors: Vec::new(),
+                base_revision: 1,
+                title: None,
+                tags: None,
+            },
+            BatchOp::ApproveFact {
+                wiki_id: wiki.clone(),
+                fact_key: "license_a".to_string(),
+                reason: "A's operator reason".to_string(),
+                caller: "user:alice".to_string(),
+                authorship: agent_authorship(),
+                replaces: AttestationTarget::Citation {
+                    document_id: doc.clone(),
+                    node_id: nid("n1"),
+                },
+            },
+        ])
+        .expect("A's approval commits");
+    let (att_doc, att_node, att_reason) = match &approved[1].result {
+        BatchResult::FactApproved { attestation, .. } => (
+            attestation.document_id.clone(),
+            attestation.node_id.clone(),
+            attestation.reason.clone(),
+        ),
+        other => panic!("expected A's approval, got {other:?}"),
+    };
+
+    // B cites A's attested coordinate (a perfectly resolving citation).
+    store
+        .create_fact(
+            &wiki,
+            &doc,
+            Some(&nid("n2")),
+            "license_b",
+            "MIT",
+            &[(att_doc.clone(), att_node.clone())],
+            &agent_authorship(),
+        )
+        .expect("create fact B");
+
+    let fact_b = store.get_fact(&wiki, "license_b").expect("fact B");
+    let records = store
+        .attestations_at(&gnosis::facts::attestation_candidates(&fact_b))
+        .expect("the attestation lookup");
+    assert!(
+        gnosis::facts::attestation_of(&wiki, &fact_b, &records).is_none(),
+        "B cannot inherit A's attestation ({att_reason:?})"
+    );
+    let view = gnosis::facts::project_fact_attested(
+        &wiki,
+        &std::collections::HashMap::new(),
+        &fact_b,
+        gnosis::facts::attestation_of(&wiki, &fact_b, &records),
+    );
+    assert!(
+        view.attestation.is_none(),
+        "B's read carries no attestation block"
+    );
+
+    // A still does: the legitimate record is intact.
+    let fact_a = store.get_fact(&wiki, "license_a").expect("fact A");
+    let records = store
+        .attestations_at(&gnosis::facts::attestation_candidates(&fact_a))
+        .expect("the attestation lookup");
+    let block = gnosis::facts::project_fact_attested(
+        &wiki,
+        &std::collections::HashMap::new(),
+        &fact_a,
+        gnosis::facts::attestation_of(&wiki, &fact_a, &records),
+    )
+    .attestation
+    .expect("A's legitimate approval still shows its block");
+    assert_eq!(block.document_id, att_doc.0);
+    assert_eq!(block.node_id, att_node.0);
+    assert_eq!(block.reason, att_reason);
+}
+
+/// **M1 — the precondition is the pre-batch sequence.** `[updateDocument,
+/// approveFact, updateFact(precondition: t0)]` applies: `t0` is the fact's
+/// sequence before the batch began, not the live value the approval's own row
+/// moved. A wrong pre-batch token still conflicts and rolls the whole batch back.
+#[test]
+fn a_precondition_is_evaluated_against_the_pre_batch_sequence() {
+    let store = RelateStore::open_memory(2).expect("adapter");
+    let (wiki, doc) = seeded_wiki(&store, "w1");
+    let (_, t0) = store
+        .create_fact_changed(
+            &wiki,
+            &doc,
+            Some(&nid("n2")),
+            "license",
+            "MIT",
+            &[(doc.clone(), nid("n1"))],
+            &agent_authorship(),
+        )
+        .expect("create the fact with a journaled token");
+
+    let ops = |token: u64| {
+        vec![
+            BatchOp::UpdateDocument {
+                document_id: doc.clone(),
+                graph: graph_with_nodes(&doc, &["n2"]),
+                vectors: Vec::new(),
+                base_revision: 1,
+                title: None,
+                tags: None,
+            },
+            BatchOp::ApproveFact {
+                wiki_id: wiki.clone(),
+                fact_key: "license".to_string(),
+                reason: "fiat, then a real update".to_string(),
+                caller: "user:alice".to_string(),
+                authorship: agent_authorship(),
+                replaces: AttestationTarget::Citation {
+                    document_id: doc.clone(),
+                    node_id: nid("n1"),
+                },
+            },
+            BatchOp::UpdateFact {
+                wiki_id: wiki.clone(),
+                fact_key: "license".to_string(),
+                request: UpdateFactRequest {
+                    value: "Apache-2.0".to_string(),
+                    citations: vec![(doc.clone(), nid("n2"))],
+                    node_id: None,
+                },
+                authorship: agent_authorship(),
+                precondition: Some(token),
+            },
+        ]
+    };
+
+    // A wrong pre-batch token conflicts and applies neither the rewrite nor the
+    // approval nor the update. (Run first, so the successful batch below still
+    // sees the document at revision 1.)
+    let before = store.change_cursor().expect("cursor");
+    let error = store
+        .apply_batch(&ops(t0.wrapping_add(9_999)))
+        .expect_err("a wrong pre-batch token still conflicts");
+    assert_eq!(error.failed_op, 2);
+    assert!(matches!(store_error(&error), StoreError::ConflictError));
+    assert_eq!(store.change_cursor().expect("cursor"), before);
+    let document = store.get_document(&doc).expect("read").expect("the doc");
+    assert_eq!(
+        doc_nodes(&document),
+        vec!["n1", "n2"],
+        "the rewrite rolled back with the rest"
+    );
+
+    // The pre-batch token applies even though the approval moved `last_seq`.
+    let outcomes = store
+        .apply_batch(&ops(t0))
+        .expect("the pre-batch precondition applies");
+    assert_eq!(outcomes.len(), 3);
+    let fact = store.get_fact(&wiki, "license").expect("the fact");
+    assert_eq!(fact.value, "Apache-2.0");
+    assert_eq!(fact.citations, vec![(doc.clone(), nid("n2"))]);
+}
+
+/// **M1 — a fact created earlier in the same batch has no pre-batch sequence.**
+/// A precondition naming it is a conflict: the caller could not have observed a
+/// pre-batch token for a row that did not exist.
+#[test]
+fn a_precondition_on_a_fact_created_in_the_same_batch_is_a_conflict() {
+    let store = RelateStore::open_memory(2).expect("adapter");
+    let (wiki, doc) = seeded_wiki(&store, "w1");
+    let error = store
+        .apply_batch(&[
+            BatchOp::CreateFact {
+                wiki_id: wiki.clone(),
+                document_id: doc.clone(),
+                node_id: Some(nid("n2")),
+                fact_key: "newfact".to_string(),
+                value: "MIT".to_string(),
+                citations: vec![(doc.clone(), nid("n1"))],
+                authorship: agent_authorship(),
+            },
+            BatchOp::UpdateFact {
+                wiki_id: wiki.clone(),
+                fact_key: "newfact".to_string(),
+                request: UpdateFactRequest {
+                    value: "Apache-2.0".to_string(),
+                    citations: vec![(doc.clone(), nid("n2"))],
+                    node_id: None,
+                },
+                authorship: agent_authorship(),
+                precondition: Some(1),
+            },
+        ])
+        .expect_err("a created-in-batch fact has no pre-batch token");
+    assert_eq!(error.failed_op, 1);
+    assert!(matches!(store_error(&error), StoreError::ConflictError));
+    assert!(
+        store.get_fact(&wiki, "newfact").is_err(),
+        "the whole batch rolled back"
+    );
+}
+
+/// **M2 — the block's authorship is the stored approval provenance.** A later
+/// `updateFact` (a different authority) moves the fact row's authorship; the
+/// attestation block must still name the authority that approved it.
+#[test]
+fn the_attestation_authorship_is_the_stored_approval_not_the_live_fact_row() {
+    let store = RelateStore::open_memory(2).expect("adapter");
+    let (wiki, doc) = seeded_wiki(&store, "w1");
+    store
+        .create_fact(
+            &wiki,
+            &doc,
+            Some(&nid("n2")),
+            "license",
+            "MIT",
+            &[(doc.clone(), nid("n1"))],
+            &agent_authorship(),
+        )
+        .expect("create fact");
+    let approver = Authorship {
+        source: AuthorshipSource::Human,
+        authority: Authority::HumanSenior,
+    };
+    let approved = store
+        .apply_batch(&[
+            BatchOp::UpdateDocument {
+                document_id: doc.clone(),
+                graph: graph_with_nodes(&doc, &["n2"]),
+                vectors: Vec::new(),
+                base_revision: 1,
+                title: None,
+                tags: None,
+            },
+            BatchOp::ApproveFact {
+                wiki_id: wiki.clone(),
+                fact_key: "license".to_string(),
+                reason: "the operator's own approval".to_string(),
+                caller: "user:alice".to_string(),
+                authorship: approver,
+                replaces: AttestationTarget::Citation {
+                    document_id: doc.clone(),
+                    node_id: nid("n1"),
+                },
+            },
+        ])
+        .expect("the approval commits");
+    let att = match &approved[1].result {
+        BatchResult::FactApproved { attestation, .. } => attestation.clone(),
+        other => panic!("expected the approval, got {other:?}"),
+    };
+
+    // A later write moves the *fact row's* authorship.
+    store
+        .update_fact(
+            &wiki,
+            "license",
+            &UpdateFactRequest {
+                value: "MIT".to_string(),
+                citations: vec![(att.document_id.clone(), att.node_id.clone())],
+                node_id: None,
+            },
+            &agent_authorship(),
+        )
+        .expect("the later update");
+
+    let fact = store.get_fact(&wiki, "license").expect("the fact");
+    assert_eq!(
+        fact.authorship,
+        agent_authorship(),
+        "the fact row moved to the later writer"
+    );
+    let records = store
+        .attestations_at(&gnosis::facts::attestation_candidates(&fact))
+        .expect("the attestation lookup");
+    let block = gnosis::facts::project_fact_attested(
+        &wiki,
+        &std::collections::HashMap::new(),
+        &fact,
+        gnosis::facts::attestation_of(&wiki, &fact, &records),
+    )
+    .attestation
+    .expect("the coordinate is still attested");
+    assert_eq!(
+        block.authorship, approver,
+        "the block reports the stored approving authority"
+    );
+    assert_eq!(
+        block.caller, "user:alice",
+        "the block reports the stored caller, not a later writer"
+    );
+}
+
+/// **L4 — the attestation is a fresh creation.** Its own graph is written as
+/// part of the create, so the document stays at revision `0` and no
+/// `update_document` row exists (the two-row story: `create_document` +
+/// `update_fact`).
+#[test]
+fn the_attestation_document_is_born_without_a_revision_bump() {
+    let store = RelateStore::open_memory(2).expect("adapter");
+    let (wiki, doc) = seeded_wiki(&store, "w1");
+    store
+        .create_fact(
+            &wiki,
+            &doc,
+            Some(&nid("n2")),
+            "license",
+            "MIT",
+            &[(doc.clone(), nid("n1"))],
+            &agent_authorship(),
+        )
+        .expect("create fact");
+    let before = store.change_cursor().expect("cursor");
+    let outcomes = store
+        .apply_batch(&[
+            BatchOp::UpdateDocument {
+                document_id: doc.clone(),
+                graph: graph_with_nodes(&doc, &["n2"]),
+                vectors: Vec::new(),
+                base_revision: 1,
+                title: None,
+                tags: None,
+            },
+            BatchOp::ApproveFact {
+                wiki_id: wiki.clone(),
+                fact_key: "license".to_string(),
+                reason: "a fresh record".to_string(),
+                caller: "user:alice".to_string(),
+                authorship: agent_authorship(),
+                replaces: AttestationTarget::Citation {
+                    document_id: doc.clone(),
+                    node_id: nid("n1"),
+                },
+            },
+        ])
+        .expect("the approval commits");
+    let attestation_id = match &outcomes[1].result {
+        BatchResult::FactApproved { attestation, .. } => attestation.document_id.clone(),
+        other => panic!("expected the approval, got {other:?}"),
+    };
+    let attestation_doc = store
+        .get_document(&attestation_id)
+        .expect("read")
+        .expect("the attestation document");
+    assert_eq!(
+        attestation_doc.revision, 0,
+        "the create's own graph takes no revision bump"
+    );
+    let rows = store.changes_since(before).expect("feed");
+    assert_eq!(
+        rows.iter().map(|row| row.kind.as_str()).collect::<Vec<_>>(),
+        vec!["update_document", "create_document", "update_fact"],
+        "the attestation contributes exactly one create row (the batch's rewrite is the other update_document)"
+    );
+}
+
+/// **M3 — the replaced pair, the prior provenance and the reason are stored on
+/// the attestation document.** The audit record survives the old pair's removal:
+/// both the citation form and the home form leave the old `(document_id, node_id)`
+/// recoverable, and the read block exposes `replaced` additively.
+#[test]
+fn the_attestation_document_records_the_replaced_pair_and_prior_provenance() {
+    let approver = Authorship {
+        source: AuthorshipSource::Human,
+        authority: Authority::HumanSenior,
+    };
+
+    // (1) The citation form: the named pair is the replaced coordinate.
+    {
+        let store = RelateStore::open_memory(2).expect("adapter");
+        let (wiki, doc) = seeded_wiki(&store, "w1");
+        store
+            .create_fact(
+                &wiki,
+                &doc,
+                Some(&nid("n2")),
+                "license",
+                "MIT",
+                &[(doc.clone(), nid("n1"))],
+                &agent_authorship(),
+            )
+            .expect("create fact");
+        let reason = "the citation form's reason";
+        let outcomes = store
+            .apply_batch(&[
+                BatchOp::UpdateDocument {
+                    document_id: doc.clone(),
+                    graph: graph_with_nodes(&doc, &["n2"]),
+                    vectors: Vec::new(),
+                    base_revision: 1,
+                    title: None,
+                    tags: None,
+                },
+                BatchOp::ApproveFact {
+                    wiki_id: wiki.clone(),
+                    fact_key: "license".to_string(),
+                    reason: reason.to_string(),
+                    caller: "user:alice".to_string(),
+                    authorship: approver,
+                    replaces: AttestationTarget::Citation {
+                        document_id: doc.clone(),
+                        node_id: nid("n1"),
+                    },
+                },
+            ])
+            .expect("the citation approval commits");
+        let (att, fact) = match &outcomes[1].result {
+            BatchResult::FactApproved { fact, attestation } => (attestation.clone(), fact.clone()),
+            other => panic!("expected the approval, got {other:?}"),
+        };
+        let record = store
+            .get_document(&att.document_id)
+            .expect("read")
+            .expect("the attestation document");
+        assert_eq!(record.attests_wiki.as_deref(), Some(wiki.0.as_str()));
+        assert_eq!(record.attests_fact.as_deref(), Some("license"));
+        assert_eq!(record.attests_caller.as_deref(), Some("user:alice"));
+        assert_eq!(record.attests_authorship_source.as_deref(), Some("Human"));
+        assert_eq!(
+            record.attests_authorship_authority.as_deref(),
+            Some("HumanSenior")
+        );
+        assert_eq!(record.attests_prior_source.as_deref(), Some("Agent"));
+        assert_eq!(
+            record.attests_prior_authority.as_deref(),
+            Some("HumanSenior"),
+            "the replaced row's provenance is recorded, not the approver's"
+        );
+        assert_eq!(
+            record.attests_replaced_document.as_deref(),
+            Some(doc.0.as_str())
+        );
+        assert_eq!(record.attests_replaced_node.as_deref(), Some("n1"));
+        assert_eq!(record.attests_reason.as_deref(), Some(reason));
+
+        let records = store
+            .attestations_at(&gnosis::facts::attestation_candidates(&fact))
+            .expect("the attestation lookup");
+        let block = gnosis::facts::project_fact_attested(
+            &wiki,
+            &std::collections::HashMap::new(),
+            &fact,
+            gnosis::facts::attestation_of(&wiki, &fact, &records),
+        )
+        .attestation
+        .expect("the block");
+        assert_eq!(block.caller, "user:alice");
+        assert_eq!(
+            block.replaced,
+            Some(AttestationCoordinate {
+                document_id: doc.clone(),
+                node_id: nid("n1"),
+            })
+        );
+    }
+
+    // (2) The home form: `[deleteDocument(home), approveFact(home)]` still
+    // recovers the old home pair after the document is gone.
+    {
+        let store = RelateStore::open_memory(2).expect("adapter");
+        let (wiki, doc) = seeded_wiki(&store, "w1");
+        store
+            .create_fact(
+                &wiki,
+                &doc,
+                Some(&nid("n1")),
+                "license",
+                "MIT",
+                &[(doc.clone(), nid("n1"))],
+                &agent_authorship(),
+            )
+            .expect("create fact");
+        let outcomes = store
+            .apply_batch(&[
+                BatchOp::DeleteDocument {
+                    document_id: doc.clone(),
+                },
+                BatchOp::ApproveFact {
+                    wiki_id: wiki.clone(),
+                    fact_key: "license".to_string(),
+                    reason: "the home form's reason".to_string(),
+                    caller: "user:alice".to_string(),
+                    authorship: approver,
+                    replaces: AttestationTarget::Home,
+                },
+            ])
+            .expect("the home approval commits");
+        let att = match &outcomes[1].result {
+            BatchResult::FactApproved { attestation, .. } => attestation.clone(),
+            other => panic!("expected the approval, got {other:?}"),
+        };
+        let record = store
+            .get_document(&att.document_id)
+            .expect("read")
+            .expect("the attestation document");
+        assert_eq!(
+            record.attests_replaced_document.as_deref(),
+            Some(doc.0.as_str()),
+            "the deleted home document id is recoverable from the record"
+        );
+        assert_eq!(record.attests_replaced_node.as_deref(), Some("n1"));
+        assert_eq!(record.attests_prior_source.as_deref(), Some("Agent"));
+        assert_eq!(
+            record.attests_reason.as_deref(),
+            Some("the home form's reason")
+        );
+    }
+}
+
+/// **L6 — a citation-form approval does not touch the home.** A reference edge
+/// targeting the fact's home node keeps its state; only the replaced citation's
+/// location is propagated.
+#[test]
+fn a_citation_form_approval_does_not_stale_the_untouched_home() {
+    let store = RelateStore::open_memory(2).expect("adapter");
+    let (wiki, doc) = seeded_wiki(&store, "w1");
+    store
+        .create_fact(
+            &wiki,
+            &doc,
+            Some(&nid("n2")),
+            "license",
+            "MIT",
+            &[(doc.clone(), nid("n1"))],
+            &agent_authorship(),
+        )
+        .expect("create fact");
+    let referencing = store
+        .create_document(&wiki, "referencing", &[], None)
+        .expect("create referencing doc");
+    let rdoc = referencing.document_id.clone();
+    let graph = Graph {
+        // The crosslink's snapshot equals its target's canonical value (`n2` is
+        // the fact's home, so its canonical value is the fact's `MIT`), making
+        // the fixture start `Fresh` — a real state the home propagation would
+        // move to `Stale`.
+        nodes: vec![Node {
+            document_id: rdoc.clone(),
+            node_id: nid("m1"),
+            kind: NodeKind::Content,
+            value: Some("MIT".to_string()),
+            fact_key: None,
+            target: None,
+        }],
+        edges: vec![
+            edge(
+                gnosis::EdgeKind::DocHead,
+                (rdoc.clone(), nid("ROOT")),
+                (rdoc.clone(), nid("m1")),
+            ),
+            edge(
+                gnosis::EdgeKind::DocEnd,
+                (rdoc.clone(), nid("m1")),
+                (rdoc.clone(), nid("END")),
+            ),
+            edge(
+                gnosis::EdgeKind::Crosslink,
+                (rdoc.clone(), nid("m1")),
+                (doc.clone(), nid("n2")),
+            ),
+        ],
+    };
+    store
+        .update_document_meta(&rdoc, &graph, &[], 0, None, None)
+        .expect("the referencing graph");
+    let before = store.edges_for_document(&rdoc).expect("edges");
+    let home_edge = before
+        .iter()
+        .find(|e| e.kind == gnosis::EdgeKind::Crosslink)
+        .expect("the crosslink");
+    let home_state = home_edge.state;
+    assert_ne!(
+        home_state,
+        Some(ReferenceState::Stale),
+        "the fixture starts resolved"
+    );
+
+    store
+        .apply_batch(&[
+            BatchOp::UpdateDocument {
+                document_id: doc.clone(),
+                graph: graph_with_nodes(&doc, &["n2"]),
+                vectors: Vec::new(),
+                base_revision: 1,
+                title: None,
+                tags: None,
+            },
+            BatchOp::ApproveFact {
+                wiki_id: wiki.clone(),
+                fact_key: "license".to_string(),
+                reason: "the citation only".to_string(),
+                caller: "user:alice".to_string(),
+                authorship: agent_authorship(),
+                replaces: AttestationTarget::Citation {
+                    document_id: doc.clone(),
+                    node_id: nid("n1"),
+                },
+            },
+        ])
+        .expect("the citation approval commits");
+
+    let after = store.edges_for_document(&rdoc).expect("edges");
+    let home_edge = after
+        .iter()
+        .find(|e| e.kind == gnosis::EdgeKind::Crosslink)
+        .expect("the crosslink");
+    assert_eq!(
+        home_edge.state, home_state,
+        "the untouched home was not propagated/staled"
+    );
+}
+
+/// **M5(a)/(b) — the named citation must be one of the fact's citations and
+/// must not resolve.** Both refusals are `validation_error` and write nothing.
+#[test]
+fn a_citation_approval_refuses_a_live_or_foreign_pair() {
+    let store = RelateStore::open_memory(2).expect("adapter");
+    let (wiki, doc) = seeded_wiki(&store, "w1");
+    store
+        .create_fact(
+            &wiki,
+            &doc,
+            Some(&nid("n2")),
+            "license",
+            "MIT",
+            &[(doc.clone(), nid("n1"))],
+            &agent_authorship(),
+        )
+        .expect("create fact");
+    let other = store
+        .create_document(&wiki, "other", &[], None)
+        .expect("other doc");
+    store
+        .update_document_meta(
+            &other.document_id,
+            &graph_with_nodes(&other.document_id, &["x1"]),
+            &[],
+            0,
+            None,
+            None,
+        )
+        .expect("other graph");
+    let before = store.change_cursor().expect("cursor");
+
+    // (a) still-resolving citation.
+    let error = store
+        .apply_batch(&[BatchOp::ApproveFact {
+            wiki_id: wiki.clone(),
+            fact_key: "license".to_string(),
+            reason: "a live citation".to_string(),
+            caller: "user:alice".to_string(),
+            authorship: agent_authorship(),
+            replaces: AttestationTarget::Citation {
+                document_id: doc.clone(),
+                node_id: nid("n1"),
+            },
+        }])
+        .expect_err("a live citation is refused");
+    assert_eq!(error.failed_op, 0);
+    assert!(matches!(
+        store_error(&error),
+        StoreError::ValidationError(_)
+    ));
+
+    // (b) a pair that is not one of the fact's citations.
+    let error = store
+        .apply_batch(&[BatchOp::ApproveFact {
+            wiki_id: wiki.clone(),
+            fact_key: "license".to_string(),
+            reason: "a foreign pair".to_string(),
+            caller: "user:alice".to_string(),
+            authorship: agent_authorship(),
+            replaces: AttestationTarget::Citation {
+                document_id: other.document_id.clone(),
+                node_id: nid("x1"),
+            },
+        }])
+        .expect_err("a foreign pair is refused");
+    assert_eq!(error.failed_op, 0);
+    assert!(matches!(
+        store_error(&error),
+        StoreError::ValidationError(_)
+    ));
+    assert_eq!(store.change_cursor().expect("cursor"), before);
+}
+
+/// **M5(c) — the home form re-points only the citations that no longer resolve.**
+/// One citation still resolves and is left untouched; the one that vanished is
+/// re-pointed to the attestation.
+#[test]
+fn the_home_form_keeps_a_live_citation_and_repoints_only_the_vanished_one() {
+    let store = RelateStore::open_memory(2).expect("adapter");
+    let (wiki, home) = seeded_wiki(&store, "w1"); // n1, n2
+    let live = store
+        .create_document(&wiki, "live", &[], None)
+        .expect("live doc");
+    store
+        .update_document_meta(
+            &live.document_id,
+            &graph_with_nodes(&live.document_id, &["nL"]),
+            &[],
+            0,
+            None,
+            None,
+        )
+        .expect("live graph");
+    let gone = store
+        .create_document(&wiki, "gone", &[], None)
+        .expect("gone doc");
+    store
+        .update_document_meta(
+            &gone.document_id,
+            &graph_with_nodes(&gone.document_id, &["nG", "nKeep"]),
+            &[],
+            0,
+            None,
+            None,
+        )
+        .expect("gone graph");
+    store
+        .create_fact(
+            &wiki,
+            &home,
+            Some(&nid("n1")),
+            "license",
+            "MIT",
+            &[
+                (live.document_id.clone(), nid("nL")),
+                (gone.document_id.clone(), nid("nG")),
+            ],
+            &agent_authorship(),
+        )
+        .expect("create fact");
+
+    let outcomes = store
+        .apply_batch(&[
+            // Remove the unresolved citation's node; the home document is deleted.
+            BatchOp::UpdateDocument {
+                document_id: gone.document_id.clone(),
+                graph: graph_with_nodes(&gone.document_id, &["nKeep"]),
+                vectors: Vec::new(),
+                base_revision: 1,
+                title: None,
+                tags: None,
+            },
+            BatchOp::DeleteDocument {
+                document_id: home.clone(),
+            },
+            BatchOp::ApproveFact {
+                wiki_id: wiki.clone(),
+                fact_key: "license".to_string(),
+                reason: "the home and one citation vanished".to_string(),
+                caller: "user:alice".to_string(),
+                authorship: agent_authorship(),
+                replaces: AttestationTarget::Home,
+            },
+        ])
+        .expect("the home-form approval commits");
+    let (att, citations) = match &outcomes[2].result {
+        BatchResult::FactApproved { fact, attestation } => {
+            (attestation.clone(), fact.citations.clone())
+        }
+        other => panic!("expected the approval, got {other:?}"),
+    };
+    assert_eq!(
+        citations,
+        vec![
+            (live.document_id.clone(), nid("nL")),
+            (att.document_id.clone(), att.node_id.clone()),
+        ],
+        "the live citation is untouched; only the vanished one is re-pointed"
+    );
+}
+
+/// **M5(e) — the 200-char title cap is on a character boundary.** A multi-byte
+/// reason neither panics nor splits a code point.
+#[test]
+fn a_multibyte_attestation_reason_is_capped_at_a_char_boundary() {
+    let store = RelateStore::open_memory(2).expect("adapter");
+    let (wiki, doc) = seeded_wiki(&store, "w1");
+    store
+        .create_fact(
+            &wiki,
+            &doc,
+            Some(&nid("n2")),
+            "license",
+            "MIT",
+            &[(doc.clone(), nid("n1"))],
+            &agent_authorship(),
+        )
+        .expect("create fact");
+    let reason: String = "é".repeat(300);
+    let outcomes = store
+        .apply_batch(&[
+            BatchOp::UpdateDocument {
+                document_id: doc.clone(),
+                graph: graph_with_nodes(&doc, &["n2"]),
+                vectors: Vec::new(),
+                base_revision: 1,
+                title: None,
+                tags: None,
+            },
+            BatchOp::ApproveFact {
+                wiki_id: wiki.clone(),
+                fact_key: "license".to_string(),
+                reason: reason.clone(),
+                caller: "user:alice".to_string(),
+                authorship: agent_authorship(),
+                replaces: AttestationTarget::Citation {
+                    document_id: doc.clone(),
+                    node_id: nid("n1"),
+                },
+            },
+        ])
+        .expect("the approval commits");
+    let attestation_id = match &outcomes[1].result {
+        BatchResult::FactApproved { attestation, .. } => attestation.document_id.clone(),
+        other => panic!("expected the approval, got {other:?}"),
+    };
+    let attestation_doc = store
+        .get_document(&attestation_id)
+        .expect("read")
+        .expect("the attestation document");
+    assert_eq!(
+        attestation_doc.title.chars().count(),
+        200,
+        "the title fills the cap on characters, not bytes"
+    );
+    assert!(
+        attestation_doc
+            .title
+            .is_char_boundary(attestation_doc.title.len()),
+        "the title never splits a code point"
+    );
+}
+
+/// **M5(g) — a two-citation fact attests each coordinate independently.** The
+/// read exposes one block; the projection rule is: the home first, else the
+/// **first attested citation in stored order**. A second approval leaves the
+/// first block naming its own (stored) approval.
+#[test]
+fn a_two_citation_fact_keeps_each_attestation_and_projects_the_first() {
+    let store = RelateStore::open_memory(2).expect("adapter");
+    let (wiki, doc) = seeded_wiki(&store, "w1");
+    store
+        .update_document_meta(
+            &doc,
+            &graph_with_nodes(&doc, &["n0", "n1", "n2", "n3"]),
+            &[],
+            1,
+            None,
+            None,
+        )
+        .expect("seed four nodes");
+    store
+        .create_fact(
+            &wiki,
+            &doc,
+            Some(&nid("n0")),
+            "license",
+            "MIT",
+            &[(doc.clone(), nid("n1")), (doc.clone(), nid("n2"))],
+            &agent_authorship(),
+        )
+        .expect("create fact");
+    let human = Authorship {
+        source: AuthorshipSource::Human,
+        authority: Authority::HumanSenior,
+    };
+
+    // First citation: remove n1, approve it by fiat (human authority).
+    let first = store
+        .apply_batch(&[
+            BatchOp::UpdateDocument {
+                document_id: doc.clone(),
+                graph: graph_with_nodes(&doc, &["n0", "n2", "n3"]),
+                vectors: Vec::new(),
+                base_revision: 2,
+                title: None,
+                tags: None,
+            },
+            BatchOp::ApproveFact {
+                wiki_id: wiki.clone(),
+                fact_key: "license".to_string(),
+                reason: "first citation".to_string(),
+                caller: "user:human".to_string(),
+                authorship: human,
+                replaces: AttestationTarget::Citation {
+                    document_id: doc.clone(),
+                    node_id: nid("n1"),
+                },
+            },
+        ])
+        .expect("the first approval commits");
+    let first_att = match &first[1].result {
+        BatchResult::FactApproved { attestation, .. } => attestation.clone(),
+        other => panic!("expected the first approval, got {other:?}"),
+    };
+
+    // Second citation: remove n2, approve it by fiat (agent authority).
+    let second = store
+        .apply_batch(&[
+            BatchOp::UpdateDocument {
+                document_id: doc.clone(),
+                graph: graph_with_nodes(&doc, &["n0", "n3"]),
+                vectors: Vec::new(),
+                base_revision: 3,
+                title: None,
+                tags: None,
+            },
+            BatchOp::ApproveFact {
+                wiki_id: wiki.clone(),
+                fact_key: "license".to_string(),
+                reason: "second citation".to_string(),
+                caller: "user:agent".to_string(),
+                authorship: agent_authorship(),
+                replaces: AttestationTarget::Citation {
+                    document_id: doc.clone(),
+                    node_id: nid("n2"),
+                },
+            },
+        ])
+        .expect("the second approval commits");
+    let second_att = match &second[1].result {
+        BatchResult::FactApproved { attestation, .. } => attestation.clone(),
+        other => panic!("expected the second approval, got {other:?}"),
+    };
+
+    let fact = store.get_fact(&wiki, "license").expect("the fact");
+    assert_eq!(
+        fact.citations,
+        vec![
+            (first_att.document_id.clone(), first_att.node_id.clone()),
+            (second_att.document_id.clone(), second_att.node_id.clone()),
+        ],
+        "each citation coordinate is independently attested"
+    );
+    let records = store
+        .attestations_at(&gnosis::facts::attestation_candidates(&fact))
+        .expect("the attestation lookup");
+    assert!(
+        records.contains_key(&(first_att.document_id.clone(), first_att.node_id.clone()))
+            && records.contains_key(&(second_att.document_id.clone(), second_att.node_id.clone())),
+        "both records exist at their coordinates"
+    );
+    let block = gnosis::facts::project_fact_attested(
+        &wiki,
+        &std::collections::HashMap::new(),
+        &fact,
+        gnosis::facts::attestation_of(&wiki, &fact, &records),
+    )
+    .attestation
+    .expect("the home is live, so the first attested citation wins");
+    assert_eq!(block.document_id, first_att.document_id.0);
+    assert_eq!(block.reason, "first citation");
+    assert_eq!(
+        block.authorship, human,
+        "the first block names its own stored approval, not the second/live row"
+    );
+}
+
+/// **M4 — a post-commit failure names the op, never the effect index.** Two
+/// document writes each contribute a lexical + a community effect; forcing the
+/// second op's lexical effect to fail reports `failedOp == 1` (the old path
+/// reported the flattened effect index `2`).
+#[test]
+fn a_post_commit_effect_failure_names_the_op_not_the_effect_index() {
+    let store = RelateStore::open_memory(2).expect("adapter");
+    let wiki = store.create_wiki("w1").expect("wiki").wiki_id;
+    let mut docs = Vec::new();
+    for name in ["a", "b"] {
+        let doc = store
+            .create_document(&wiki, name, &[], None)
+            .expect("create document");
+        store
+            .update_document_meta(
+                &doc.document_id,
+                &graph_with_nodes(&doc.document_id, &["x1"]),
+                &[],
+                0,
+                None,
+                None,
+            )
+            .expect("seed node");
+        docs.push(doc.document_id);
+    }
+    store.fail_lexical_effects_for_test(2);
+
+    let error = store
+        .apply_batch(&[
+            BatchOp::UpdateDocument {
+                document_id: docs[0].clone(),
+                graph: graph_with_nodes(&docs[0], &["x1", "x2"]),
+                vectors: Vec::new(),
+                base_revision: 1,
+                title: None,
+                tags: None,
+            },
+            BatchOp::UpdateDocument {
+                document_id: docs[1].clone(),
+                graph: graph_with_nodes(&docs[1], &["x1", "x2"]),
+                vectors: Vec::new(),
+                base_revision: 1,
+                title: None,
+                tags: None,
+            },
+        ])
+        .expect_err("the second lexical effect fails");
+    assert!(
+        error.applied,
+        "the graph transaction already landed before the effect"
+    );
+    assert_eq!(
+        error.failed_op, 1,
+        "the failure names the op, never the flattened effect index"
     );
 }
 
@@ -1257,10 +2379,11 @@ async fn get_json(client: &reqwest::Client, base: &str, path: &str) -> (u16, Val
 }
 
 async fn http_wiki(client: &reqwest::Client, base: &str) -> String {
-    let body = envelope(
-        "createWiki",
-        json!({"caller": "user:alice", "name": "Batch Wiki"}),
-    );
+    http_wiki_named(client, base, "Batch Wiki").await
+}
+
+async fn http_wiki_named(client: &reqwest::Client, base: &str, name: &str) -> String {
+    let body = envelope("createWiki", json!({"caller": "user:alice", "name": name}));
     let (status, response) = post_json(client, base, "/wikis", &body).await;
     assert_eq!(status, 200, "createWiki: {response}");
     response["payload"]["result"]["wiki_id"]
@@ -2396,6 +3519,14 @@ async fn http_approve_fact_dry_run_and_refusals() {
         .as_str()
         .expect("the preview attestation id")
         .to_string();
+    // The preview equals the committed body: the re-pointed citation resolves to
+    // the (previewed) attestation document in the fact's own wiki, never
+    // `wiki_id:null`.
+    assert_eq!(
+        payload["results"][1]["citations"][0]["wiki_id"],
+        json!(wiki),
+        "the dry-run body projects the re-pointed citation's wiki: {response}"
+    );
 
     // Nothing changed: the fact, the document count, the feed and the preview.
     let (status, fact) = get_json(&client, &base, &format!("/wikis/{wiki}/facts/license")).await;
@@ -2475,6 +3606,124 @@ async fn http_approve_fact_dry_run_and_refusals() {
     );
 }
 
+/// **M5(d) + L10 — the `replaces` spelling.** `null` and `"home"` both decode to
+/// the home form and are accepted; a mixed object (`{"citation": …, "home":
+/// true}`) or any extra key (in the outer object or inside `citation`) is a
+/// `400 invalid_envelope` at that op's index — never a silent default.
+#[tokio::test]
+async fn http_approve_fact_replaces_shape_and_home_spellings() {
+    let (guard, base, client) = spawn_server().await;
+    let _guard = guard;
+
+    // (d) Both home spellings are accepted and name the attestation coordinate.
+    for (index, replaces) in [Value::Null, json!("home")].into_iter().enumerate() {
+        let wiki = http_wiki_named(&client, &base, &format!("home-{index}")).await;
+        let doc = http_document(&client, &base, &wiki).await;
+        let (status, _) = http_set_graph(&client, &base, &doc, &["n1", "n2"], 0).await;
+        assert_eq!(status, 200);
+        let (status, _) =
+            http_create_fact(&client, &base, &wiki, &doc, "n1", "license", "n1").await;
+        assert_eq!(status, 200);
+
+        let body = batch_body(
+            vec![
+                op(
+                    "deleteDocument",
+                    json!({"caller": "user:alice", "documentId": doc}),
+                ),
+                op(
+                    "approveFact",
+                    json!({
+                        "caller": "user:alice",
+                        "authorship": authorship(),
+                        "wikiId": wiki,
+                        "factKey": "license",
+                        "reason": "a home-form approval",
+                        "replaces": replaces,
+                    }),
+                ),
+            ],
+            None,
+        );
+        let (status, response) = post_batch(&client, &base, &body).await;
+        assert_eq!(status, 200, "replaces = {replaces}: {response}");
+        let approved = &response["payload"]["results"][1];
+        assert_eq!(
+            approved["document_id"], approved["attestation"]["document_id"],
+            "the home form re-points the home to the attestation"
+        );
+    }
+
+    // (L10) Mixed/extra-key shapes are refused at the op's index.
+    let shapes = |doc: &str| {
+        vec![
+            json!({"citation": {"documentId": doc, "nodeId": "n1"}, "home": true}),
+            json!({"citation": {"documentId": doc, "nodeId": "n1", "why": "extra"}}),
+            json!({"home": true}),
+        ]
+    };
+    for (index, make) in shapes("PLACEHOLDER").into_iter().enumerate() {
+        let wiki = http_wiki_named(&client, &base, &format!("shape-{index}")).await;
+        let doc = http_document(&client, &base, &wiki).await;
+        let (status, _) = http_set_graph(&client, &base, &doc, &["n1", "n2"], 0).await;
+        assert_eq!(status, 200);
+        let (status, _) =
+            http_create_fact(&client, &base, &wiki, &doc, "n2", "license", "n1").await;
+        assert_eq!(status, 200);
+        let replaces = serde_json::to_value(&make)
+            .expect("the shape serializes")
+            .to_string()
+            .replace("PLACEHOLDER", &doc);
+        let replaces: Value = serde_json::from_str(&replaces).expect("the shape is JSON");
+
+        let body = batch_body(
+            vec![
+                op(
+                    "updateDocument",
+                    json!({
+                        "caller": "user:alice",
+                        "documentId": doc,
+                        "body": {
+                            "base_revision": 1,
+                            "graph": wire_graph(&doc, &["n2"]),
+                            "title": null,
+                            "tags": null,
+                        },
+                    }),
+                ),
+                op(
+                    "approveFact",
+                    json!({
+                        "caller": "user:alice",
+                        "authorship": authorship(),
+                        "wikiId": wiki,
+                        "factKey": "license",
+                        "reason": "an ill-formed replaces",
+                        "replaces": replaces,
+                    }),
+                ),
+            ],
+            None,
+        );
+        let (status, response) = post_batch(&client, &base, &body).await;
+        assert_eq!(
+            status, 400,
+            "a mixed/extra-key replaces is refused: {response}"
+        );
+        assert_eq!(response["failedOp"], json!(1));
+        assert_eq!(response["error"]["code"], json!("invalid_envelope"));
+
+        // The refusal rolled the batch back: the citation is still live.
+        let (status, document) = http_document_view(&client, &base, &doc).await;
+        assert_eq!(status, 200);
+        let nodes = document["graph"]["nodes"].as_array().expect("the nodes");
+        assert!(
+            nodes.iter().any(|node| node["node_id"] == json!("n1")),
+            "the rewrite rolled back with the refusal: {document}"
+        );
+    }
+}
+
 /// **The `should have` note (§12.2) is a doc assertion, not an implementation.**
 /// The review still carries the user note that a fiat approval must NOT count
 /// toward a future `should have` requirement, the attestation block exposes no
@@ -2489,14 +3738,19 @@ fn the_fiat_approval_never_satisfies_a_should_have_requirement() {
         "the should-have note still stands in the review (§12.2)"
     );
 
-    // The block is exactly the five recorded fields — no completeness flag, no
+    // The block is exactly the recorded fields — no completeness flag, no
     // `satisfies`/`complete` field, no second vocabulary.
     let block = gnosis::facts::AttestationView {
         document_id: "doc-1".to_string(),
         node_id: "attestation".to_string(),
         reason: "fiat".to_string(),
         authorship: agent_authorship(),
+        caller: "user:alice".to_string(),
         at: "2026-12-19T00:00:00Z".to_string(),
+        replaced: Some(AttestationCoordinate {
+            document_id: DocumentId("doc-0".to_string()),
+            node_id: nid("n1"),
+        }),
     };
     let value = serde_json::to_value(&block).expect("the block serializes");
     let mut keys: Vec<&str> = value
@@ -2508,7 +3762,15 @@ fn the_fiat_approval_never_satisfies_a_should_have_requirement() {
     keys.sort_unstable();
     assert_eq!(
         keys,
-        vec!["at", "authorship", "document_id", "node_id", "reason"],
+        vec![
+            "at",
+            "authorship",
+            "caller",
+            "document_id",
+            "node_id",
+            "reason",
+            "replaced"
+        ],
         "the attestation block carries no should-have/completeness field"
     );
 }

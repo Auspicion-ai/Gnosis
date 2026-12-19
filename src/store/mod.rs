@@ -209,6 +209,37 @@ pub struct Document {
     pub updated_at: String,
     pub tags: Vec<String>,
     pub author: Option<String>,
+    /// **C4b (H1)** — the fact this document attests, as `(wiki, fact_key)`.
+    /// Written **only** by `approveFact`; absent on every ordinary document, so
+    /// its serialization is unchanged (`skip_serializing_if`). The read's
+    /// attestation projection requires the binding, never the tags alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attests_wiki: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attests_fact: Option<String>,
+    /// **C4b (M2)** — the approval's own caller and `authorship`, stored at
+    /// creation. The read block reports these, never the live fact row's later
+    /// writer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attests_caller: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attests_authorship_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attests_authorship_authority: Option<String>,
+    /// **C4b (M3)** — the replaced coordinate and the replaced row's own
+    /// provenance: the audit record of what the approval superseded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attests_replaced_document: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attests_replaced_node: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attests_prior_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attests_prior_authority: Option<String>,
+    /// **C4b (M3)** — the operator's reason as a durable field (the content node
+    /// also carries it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attests_reason: Option<String>,
 }
 
 /// A Wiki — a named collection of Documents (§4.1.2).
@@ -527,6 +558,12 @@ pub struct FactList {
 /// pair (the reason is the node's value, `at` the document's `created_at`), kept
 /// out of [`Fact`] so the fact value type gains no second vocabulary.
 ///
+/// **C4b (H1/M2/M3) — the record is bound, not tagged.** The projection carries
+/// the fact's `(wiki_id, fact_key)` (written only by the approval), the
+/// approval's stored `caller`/`authorship`, and the `replaced` coordinate. A
+/// caller-supplied `attestation` tag and a different fact's attested coordinate
+/// are both inert: `attestation_of` matches on the fact's own `(wiki, key)`.
+///
 /// **A fiat approval does not satisfy a future `should have` requirement**
 /// (§12.2): the attestation clears the **hard** requirement (the coordinate
 /// exists and is auditable) and leaves the fact flagged as pending the stronger
@@ -539,10 +576,31 @@ pub struct Attestation {
     /// coordinate (its home, or the replaced citation).
     pub node_id: NodeId,
     /// The operator's stated reason (the content node's value; also in the
-    /// document's title).
+    /// document's title and in the record's `attests_reason`).
     pub reason: String,
     /// The attestation document's `created_at` (the approval's timestamp).
     pub at: String,
+    /// **C4b (H1)** — the binding: the fact this record attests. Only
+    /// `approveFact` writes it; the read matches on the fact's own
+    /// `(wiki, key)`, never on a tag or a coordinate alone.
+    pub wiki_id: WikiId,
+    pub fact_key: String,
+    /// **C4b (M2)** — the approval's stored caller and authorship (the
+    /// `authorship` is the value at approval time, not the live fact row's).
+    pub caller: String,
+    pub authorship: Authorship,
+    /// **C4b (M3)** — the coordinate the approval replaced. `Some` for every
+    /// approval this pass writes; `None` is the legacy/unknown shape.
+    pub replaced: Option<AttestationCoordinate>,
+}
+
+/// **C4b (M3)** — one replaced fact coordinate, recovered from the attestation
+/// document's stored `attests_replaced_*` pair and exposed additively in the
+/// read block's `replaced` key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttestationCoordinate {
+    pub document_id: DocumentId,
+    pub node_id: NodeId,
 }
 
 /// `updateFact(factKey, {value, citations})` input (§4.3.2). Updates the value +

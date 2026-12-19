@@ -656,6 +656,16 @@ fn builtin_kind_tokens_are_byte_identical() {
         updated_at: "2026-09-09T00:00:00Z".to_string(),
         tags: vec!["guide".to_string()],
         author: Some("alice".to_string()),
+        attests_wiki: None,
+        attests_fact: None,
+        attests_caller: None,
+        attests_authorship_source: None,
+        attests_authorship_authority: None,
+        attests_replaced_document: None,
+        attests_replaced_node: None,
+        attests_prior_source: None,
+        attests_prior_authority: None,
+        attests_reason: None,
     };
     let v11 = encode_crud_response_with_token(
         CrudMethod::CreateDocument,

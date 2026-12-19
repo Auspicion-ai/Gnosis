@@ -33,7 +33,7 @@ use axum::{
 };
 use futures::StreamExt;
 
-use gnosis::relate::{change_frame, cursor_frame};
+use gnosis::relate::{change_frame, cursor_frame, BatchResult};
 use gnosis::store::{parse_cursor_token, CursorRetention};
 use gnosis::wire::batch::{
     batch_cursor, cited_documents, decode_batch_request, encode_batch_dry_run,
@@ -1574,7 +1574,7 @@ async fn delete_fact_handler(
 }
 
 /// **C3** — `POST /batch` (route row 34): the ordered, atomic batch of the
-/// seven allowlisted single-write operations
+/// eight allowlisted single-write operations (C4's `approveFact` is the eighth)
 /// (`docs/specs/commit-batched-writes-review.md` §4/§12,
 /// `docs/specs/engine-wire-contract.md` §14.10).
 ///
@@ -1631,10 +1631,23 @@ async fn batch_handler(State(store): State<AppState>, body: String) -> Response 
     // One batched citation-wiki read for the fact projections (M4/L9): an
     // absent map degrades a citation cell to `wiki_id:null`, never a refusal.
     let cited = cited_documents(&outcomes);
-    let cited_wikis = store
+    let mut cited_wikis = store
         .wiki_ids_for_documents(&cited)
         .await
         .unwrap_or_default();
+    if request.dry_run {
+        // **C4b (L8)** — the preview equals the committed body. A previewed
+        // attestation document is rolled back, so the wiki lookup cannot see
+        // it; the record's own bound wiki fills it in (never `wiki_id:null` for
+        // a re-pointed citation).
+        for outcome in &outcomes {
+            if let BatchResult::FactApproved { attestation, .. } = &outcome.result {
+                cited_wikis
+                    .entry(attestation.document_id.clone())
+                    .or_insert_with(|| attestation.wiki_id.clone());
+            }
+        }
+    }
     if request.dry_run {
         return (
             StatusCode::OK,

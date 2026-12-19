@@ -385,6 +385,17 @@ fn decode_attestation_target(
             ),
         )),
         Value::Object(map) => {
+            // **C4b (L10)** — the object is exactly `{"citation": …}`: a mixed
+            // shape (`{"citation": …, "home": true}`) or any extra key is a 400,
+            // never a silent default.
+            if map.len() != 1 || !map.contains_key("citation") {
+                return Err(BatchRequestError::op(
+                    index,
+                    "approveFact's \"replaces\" object must be exactly \
+                     {\"citation\": {\"documentId\", \"nodeId\"}}"
+                        .to_string(),
+                ));
+            }
             let citation = map
                 .get("citation")
                 .and_then(Value::as_object)
@@ -395,6 +406,18 @@ fn decode_attestation_target(
                             .to_string(),
                     )
                 })?;
+            // The citation object is exactly the two string keys.
+            if citation.len() != 2
+                || !citation.contains_key("documentId")
+                || !citation.contains_key("nodeId")
+            {
+                return Err(BatchRequestError::op(
+                    index,
+                    "approveFact's \"replaces.citation\" is exactly string \
+                     \"documentId\" and \"nodeId\""
+                        .to_string(),
+                ));
+            }
             let document_id = citation.get("documentId").and_then(Value::as_str);
             let node_id = citation.get("nodeId").and_then(Value::as_str);
             match (document_id, node_id) {

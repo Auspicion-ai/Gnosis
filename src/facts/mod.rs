@@ -28,8 +28,8 @@ use serde::Serialize;
 
 use crate::relate::PortStore;
 use crate::{
-    Attestation, Authorship, DocState, DocumentId, Fact, ListFactsFilter, NodeId, StoreError,
-    WikiId,
+    Attestation, AttestationCoordinate, Authorship, DocState, DocumentId, Fact, ListFactsFilter,
+    NodeId, StoreError, WikiId,
 };
 
 /// The fact page's `page_size` upper bound (the paged-read precedent's
@@ -89,8 +89,14 @@ pub struct FactView {
 /// **C4** — the fact read's attestation block (§12 decision 2): the coordinate
 /// the approval materialized (`document_id`/`node_id` — the attestation
 /// document's content node), the reason the operator recorded (the node's
-/// value), the fact's recorded `authorship` and the attestation document's
-/// `created_at` (`at`).
+/// value), the **stored** approving `authorship`/`caller`, the attestation
+/// document's `created_at` (`at`) and the `replaced` coordinate (C4b/M3).
+///
+/// **C4b (M2)** — `authorship` and `caller` are the values stored on the
+/// attestation document at approval time, never the live fact row's later
+/// writer. **C4b (M3)** — `replaced` is the old `(document_id, node_id)` pair
+/// the approval superseded, so the audit record remains complete after the old
+/// document/node is gone.
 ///
 /// The attestation satisfies the **hard** requirement (the coordinate exists and
 /// is auditable); it does **not** satisfy a future `should have` requirement
@@ -102,7 +108,9 @@ pub struct AttestationView {
     pub node_id: String,
     pub reason: String,
     pub authorship: Authorship,
+    pub caller: String,
     pub at: String,
+    pub replaced: Option<AttestationCoordinate>,
 }
 
 /// The served fact page. `watermark` is the decimal **string** of the engine's
@@ -244,7 +252,7 @@ pub async fn list_facts_page(
             wiki_id,
             &cited_wikis,
             fact,
-            attestation_of(fact, &attestations),
+            attestation_of(wiki_id, fact, &attestations),
         ));
     }
     Ok(FactPageView {
@@ -279,7 +287,7 @@ pub async fn get_fact_view(
         wiki_id,
         &cited_wikis,
         &fact,
-        attestation_of(&fact, &attestations),
+        attestation_of(wiki_id, &fact, &attestations),
     ))
 }
 
@@ -403,12 +411,13 @@ pub fn project_fact_attested(
             document_id: record.document_id.0.clone(),
             node_id: record.node_id.0.clone(),
             reason: record.reason.clone(),
-            // The block's authorship is the fact's recorded provenance: the
-            // approval writes its own authorship to the fact row in the same
-            // transaction, so this is the approving authority while the
-            // coordinate stays the attestation's.
-            authorship: fact.authorship,
+            // **C4b (M2)** — the approval's stored provenance, not the live
+            // fact row's: a later write moves the row, not the record.
+            authorship: record.authorship,
+            caller: record.caller.clone(),
             at: record.at.clone(),
+            // **C4b (M3)** — the coordinate the approval replaced.
+            replaced: record.replaced.clone(),
         }),
     }
 }
@@ -423,16 +432,31 @@ pub fn attestation_candidates(fact: &Fact) -> Vec<(DocumentId, NodeId)> {
 }
 
 /// **C4** — the fact's attestation record from a resolved lookup: the home wins,
-/// else the first citation that is an attestation. `None` is an ordinary fact.
+/// else the first attested citation in stored order. `None` is an ordinary fact.
+///
+/// **C4b (H1) — the binding is the gate.** A record counts only when the
+/// document's stored `(attests_wiki, attests_fact)` equals **this fact's**
+/// `(wiki_id, fact_key)`. A caller-supplied `attestation` tag, and a coordinate
+/// another fact's approval created, therefore never attest this fact — the
+/// match is never on the tag alone or the `(doc, node)` pair alone.
 pub fn attestation_of<'a>(
+    wiki_id: &WikiId,
     fact: &Fact,
     attestations: &'a HashMap<(DocumentId, NodeId), Attestation>,
 ) -> Option<&'a Attestation> {
+    let bound = |record: &'a Attestation| {
+        if &record.wiki_id == wiki_id && record.fact_key == fact.fact_key {
+            Some(record)
+        } else {
+            None
+        }
+    };
     attestations
         .get(&(fact.document_id.clone(), fact.node_id.clone()))
+        .and_then(bound)
         .or_else(|| {
             fact.citations
                 .iter()
-                .find_map(|coordinate| attestations.get(coordinate))
+                .find_map(|coordinate| attestations.get(coordinate).and_then(bound))
         })
 }

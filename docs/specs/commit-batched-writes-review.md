@@ -248,6 +248,37 @@ transaction before commit. Single-writer process semantics unchanged.
   --check` exit 0. **Not here:** C5 (the wire/live battery) and C6 (the
   standalone consumer guide, the canonical `gnosis.md` ask, the blind/PBT
   extension).
+- **C4b — the adversarial-fix pass (LANDED 2026-12-19).** The reviewer's **H1
+  (blocking)** is cleared by **binding**, not by a tag: `approveFact` is the only
+  writer of `attests_wiki` + `attests_fact` (and the M2/M3 audit fields) on the
+  attestation `:Doc`, and the read's `attestation_of` matches **this fact's**
+  `(wiki, fact_key)`; a user-created document carrying the `attestation` tag and
+  a fact citing another fact's attested coordinate are both inert. **M1:**
+  preconditions compare against the fact's **pre-batch** `last_seq` (snapshotted
+  once before the first op); a fact created earlier in the same batch has no
+  pre-batch snapshot, so a precondition naming it is a conflict. **M2:** the
+  block's `authorship`/`caller` are the stored approval values, never the live
+  fact row's. **M3:** the replaced `{document_id, node_id}`, the replaced row's
+  prior `auth_source`/`auth_authority` and the reason are stored on the record,
+  and `replaced` is exposed additively. **M4:** a post-commit effect failure
+  reports the **emitting op** (`failedOp == 1` for the second of two ops), never
+  the flattened effect index. **L4** the document is born at revision 0 (no
+  `update_document` row); **L6** a citation-form approval does not stale the
+  home; **L7** dry-run tokens are zero; **L8** the preview body equals the
+  committed body; **L10** mixed/extra-key `replaces` shapes are 400; **L11**
+  the `create_document` feed row's empty `node_ids` is not correlatable (use the
+  block's `document_id`); **L13** the document lookup is always-on on the frozen
+  read surface; **L5** attestation documents are ordinary deletable documents.
+  **Tests:** the C4b cells of `tests/batched_writes.rs` (target 25 ⇒ **39**):
+  the four-step forgery, the cross-fact citation, the legitimate block,
+  `[approveFact, updateFact(precondition: t0)]` (and the created-in-batch
+  conflict), the stored-authorship read, the two-citation projection rule, the
+  replaced pair after both approval forms, the post-commit op index, the dry-run
+  zero tokens/preview body, the strict `replaces` shapes, the live/foreign
+  citation refusals, the home-form mixed-citation branch, and the multi-byte
+  title cap. No census row moved (allowlist stays 8; route 34, router 31, paths
+  30, AUTH 33, `ENGINE_ENDPOINTS` 11, code table 24, `StoreError` 24, kinds 21).
+  **Totals:** see the DONE row in `docs/next-steps.md`.
 - **C4 (pre-landing scope, kept as the dated record):** the `approve` op
   (caller/authorship/reason, storage/audit, the post-state treatment, the
   authority rule) — superseded in fact by the landed entry above.
@@ -290,11 +321,22 @@ one contract, one validator, atomic auditable transitions.
 | # | Decision |
 | --- | --- |
 | 1 | **`POST /batch`, array-only** (`payload.operations`, `atomic`, `dryRun?`). |
-| 2 | **Approvals as recommended, with the fiat semantics**: an approval is not a waiver flag. When a fact's home/citation is invalidated, the `approveFact` operation **materializes a new relevant document** (an attestation record carrying the caller, authorship, reason, timestamp, and the waived invariants) and the fact's home or the unresolved citation is **re-pointed to that new relevant document/node**, so the fact has a valid, auditable coordinate — "the operator asserts the fact by fiat." The post-state validator treats that coordinate as resolved; the read exposes the attestation; the consistency surface can still name it as an operator assertion. The engine records, the shell enforces who may approve (the A1 rule); a later re-point supersedes the attestation; a `revokeApproval` is deferred unless the shell needs it. ***(C4 LANDED 2026-12-19 — the shape, as built: args `{caller, wikiId, factKey, reason, authorship, replaces?}` on the batch allowlist (no route); `replaces` = `"home"` (default) or `{citation: {documentId, nodeId}}`; the attestation document is a real `:Doc` (title `Attestation: <factKey> - <reason>`, tags `attestation`/`operator-assertion`, `author` = caller, one content node `attestation` holding the reason, a valid doc-head/doc-end graph) created in the fact's wiki with a `create_document` row, and the fact takes its `update_fact` row (the approve op's wire token is the fact row's seq). The named coordinate must be invalid at that op's point (400 otherwise). The read projects `attestation: {document_id, node_id, reason, authorship, at}`; the engine records, never arbitrates. Supersession: a later re-point/approval replaces the coordinate (the read's block follows the new coordinate; the old attestation document stays as the audit record) — **no** revocation op. The "waived invariants" of this decision's prose are **not** a stored field: the attestation's existence and the fact's re-pointed coordinate are the record, and the validator only ever sees a resolved state.)*** |
+| 2 | **Approvals as recommended, with the fiat semantics**: an approval is not a waiver flag. When a fact's home/citation is invalidated, the `approveFact` operation **materializes a new relevant document** (an attestation record carrying the caller, authorship, reason, timestamp, and the waived invariants) and the fact's home or the unresolved citation is **re-pointed to that new relevant document/node**, so the fact has a valid, auditable coordinate — "the operator asserts the fact by fiat." The post-state validator treats that coordinate as resolved; the read exposes the attestation; the consistency surface can still name it as an operator assertion. The engine records, the shell enforces who may approve (the A1 rule); a later re-point supersedes the attestation; a `revokeApproval` is deferred unless the shell needs it. ***(C4 LANDED 2026-12-19; C4b HARDENED 2026-12-19 — the shape, as built and bound: args `{caller, wikiId, factKey, reason, authorship, replaces?}` on the batch allowlist (no route); `replaces` = `"home"` (default) or exactly `{citation: {documentId, nodeId}}` (mixed/extra-key shapes are 400, L10); the attestation document is a real `:Doc` (title `Attestation: <factKey> - <reason>` capped on characters, cosmetic tags `attestation`/`operator-assertion`, `author` = caller, one content node `attestation` holding the reason, a valid doc-head/doc-end graph) created in the fact's wiki with a `create_document` row — **born at revision 0**, its graph being the creation's own content (no `update_document` row; L4) — and the fact takes its `update_fact` row (the approve op's wire token is the fact row's seq). The named coordinate must be invalid at that op's point (400 otherwise); a pair that is not one of the fact's citations is the same refusal. **H1 — the record is bound, not tagged:** only `approveFact` writes `attests_wiki` + `attests_fact` (and `attests_caller`, `attests_authorship_*`, `attests_replaced_*`, `attests_prior_*`, `attests_reason`) on the document, and the read matches **this fact's** `(wiki, fact_key)`; a caller-supplied `attestation` tag and another fact's attested coordinate are both inert (the four-step forgery reads no block). The read projects `attestation: {document_id, node_id, reason, authorship, caller, at, replaced}`; `authorship`/`caller` are the **stored approval** values (M2 — a later `updateFact` moves the fact row, never the block), and `replaced` is the old `{document_id, node_id}` (M3). **M1:** a precondition compares against the fact's **pre-batch** `last_seq` (snapshotted once before the first op), so `[approveFact, updateFact(precondition: t0)]` applies; a fact created earlier in the same batch has no pre-batch snapshot and a precondition naming it is a conflict. The engine records, never arbitrates. Supersession: a later re-point/approval replaces the coordinate (the read's block follows the new coordinate; the old attestation document stays as the audit record) — **no** revocation op. **The "waived invariants" are now recorded, not implicit:** the attestation document stores the replaced `{document_id, node_id}`, the replaced row's prior `auth_source`/`auth_authority` and the `reason` (M3), so the old pair stays recoverable after `[deleteDocument, approveFact(home)]` and after the citation form. **L5:** the attestation document is an ordinary **deletable** document — a delete can destroy a superseded audit record; the engine offers no retention guarantee, and a consumer that needs the record must copy it. **L7:** a `dryRun` preview's outcomes carry zero tokens; **L8:** the preview body equals the committed body (a re-pointed citation's wiki is never `null`). The validator only ever sees a resolved state.)*** |
 | 4 | **v1 operations: documents + facts + annotations**; no ontology declarations/migrations; an explicit allowlist (no arbitrary routes). |
 | 5 | **`dryRun` in v1** (locks + post-state validation, then rollback; a `valid`/blocker response). |
 | 6 | **Limits ≤100 ops / 1 MiB**; per-op preconditions; no nested batches; the explicit op allowlist. |
 | 3 | **Per-op tokens + cursor** (elaborated in §12.1; the model is the recommendation and is the C3 token contract unless the user changes it). |
+
+**Decision 2 record (C4b).** An approval's audit record is the attestation
+document's stored fields, not an inference from a tag: the binding
+(`attests_wiki`, `attests_fact`), the approval's own caller/authorship, the
+replaced coordinate, the replaced row's prior provenance and the reason are all
+written at approval time. The read reports those stored values (so a later write
+cannot rewrite the approver), matches only this fact's coordinate, and exposes
+the old pair additively as `replaced`. The record is an ordinary deletable
+document (subject to the same `DocumentInUse` gate while it is a live fact
+coordinate): deleting a superseded record deletes the audit trail, which the
+consumer guide states.
 
 ### 12.1 Token use (decision 3 elaboration)
 

@@ -5,7 +5,7 @@ constraints owned by the Auspicion Suite top-level architecture repo that Gnosis
 must respect; (b) DEFERRED — lower-value gaps parked until a use case surfaces;
 (c) SPECULATIVE — future features with their revisit conditions.
 
-## BATCHED WRITES — C1–C4 LANDED; C5–C6 PARKED (2026-12-19)
+## BATCHED WRITES — C1–C4 + C4b LANDED; C5–C6 PARKED (2026-12-19)
 
 **C1+C2 (the internal half) are LANDED** — the ordered batch executor
 (`RelateStore::apply_batch`), the transaction-aware op variants, the deferred
@@ -43,6 +43,28 @@ stays **24**, the closed `kind` set stays **21**, and no single-write route or
 byte moved. Evidence: the review's §8 C4 entry, `engine-wire-contract.md`
 §14.10's amended clauses, and the 9 new cells in `tests/batched_writes.rs`
 (the target 16 ⇒ 25).
+
+**C4b (the C4 adversarial-fix pass) is LANDED** — the reviewer's **H1
+(blocking)** is cleared by **binding**, not by a tag: `approveFact` is the only
+writer of `attests_wiki`/`attests_fact` (plus the M2/M3 audit fields) on the
+attestation `:Doc`, and the read matches **this fact's** `(wiki, fact_key)`; the
+four-step forgery and a fact citing another fact's attested node read no
+`attestation` block. **M1:** preconditions compare against the fact's
+**pre-batch** `last_seq` (snapshotted once before the first op); a fact created
+earlier in the same batch has no snapshot, so a precondition naming it is a
+conflict. **M2:** the block's `authorship`/`caller` are stored at approval, not
+the live fact row's. **M3:** the replaced `{document_id, node_id}`, the replaced
+row's prior provenance and the reason are stored, and `replaced` is exposed.
+**M4:** a post-commit failure reports the emitting op, not the effect index. The
+L-set: revision 0 (L4), no home staleness on the citation form (L6), zero
+dry-run tokens (L7), preview = committed body (L8), the `attestations_at_on`
+comment (L9), strict `replaces` shapes (L10), the consumer-guide feed-row note
+(L11), the always-on document lookup note (L13) and the deletable-record note
+(L5). `tests/batched_writes.rs` moved 25 ⇒ **39** cells. **No census row moved**
+(allowlist 8; route 34, router 31, paths 30, AUTH 33, `ENGINE_ENDPOINTS` 11, code
+table 24, `StoreError` 24, kinds 21; `BATCH_METHODS` 8). Evidence: the C4b entry
+in `docs/specs/commit-batched-writes-review.md` §8 + §12 decision 2; the C4b row
+in `docs/next-steps.md`.
 
 **Parked — C5–C6:**
 

@@ -25,15 +25,15 @@ use crate::ontology::{
     REGISTRY_SCHEMA_VERSION_MIGRATED, REGISTRY_TYPES_FIELD, REGISTRY_VERSIONS_FIELD,
 };
 use crate::{
-    Alias, Attestation, Authority, Authorship, AuthorshipSource, BlockedBy, CandidateFact,
-    Community, CommunityContext, CommunityId, CommunityState, ConsistencyReferenceReport,
-    DeclareCommunityOptions, DocState, Document, DocumentId, DocumentList, DocumentSummary, Edge,
-    EdgeIdRef, EdgeKind, EmbeddingProvider, EngineState, EngineStatus, EngineSubsystems,
-    EntityPair, Fact, FactList, GetTriplesFilter, Graph, GraphTraceStep, HybridTrace,
-    ListDocumentsFilter, ListFactsFilter, MergeFactsOptions, Node, NodeId, NodeKind,
-    ProfileSummary, ProposalOutcome, QueryAuditEntry, QueryAuditFilters, QueryMode,
-    QueryTriplesOptions, RagChunk, RagQueryOptions, RagResult, RagResultItem, RagStream, RagTrace,
-    ReferenceState, Rejection, ResolutionResult, ResolveEntitiesOptions, ResolveOptions,
+    Alias, Attestation, AttestationCoordinate, Authority, Authorship, AuthorshipSource, BlockedBy,
+    CandidateFact, Community, CommunityContext, CommunityId, CommunityState,
+    ConsistencyReferenceReport, DeclareCommunityOptions, DocState, Document, DocumentId,
+    DocumentList, DocumentSummary, Edge, EdgeIdRef, EdgeKind, EmbeddingProvider, EngineState,
+    EngineStatus, EngineSubsystems, EntityPair, Fact, FactList, GetTriplesFilter, Graph,
+    GraphTraceStep, HybridTrace, ListDocumentsFilter, ListFactsFilter, MergeFactsOptions, Node,
+    NodeId, NodeKind, ProfileSummary, ProposalOutcome, QueryAuditEntry, QueryAuditFilters,
+    QueryMode, QueryTriplesOptions, RagChunk, RagQueryOptions, RagResult, RagResultItem, RagStream,
+    RagTrace, ReferenceState, Rejection, ResolutionResult, ResolveEntitiesOptions, ResolveOptions,
     ResolvedFact, Source, StoreError, TraceDescriptor, Triple, TripleDirection, TriplePattern,
     UpdateFactRequest, Wiki, WikiId,
 };
@@ -103,6 +103,11 @@ pub struct RelateStore {
     /// so a committed mutation's response can be proven to carry its token even
     /// when the citation wikis cannot be resolved.
     force_empty_citation_wikis: std::sync::atomic::AtomicBool,
+    /// **M4 (C4b)** — one-shot seam: fail the `n`th **lexical** post-commit
+    /// effect (1-based; `0` is disabled). The graph transaction has already
+    /// committed, so the refusal exercises the `applied:true` path and its op
+    /// attribution without changing production semantics.
+    lexical_fail_at: std::sync::atomic::AtomicUsize,
     /// The transport sets this when a NON-CORE subsystem (the embedding
     /// provider) is configured but unreachable: the landed `Degraded` state,
     /// distinct from `Unavailable` (nothing configured).
@@ -465,16 +470,31 @@ impl BatchProvenance {
 /// are not part of the graph transaction; they are derived/annotative).
 enum BatchPostEffect {
     Lexical {
+        op: usize,
         wiki: String,
         doc: String,
         pairs: Vec<(String, String)>,
     },
     LexicalClear {
+        op: usize,
         doc: String,
     },
     Communities {
+        op: usize,
         locs: Vec<String>,
     },
+}
+
+impl BatchPostEffect {
+    /// **M4 (C4b)** — the **op** that emitted this effect (an op can emit more
+    /// than one, so the effect's flat index is not the op index).
+    fn op(&self) -> usize {
+        match self {
+            BatchPostEffect::Lexical { op, .. }
+            | BatchPostEffect::LexicalClear { op, .. }
+            | BatchPostEffect::Communities { op, .. } => *op,
+        }
+    }
 }
 
 /// O4 — the outcome of a constraint declaration (spec §3.4/§5.4). Applied is a
@@ -761,6 +781,7 @@ impl RelateStore {
             change_uid: std::sync::atomic::AtomicU64::new(1),
             fail_next_commit: std::sync::atomic::AtomicBool::new(false),
             force_empty_citation_wikis: std::sync::atomic::AtomicBool::new(false),
+            lexical_fail_at: std::sync::atomic::AtomicUsize::new(0),
             status_degraded: std::sync::atomic::AtomicBool::new(false),
             status_unusable: std::sync::atomic::AtomicBool::new(false),
             status_incompatible: std::sync::atomic::AtomicBool::new(false),
@@ -801,6 +822,7 @@ impl RelateStore {
             change_uid: std::sync::atomic::AtomicU64::new(1),
             fail_next_commit: std::sync::atomic::AtomicBool::new(false),
             force_empty_citation_wikis: std::sync::atomic::AtomicBool::new(false),
+            lexical_fail_at: std::sync::atomic::AtomicUsize::new(0),
             status_degraded: std::sync::atomic::AtomicBool::new(false),
             status_unusable: std::sync::atomic::AtomicBool::new(false),
             status_incompatible: std::sync::atomic::AtomicBool::new(false),
@@ -4629,6 +4651,14 @@ impl RelateStore {
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
+    /// **M4 (C4b)** — one-shot seam: the `n`th lexical post-commit effect
+    /// (1-based) fails after the graph transaction has committed. `0` disables.
+    #[doc(hidden)]
+    pub fn fail_lexical_effects_for_test(&self, fail_at: usize) {
+        self.lexical_fail_at
+            .store(fail_at, std::sync::atomic::Ordering::Release);
+    }
+
     fn next_change_req(&self, spec: ChangeSpec) -> ChangeReq {
         // U1c parity: the change cursor is a **journal-entry counter**, stepping
         // by exactly one per recorded change (the wire contract's `(floor, head]`
@@ -5174,6 +5204,7 @@ impl RelateStore {
             tags,
             change.clone(),
             false,
+            true,
         ) {
             Ok(v) => v,
             Err(e) => {
@@ -5249,6 +5280,7 @@ impl RelateStore {
         tags: Option<&[String]>,
         mut change: Option<ChangeReq>,
         defer_fact_gate: bool,
+        bump_revision: bool,
     ) -> SpikeResult<(Document, u64)> {
         let mut p = BTreeMap::new();
         p.insert(
@@ -5604,11 +5636,18 @@ impl RelateStore {
             )?;
             let mut pn = p.clone();
             pn.insert("now".to_string(), Value::String(now().as_str().into()));
-            self.engine.write(
-                c,
-                "MATCH (d:Doc {doc_id: $doc}) SET d.revision = d.revision + 1, d.updated_at = $now",
-                pn.clone(),
-            )?;
+            // **C4b (L4)** — a fresh creation's own graph takes no revision
+            // bump: the create *is* the record, and an `update_document` row
+            // would break the approval's two-row story. `base_revision` stays
+            // sane because the fresh document is revision `0` both before and
+            // after.
+            if bump_revision {
+                self.engine.write(
+                    c,
+                    "MATCH (d:Doc {doc_id: $doc}) SET d.revision = d.revision + 1, d.updated_at = $now",
+                    pn.clone(),
+                )?;
+            }
             if title.is_some() || tags.is_some() {
                 let mut pm = pn.clone();
                 pm.insert(
@@ -5673,7 +5712,12 @@ impl RelateStore {
             "MATCH (d:Doc {doc_id: $doc}) \
              RETURN d.wiki_id AS wiki, d.title AS title, d.revision AS rev, d.state AS state, \
                     d.tags AS tags, d.author AS author, d.created_at AS created, \
-                    d.updated_at AS updated",
+                    d.updated_at AS updated, d.attests_wiki AS aw, d.attests_fact AS af, \
+                    d.attests_caller AS ac, d.attests_authorship_source AS asrc, \
+                    d.attests_authorship_authority AS aauth, \
+                    d.attests_replaced_document AS rd, d.attests_replaced_node AS rn, \
+                    d.attests_prior_source AS ps, d.attests_prior_authority AS pa, \
+                    d.attests_reason AS ar",
             p.clone(),
         )?;
         if head.rows.is_empty() {
@@ -5713,6 +5757,16 @@ impl RelateStore {
             updated_at: as_str(&row[7]).unwrap_or_default(),
             tags: as_str_list(&row[4]),
             author: Some(as_str(&row[5]).unwrap_or_default()).filter(|s| !s.is_empty()),
+            attests_wiki: as_str(&row[8]),
+            attests_fact: as_str(&row[9]),
+            attests_caller: as_str(&row[10]),
+            attests_authorship_source: as_str(&row[11]),
+            attests_authorship_authority: as_str(&row[12]),
+            attests_replaced_document: as_str(&row[13]),
+            attests_replaced_node: as_str(&row[14]),
+            attests_prior_source: as_str(&row[15]),
+            attests_prior_authority: as_str(&row[16]),
+            attests_reason: as_str(&row[17]),
         }))
     }
 
@@ -7184,6 +7238,7 @@ impl RelateStore {
             authorship,
             Some(req.clone()),
             precondition,
+            None,
         ) {
             Ok(v) => v,
             Err(e) => {
@@ -7214,6 +7269,7 @@ impl RelateStore {
         authorship: &Authorship,
         mut change: Option<ChangeReq>,
         precondition: Option<u64>,
+        pre_batch_last_seq: Option<Option<u64>>,
     ) -> SpikeResult<(Fact, u64)> {
         self.require_wiki_on(c, wiki_id)?;
         // **L1 (B2)** — `0` is the lib-only-write sentinel, never a wire token.
@@ -7225,7 +7281,12 @@ impl RelateStore {
         }
         let deduped = self.validate_fact_update_on(c, request)?;
         let existing = self.get_fact_on(c, wiki_id, fact_key)?;
-        let stored = self.fact_last_seq_on(c, wiki_id, fact_key)?;
+        // **M1 (C4b)** — a batch passes the pre-batch snapshot; a single write
+        // reads the live stored value (the pre-batch state of its one op).
+        let stored = match pre_batch_last_seq {
+            Some(snapshot) => snapshot,
+            None => self.fact_last_seq_on(c, wiki_id, fact_key)?,
+        };
         if let Some(presented) = precondition {
             if Some(presented) != stored {
                 // C4: the stale token is the conflict; nothing is written.
@@ -7341,14 +7402,15 @@ impl RelateStore {
         let _guard = self.lock_fact_home();
         let mut c = self.engine.connection()?;
         c.begin()?;
-        let (updated, _) =
-            match self.update_fact_tx(&mut c, wiki_id, fact_key, request, authorship, None, None) {
-                Ok(v) => v,
-                Err(e) => {
-                    let _ = c.rollback();
-                    return Err(e);
-                }
-            };
+        let (updated, _) = match self.update_fact_tx(
+            &mut c, wiki_id, fact_key, request, authorship, None, None, None,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = c.rollback();
+                return Err(e);
+            }
+        };
         let bookmark = self.commit(&mut c)?;
         self.engine.record_bookmark(bookmark);
         Ok(updated)
@@ -7455,14 +7517,20 @@ impl RelateStore {
         });
         let mut c = self.engine.connection()?;
         c.begin()?;
-        let (retired, _) =
-            match self.delete_fact_tx(&mut c, wiki_id, fact_key, Some(req.clone()), precondition) {
-                Ok(v) => v,
-                Err(e) => {
-                    let _ = c.rollback();
-                    return Err(e);
-                }
-            };
+        let (retired, _) = match self.delete_fact_tx(
+            &mut c,
+            wiki_id,
+            fact_key,
+            Some(req.clone()),
+            precondition,
+            None,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = c.rollback();
+                return Err(e);
+            }
+        };
         let cut = self.trim_changes_on(&mut c, req.predicted)?;
         let bookmark = self.commit(&mut c)?;
         let seq = self.finish_change(&req, bookmark, cut)?;
@@ -7479,6 +7547,7 @@ impl RelateStore {
         fact_key: &str,
         mut change: Option<ChangeReq>,
         precondition: Option<u64>,
+        pre_batch_last_seq: Option<Option<u64>>,
     ) -> SpikeResult<(Fact, u64)> {
         self.require_wiki_on(c, wiki_id)?;
         if fact_key.trim().is_empty() {
@@ -7494,7 +7563,11 @@ impl RelateStore {
             )));
         }
         let live = self.get_fact_on(c, wiki_id, fact_key)?;
-        let stored = self.fact_last_seq_on(c, wiki_id, fact_key)?;
+        // **M1 (C4b)** — the batch passes the pre-batch snapshot.
+        let stored = match pre_batch_last_seq {
+            Some(snapshot) => snapshot,
+            None => self.fact_last_seq_on(c, wiki_id, fact_key)?,
+        };
         if let Some(presented) = precondition {
             if Some(presented) != stored {
                 return Err(SpikeError::Store(StoreError::ConflictError));
@@ -7616,6 +7689,17 @@ impl RelateStore {
             }
         }
 
+        // **C4b (M3)** — the coordinate this approval replaces: the old home for
+        // the home form, or the named citation. Stored on the record so the old
+        // pair stays recoverable after its document/node is gone.
+        let replaced_pair = match replaces {
+            AttestationTarget::Home => (existing.document_id.clone(), existing.node_id.clone()),
+            AttestationTarget::Citation {
+                document_id,
+                node_id,
+            } => (document_id.clone(), node_id.clone()),
+        };
+
         // 1. The attestation document: a real `:Doc` in the fact's wiki whose
         //    title names the fact + the reason, authored by the caller.
         let title = attestation_title(fact_key, reason);
@@ -7664,12 +7748,88 @@ impl RelateStore {
         // The fresh document is at revision 0; its graph is the create's own
         // content, so it takes no separate `update_document` row (§12.1's two
         // rows: `create_document` + `update_fact`).
-        self.update_document_tx(c, &doc.document_id, &graph, &[], 0, None, None, None, true)?;
+        self.update_document_tx(
+            c,
+            &doc.document_id,
+            &graph,
+            &[],
+            0,
+            None,
+            None,
+            None,
+            true,
+            false,
+        )?;
+        // **C4b (H1/M2/M3)** — the binding and the audit record are written on
+        // the attestation `:Doc` itself. Only this function writes them, so a
+        // caller cannot manufacture a binding through the ordinary document
+        // routes. The stored `authorship`/`caller` are the approval's own; the
+        // `prior` pair is the replaced row's provenance.
+        let mut pd = BTreeMap::new();
+        pd.insert(
+            "doc".to_string(),
+            Value::String(doc.document_id.0.as_str().into()),
+        );
+        pd.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
+        pd.insert(
+            "key".to_string(),
+            Value::String(fact_key.to_string().as_str().into()),
+        );
+        pd.insert(
+            "caller".to_string(),
+            Value::String(caller.to_string().as_str().into()),
+        );
+        pd.insert(
+            "asrc".to_string(),
+            Value::String(authorship_source_str(authorship.source).into()),
+        );
+        pd.insert(
+            "aauth".to_string(),
+            Value::String(authorship_authority_str(authorship.authority).into()),
+        );
+        pd.insert(
+            "rd".to_string(),
+            Value::String(replaced_pair.0 .0.as_str().into()),
+        );
+        pd.insert(
+            "rn".to_string(),
+            Value::String(replaced_pair.1 .0.as_str().into()),
+        );
+        pd.insert(
+            "ps".to_string(),
+            Value::String(authorship_source_str(existing.authorship.source).into()),
+        );
+        pd.insert(
+            "pa".to_string(),
+            Value::String(authorship_authority_str(existing.authorship.authority).into()),
+        );
+        pd.insert(
+            "reason".to_string(),
+            Value::String(reason.to_string().as_str().into()),
+        );
+        self.engine.write(
+            c,
+            "MATCH (d:Doc {doc_id: $doc}) \
+             SET d.attests_wiki = $wiki, d.attests_fact = $key, d.attests_caller = $caller, \
+                 d.attests_authorship_source = $asrc, d.attests_authorship_authority = $aauth, \
+                 d.attests_replaced_document = $rd, d.attests_replaced_node = $rn, \
+                 d.attests_prior_source = $ps, d.attests_prior_authority = $pa, \
+                 d.attests_reason = $reason",
+            pd,
+        )?;
         let attestation = Attestation {
             document_id: doc.document_id.clone(),
             node_id: att_node.clone(),
             reason: reason.to_string(),
             at: doc.created_at.clone(),
+            wiki_id: wiki_id.clone(),
+            fact_key: fact_key.to_string(),
+            caller: caller.to_string(),
+            authorship: *authorship,
+            replaced: Some(AttestationCoordinate {
+                document_id: replaced_pair.0.clone(),
+                node_id: replaced_pair.1.clone(),
+            }),
         };
 
         // 3. The re-point. The home target replaces the home *and* every citation
@@ -7750,14 +7910,25 @@ impl RelateStore {
                  f.auth_source = $auth_source, f.auth_authority = $auth_authority",
             p,
         )?;
-        // The staleness/community propagation runs in the same transaction (M4),
-        // at the old and the new coordinate (a home move marks both).
-        self.propagate_fact_staleness_on(c, &existing.document_id, &existing.node_id)?;
-        let mut locs = vec![loc_key(&existing.document_id, &existing.node_id)];
-        if home.0 != existing.document_id || home.1 != existing.node_id {
-            self.propagate_fact_staleness_on(c, &home.0, &home.1)?;
-            locs.push(loc_key(&home.0, &home.1));
-        }
+        // The staleness/community propagation runs in the same transaction (M4).
+        // **C4b (L6)** — the citation form touches only the replaced citation:
+        // the home did not move, so it is neither staled nor propagated. The
+        // home form marks the old home and the new attestation coordinate.
+        let locs = match replaces {
+            AttestationTarget::Home => {
+                self.propagate_fact_staleness_on(c, &existing.document_id, &existing.node_id)?;
+                let mut locs = vec![loc_key(&existing.document_id, &existing.node_id)];
+                if home.0 != existing.document_id || home.1 != existing.node_id {
+                    self.propagate_fact_staleness_on(c, &home.0, &home.1)?;
+                    locs.push(loc_key(&home.0, &home.1));
+                }
+                locs
+            }
+            AttestationTarget::Citation { .. } => {
+                self.propagate_fact_staleness_on(c, &replaced_pair.0, &replaced_pair.1)?;
+                vec![loc_key(&replaced_pair.0, &replaced_pair.1)]
+            }
+        };
         self.mark_communities_stale_on(c, &locs)?;
         let mut update_change = update_change;
         if let Some(r) = update_change.as_mut() {
@@ -7779,12 +7950,21 @@ impl RelateStore {
         ))
     }
 
-    /// **C4** — the attestation records at the given coordinates: the read
-    /// projection's one batched lookup. A coordinate is an attestation iff its
-    /// document exists, carries the [`ATTESTATION_TAG`], and its node resolves
-    /// there; the reason is the node's value and `at` the document's
-    /// `created_at`. A coordinate whose document/tag/node is absent is simply
-    /// not in the map (a normal fact coordinate), never a refusal.
+    /// **C4 / C4b (H1/L9)** — the attestation records at the given coordinates:
+    /// the read projection's one batched lookup.
+    ///
+    /// A coordinate is an attestation **iff its document carries the approval's
+    /// binding** — `attests_wiki` + `attests_fact`, written only by
+    /// [`Self::approve_fact_tx`] — and its node resolves there. The `attestation`
+    /// tag is cosmetic: a caller-created document carrying it is **not** an
+    /// attestation. The record's reason/`at`/caller/authorship/replaced pair come
+    /// from the document's stored fields (the node value is the fallback reason),
+    /// so a later fact-row write cannot rewrite the record.
+    ///
+    /// The first lookup (the document rows) is **always-on** for a non-empty
+    /// candidate set; the second (the node values) runs only when at least one
+    /// document is bound. A coordinate whose document/binding/node is absent is
+    /// simply not in the map (a normal fact coordinate), never a refusal.
     pub fn attestations_at(
         &self,
         coordinates: &[(DocumentId, NodeId)],
@@ -7803,6 +7983,18 @@ impl RelateStore {
         c: &mut relate::Connection,
         coordinates: &[(DocumentId, NodeId)],
     ) -> SpikeResult<HashMap<(DocumentId, NodeId), Attestation>> {
+        struct Bound {
+            created: String,
+            wiki: String,
+            fact: String,
+            caller: String,
+            source: String,
+            authority: String,
+            replaced_document: Option<String>,
+            replaced_node: Option<String>,
+            reason: Option<String>,
+        }
+
         let docs: Vec<Value> = coordinates
             .iter()
             .map(|(document_id, _)| document_id.0.clone())
@@ -7815,25 +8007,43 @@ impl RelateStore {
         let r = self.engine.write(
             c,
             "MATCH (d:Doc) WHERE d.doc_id IN $docs \
-             RETURN d.doc_id AS doc, d.tags AS tags, d.created_at AS created",
+             RETURN d.doc_id AS doc, d.created_at AS created, \
+                    d.attests_wiki AS wiki, d.attests_fact AS fact, \
+                    d.attests_caller AS caller, d.attests_authorship_source AS asrc, \
+                    d.attests_authorship_authority AS aauth, \
+                    d.attests_replaced_document AS rd, d.attests_replaced_node AS rn, \
+                    d.attests_reason AS reason",
             p,
         )?;
-        let mut attested: HashMap<String, String> = HashMap::new();
+        let mut bound: HashMap<String, Bound> = HashMap::new();
         for row in &r.rows {
             let Some(doc) = as_str(&row[0]) else { continue };
-            if as_str_list(&row[1])
-                .iter()
-                .any(|tag| tag == ATTESTATION_TAG)
-            {
-                attested.insert(doc, as_str(&row[2]).unwrap_or_default());
-            }
+            // **The binding is the gate.** Tag-only documents are inert, and a
+            // binding without both halves is not an approval this pass wrote.
+            let (Some(wiki), Some(fact)) = (as_str(&row[2]), as_str(&row[3])) else {
+                continue;
+            };
+            bound.insert(
+                doc,
+                Bound {
+                    created: as_str(&row[1]).unwrap_or_default(),
+                    wiki,
+                    fact,
+                    caller: as_str(&row[4]).unwrap_or_default(),
+                    source: as_str(&row[5]).unwrap_or_default(),
+                    authority: as_str(&row[6]).unwrap_or_default(),
+                    replaced_document: as_str(&row[7]),
+                    replaced_node: as_str(&row[8]),
+                    reason: as_str(&row[9]),
+                },
+            );
         }
-        if attested.is_empty() {
+        if bound.is_empty() {
             return Ok(HashMap::new());
         }
         let wanted: HashMap<(String, String), (DocumentId, NodeId)> = coordinates
             .iter()
-            .filter(|(document_id, _)| attested.contains_key(&document_id.0))
+            .filter(|(document_id, _)| bound.contains_key(&document_id.0))
             .map(|(document_id, node_id)| {
                 (
                     (document_id.0.clone(), node_id.0.clone()),
@@ -7841,7 +8051,7 @@ impl RelateStore {
                 )
             })
             .collect();
-        let docs: Vec<Value> = attested
+        let docs: Vec<Value> = bound
             .keys()
             .map(|doc| Value::String(doc.as_str().into()))
             .collect();
@@ -7861,14 +8071,38 @@ impl RelateStore {
             let Some((document_id, node_id)) = wanted.get(&(doc.clone(), node)) else {
                 continue;
             };
-            let reason = as_str(&row[2]).unwrap_or_default();
+            let Some(record) = bound.get(&doc) else {
+                continue;
+            };
+            let replaced = match (
+                record.replaced_document.clone(),
+                record.replaced_node.clone(),
+            ) {
+                (Some(document_id), Some(node_id)) => Some(AttestationCoordinate {
+                    document_id: DocumentId(document_id),
+                    node_id: NodeId(node_id),
+                }),
+                _ => None,
+            };
             out.insert(
                 (document_id.clone(), node_id.clone()),
                 Attestation {
                     document_id: document_id.clone(),
                     node_id: node_id.clone(),
-                    reason,
-                    at: attested.get(&doc).cloned().unwrap_or_default(),
+                    reason: record
+                        .reason
+                        .clone()
+                        .or_else(|| as_str(&row[2]))
+                        .unwrap_or_default(),
+                    at: record.created.clone(),
+                    wiki_id: WikiId(record.wiki.clone()),
+                    fact_key: record.fact.clone(),
+                    caller: record.caller.clone(),
+                    authorship: Authorship {
+                        source: parse_authorship_source(&record.source),
+                        authority: parse_authorship_authority(&record.authority),
+                    },
+                    replaced,
                 },
             );
         }
@@ -7895,8 +8129,11 @@ impl RelateStore {
     /// transaction back and returns a [`BatchError`] naming the op (and the
     /// violated invariant, for C2); nothing is applied.
     ///
-    /// Not here (C4–C6): approvals. The wire route, the op/size limits and the
-    /// `dryRun` mode are C3's; `dryRun` is [`RelateStore::validate_batch`].
+    /// Approvals are C4's (`approveFact`); the wire route, the op/size limits
+    /// and the `dryRun` mode are C3's; `dryRun` is
+    /// [`RelateStore::validate_batch`]. **M1 (C4b):** every presented
+    /// `precondition` is compared against the fact's **pre-batch** `last_seq`,
+    /// snapshotted once before the first op.
     pub fn apply_batch(&self, ops: &[BatchOp]) -> Result<Vec<BatchOutcome>, BatchError> {
         self.apply_batch_mode(ops, false)
     }
@@ -7907,7 +8144,9 @@ impl RelateStore {
     /// mutation, no bookmark, no epoch/floor move and **no post-commit side
     /// effect** (the lexical sidecar and the community-staleness flag are
     /// skipped). The returned outcomes are the preview (a created document's id
-    /// is the id the commit *would* have used; it does not exist afterwards).
+    /// is the id the commit *would* have used; it does not exist afterwards) and
+    /// their `token` fields are **zero** — a preview is never a chainable token
+    /// (C4b/L7).
     ///
     /// A refusal is the same [`BatchError`] the committed path returns, with
     /// `applied == false` (there is no post-commit stage to fail here).
@@ -7943,6 +8182,37 @@ impl RelateStore {
             return Err(BatchError::op(0, SpikeError::Relate(error)));
         }
 
+        // **M1 (C4b)** — snapshot every touched fact's `last_seq` **once**, at
+        // the pre-batch state, before the first op. A precondition is a
+        // statement about the state the caller saw, not about an intermediate
+        // row this same batch wrote. A fact created earlier in this batch has no
+        // pre-batch entry (and no row): a precondition naming it is a conflict.
+        let mut pre_batch_fact_seq: HashMap<(String, String), Option<u64>> = HashMap::new();
+        for (index, op) in ops.iter().enumerate() {
+            let (wiki_id, fact_key) = match op {
+                BatchOp::UpdateFact {
+                    wiki_id, fact_key, ..
+                }
+                | BatchOp::DeleteFact {
+                    wiki_id, fact_key, ..
+                } => (wiki_id, fact_key),
+                _ => continue,
+            };
+            let key = (wiki_id.0.clone(), fact_key.clone());
+            if pre_batch_fact_seq.contains_key(&key) {
+                continue;
+            }
+            match self.fact_last_seq_on(&mut c, wiki_id, fact_key) {
+                Ok(seq) => {
+                    pre_batch_fact_seq.insert(key, seq);
+                }
+                Err(error) => {
+                    let _ = c.rollback();
+                    return Err(BatchError::op(index, error));
+                }
+            }
+        }
+
         let mut outcomes: Vec<BatchOutcome> = Vec::with_capacity(ops.len());
         let mut effects: Vec<BatchPostEffect> = Vec::new();
         let mut provenance = BatchProvenance::default();
@@ -7957,6 +8227,7 @@ impl RelateStore {
                 index,
                 &mut next_seq,
                 &mut provenance,
+                &pre_batch_fact_seq,
                 &mut effects,
                 &mut touched_ontology,
             );
@@ -8002,7 +8273,14 @@ impl RelateStore {
         // every post-commit side effect below are skipped.
         if dry_run {
             let _ = c.rollback();
-            return Ok(outcomes);
+            // **C4b (L7)** — a preview is not a token: nothing committed, so
+            // every outcome's token is `0` (the wire's `dryRun` body carries no
+            // `commitTokens`/`cursor` at all).
+            let mut preview = outcomes;
+            for outcome in &mut preview {
+                outcome.token = 0;
+            }
+            return Ok(preview);
         }
 
         // The retention trim runs once, in the same transaction, after the last
@@ -8036,20 +8314,38 @@ impl RelateStore {
 
         // Derived/annotation side effects, in op order, after the one commit.
         // A failure here is reported with `applied == true`: the graph
-        // transaction already landed.
-        for (index, effect) in effects.into_iter().enumerate() {
+        // transaction already landed. **M4 (C4b):** the refusal names the
+        // **emitting op**, never this loop's flattened effect index (one op can
+        // contribute several effects).
+        let mut lexical_calls = 0usize;
+        for effect in effects {
+            let failed_op = effect.op();
             let result = match effect {
-                BatchPostEffect::Lexical { wiki, doc, pairs } => {
-                    self.engine.replace_lexical_doc(&wiki, &doc, &pairs)
+                BatchPostEffect::Lexical {
+                    wiki, doc, pairs, ..
+                } => {
+                    lexical_calls += 1;
+                    let fail_at = self
+                        .lexical_fail_at
+                        .load(std::sync::atomic::Ordering::Acquire);
+                    if fail_at != 0 && fail_at == lexical_calls {
+                        self.lexical_fail_at
+                            .store(0, std::sync::atomic::Ordering::Release);
+                        Err(SpikeError::Store(StoreError::ValidationError(
+                            "forced lexical side-effect failure".into(),
+                        )))
+                    } else {
+                        self.engine.replace_lexical_doc(&wiki, &doc, &pairs)
+                    }
                 }
-                BatchPostEffect::LexicalClear { doc } => {
+                BatchPostEffect::LexicalClear { doc, .. } => {
                     self.engine.replace_lexical_doc("", &doc, &[])
                 }
-                BatchPostEffect::Communities { locs } => self.mark_communities_stale(&locs),
+                BatchPostEffect::Communities { locs, .. } => self.mark_communities_stale(&locs),
             };
             if let Err(error) = result {
                 return Err(BatchError {
-                    failed_op: index,
+                    failed_op,
                     invariant: None,
                     applied: true,
                     error,
@@ -8070,6 +8366,7 @@ impl RelateStore {
         index: usize,
         next_seq: &mut u64,
         provenance: &mut BatchProvenance,
+        pre_batch_fact_seq: &HashMap<(String, String), Option<u64>>,
         effects: &mut Vec<BatchPostEffect>,
         touched_ontology: &mut bool,
     ) -> SpikeResult<(BatchResult, Option<ChangeReq>)> {
@@ -8137,6 +8434,7 @@ impl RelateStore {
                     tags.as_deref(),
                     Some(req.clone()),
                     true,
+                    true,
                 )?;
                 let doc_tags = doc.tags.join(" ");
                 let pairs = doc
@@ -8154,11 +8452,13 @@ impl RelateStore {
                     })
                     .collect();
                 effects.push(BatchPostEffect::Lexical {
+                    op: index,
                     wiki: doc.wiki_id.0.clone(),
                     doc: doc.document_id.0.clone(),
                     pairs,
                 });
                 effects.push(BatchPostEffect::Communities {
+                    op: index,
                     locs: doc
                         .graph
                         .nodes
@@ -8182,6 +8482,7 @@ impl RelateStore {
                 );
                 self.delete_document_tx(c, document_id, true, Some(req.clone()))?;
                 effects.push(BatchPostEffect::LexicalClear {
+                    op: index,
                     doc: document_id.0.clone(),
                 });
                 provenance.doc.insert(document_id.0.clone(), index);
@@ -8238,6 +8539,9 @@ impl RelateStore {
                         edge_ids: Vec::new(),
                     },
                 );
+                let snapshot = pre_batch_fact_seq
+                    .get(&(wiki_id.0.clone(), fact_key.clone()))
+                    .copied();
                 let (fact, _) = self.update_fact_tx(
                     c,
                     wiki_id,
@@ -8246,6 +8550,7 @@ impl RelateStore {
                     authorship,
                     Some(req.clone()),
                     *precondition,
+                    snapshot,
                 )?;
                 provenance
                     .fact
@@ -8266,8 +8571,17 @@ impl RelateStore {
                         edge_ids: Vec::new(),
                     },
                 );
-                let (fact, _) =
-                    self.delete_fact_tx(c, wiki_id, fact_key, Some(req.clone()), *precondition)?;
+                let snapshot = pre_batch_fact_seq
+                    .get(&(wiki_id.0.clone(), fact_key.clone()))
+                    .copied();
+                let (fact, _) = self.delete_fact_tx(
+                    c,
+                    wiki_id,
+                    fact_key,
+                    Some(req.clone()),
+                    *precondition,
+                    snapshot,
+                )?;
                 provenance
                     .fact
                     .insert((wiki_id.0.clone(), fact_key.clone()), index);
@@ -8350,11 +8664,13 @@ impl RelateStore {
                     .to_string(),
                 )];
                 effects.push(BatchPostEffect::Lexical {
+                    op: index,
                     wiki: wiki_id.0.clone(),
                     doc: attestation.document_id.0.clone(),
                     pairs,
                 });
                 effects.push(BatchPostEffect::Communities {
+                    op: index,
                     locs: vec![loc_key(&attestation.document_id, &attestation.node_id)],
                 });
                 provenance
@@ -12251,13 +12567,15 @@ fn fact_from_row(row: &[Value]) -> Fact {
     }
 }
 
-/// **C4** — the attestation document's marker tag. A fact coordinate is an
-/// attestation iff its document carries this tag and the node resolves there
-/// ([`RelateStore::attestations_at`]); the document itself is the record.
+/// **C4 / C4b (H1)** — the attestation document's marker tag. The tag is
+/// **cosmetic**: a coordinate is an attestation iff its document carries the
+/// approval's `attests_wiki`/`attests_fact` binding (written only by
+/// [`RelateStore::approve_fact_tx`]) and the node resolves there. A caller can
+/// create a document with this tag through the ordinary routes; it is inert.
 pub(crate) const ATTESTATION_TAG: &str = "attestation";
 
-/// **C4** — the second tag naming what the record is: an operator assertion by
-/// fiat, never a silently-healthy substitute for a real citation.
+/// **C4** — the second, cosmetic tag naming what the record is: an operator
+/// assertion by fiat, never a silently-healthy substitute for a real citation.
 pub(crate) const ATTESTATION_ASSERTION_TAG: &str = "operator-assertion";
 
 /// **C4** — the attestation content node's id inside its own document (unique
