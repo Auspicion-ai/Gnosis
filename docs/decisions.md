@@ -149,6 +149,8 @@ The Gnosis spec pins new decision rows when the relevant unit lands, e.g.
 RESULT-LEVEL-PROVENANCE, QUERY-AUDIT-LOG, GRAPH-MODE-WALK,
 REFERENCE-GRAPH-ADDITIVE-FIELDS, FANOUT-INTERLEAVE-MERGE.
 
+| **`GNOSIS-OWNS-ITS-CONTRACT` (2026-12-19, decision D3-6)** | 2026-12-19 | **`docs/specs/gnosis.md` is THIS REPO'S contract, not an externally owned copy.** The user's ruling: *"What upstream? This is the gnosis project."* A contract change is therefore made **directly** in `gnosis.md` through this repo's own proposal-review gate (the one that produced `commit-batched-writes-review.md` and `ontology-should-have-review.md`); there is no ask to, or wait on, another repository. **What this retires:** the "UPSTREAM ASK" vehicle used for the batch surface (`docs/specs/gnosis-batch-surface-ask.md` is marked retired-framing, its content kept as the material for a direct amendment), and the `pending.md` UPSTREAM row that treated the file as imported. **What it does not change:** the four design constraints (D1–D4) still bind — they are the suite's constitution, adopted here — and the contract still describes behaviour this repo must honour. |
+
 ## Gnosis-local decisions — the relate cutover (`U5a`, 2026-12-08)
 
 **LANDED / SUPERSEDING RECORDS for the decisions the cutover realized.** The

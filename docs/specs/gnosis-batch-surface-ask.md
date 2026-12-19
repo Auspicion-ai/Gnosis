@@ -1,11 +1,25 @@
 # Upstream ask — the canonical contract has no batched-writes surface
 
-- **Status:** **UPSTREAM ASK / PROPOSAL — NOT A CONTRACT CHANGE IN THIS REPO.**
-  Filed 2026-12-19 by unit **C6** of `feat/batched-writes`. This document does
-  **not** edit `docs/specs/gnosis.md`; that file is the **copied canonical
-  contract** of the Auspicion Suite (its authority is
+- **Status:** **RETIRED FRAMING (2026-12-19, decision D3-6) — kept as a dated
+  record.** The user's ruling: *"What upstream? This is the gnosis project."*
+  `docs/specs/gnosis.md` is **this repo's contract**, not an externally owned
+  copy, so there is nothing to ask and no external owner to wait on. The
+  batched-writes clauses should be amended **directly** in `gnosis.md` under the
+  same proposal-review path this repo uses (the gate that produced
+  `docs/specs/commit-batched-writes-review.md` and
+  `docs/specs/ontology-should-have-review.md`). This file's **content** — the
+  clause set a canonical amendment would need — remains accurate and is the
+  material for that direct amendment; only the *vehicle* (an ask to another
+  repository) is withdrawn. The `ONTOLOGY-SHOULD-HAVE` proposal records the same
+  ruling (`docs/specs/ontology-should-have-review.md` §9.0 D3-6) and amends
+  `gnosis.md` when that unit lands.
+- **Status (original, 2026-12-19, unit `C6` of `feat/batched-writes`):** UPSTREAM
+  ASK / PROPOSAL — NOT A CONTRACT CHANGE IN THIS REPO. This document does
+  **not** edit `docs/specs/gnosis.md`; under the framing since retired above,
+  that file was treated as the **copied canonical contract** of the Auspicion
+  Suite (its authority
   `../Auspicion Suite/docs/specs/gnosis.md`, per `docs/pending.md`'s UPSTREAM
-  table). A change to it is the suite's decision, not this repo's.
+  table). A change to it was treated as the suite's decision, not this repo's.
 - **What this ask requests:** an **additive** canonical amendment that makes the
   landed batched-writes surface (and the fiat approval) part of the behavior
   contract the suite and the shell can derive from — without weakening any
