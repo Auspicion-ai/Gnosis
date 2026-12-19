@@ -223,6 +223,33 @@ grounding. No field of the attestation block or the fact read claims
 completeness, and no `must`/`should` vocabulary or `incomplete` flag is
 implemented.
 
+**`ONTOLOGY-SHOULD-HAVE` is now SPECIFIED, not merely a future note.** The
+gate-1 proposal `docs/specs/ontology-should-have-review.md` (branch
+`docs/should-have-proposal`, loop **EMPTY**, decisions D3-1…D3-10 closed) fixes
+the shape: wiki-scoped consumer-authored rules (three kinds), per-node waivers
+as the §4.2.8 manual form, a derived incomplete-node view ranked by
+interconnectedness, and the invariant **a fiat approval does not satisfy a
+`should have`** (set-valued over every attestation bound to the fact). No code
+is authorized yet: the first unit is awaiting the user's go-ahead. Census the
+unit must move: route rows 34 → 41, paths 30 → 35, registrations 31 → 36 (or
+38), AUTH 33 → 40; `ENGINE_ENDPOINTS` 11, §11 24, `StoreError` 24, kinds 21,
+`BATCH_METHODS` 8, constraints 7, `registrySchemaVersion` 3 unmoved.
+
+**Future config — score-on-write (`ONTOLOGY-SHOULD-HAVE-SCORE-INDEX`).** v1
+evaluates and ranks the **whole candidate set on every request** (read-side);
+the user's ruling is *read-side for now*, with the write-side index as a
+**possible future config depending on production state and benchmarks**. The
+alternative maintains four integer counters plus a sort key per subject and an
+index ordered by `(score, subject)`, so a page is a range read — behind the
+**same wire contract** (no clause, route, response or code changes). Its cost is
+**not arithmetic but coupling**: every mutation path must update it (edge
+create, archive/fact-staleness state flips, citation rewrite, fact delete/merge,
+document delete/update, node delete, ontology property writes, rule
+declare/retire, waivers, every batch op), and a missed path is a silent wrong
+ranking. Adoption gate: SH-47's measured number exceeding an interactive budget
+the bench states, **plus** a differential property test (incremental vs full
+recompute) and a rebuild/verify path. The analysis is §4.9 of the review.
+
 ## UPSTREAM (imported constraints)
 
 | Constraint | Source | What Gnosis does |

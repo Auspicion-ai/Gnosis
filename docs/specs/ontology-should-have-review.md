@@ -4,10 +4,12 @@
   Not a contract change and not an implementation unit. Nothing here is authorized;
   no `src/`, `tests/` or other doc was touched. The validity ∥ critique loop is
   **EMPTY**, every finding from all four passes is disposed (§11), and **every
-  decision is closed (D3-1…D3-9)** — **the only remaining human action is the
+  decision is closed (D3-1…D3-10)** — **the only remaining human action is the
   go-ahead for the first code unit.**
 - **Revision 4 → 5:** **the last six user decisions** — D3-4/D3-5/D3-6 (§0.4) and,
-  in the closing edit, **D3-7/D3-8/D3-9 decided as recommended** (§0.5) — plus the
+  in the closing edits, **D3-7/D3-8/D3-9 decided as recommended** (§0.5) and
+  **D3-10** (§0.6, the read-side-now/write-side-future-config ruling with its analysis
+  in §4.9) — plus the
   three cosmetic residuals from the confirmation pass (SH-47 joined to its table;
   §5.6's `integrity` object; §12's L-4 pointer). **The earlier upstream-ask framing —
   used for the batch surface — is RETIRED for this feature by D3-6:**
@@ -50,8 +52,10 @@
 
 ## 0. What changed
 
-**§0.1–§0.2 are the Revision-3 record** (the user's three decisions and N-1…N-18);
-**§0.3 is this pass** (N-19…N-27).
+**§0.1–§0.2** are the Revision-3 record (the user's three decisions and N-1…N-18);
+**§0.3** is Revision 4 (N-19…N-27); **§0.4** is Revision 5 (D3-4…D3-6 and the three
+cosmetics); **§0.5** is the closing edit (D3-7…D3-9); **§0.6** is the final decision
+(D3-10).
 
 ### 0.1 The user's decisions → the clauses they changed
 
@@ -123,6 +127,12 @@ remedy.
 | **D3-7** — **rules-per-wiki cap = 32 live** | The cap is decided; retired rows do not occupy a slot, and an over-cap declare is 400 naming the cap and the active count. No clause behaviour changed — SH-30 already encoded exactly this. | **§9.0** (D3-7), **§9.1** (item removed), **§11** |
 | **D3-8** — **built-in tokens for two kinds only** | `Content`/`Fact`/`Reference` are addressable for `grounded_by`/`reference_state`; never for `required_property`; `Community` refused; the enumerate-or-400 rule governs every token. No clause behaviour changed — SH-3/SH-12/SH-44 already encoded it. | **§9.0** (D3-8), **§9.1** (item removed), **§11** |
 | **D3-9** — **`citingFilter` is `documentTag` only; `citingNodeType` deferred** | The one behaviour change of this edit: a `citingFilter` carrying `citingNodeType` is now **400 naming it as deferred** instead of an accepted (unimplemented) half. | **SH-13** (params), **SH-15** (documentTag only + the deferral + the one-line reason), **§4.2** (params block + bullet), cell (16), **O-7**, **§9.0** (D3-9), **§9.1**, **§11** |
+
+### 0.6 The final decision — D3-10
+
+| Decision | Effect | Clauses / sections changed |
+| --- | --- | --- |
+| **D3-10** — **evaluate on read now; score-on-write is a future config, not a rewrite** | The strategy is decided and its analysis recorded: v1 stays read-side (SH-31/SH-32/SH-47 unchanged); a write-maintained `(score, subject)` index is specified in **§4.9** as a future config behind the same wire contract, with the mutation cost table, the real costs (coupling/drift, write amplification, batch interaction, memory, boot rebuild), the read-side cost it replaces, and the adoption gate. **No clause changed; no census change.** | **§4.9** (NEW subsection), **§9.0** (D3-10), **§9.1**, **§11** |
 
 ## 1. Problem
 
@@ -431,6 +441,71 @@ census — too large a contract move for a per-wiki authored record. Instead:
   store written outside the engine" were both false once SH-43 wrote a second row
   by design, and the winner rule would have picked the **retired** older row and
   left the live waiver inert.
+
+### 4.9 The score's evaluation strategy (read-side now, write-side as a future config)
+
+**D3-10 (decided 2026-12-19): evaluate on read now; score-on-write is a future
+config, not a rewrite.** The user's ruling: *"Run with read-side for now, mark
+write-side as a possible future config depending on production state and
+benchmarks."* This subsection carries the analysis so that future decision has its
+basis on the page. **No clause changes:** SH-31/SH-32/SH-47 stay exactly as written.
+
+**v1 is read-side**, as SH-31/SH-32/SH-47 already specify: the whole candidate set is
+enumerated, scored and ranked **per request**, with bounded batched reads and no
+per-candidate calls; SH-47's bench is what produces the number that would trigger a
+change.
+
+**The future config is score-on-write:** four integer counters per subject (`C`, `R`,
+`P`, `M`, in quarter-units), a sort key `(score, subject)`, maintained on mutation and
+backed by an index ordered by that key so a page is a **range read**. It sits **behind
+the same wire contract** — no clause, route, response shape or code changes; only the
+evaluation strategy changes.
+
+| Mutation | Arithmetic |
+| --- | --- |
+| edge create/delete | O(1) per endpoint |
+| community membership | O(1) |
+| fact citation rewrite | O(Δ distinct documents) |
+| document delete | O(citations + edges in that document) |
+| rewrite staling inbound edges | O(inbound edges) — but the propagation loop **already** issues one relate write per edge, so a counter update piggybacks nearly free |
+| rule declare/retire | O(subjects of the type × rules) — rare |
+| waiver | O(1) |
+| aggregates | O(1) maintained |
+
+**Where the real cost is** — not the arithmetic:
+
+1. **Write-path coupling and silent drift.** Every mutation path must update the
+   counters: edge create, edge state flips (archive, fact staleness,
+   `set_reference_state`), citation rewrite, fact delete/merge, document
+   delete/update, node delete, ontology property writes, rule declare/retire,
+   waivers, and **every batch op**.
+2. **Write amplification if persisted in the graph** — **rejected:** the score is a
+   derived index (`gnosis.md` §4.2.7.2), so it belongs in memory and is rebuilt on
+   open, never written as graph data.
+3. **Batch interaction:** an in-transaction undo log versus post-commit application
+   from the effects list, with rebuild-on-open covering a crash.
+4. **Memory:** ≈100 B per candidate subject — ~1 MB at 10 k, ~10 MB at 100 k,
+   ~100 MB at 1 M.
+5. **A boot rebuild pass**, O(V + E), paid on every open — including in tests.
+
+**The read-side cost it would replace:** per request O(N·k + E) plus a sort, with the
+bulk accessor materialising and sorting the wiki's whole edge set per page. ER-01's
+measured **1.760 s at 10 k** was **one flat containment predicate**, so this view needs
+its own number (SH-47).
+
+**The gate for adopting the future config** (a condition, not a promise):
+
+- SH-47's measured number exceeding an interactive budget **that the bench states**;
+  **plus**
+- a **differential property test** (incremental versus full recompute across random op
+  sequences) and a **rebuild/verify path**.
+
+Without those two, the incremental index **must not land**: a missed mutation path is a
+**silent wrong ranking**, not an error.
+
+**What this does not change:** SH-31/SH-32/SH-47 stay exactly as written; the census
+is unchanged; `score` and the response shape are **identical** under either strategy,
+so a consumer cannot tell which one is running.
 
 ## 5. Wire surface
 
@@ -894,6 +969,7 @@ places disappeared.
 | **D3-7** | **Rules-per-wiki cap = 32 live** (decided 2026-12-19). Retired rows do not occupy a slot; a declare beyond the cap is **400 `validation_error`** naming the cap and the active count (SH-30, §5.3 `counts.cap`). | The cap bounds the per-candidate rule work and the list body; 32 covers ten typed families × three kinds. *Rejected:* **16** (refuses a legitimately rich wiki at 30), **64** (doubles worst-case work for a case nobody has), **no cap** (removes the only bound on the list body and the per-candidate checks). |
 | **D3-8** | **Built-in tokens are addressable for two kinds only** (decided 2026-12-19): `Content`/`Fact`/`Reference` are allowed for `grounded_by` and `reference_state`; **never** for `required_property` (custom node types only, SH-12); **`Community` stays refused** (SH-3) because a declared community is a `:Community` row with no `(documentId,nodeId)` identity and no `list_wiki_nodes` enumeration. The **enumerate-or-400** rule (SH-3/SH-44) governs every token. | A wiki whose content nodes are untyped can still be constrained; a built-in kind has fixed fields and no declared properties, so a soft property requirement on it would have no domain. *Rejected:* **custom-types-only** (the untyped wiki cannot be constrained at all), **allowing `Community`** (silently inert — the N-2 defect). |
 | **D3-9** | **`citingFilter` is `documentTag` only in v1** (decided 2026-12-19); **`citingNodeType` is deferred** as a future param under the same rule kind — a declare carrying it is **400 naming it as deferred**, never silently ignored (SH-15, §4.2). | The tag filter covers the user's example ("cited by 10 **decision** documents"). *Rejected:* **`citingNodeType` in v1** — it needs a per-citing-node ontology lookup for every cited document, which the v1 read does not batch; *deferred, not dropped*, so it returns when that lookup is landed and measured. |
+| **D3-10** | **Evaluate on read now; score-on-write is a future config, not a rewrite** (decided 2026-12-19). v1 keeps the **read-side** evaluation exactly as SH-31/SH-32/SH-47 specify; a write-maintained `(score, subject)` index is specified in **§4.9** as a **future config behind the same wire contract** — no clause, route, response shape or code change, only the evaluation strategy. | The read side is correct and already specified; the incremental index is worth its coupling only once SH-47's measured number exceeds an interactive budget. *Rejected as v1:* score-on-write — write-path coupling and silent drift across every mutation path (batch ops included), a boot rebuild on every open, and memory (≈100 MB at 1 M subjects) for a ranking nobody has yet measured as too slow. *Adoption gate (a condition, not a promise):* a measured overrun **plus** a differential property test (incremental vs full) and a rebuild/verify path (§4.9). |
 
 ### 9.1 Open decisions — **none**
 
@@ -902,7 +978,8 @@ decided **as recommended** on 2026-12-19 and are recorded in §9.0 as **D3-7**
 (rules-per-wiki cap = 32 live), **D3-8** (built-in `Content`/`Fact`/`Reference`
 allowed for `grounded_by`/`reference_state`, never `required_property`; `Community`
 refused) and **D3-9** (`citingFilter` is `documentTag` only; `citingNodeType`
-deferred). With D3-1…D3-6 already closed, **the decision list is empty** and every
+deferred); **D3-10** (evaluate on read now; score-on-write is a future config, §4.9)
+was decided last. With D3-1…D3-6 already closed, **the decision list is empty** and every
 alternative is kept as a **rejected option** with its cost beside the decision
 (§9.0). **The only remaining human action is the go-ahead for the first code
 unit.**
@@ -975,15 +1052,17 @@ partly as a concession, O-12, O-13, O-14); 3 resolved by a user decision (O-2 by
 (O-4's relevance lever, O-7's `citingFilter`, O-8's cap) — no objection remains
 open as a decision.
 
-**All nine decisions are closed and recorded in §9.0 (D3-1…D3-9):** the engine owns
+**All ten decisions are closed and recorded in §9.0 (D3-1…D3-10):** the engine owns
 the rules and the view (D3-1); paginate, do not refuse, with aggregates (D3-2);
 waivers in v1 (D3-3); the extended score **active** (D3-4); the two lists share the
 view's `limit`/`offset` (D3-5); **no upstream ask** — `gnosis.md` is amended
 directly in this repo when the unit lands (D3-6); the **rules-per-wiki cap is 32
 live** (D3-7); the built-in `Content`/`Fact`/`Reference` tokens are addressable for
 `grounded_by`/`reference_state` and never for `required_property`, with `Community`
-refused (D3-8); and `citingFilter` is **`documentTag` only**, with `citingNodeType`
-deferred (D3-9). **§9.1 is empty** — no decision is outstanding.
+refused (D3-8); `citingFilter` is **`documentTag` only**, with `citingNodeType`
+deferred (D3-9); and the score is **evaluated on read**, with score-on-write recorded
+in §4.9 as a future config gated on a measurement (D3-10). **§9.1 is empty** — no
+decision is outstanding.
 
 **The two standing weaknesses are D3-2's per-request full evaluation (now a
 normative deliverable, SH-47, extended to four terms by D3-4) and the
@@ -994,6 +1073,10 @@ questions.
 **THE PROPOSAL IS COMPLETE AND CLOSED.** The review loop is **EMPTY**, every finding
 is disposed, every decision is closed, and §9.1 is empty. Nothing in §3 is in force
 until the unit is authorized; every clause remains a proposal in that sense.
+
+**Follow-on item for the tracker (not this record):** when the unit lands, the
+score-on-write config (§4.9, D3-10) is recorded as a future-features item with the
+adoption gate stated there; it is a **strategy** decision, so it changes no clause.
 
 **What remains — one action, and it is not a decision:**
 
