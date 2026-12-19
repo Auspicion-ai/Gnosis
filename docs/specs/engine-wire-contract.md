@@ -2471,7 +2471,9 @@ Census unmoved: allowlist **8**, route **34**, router **31**, paths **30**, AUTH
 **33**, `ENGINE_ENDPOINTS` **11**, code table **24**, `StoreError` **24**,
 kinds **21**.
 
-**C6 (2026-12-19) — the close-out; no clause moved.** The standalone consumer
+**C6 (2026-12-19) — the close-out; no clause moved.** **MERGED:** the stack went
+into `main` in PR **#14** (merge commit `c25b51a`; branch tip `bfeada7`), and
+with it the Rule A pin in clause 6. The standalone consumer
 guide is **`docs/consumer-batch-guide.md`** (the shell-facing companion to this
 appendix); the canonical-contract ask is
 **`docs/specs/gnosis-batch-surface-ask.md`** (this repo's copied `gnosis.md` is

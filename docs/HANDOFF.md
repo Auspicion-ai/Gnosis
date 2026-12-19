@@ -535,8 +535,8 @@ canonical-contract documentation reconcile only.
 ## Consumer notice — the batched-writes surface and its guide (filed 2026-12-19, unit `C6`)
 
 **OUTBOUND to the Astrographer shell (a consumer notice, not an engine defect).**
-The engine now serves `POST /batch` (route 34; C1–C6 landed on
-`feat/batched-writes`, `main` untouched, nothing pushed). The shell-facing
+The engine now serves `POST /batch` (route 34; C1–C6 **landed and merged into
+`main`** — PR #14, merge commit `c25b51a`, branch tip `bfeada7`). The shell-facing
 contract is **`docs/consumer-batch-guide.md`** (the standalone companion to
 `engine-wire-contract.md` §14.10): the F2 envelope; the **eight** operations
 and their per-op token meanings (`"0"` for the row-less
