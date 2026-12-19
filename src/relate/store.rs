@@ -13080,6 +13080,14 @@ const SHOULD_RULE_RETIRE: &str =
      SET r.retired_at = $at, r.retired_by_caller = $caller, \
          r.retired_by_source = $src, r.retired_by_authority = $auth";
 
+// §5.6's list order (errata E2-5): **newest-first by `created_at`**, with a
+// `created_at` tie broken by **`retired_at` DESC (NULL — the live row — first)**
+// and then by the row's identity (`rule_key`, `subject_kind`, `subject_*`). The
+// `retired_at DESC` term is what keeps the retire→re-declare pair deterministic
+// on a tie: without it the live row and its tombstone sort arbitrarily, and the
+// blind `sh43` cell's "the live row leads" would be a coin flip. `relate`'s
+// `order_by_cmp` ranks `Null` last (`Value::order_type_rank`), so DESC puts it
+// first, which is exactly the live row.
 const SHOULD_WAIVER_ROWS_QUERY: &str = "MATCH (w:ShouldWaiver {wiki_id: $wiki}) RETURN \
      w.rule_key AS rule_key, w.subject_kind AS subject_kind, \
      w.subject_wiki_id AS subject_wiki_id, w.subject_document_id AS subject_document_id, \
@@ -13089,7 +13097,7 @@ const SHOULD_WAIVER_ROWS_QUERY: &str = "MATCH (w:ShouldWaiver {wiki_id: $wiki}) 
      w.created_at AS created_at, w.retired_at AS retired_at, \
      w.retired_by_caller AS rb_caller, w.retired_by_source AS rb_source, \
      w.retired_by_authority AS rb_authority, w.content_hash AS content_hash \
-     ORDER BY w.created_at DESC, w.rule_key, w.subject_kind, \
+     ORDER BY w.created_at DESC, w.retired_at DESC, w.rule_key, w.subject_kind, \
               w.subject_document_id, w.subject_node_id, w.subject_fact_key";
 
 const SHOULD_WAIVER_ROWS_BY_RULE_QUERY: &str =
@@ -13102,7 +13110,7 @@ const SHOULD_WAIVER_ROWS_BY_RULE_QUERY: &str =
      w.created_at AS created_at, w.retired_at AS retired_at, \
      w.retired_by_caller AS rb_caller, w.retired_by_source AS rb_source, \
      w.retired_by_authority AS rb_authority, w.content_hash AS content_hash \
-     ORDER BY w.created_at DESC, w.rule_key, w.subject_kind, \
+     ORDER BY w.created_at DESC, w.retired_at DESC, w.rule_key, w.subject_kind, \
               w.subject_document_id, w.subject_node_id, w.subject_fact_key";
 
 const SHOULD_WAIVER_NODE_IDENTITY_QUERY: &str =
