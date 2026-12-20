@@ -35,6 +35,40 @@ talks to it over IPC/HTTP. A future engine swap is isolated to this seam.
   implementation guide is **`docs/consumer-batch-guide.md`**; the approval
   authority stays shell-side (the engine records).
 
+## Soft requirements (`should have`)
+
+Landed 2026-12-19 (`ONTOLOGY-SHOULD-HAVE` units 1–2) on top of the batch surface.
+A wiki may declare **soft** requirements — `should`, never `must` — over typed
+nodes and facts, and read a derived, globally ranked list of the subjects that
+fall short (`docs/specs/gnosis.md` §4.9).
+
+- **Routes (wire rows 35–41):** the six record routes — `POST|GET
+  /wikis/:id/rules`, `POST /wikis/:id/rules/:rule_key/retire`, `POST|GET
+  /wikis/:id/waivers`, `POST /wikis/:id/waivers/retire` — and the view,
+  `GET /wikis/:id/incomplete` (`docs/specs/engine-wire-contract.md` §14.11,
+  §14.11.1).
+- **The invariant the shell must honour:** a `should` **never** refuses, delays
+  or annotates a write, never enters the batch post-state validator, and is
+  never an invalid state. Incompleteness is a **derived observation on a read**,
+  ordered by an interconnectedness score (`C + 0.5·R + 0.5·P + 0.25·M`, quarter
+  units, non-citation terms capped at `C`). Render it as **advisory**: an
+  incomplete subject is not an error, and a fiat approval does **not** clear it.
+- **The waiver model:** the per-subject manual declaration of the computed
+  result (§4.2.8) — identity `(wiki, ruleKey, subject)`, authored
+  (`caller` + `authorship`), justified (`reason`), auditable (the list),
+  tombstone-retirable and re-declarable. It moves a subject from `total` to
+  `waived`; a waiver on a satisfied subject counts nothing; `approveFact` can
+  never produce one.
+- **The measured cost:** the view evaluates the whole candidate set per request
+  (no cap, no cursor) — **median 85.5 ms**, and 91.7 / 99.0 / 92.7 ms on three
+  re-runs, at **500 candidates / 50 live waivers** on the target box
+  (≈0.17–0.20 ms per candidate; SH-47). Budget the call; it grows with the
+  candidate set, never with `limit`.
+- **Guide:** `docs/consumer-should-have-guide.md` — the model in one screen, the
+  six routes with request/response examples, the item and aggregate shapes, the
+  score as the UI must explain it, the fiat worked example, the two worked
+  sequences, the shell checklist and the open items.
+
 ## Value
 
 The shell gains the full engine work-package (document store, knowledge graph,
