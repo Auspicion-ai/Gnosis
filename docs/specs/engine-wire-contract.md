@@ -2607,8 +2607,8 @@ unit 2 owns the read that observes it.
 
 **Authority.** `docs/specs/ontology-should-have-review.md` §4.3–§4.5, §5.5,
 clauses **SH-8–SH-10, SH-13, SH-14, SH-16–SH-29, SH-31, SH-32, SH-41, SH-46,
-SH-47**, decisions D3-1…D3-10 and errata **E1**, **E2**, **E3 (§15)** and
-**E4 (§16)**.
+SH-47**, decisions D3-1…D3-10 and errata **E1**, **E2**, **E3 (§15)**,
+**E4 (§16)** and **E5 (§17)**.
 **Additive only:** one route row (**41**), no §11 code, no `StoreError` variant,
 no `/changes` `kind`, no `ENGINE_ENDPOINTS` row and no batch method.
 
@@ -2648,8 +2648,11 @@ one exemption; the view is a new plain-JSON read, so the AUTH class sums
 (`tests/should_have_view_bench.rs`, `#[ignore]`d) seeds **500** `Claim`
 candidates with all four score terms live and **50** live waivers (450 incomplete
 after suppression) and times **10** `limit=20` requests over one unchanged store
-on an **AMD Ryzen 5 4500U**: see the tracker's DONE row for the numbers this
-box produced. The evaluation walks the whole candidate set per request — the
+on an **AMD Ryzen 5 4500U**: **median 85.5 ms** at landing and **median 91.7 /
+99.0 / 92.7 ms** over three post-U2b re-runs (min 83.5–95.3, max 95.0–137.3) —
+i.e. ≈0.17–0.20 ms per candidate-evaluation, with the run-to-run spread wider
+than the deltas. The numbers are recorded in the tracker's DONE row. The
+evaluation walks the whole candidate set per request — the
 accepted price of D3-2's complete, globally ranked view — so the per-request cost
 grows with the candidate set, never with `limit`.
 

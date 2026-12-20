@@ -574,6 +574,15 @@ copy is re-landed. Whether to make the minimal additive edit to the local copy
 now is the user's decision (the ask's §5). **No engine route, op, code, kind or
 single-write byte moves with the ask.**
 
+***(SUPERSEDED VEHICLE, 2026-12-19 — decision `GNOSIS-OWNS-ITS-CONTRACT`
+(D3-6), recorded in `docs/decisions.md` and `docs/pending.md`'s UPSTREAM table:
+`docs/specs/gnosis.md` is **this repo's own contract**, so the paragraph above is
+the dated record of the retired ask, not an in-force prohibition. A contract
+change is made **directly** in `docs/specs/gnosis.md` through this repo's own
+proposal-review gate; the should-have unit-2 close-out did exactly that, adding
+§4.9. The batch surface's drafted number (§4.7) stays reserved for its own direct
+amendment; §4.8 is likewise left free.***
+
 ## Consumer notice — the should-have rule/waiver records (unit 1, filed 2026-12-19, `ONTOLOGY-SHOULD-HAVE`)
 
 **What landed.** Six record routes, appended after the batch row as **rows
@@ -587,15 +596,83 @@ tombstone history. The wire/consumer contract is
 `docs/specs/engine-wire-contract.md` **§14.11**; the authority is
 `docs/specs/ontology-should-have-review.md` §3–§5 with errata E1/E2. The
 record writes emit **no `/changes` row** and the closed 21-token kind set is
-untouched. **No evaluation is served** — see below.
+untouched. The evaluation is unit 2, below.
 
-**What is next — unit 2 (NOT started).** `GET /wikis/:id/incomplete` (row 41):
+**What is next — unit 2** ***(landed 2026-12-19 — the notice below is the U1
+pass's dated record)***. `GET /wikis/:id/incomplete` (row 41):
 the three predicates, the interconnectedness score, the full ranking, the
 paging and aggregates (`total`/`candidates`/`waived`/`byType`), suppression and
 the cost bench. Its clause set is review §13.1's 24 clauses (SH-8–SH-10, SH-13,
 SH-14, SH-16–SH-29, SH-31, SH-32, SH-41, SH-46, SH-47). A `should` violation
 cannot refuse, delay, downgrade or annotate any write, and no unit-1 surface
 observes it.
+
+## Consumer notice — the incomplete view (unit 2, filed 2026-12-19, `ONTOLOGY-SHOULD-HAVE`)
+
+**What landed.** `GET /wikis/:id/incomplete` — **row 41**, plain JSON, no
+envelope and **no cursor**. Query params: `order` (the closed one-value set,
+`interconnectedness`, the default), `limit` (1..=100, default 20), `offset` (≥ 0,
+default 0; past the end is a **200** with `items: []`), `type` (node arm only,
+**implies** `subjectKind=node`; an unknown/typo'd type is **400 naming it**) and
+`subjectKind` (`node`|`fact`). A stray unknown param — `cursor` included — is
+ignored. Refusals are **top-level** `{code, message}` (`validation_error`;
+`wiki_not_found` for an unknown wiki).
+
+**The route's aggregates and shape.** Every response carries the aggregates over
+the **whole** filtered evaluation, not the page: `candidates` (subjects
+evaluated), `total` (incomplete after waiver suppression), `waived` (subjects
+that would be incomplete but for a live waiver), `byType` (over the incomplete
+node subjects; **`{}`** when there are none — never `null`, never a zero key) and
+`bySubjectKind` (`{node, fact}`, both keys always present). `items[]` is exactly
+`{subject, type, typeResolvable, score, components, violations}`; `components` is
+exactly the four **capped** terms and `score` is exactly their weighted sum
+(`C + 0.5·R + 0.5·P + 0.25·M`, `R`/`P`/`M` capped at `C`, `C = 0 ⇒ 0.0`). Order is
+`score` descending, then the field-wise tuple `(subjectKind, documentId, nodeId,
+factKey)` ascending. `watermark` is the **change-feed cursor at evaluation
+start** — a snapshot token, not a paging cursor — and it does **not** move on a
+rule/waiver write (a record write emits no `/changes` row), so re-read after a
+record write and still re-page from offset 0. A concurrent write during a read is
+not excluded (RR-2); a changed watermark means "restart at offset 0".
+
+**The fiat invariant, including the home node.** An `approveFact` attestation
+clears the hard block only and contributes **zero** grounding credit and zero
+interconnectedness — to the fact **and to the home node that hosts it**. The
+exclusion is **set-valued** over every document whose stored
+`(attests_wiki, attests_fact)` equals the subject's `(wikiId, factKey)`; a caller
+-authored `attestation` tag is inert. So an approved fact does not leave the
+incomplete set and does not make its host node complete. (`approveFact` refuses a
+**still-resolving** coordinate — a 400 — so a fixture invalidates the coordinate
+and approves in one batch.)
+
+**The waiver model.** A waiver is the §4.2.8 manual acceptance for one subject,
+identity-addressed `(wikiId, ruleKey, subjectKey)`: at most one live row, a
+readable tombstone history, re-establishable after retirement, no cap (paged
+≤ 100/page), and never producible by an approval. A live waiver matching
+`(ruleKey, subject)` removes that violation; if **every** violation is waived the
+subject leaves `total` and is counted in `waived`; a waiver on a satisfied subject
+is accepted, inert, and counts nothing. A retired rule or waiver takes effect on
+the next read — no invalidation op, no rebuild.
+
+**Authority and shape.** Authority is `docs/specs/ontology-should-have-review.md`
+§3–§5 with **errata E1–E5** (§13–§17); the wire/consumer contract is
+`docs/specs/engine-wire-contract.md` **§14.11.1**; the behaviour is stated in the
+canonical contract `docs/specs/gnosis.md` **§4.9**. Census: route **41**, paths
+**35**, live router **36**, AUTH non-exempt **40**; `ENGINE_ENDPOINTS` 11, §11
+code table 24, `StoreError` 24, `/changes` kinds 21, `BATCH_METHODS` 8,
+`INIT_CONSTRAINTS` 7 and `registrySchemaVersion` 3 **unmoved** by the view.
+
+**Six recorded defects (`docs/defects.md`).** From unit 1: **`SHOULD-P1`** (two
+`commitToken` value spaces), **`SHOULD-P2`** (the record writes' `ontology_lock`
+coupling with `apply_batch`), **`SHOULD-P3`** (`params` persisted as serialised
+JSON text, so no store query can filter on it). From unit 2: **`SHOULD-P4`** —
+the fiat node-arm credit (a real bug, **FIXED** in U2b, cell-pinned); the
+arm-type map bug (**also fixed** in U2b; E4-2); **`SHOULD-P5`** — harness debt,
+**partly fixed** (the `/changes` reader's idle-gap truncation and one spawn
+helper; the same idiom remains in the other spawned-binary harnesses);
+**`SHOULD-P6`** — the read census (four whole-wiki statements plus one deduped
+instance read per declared type, and `should_instances_on` still scanning
+**store-wide** annotations of a type), recorded as SH-47's next-measurement
+input.
 
 **Three recorded defects (package findings, not fixed here — `docs/defects.md`).**
 **`SHOULD-P1`** — a rule/waiver write's `commitToken` is the relate commit

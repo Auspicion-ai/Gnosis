@@ -905,6 +905,98 @@ at Gnosis:
 This is a deliberate boundary: Gnosis is a headless engine; all human/agent
 interaction is mediated by the Astrographer shell.
 
+### 4.9 Soft requirements (`should have`) — rules, waivers and the incomplete view
+
+*(Additive section, added 2026-12-19 under decision `GNOSIS-OWNS-ITS-CONTRACT`
+(§4.7 and §4.8 are left free — §4.7 was the batched-writes amendment's drafted
+number — so no existing section number moves). It states behaviour already landed
+and specified by `docs/specs/ontology-should-have-review.md` §3–§5 with errata
+E1–E5; it adds no route and weakens no existing clause. Where an older clause
+reads as if it covered this ground, the reconciliation sentence is in §4.9.7
+rather than an edit to that clause.)*
+
+**4.9.1 Hard versus soft.** A **hard** requirement is enforced **at write
+time** — the store's constraints, the fact home/citation rule, the reference
+integrity and publish gates — and **may refuse a write**. A **soft** (`should`)
+requirement **never** does: no single-write route, batch or post-state validator
+may refuse, delay, downgrade or annotate a write because of one, no waiver is
+consulted on any write, and `dryRun` never reports one as a blocker. A `should`
+violation is therefore a **derived observation on a read**, never an invalid
+state and never a persisted flag. The two vocabularies are not conflated: the
+same property may be a hard `required:true` **and** a soft `required_property`,
+with the hard declaration governing writes and the soft rule governing the read,
+reported independently.
+
+**4.9.2 Rules are wiki-scoped, consumer-authored records.** A rule is a
+first-class record scoped to exactly one wiki, identified by `(wikiId, ruleKey)`.
+There is **no** global should-have registry, no cross-wiki rule and no policy
+engine: the engine records what a consumer declares and evaluates it; it never
+arbitrates who may declare one — authorization is the transport's (the Bearer
+token, `docs/specs/engine-wire-contract.md` §14.11). In v1 the kind set is closed
+at three —
+`required_property`, `grounded_by`, `reference_state` — and `severity` has
+exactly one admissible value, `should`. A wiki holds at most **32 live** rules; a
+rule key is **terminal** once retired (retire is a tombstone, never a delete);
+and a rule write emits **no** `/changes` row and advances no cursor.
+
+**4.9.3 Manual override is the pinned form.** §4.2.8's principle — every graph
+operation has an explicit manual declaration of the result — applies here in two
+places, and both are authoritative over the automatic evaluation: the **rule
+lifecycle** (declare/retire: manual declaration of *what the requirement is*) and
+the **per-subject waiver** (manual declaration of *the computed result for one
+subject*). A waiver says "this requirement is accepted as unmet here"; it is
+identity-addressed, justified, authored and audited, has at most one live row per
+identity with a readable tombstone history, and is **never** producible by an
+approval. Neither form can be overwritten by the automatic pass.
+
+**4.9.4 The incomplete set is derived on read.** Incompleteness is computed per
+request: a subject is incomplete iff at least one **live** rule applies to it, is
+violated by it, and is not waived for it. It is **never authored** and **never
+cached as truth** — no stored flag, index or summary is authoritative, and a
+retired rule or waiver takes effect on the next read with no invalidation op and
+no rebuild. The set is **complete and globally ranked on every request** (no cap,
+no truncation, no refusal), ordered by a pinned **interconnectedness** score:
+`C + 0.5·R + 0.5·P + 0.25·M` in integer quarter-units, where `C` is the distinct
+**citing** documents (the subject's own document excluded), `R` the distinct
+documents its outgoing references target, `P` its distinct relation peers and `M`
+its distinct community memberships — with `R`, `P` and `M` each **capped at `C`**,
+so a subject with no citations scores `0.0` and cannot rank. Citation documents
+are weighted above references, relations and memberships; the tie-break is the
+field-wise tuple `(subjectKind, documentId, nodeId, factKey)` ascending, never a
+concatenated key. Each response reports the commit the evaluation started from
+(the change-feed cursor, a snapshot token — not a paging cursor) so a consumer can
+detect churn.
+
+**4.9.5 A fiat approval does not satisfy a `should have`.** An `approveFact`
+attestation clears the **hard** block only. It contributes **zero** grounding
+credit and **zero** interconnectedness — to the fact **and to the home node that
+hosts it** — so an approved fact does not become complete and does not make its
+host node complete. The exclusion is **set-valued over the stored binding**: every
+document whose stored `(attests_wiki, attests_fact)` equals the subject's
+`(wikiId, factKey)` is removed from both the score's citation term and the rule's
+measured count, and a caller-authored `attestation` tag is inert.
+
+**4.9.6 The wire surface.** The rule/waiver record routes and the incomplete view
+are specified, at the shape a consumer depends on, in
+`docs/specs/engine-wire-contract.md` **§14.11** (records) and **§14.11.1** (the
+view: route, item shape, score, citation set and fiat exclusion, ordering and
+aggregates, waivers/derivation/read-only). This section states the behaviour; that
+appendix states the bytes.
+
+**4.9.7 Reconciliation with the existing clauses.** Two older clauses now sit
+beside this one and are **not** amended:
+
+- **§4.4.1** — *"A `fact`'s canonical `value` is the single source of truth.
+  Every `embed` that snapshots it must reflect the current canonical value, and
+  every `link` must resolve to a live, non-stale target."* That invariant is
+  **hard** (§4.9.1): it is enforced on write/at the publish gate and may refuse.
+  A `reference_state` rule observes the *same* edges on the **read** side and may
+  flag a subject incomplete; it can never refuse a write, and satisfying it is
+  not the consistency invariant's discharge.
+- **§4.2.8** — the manual-override principle for graph operations. §4.9.3 is that
+  principle applied to soft requirements, not a new override class; a waiver
+  declares a *result*, it does not mutate the graph.
+
 ---
 
 ## 5. Integration contract
@@ -1183,6 +1275,9 @@ D4-CARVEOUT-SCOPE)
 - `docs/specs/astrographer.md` — the shell contract Gnosis's engine-side contract
   honors (§4.2 consistency model, §4.3 RAG surface, §4.4 graph push, §4.5 MCP,
   §6 fail-states).
+- `docs/specs/ontology-should-have-review.md` — the soft-requirement (§4.9)
+  clause set, its decision record (D3-1…D3-10) and errata E1–E5; the wire shapes
+  are `docs/specs/engine-wire-contract.md` §14.11/§14.11.1.
 - `docs/specs/zodiac.md` — the remote RAG companion (§4.3 query modes, §4.2 RAG
   store states, §4.3.2 `sourceCrawlId` provenance).
 - `docs/specs/incanter.md` — the archived prototype Gnosis supersedes (archived,
