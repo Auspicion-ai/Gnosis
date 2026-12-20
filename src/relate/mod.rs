@@ -23,12 +23,18 @@ use std::sync::Mutex;
 
 use relate::{Database, Value};
 
+pub mod incomplete;
 mod lexical;
 mod port;
 pub mod should;
 mod store;
 mod wire;
 
+pub use incomplete::{
+    Candidate, CandidateKey, Components, EvaluationItem, IncompletePage, IncompleteQuery,
+    SubjectKindCounts, SubjectKindFilter, Violation, INCOMPLETE_LIMIT_DEFAULT,
+    INCOMPLETE_LIMIT_MAX, INCOMPLETE_ORDER,
+};
 pub use lexical::LexicalIndex;
 pub use port::PortStore;
 pub use should::{

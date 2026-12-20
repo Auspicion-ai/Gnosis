@@ -4129,9 +4129,9 @@ fn bo32_route_and_code_censuses_are_the_specs() {
     let rows = route_bijection();
     assert_eq!(
         rows.len(),
-        40,
-        "§11/report §3: 40 rows after the appends (C3 appended POST /batch; SHOULD-HAVE U1 \
-         appended its six record rows)"
+        41,
+        "§11/report §3: 41 rows after the appends (C3 appended POST /batch; SHOULD-HAVE U1 \
+         appended its six record rows and U2 the incomplete view)"
     );
     let paths: BTreeSet<&str> = rows
         .iter()
@@ -4139,8 +4139,8 @@ fn bo32_route_and_code_censuses_are_the_specs() {
         .collect();
     assert_eq!(
         paths.len(),
-        34,
-        "34 distinct route paths (40 rows, six two-verb paths)"
+        35,
+        "35 distinct route paths (41 rows, six two-verb paths)"
     );
     let handlers: BTreeSet<&str> = rows.iter().map(|(_, handler)| *handler).collect();
     assert_eq!(handlers.len(), rows.len(), "C-7: every handler is distinct");
@@ -4207,9 +4207,10 @@ fn bo32_route_and_code_censuses_are_the_specs() {
             "POST /wikis/:id/waivers",
             "GET /wikis/:id/waivers",
             "POST /wikis/:id/waivers/retire",
+            "GET /wikis/:id/incomplete",
         ],
-        "§14.8/§14.9/§14.10/§14.11: the fact rows, the batch row and SHOULD-HAVE U1's six \
-         record rows are appended after the ontology rows"
+        "§14.8/§14.9/§14.10/§14.11: the fact rows, the batch row, SHOULD-HAVE U1's six \
+         record rows and U2's incomplete view are appended after the ontology rows"
     );
     // No pre-growth row moved into the new families (note `/graph/facts/merge` is
     // a pre-growth row of the A2 family, not one of the appended ones).

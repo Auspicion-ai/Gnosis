@@ -401,9 +401,9 @@ fn bb01_route_is_the_single_post_only_batch_row() {
     );
     assert_eq!(
         rows.len(),
-        40,
+        41,
         "§14.10 census: the batch row is row 34 (33 ⇒ 34); SHOULD-HAVE U1's six record rows \
-         append after it"
+         append after it and U2's view row appends at 41"
     );
     let paths: BTreeSet<&str> = rows
         .iter()
@@ -411,8 +411,8 @@ fn bb01_route_is_the_single_post_only_batch_row() {
         .collect();
     assert_eq!(
         paths.len(),
-        34,
-        "§14.10 census: 40 rows over 34 distinct paths"
+        35,
+        "§14.10 census: 41 rows over 35 distinct paths"
     );
 }
 

@@ -752,6 +752,18 @@ impl PortStore {
             .map_err(store_error)
     }
 
+    /// §5.5/SH-17…SH-46 — the derived incomplete view
+    /// (`GET /wikis/:id/incomplete`, route row 41).
+    pub fn incomplete_view(
+        &self,
+        wiki_id: &WikiId,
+        query: &crate::relate::IncompleteQuery,
+    ) -> Result<crate::relate::IncompletePage, StoreError> {
+        self.inner
+            .incomplete_view(wiki_id, query)
+            .map_err(store_error)
+    }
+
     /// O3 test seam — set an undeclared column on an existing annotation,
     /// standing in for a hand-edited store (the read must ignore it).
     #[doc(hidden)]

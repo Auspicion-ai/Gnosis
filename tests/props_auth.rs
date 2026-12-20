@@ -289,11 +289,11 @@ const AUTHPTP10: u64 = 0x4155_5448_5054_5031; // "AUTHPTP1" + '0' = "AUTHPTP10" 
 /// move with them). **ER-02 W3/W4 (2026-12-17):** the two fact lifecycle rows
 /// add another `+4` (`NON_EXEMPT_ROWS` 30 ⇒ 32); the caps move `69 ⇒ 73` and
 /// `64 ⇒ 68`.
-const B_AUTH_IM44: u32 = 87;
+const B_AUTH_IM44: u32 = 89;
 const B_AUTH_IM45: u32 = 40;
-const B_AUTH_IM46: u32 = 33;
-const B_AUTH_IM47: u32 = 63;
-const B_AUTH_IM48: u32 = 82;
+const B_AUTH_IM46: u32 = 31;
+const B_AUTH_IM47: u32 = 61;
+const B_AUTH_IM48: u32 = 84;
 const B_AUTH_SM12: u32 = 40;
 const B_AUTH_TP10: u32 = 55;
 
@@ -324,11 +324,11 @@ const B_AUTH_TP10: u32 = 55;
 /// totals are **`263` / `400`**, re-derived from the literals below rather than
 /// carried forward: `87 + 35 + 8 + 12 + 82 + 26 + 13 = 263` against
 /// `87 + 40 + 33 + 63 + 82 + 40 + 55 = 400`.
-const AUTH_EXECUTED_IM44: u32 = 87;
+const AUTH_EXECUTED_IM44: u32 = 89;
 const AUTH_EXECUTED_IM45: u32 = 35;
 const AUTH_EXECUTED_IM46: u32 = 8;
 const AUTH_EXECUTED_IM47: u32 = 12;
-const AUTH_EXECUTED_IM48: u32 = 82;
+const AUTH_EXECUTED_IM48: u32 = 84;
 const AUTH_EXECUTED_SM12: u32 = 26;
 const AUTH_EXECUTED_TP10: u32 = 13;
 
@@ -344,7 +344,7 @@ const AUTH_EXECUTED_TP10: u32 = 13;
 /// each time). Those readings, and the `235` the O1/O2 prose above quotes, are
 /// the **dated record**: `ER-01W` W1 and `ER-02` W3/W4 later moved `P-IM-44` to
 /// `87` and `P-IM-48` to `82`, which is the `263` in force.
-const AUTH_EXECUTED_TOTAL: u32 = 263;
+const AUTH_EXECUTED_TOTAL: u32 = 267;
 
 /// The layer's cap total (§13.2's own arithmetic), re-derived from the seven cap
 /// constants above:
@@ -452,19 +452,21 @@ const TOKEN_BYTES: usize = 32;
 /// §4.2 — total rows / non-exempt rows (`24 − 1 = 23`). **O1
 /// (`ONTOLOGY-SURFACE`, 2026-12-11)** appended `GET /ontology`; **O2** appended
 /// `POST /ontology/types`; the pre-unit `23 / 22` reading is the dated record.
-const TOTAL_ROWS: usize = 40;
-const NON_EXEMPT_ROWS: usize = 39;
+const TOTAL_ROWS: usize = 41;
+// `ONTOLOGY-SHOULD-HAVE` unit 2 (2026-12-19) appends `GET /wikis/:id/incomplete`
+// (row 41); `/engine/status` stays the one exempt row (41 − 1 = 40).
+const NON_EXEMPT_ROWS: usize = 40;
 
 /// §2.1/§15 — the live `router()`'s `.route(` call count; **O1** appended the
 /// 20th registration (`GET /ontology`) and **O2** the 21st (`POST
 /// /ontology/types`).
-const ROUTER_ROUTE_CALLS: usize = 35;
+const ROUTER_ROUTE_CALLS: usize = 36;
 
 /// §2.2 — the **path-set** property of the 24-row table (`A-2`): the table's
 /// tuple is `("VERB /path", "handler")`, so the PATH must be bound out of the
 /// verb-path cell. **21 distinct paths** over the 24 rows, because three paths
 /// carry two verbs each.
-const DISTINCT_PATHS: usize = 34;
+const DISTINCT_PATHS: usize = 35;
 
 /// The **three** two-verb paths — the whole of the `24 − 21 = 3` difference.
 const TWO_VERB_PATHS: [&str; 6] = [
@@ -1191,10 +1193,10 @@ async fn p_im_44_layer_covers_every_row() {
             );
         }
     }
-    if cases != 78 {
+    if cases != 80 {
         push_cex!(
             cexes,
-            "§13.1 note 2: P-IM-44's matrix must be 78 cases (39 non-exempt rows × 2), \
+            "§13.1 note 2: P-IM-44's matrix must be 80 cases (40 non-exempt rows × 2), \
              measured {cases}"
         );
     }
@@ -3792,7 +3794,7 @@ fn auth_layer_budget_discipline() {
     // `+12` each (six record rows × two states), so their caps move `75 ⇒ 87` and
     // `70 ⇒ 82`, and the two over-provisioned non-matrix rows are trimmed by `−12`
     // each (`45 ⇒ 33`, `75 ⇒ 63`) to keep the layer's pinned `Σ caps = 400`.
-    let pinned_caps: [u32; 7] = [87, 40, 33, 63, 82, 40, 55];
+    let pinned_caps: [u32; 7] = [89, 40, 31, 61, 84, 40, 55];
     for (i, (id, _tag, cap, _executed, _strat)) in rows.iter().enumerate() {
         if *cap != pinned_caps[i] {
             push_cex!(

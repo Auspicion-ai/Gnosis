@@ -138,6 +138,14 @@ pub fn request_decode_status(e: &DecodeError) -> Option<u16> {
 /// route, `GET /wikis/:id/incomplete`, into unit 2, and E1-11 records that the
 /// landed numbering is rows **35–40** — the spec table's plan numbers them
 /// 35–37 / 39–41).
+///
+/// **`ONTOLOGY-SHOULD-HAVE` unit 2 (2026-12-19)** appends the **seventh** route
+/// — `GET /wikis/:id/incomplete` -> `list_incomplete_handler` (§5.5) — so the
+/// table carries **41** rows over **35** distinct paths and the live `router()`
+/// carries **36** registrations. Rows 1–40 keep their positions and bytes.
+/// The unit is **read-side only**: `ENGINE_ENDPOINTS` stays **11**, the §11 code
+/// table **24**, `StoreError` **24**, `BATCH_METHODS` **8**, the `/changes` kind
+/// set **21**, `INIT_CONSTRAINTS` **7** and `registrySchemaVersion` **3**.
 pub fn route_bijection() -> &'static [(&'static str, &'static str)] {
     &[
         // 11 CRUD paths (verbatim from P1a `ENGINE_ENDPOINTS`).
@@ -276,5 +284,15 @@ pub fn route_bijection() -> &'static [(&'static str, &'static str)] {
         ("POST /wikis/:id/waivers", "declare_waiver_handler"),
         ("GET /wikis/:id/waivers", "list_waivers_handler"),
         ("POST /wikis/:id/waivers/retire", "retire_waiver_handler"),
+        // **`ONTOLOGY-SHOULD-HAVE` unit 2 (2026-12-19)** — the seventh route,
+        // the derived incomplete view (`docs/specs/ontology-should-have-review.md`
+        // §5.5/SH-17…SH-46; erratum E1-11 puts it at row **41**, appended after
+        // the six record rows so rows 1–40 keep their positions and bytes).
+        // GET-only, its own distinct handler (`list_incomplete_handler`), one
+        // more `.route(` in the bin. It is a **read**: it writes no rule, no
+        // waiver, no cache and no `/changes` row (SH-26). `ENGINE_ENDPOINTS`
+        // stays **11**, the §11 code table **24**, `StoreError` **24**,
+        // `BATCH_METHODS` **8** and the `/changes` kind set **21**.
+        ("GET /wikis/:id/incomplete", "list_incomplete_handler"),
     ]
 }

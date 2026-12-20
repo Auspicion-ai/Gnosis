@@ -252,7 +252,8 @@ const IN_FORCE_ROWS: usize = LANDED_ROWS
     + FACT_WRITE_ROW_GROWTH
     + FACT_LIFECYCLE_ROW_GROWTH
     + BATCH_ROW_GROWTH
-    + SHOULD_ROW_GROWTH; // 40
+    + SHOULD_ROW_GROWTH
+    + SHOULD_VIEW_ROW_GROWTH; // 41
 
 /// The unit's appended row, in the table's own `(verb + path, handler)` spelling.
 const MAINTENANCE_ROWS: [(&str, &str); 1] =
@@ -326,6 +327,13 @@ const SHOULD_ROWS: [(&str, &str); 6] = [
     ("POST /wikis/:id/waivers/retire", "retire_waiver_handler"),
 ];
 const SHOULD_ROW_GROWTH: usize = 6;
+
+/// **`ONTOLOGY-SHOULD-HAVE` unit 2 (2026-12-19).** The seventh route — the
+/// derived incomplete view — appends after row 40, so the in-force count moves
+/// `40 ⇒ 41`.
+const SHOULD_VIEW_ROWS: [(&str, &str); 1] =
+    [("GET /wikis/:id/incomplete", "list_incomplete_handler")];
+const SHOULD_VIEW_ROW_GROWTH: usize = 1;
 
 /// §2.3 / §3.1: `ENGINE_ENDPOINTS` stays **11** (A2 adds no `CrudMethod`).
 const ENGINE_ENDPOINT_ROWS: usize = 11;
@@ -981,6 +989,8 @@ fn route_surface_is_closed_at_the_21_pinned_rows() {
     pinned.extend(BATCH_ROWS.iter().map(|(vp, _)| *vp));
     // **`ONTOLOGY-SHOULD-HAVE` unit 1:** the six record rows append after row 34.
     pinned.extend(SHOULD_ROWS.iter().map(|(vp, _)| *vp));
+    // **`ONTOLOGY-SHOULD-HAVE` unit 2:** the view read appends at row 41.
+    pinned.extend(SHOULD_VIEW_ROWS.iter().map(|(vp, _)| *vp));
     assert_eq!(
         pinned.len(),
         IN_FORCE_ROWS,
