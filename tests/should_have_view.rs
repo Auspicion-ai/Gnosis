@@ -1155,6 +1155,78 @@ async fn sh41_caps_bound_the_secondary_terms_at_the_citation_count() {
     assert_eq!(score(item), 2.25, "the `2.25·C` bound");
 }
 
+/// SH-41 (M-5): a **fact's** `R`/`P`/`M` are read from its **home coordinate** —
+/// one outgoing reference, one relation peer in another document, and one
+/// incoming `Member` edge from a `Community` node — each capped at its `C`.
+#[tokio::test]
+async fn sh41_fact_home_coordinate_supplies_r_p_m() {
+    let api = Api::spawn().await;
+    let wiki = api.wiki("fact-terms").await;
+
+    // The fact's home: a Content node plus the community that claims it.
+    let home = api
+        .doc_with(
+            &wiki,
+            "home",
+            None,
+            &[("h", "Content", Some("h")), ("comm", "Community", None)],
+        )
+        .await;
+    let cited = api
+        .doc_with(&wiki, "cited", None, &[("x", "Content", Some("x"))])
+        .await;
+    let target = api
+        .doc_with(&wiki, "target", None, &[("t", "Content", Some("t"))])
+        .await;
+    let peer = api
+        .doc_with(&wiki, "peer", None, &[("p", "Content", Some("p"))])
+        .await;
+
+    // The home coordinate carries the three secondary terms.
+    api.set_graph(
+        &home,
+        vec![
+            node(&home, "h", "Content", Some("h")),
+            node(&home, "comm", "Community", None),
+        ],
+        vec![
+            edge(&home, "h", &target, "t", "Link"),
+            relation_edge(&home, "h", &peer, "p"),
+            member_edge(&home, "comm", &home, "h"),
+        ],
+        1,
+    )
+    .await;
+
+    // Cited by one document besides its home: `C = 1` (the home is the own doc).
+    api.create_fact(&wiki, &home, "h", "k", &[(&home, "h"), (&cited, "x")])
+        .await;
+
+    api.rule(
+        &wiki,
+        "fact-by-3",
+        json!({"subjectKind": "fact"}),
+        "grounded_by",
+        json!({"minDistinctDocuments": 3}),
+    )
+    .await;
+
+    let view = api.view_ok(&wiki, "?limit=50").await;
+    let item = expect_fact(&view, "k");
+    assert_eq!(component(item, "citationDocuments"), 1);
+    assert_eq!(component(item, "referenceDocuments"), 1, "R from the home");
+    assert_eq!(component(item, "relationPeers"), 1, "P from the home");
+    assert_eq!(
+        component(item, "communityMemberships"),
+        1,
+        "M from the home"
+    );
+    assert_eq!(score(item), 2.25, "1 + 0.5 + 0.5 + 0.25");
+    // `measuredDocuments` includes the home: two distinct citing documents.
+    assert_eq!(violation(item, "fact-by-3")["measuredDocuments"], json!(2));
+    assert_reason_names(item, "fact-by-3", &[2, 3]);
+}
+
 /// SH-41's normative case `(0,30,10,·) ⇒ 0.0`: a subject with **no** citations
 /// cannot rank whatever its other degree — the caps zero every secondary term.
 ///
@@ -1495,6 +1567,56 @@ async fn sh22_ten_citations_from_one_document_count_once() {
         json!(1)
     );
     assert_reason_names(item, "claim-cited", &[1, 2]);
+}
+
+/// SH-22 (L-6): the citing set is a **union deduped by document**, so a document
+/// that both owns a citation pair of the fact **and** links to the subject's home
+/// counts **once** — never twice.
+#[tokio::test]
+async fn sh22_one_document_citing_twice_counts_once() {
+    let api = Api::spawn().await;
+    let wiki = api.wiki("dedup-sources").await;
+
+    let home = api
+        .doc_with(&wiki, "home", None, &[("h", "Content", Some("h"))])
+        .await;
+    // One document with a citation pair **and** a reference edge into the home.
+    let both = api
+        .doc_with(&wiki, "both", None, &[("x", "Content", Some("x"))])
+        .await;
+    api.set_graph(
+        &both,
+        vec![node(&both, "x", "Content", Some("x"))],
+        vec![edge(&both, "x", &home, "h", "Link")],
+        1,
+    )
+    .await;
+
+    api.create_fact(&wiki, &home, "h", "k", &[(&home, "h"), (&both, "x")])
+        .await;
+
+    api.rule(
+        &wiki,
+        "fact-by-3",
+        json!({"subjectKind": "fact"}),
+        "grounded_by",
+        json!({"minDistinctDocuments": 3}),
+    )
+    .await;
+
+    let view = api.view_ok(&wiki, "?limit=50").await;
+    let item = expect_fact(&view, "k");
+    assert_eq!(
+        component(item, "citationDocuments"),
+        1,
+        "the pair and the edge name one document: one score citation"
+    );
+    assert_eq!(
+        violation(item, "fact-by-3")["measuredDocuments"],
+        json!(2),
+        "home + `both`, counted once, not three"
+    );
+    assert_reason_names(item, "fact-by-3", &[2, 3]);
 }
 
 /// SH-22/§4.4 item 2: a node's **own document** is excluded from both the score
@@ -2056,7 +2178,14 @@ async fn sh16_required_property_absent_blank_and_present() {
             v["reason"].as_str().is_some_and(|r| r.contains("summary")),
             "the reason names the property (L-1): {v}"
         );
-        assert_non_negative_integer(&v["measuredDocuments"], "measuredDocuments");
+        // E3-1/M-3: a non-document predicate counts no citing document, so
+        // `measuredDocuments` is 0 — present and zero, never the property's own
+        // count (which lives in the reason).
+        assert_eq!(
+            v["measuredDocuments"],
+            json!(0),
+            "E3-1: measuredDocuments is 0 on required_property: {v}"
+        );
     }
 
     let blank = expect_node(&view, &doc, "n-blank");
@@ -2068,6 +2197,103 @@ async fn sh16_required_property_absent_blank_and_present() {
 
     assert_eq!(view["total"], json!(2));
     assert_eq!(view["candidates"], json!(3));
+}
+
+/// SH-12/SH-16 (E4(b)): `required_property` reads the instance map of the
+/// **rule's own arm type**, never the candidate's reported (lexicographically
+/// first) type. A node annotated with two declared types carries **one property
+/// map per type**; a rule on the non-minimal type that read the reported type's
+/// map would report "not set" on a node that has the property, and — the mirror
+/// — a false **complete** on a node that has it only under the minimal type.
+#[tokio::test]
+async fn sh16_required_property_reads_the_rule_arms_instance_map() {
+    let api = Api::spawn().await;
+    let wiki = api.wiki("two-types").await;
+    api.declare_type("Alpha").await;
+    api.declare_type("Beta").await;
+    // The same property name is declared by both types (the register is keyed
+    // `(entity, type, name)`, so this is two declarations); `Alpha` also declares
+    // an always-present property so a rule on it can enumerate both nodes
+    // without adding a violation.
+    api.declare_property("Alpha", "summary", "string").await;
+    api.declare_property("Alpha", "alpha_only", "string").await;
+    api.declare_property("Beta", "summary", "string").await;
+
+    let doc = api
+        .doc_with(
+            &wiki,
+            "d",
+            None,
+            &[
+                ("on-beta", "Content", Some("b")),
+                ("on-alpha", "Content", Some("a")),
+            ],
+        )
+        .await;
+    // `Alpha` < `Beta`, so `Alpha` is the reported (minimal) type. `on-beta`
+    // carries `summary` only in Beta's map; `on-alpha` only in Alpha's.
+    api.instance("Alpha", &doc, "on-beta", json!({"alpha_only": "x"}))
+        .await;
+    api.instance("Beta", &doc, "on-beta", json!({"summary": "present"}))
+        .await;
+    api.instance(
+        "Alpha",
+        &doc,
+        "on-alpha",
+        json!({"alpha_only": "x", "summary": "present"}),
+    )
+    .await;
+    api.instance("Beta", &doc, "on-alpha", json!({})).await;
+
+    // Two rules, so every node is enumerated under **both** types (the
+    // candidate's type set is the rule types that named it, SH-44).
+    api.rule(
+        &wiki,
+        "alpha-alpha-only",
+        json!({"subjectKind": "node", "type": "Alpha"}),
+        "required_property",
+        json!({"property": "alpha_only"}),
+    )
+    .await;
+    api.rule(
+        &wiki,
+        "beta-summary",
+        json!({"subjectKind": "node", "type": "Beta"}),
+        "required_property",
+        json!({"property": "summary"}),
+    )
+    .await;
+
+    let view = api.view_ok(&wiki, "?limit=50").await;
+    assert!(
+        find_node(&view, &doc, "on-beta").is_none(),
+        "Beta's map carries `summary`: the node is not incomplete: {view}"
+    );
+    let item = expect_node(&view, &doc, "on-alpha");
+    assert_eq!(
+        rule_keys(item),
+        vec!["beta-summary".to_string()],
+        "the property is present only under Alpha, so Beta's rule is violated: {item}"
+    );
+    assert_eq!(
+        violation(item, "beta-summary")["measuredDocuments"],
+        json!(0)
+    );
+    assert!(
+        violation(item, "beta-summary")["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("summary")),
+        "the reason names the property: {item}"
+    );
+    assert_eq!(view["total"], json!(1));
+    // M-1's pin, exercised here: a node instantiating two types is **one**
+    // subject whose reported type is the lexicographically first (`Alpha`), it is
+    // counted once, and `byType` buckets it under that reported type.
+    assert_eq!(item["type"], json!("Alpha"));
+    assert_eq!(item["typeResolvable"], json!(true));
+    assert_eq!(view["byType"], json!({"Alpha": 1}));
+    assert_eq!(view["bySubjectKind"], json!({"node": 1, "fact": 0}));
+    assert_eq!(view["candidates"], json!(2));
 }
 
 /// SH-13/SH-15: `grounded_by`'s `citingFilter.documentTag` filters
@@ -2240,10 +2466,15 @@ async fn sh16_reference_state_stale_broken_and_null_violate() {
             violation(item, "ref-state")["kind"],
             json!("reference_state")
         );
-        assert_non_negative_integer(
-            &violation(item, "ref-state")["measuredDocuments"],
-            "measuredDocuments",
+        // E3-1/M-3: no citing-document set of its own ⇒ `measuredDocuments` 0;
+        // each of these nodes has exactly one violating reference, and the
+        // reason carries both that count and the requirement.
+        assert_eq!(
+            violation(item, "ref-state")["measuredDocuments"],
+            json!(0),
+            "E3-1: measuredDocuments is 0 on reference_state: {item}"
         );
+        assert_reason_names(item, "ref-state", &[1, 0]);
     }
     assert_eq!(view["total"], json!(3));
     assert_eq!(view["candidates"], json!(6));
@@ -2435,6 +2666,63 @@ async fn sh25_score_descending_then_field_wise_tie_break() {
     );
 }
 
+/// SH-25 (L-5): at an **equal** score the cross-kind tie-break is exercised —
+/// `"fact" < "node"` — so a fact subject precedes a node subject that scores the
+/// same, and the tie is total (the two reads order identically).
+#[tokio::test]
+async fn sh25_equal_scores_order_fact_before_node() {
+    let api = Api::spawn().await;
+    let wiki = api.wiki("cross-kind").await;
+    api.declare_type("Claim").await;
+
+    // A node with one citing document: C = 1, score 1.0.
+    let doc = api
+        .doc_with(&wiki, "node-subject", None, &[("n", "Content", Some("v"))])
+        .await;
+    api.instance("Claim", &doc, "n", json!({})).await;
+    api.citing(&wiki, "node-citer", None, (doc.as_str(), "n"), "Link", None)
+        .await;
+
+    // A fact with one citing document besides its home: C = 1, score 1.0.
+    let home = api
+        .doc_with(&wiki, "fact-home", None, &[("h", "Content", Some("h"))])
+        .await;
+    let cited = api
+        .doc_with(&wiki, "fact-cited", None, &[("x", "Content", Some("x"))])
+        .await;
+    api.create_fact(&wiki, &home, "h", "k", &[(&home, "h"), (&cited, "x")])
+        .await;
+
+    api.rule(
+        &wiki,
+        "claim-cited",
+        json!({"subjectKind": "node", "type": "Claim"}),
+        "grounded_by",
+        json!({"minDistinctDocuments": 3}),
+    )
+    .await;
+    api.rule(
+        &wiki,
+        "fact-cited",
+        json!({"subjectKind": "fact"}),
+        "grounded_by",
+        json!({"minDistinctDocuments": 3}),
+    )
+    .await;
+
+    let view = api.view_ok(&wiki, "?limit=50").await;
+    assert_ranked(&view);
+    let page = items(&view);
+    assert_eq!(page.len(), 2, "{view}");
+    assert_eq!(score(&page[0]), score(&page[1]), "the scores are equal");
+    assert_eq!(
+        page[0]["subject"]["subjectKind"],
+        json!("fact"),
+        "`fact` < `node` at an equal score: {view}"
+    );
+    assert_eq!(page[1]["subject"]["subjectKind"], json!("node"));
+}
+
 /// SH-25/I-7: two identical reads over an unchanged store return the identical
 /// page in the identical order.
 #[tokio::test]
@@ -2508,10 +2796,9 @@ async fn sh28_limit_and_offset_bounds() {
         assert_eq!(status, 200, "limit={limit}: {body}");
         assert_eq!(body["limit"], json!(limit.parse::<u64>().unwrap()));
     }
-    // SH-28 pins the non-integer *offset*; a non-integer `limit` is not pinned
-    // (the landed paged reads default an unparseable page/size), so this cell
-    // asserts only the range bounds (reported as a reading, not chosen).
-    for bad in ["0", "101"] {
+    // E3-4: an unparseable `limit` is the same 400 as an out-of-range one, so
+    // the range and parse refusals are one loop (there is no unpinned case).
+    for bad in ["0", "101", "abc", "1.5"] {
         let (status, body) = api.view(&wiki, &format!("?limit={bad}")).await;
         assert_eq!(status, 400, "limit={bad} is refused: {body}");
         assert_eq!(body["code"], json!("validation_error"), "{body}");
@@ -2701,6 +2988,18 @@ async fn sh29_type_filter_implies_node_and_rejects_contradictions() {
             .is_some_and(|m| m.contains("Cniam")),
         "the refusal names the unknown type (L-1): {body}"
     );
+
+    // L-4: the one **known-but-unaddressable** token answers the declare path's
+    // own sentence rather than the unknown-type one.
+    let (status, body) = api.view(&wiki, "?type=Community").await;
+    assert_eq!(status, 400, "`Community` is not addressable: {body}");
+    assert_eq!(body["code"], json!("validation_error"), "{body}");
+    assert!(
+        body["message"].as_str().is_some_and(
+            |m| m.contains("no enumerable subject set") && m.contains(":Community row")
+        ),
+        "the refusal reuses the declare path's wording (L-4): {body}"
+    );
 }
 
 /// SH-29: the view has **no cursor** — paging is `limit` + `offset`, and a
@@ -2767,6 +3066,48 @@ async fn sh29_no_cursor_and_filters_repage() {
         .view_ok(&wiki, "?type=Claim&limit=1&order=interconnectedness")
         .await;
     assert_eq!(items(&ordered), items(&claims));
+}
+
+/// SH-29 (E3-3/L-7): a stray `cursor` is ignored like any unknown query param —
+/// the page is the same one the same request without it returns.
+#[tokio::test]
+async fn sh29_a_stray_cursor_is_ignored() {
+    let api = Api::spawn().await;
+    let wiki = api.wiki("stray-cursor").await;
+    api.declare_type("Claim").await;
+    let doc = api
+        .doc_with(
+            &wiki,
+            "subjects",
+            None,
+            &[("a", "Content", Some("1")), ("b", "Content", Some("2"))],
+        )
+        .await;
+    for n in ["a", "b"] {
+        api.instance("Claim", &doc, n, json!({})).await;
+    }
+    api.rule(
+        &wiki,
+        "claim-cited",
+        json!({"subjectKind": "node", "type": "Claim"}),
+        "grounded_by",
+        json!({"minDistinctDocuments": 1}),
+    )
+    .await;
+
+    let plain = api.view_ok(&wiki, "?limit=50").await;
+    let stray = api.view_ok(&wiki, "?limit=50&cursor=zzz").await;
+    assert!(
+        stray.get("cursor").is_none(),
+        "the response still carries no cursor: {stray}"
+    );
+    assert_eq!(
+        items(&stray),
+        items(&plain),
+        "a stray cursor changes no item (E3-3): {stray}"
+    );
+    assert_eq!(stray["total"], plain["total"]);
+    assert_eq!(stray["candidates"], plain["candidates"]);
 }
 
 /// SH-31: the evaluation is complete over the candidate set — 25 incomplete
@@ -3233,6 +3574,111 @@ async fn sh8_fiat_approval_does_not_credit_the_fact() {
         json!(0),
         "approveFact writes no waiver: {waivers}"
     );
+}
+
+/// **SH-9/SH-10 (E4) — the node arm credits no fiat approval either.** A node
+/// hosts a fact; that fact is cited only by `d2/x2`; a `grounded_by 1` **node**
+/// rule sees the node as complete *before* the approval (the fact's citation
+/// credits it). Approving the **citation** form re-points the fact's citation to
+/// the attestation document — which would credit the node unless the node's bound
+/// set is the union over its facts: after the approval the node measures **0**,
+/// scores **0.0** and is still incomplete.
+#[tokio::test]
+async fn sh8_fiat_approval_does_not_credit_the_home_node() {
+    let api = Api::spawn().await;
+    let wiki = api.wiki("fiat-node").await;
+    api.declare_type("Claim").await;
+
+    // The node subject: a Claim instance on a Content node, which also hosts the
+    // fact below.
+    let doc = api
+        .doc_with(&wiki, "d", None, &[("n", "Content", Some("n"))])
+        .await;
+    api.instance("Claim", &doc, "n", json!({})).await;
+
+    // The fact's only citation: a node in another document.
+    let d2 = api
+        .doc_with(
+            &wiki,
+            "d2",
+            None,
+            &[("x2", "Content", Some("c")), ("keep", "Content", Some("k"))],
+        )
+        .await;
+    api.create_fact(&wiki, &doc, "n", "k", &[(&d2, "x2")]).await;
+
+    api.rule(
+        &wiki,
+        "claim-cited",
+        json!({"subjectKind": "node", "type": "Claim"}),
+        "grounded_by",
+        json!({"minDistinctDocuments": 1}),
+    )
+    .await;
+
+    // The fact's citation credits its home node: complete before the approval.
+    let before = api.view_ok(&wiki, "?limit=50").await;
+    assert!(
+        find_node(&before, &doc, "n").is_none(),
+        "the citing document credits the node before the fiat rewrite: {before}"
+    );
+
+    // Remove the cited node, then approve that citation by fiat — the fact's
+    // citations become the attestation coordinate.
+    let payload = api
+        .batch(vec![
+            op(
+                "updateDocument",
+                json!({
+                    "caller": "user:alice", "documentId": d2,
+                    "body": {
+                        "base_revision": 1,
+                        "graph": {"nodes": [node(&d2, "keep", "Content", Some("k"))],
+                                  "edges": [edge(&d2, "ROOT", &d2, "keep", "DocHead"),
+                                            edge(&d2, "keep", &d2, "END", "DocEnd")]},
+                        "title": null, "tags": null,
+                    },
+                }),
+            ),
+            op(
+                "approveFact",
+                json!({
+                    "caller": "user:alice", "authorship": authorship(), "wikiId": wiki,
+                    "factKey": "k", "reason": "operator accepts by fiat",
+                    "replaces": {"citation": {"documentId": d2, "nodeId": "x2"}},
+                }),
+            ),
+        ])
+        .await;
+    let attestation = payload["results"][1]["attestation"]["document_id"]
+        .as_str()
+        .expect("the attestation document")
+        .to_string();
+    assert_eq!(
+        payload["results"][1]["citations"][0]["document_id"],
+        json!(attestation),
+        "the citation form re-points the named pair to the attestation"
+    );
+
+    let after = api.view_ok(&wiki, "?limit=50").await;
+    let item = expect_node(&after, &doc, "n");
+    assert_eq!(
+        rule_keys(item),
+        vec!["claim-cited".to_string()],
+        "E4: the approval credits neither the fact nor its home node: {item}"
+    );
+    assert_eq!(
+        violation(item, "claim-cited")["measuredDocuments"],
+        json!(0),
+        "the attestation coordinate is excluded from the node's measured set"
+    );
+    assert_eq!(
+        component(item, "citationDocuments"),
+        0,
+        "and from its score-citation set"
+    );
+    assert_eq!(score(item), 0.0);
+    assert_reason_names(item, "claim-cited", &[0, 1]);
 }
 
 // ===========================================================================

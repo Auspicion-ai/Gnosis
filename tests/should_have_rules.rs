@@ -87,18 +87,20 @@ fn free_port() -> u16 {
 }
 
 /// Read the child's frame-matching stdout line (the spawn-channel token).
-fn read_hand_over_line(child: &mut Child) -> String {
-    let stdout = child.stdout.take().expect("the child's stdout is piped");
+/// `None` means the child closed stdout before framing it — the bind-failure
+/// shape (see [`spawn_server`]), which is retried rather than panicked.
+fn read_hand_over_line(child: &mut Child) -> Option<String> {
+    let stdout = child.stdout.take()?;
     let mut reader = std::io::BufReader::new(stdout);
     let mut line = String::new();
     loop {
         line.clear();
-        let read = reader
-            .read_line(&mut line)
-            .expect("read the child's stdout");
-        assert_ne!(read, 0, "the child closed stdout before its hand-over line");
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => return None,
+            Ok(_) => {}
+        }
         if let Some(token) = line.strip_prefix(FRAME_PREFIX) {
-            return token.trim_end_matches('\n').to_string();
+            return Some(token.trim_end_matches('\n').to_string());
         }
     }
 }
@@ -113,44 +115,58 @@ impl Drop for ServerGuard {
 }
 
 /// Spawn the real server on a free port and wait for the exempt status route.
+///
+/// **`free_port` reserves then releases** (bind-then-close), so a concurrent
+/// test process can win the port between the release and the child's bind. The
+/// child's hand-over line is the readiness signal **for the bind** (§AUTH §7.3
+/// emits it after a successful bind), so a child that exits before framing it is
+/// retried on a fresh port instead of failing the run (`docs/defects.md`,
+/// `SHOULD-P5`).
 async fn spawn_server() -> (ServerGuard, String, reqwest::Client) {
-    let port = free_port();
-    #[allow(clippy::zombie_processes)]
-    let mut child = Command::new(SERVER_BIN)
-        .arg("--port")
-        .arg(port.to_string())
-        // Hermeticity: a machine with the durable knob set would otherwise
-        // write the test's reads into a real path.
-        .env_remove("GNOSIS_SERVER_STORE_PATH")
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("spawn gnosis-server");
-    let base = format!("http://127.0.0.1:{port}");
-    let token = read_hand_over_line(&mut child);
-    let mut headers = reqwest::header::HeaderMap::new();
-    headers.insert(
-        reqwest::header::AUTHORIZATION,
-        reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
-            .expect("the frame's token is a valid header value"),
-    );
-    let client = reqwest::Client::builder()
-        .default_headers(headers)
-        .build()
-        .expect("build the transport client");
-    for _ in 0..100 {
-        if let Ok(resp) = client
-            .get(format!("{base}/engine/status"))
-            .timeout(Duration::from_millis(200))
-            .send()
-            .await
-        {
-            if resp.status().is_success() {
-                return (ServerGuard(child), base, client);
+    for _attempt in 0..5 {
+        let port = free_port();
+        #[allow(clippy::zombie_processes)]
+        let mut child = Command::new(SERVER_BIN)
+            .arg("--port")
+            .arg(port.to_string())
+            // Hermeticity: a machine with the durable knob set would otherwise
+            // write the test's reads into a real path.
+            .env_remove("GNOSIS_SERVER_STORE_PATH")
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn gnosis-server");
+        let Some(token) = read_hand_over_line(&mut child) else {
+            // The bind lost the race: reap the dead child and take a new port.
+            let _ = child.wait();
+            continue;
+        };
+        let base = format!("http://127.0.0.1:{port}");
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::AUTHORIZATION,
+            reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
+                .expect("the frame's token is a valid header value"),
+        );
+        let client = reqwest::Client::builder()
+            .default_headers(headers)
+            .build()
+            .expect("build the transport client");
+        for _ in 0..100 {
+            if let Ok(resp) = client
+                .get(format!("{base}/engine/status"))
+                .timeout(Duration::from_millis(200))
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    return (ServerGuard(child), base, client);
+                }
             }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        panic!("gnosis-server did not become ready on {base}");
     }
-    panic!("gnosis-server did not become ready on {base}");
+    panic!("gnosis-server could not bind any of the five reserved loopback ports");
 }
 
 /// A mutating route's F2 envelope (§5.1: writes are the envelope with
@@ -4752,44 +4768,39 @@ fn closed_change_kinds() -> Vec<&'static str> {
 }
 
 /// One read of `GET /changes`: the cursor frame's cursor and every `change`
-/// frame's `kind`. The feed is a **subscription** that never ends, so the
-/// retained tail is collected and the connection dropped once the stream goes
-/// idle (no new frame within the pause) — the tail is framed eagerly on connect,
-/// so an idle read has seen it all.
+/// frame's `kind`.
+///
+/// The feed is a **subscription** that never ends, so the read is bounded on the
+/// frame stream itself (the unit-2 idiom): the retained tail is framed eagerly on
+/// connect, so the read stops as soon as the bytes received end on a frame
+/// boundary (`\n\n`) and the connection is dropped. It deliberately does **not**
+/// wait for an idle gap — a 300 ms timeout is a scheduler-bound truncation on a
+/// loaded box, the mechanism behind the one unreproduced `69/1` run
+/// (`docs/defects.md`, `SHOULD-P5`).
 struct FeedRead {
     cursor: String,
     kinds: Vec<String>,
 }
 
 async fn read_change_feed(client: &reqwest::Client, base: &str) -> FeedRead {
-    let mut response = client
+    use futures::StreamExt;
+    let response = client
         .get(format!("{base}/changes"))
         .send()
         .await
         .expect("GET /changes");
     assert_eq!(response.status().as_u16(), 200, "the feed is admitted");
+    let mut stream = response.bytes_stream();
     let mut body = String::new();
-    loop {
-        // The first chunk gets a generous deadline; afterwards a short idle gap
-        // means the eagerly-framed tail is complete.
-        let wait = if body.is_empty() {
-            Duration::from_secs(5)
-        } else {
-            Duration::from_millis(300)
-        };
-        match tokio::time::timeout(wait, response.chunk()).await {
-            Ok(Ok(Some(bytes))) => body.push_str(&String::from_utf8_lossy(&bytes)),
-            Ok(Ok(None)) => break,
-            Ok(Err(e)) => panic!("the feed's stream: {e}"),
-            Err(_) => {
-                assert!(
-                    !body.is_empty(),
-                    "the feed framed nothing within the deadline (body {body:?})"
-                );
-                break;
-            }
-        }
+    while !body.ends_with("\n\n") {
+        let chunk = tokio::time::timeout(Duration::from_secs(10), stream.next())
+            .await
+            .expect("the feed frames its retained tail within the deadline")
+            .expect("the feed yields a chunk")
+            .expect("the chunk is bytes");
+        body.push_str(&String::from_utf8_lossy(&chunk));
     }
+    drop(stream);
 
     let mut cursor = String::new();
     let mut kinds = Vec::new();

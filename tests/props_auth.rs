@@ -320,10 +320,12 @@ const B_AUTH_TP10: u32 = 55;
 /// constants above). The five other terms were unmoved **by that unit**, so its
 /// reading was `235` against `Σ caps = 396` — kept as the O1/O2-dated record.
 /// **The two matrix terms then moved again** with `ER-01W` W1 and `ER-02` W3/W4
-/// (the fact create row and the two fact lifecycle rows), so the **in-force**
-/// totals are **`263` / `400`**, re-derived from the literals below rather than
-/// carried forward: `87 + 35 + 8 + 12 + 82 + 26 + 13 = 263` against
-/// `87 + 40 + 33 + 63 + 82 + 40 + 55 = 400`.
+/// (the fact create row and the two fact lifecycle rows), then with
+/// `ONTOLOGY-SHOULD-HAVE` units 1 and 2 (six record rows, then the incomplete
+/// view), so the **in-force** totals are **`267` / `400`**, re-derived from the
+/// literals below rather than carried forward:
+/// `89 + 35 + 8 + 12 + 84 + 26 + 13 = 267` against
+/// `89 + 40 + 31 + 61 + 84 + 40 + 55 = 400`.
 const AUTH_EXECUTED_IM44: u32 = 89;
 const AUTH_EXECUTED_IM45: u32 = 35;
 const AUTH_EXECUTED_IM46: u32 = 8;
@@ -334,25 +336,27 @@ const AUTH_EXECUTED_TP10: u32 = 13;
 
 /// The layer's executed total (§13.5 item 2's pinned literal), re-derived from
 /// the seven row literals above — **not** carried forward from an older sum:
-/// `87 + 35 + 8 + 12 + 82 + 26 + 13 = 263` (`87 + 35 = 122; + 8 = 130;
-/// + 12 = 142; + 82 = 224; + 26 = 250; + 13 = 263`).
+/// `89 + 35 + 8 + 12 + 84 + 26 + 13 = 267` (`89 + 35 = 124; + 8 = 132;
+/// + 12 = 144; + 84 = 228; + 26 = 254; + 13 = 267`).
 ///
 /// **O1/O2 (`ONTOLOGY-SURFACE`, 2026-12-11):** the two matrix rows each gained
 /// **two** cases per ontology row — their matrices walk every non-exempt row,
 /// and `NON_EXEMPT_ROWS` moved `21 ⇒ 22` (O1's `GET /ontology`) then `22 ⇒ 23`
 /// (O2's `POST /ontology/types`) — so the total moved `191 ⇒ 195 ⇒ 199` (`+2 +2`
 /// each time). Those readings, and the `235` the O1/O2 prose above quotes, are
-/// the **dated record**: `ER-01W` W1 and `ER-02` W3/W4 later moved `P-IM-44` to
-/// `87` and `P-IM-48` to `82`, which is the `263` in force.
+/// the **dated record**: `ER-01W` W1 and `ER-02` W3/W4 moved `P-IM-44` to `87`
+/// and `P-IM-48` to `82` (the `263` reading), and `ONTOLOGY-SHOULD-HAVE` units 1
+/// and 2 moved them to `89`/`84` — which is the `267` in force.
 const AUTH_EXECUTED_TOTAL: u32 = 267;
 
 /// The layer's cap total (§13.2's own arithmetic), re-derived from the seven cap
 /// constants above:
-/// `87 + 40 + 33 + 63 + 82 + 40 + 55 = 400`, `Σ caps = 400`, max `87 ≤ 100`.
+/// `89 + 40 + 31 + 61 + 84 + 40 + 55 = 400`, `Σ caps = 400`, max `89 ≤ 100`.
 /// **O1/O2** moved the two matrix rows' caps `+2` each landing
-/// (`352 ⇒ 356 ⇒ 360`); the `ER-01W`/`ER-02` rows then moved them to the `87`/
-/// `82` in force, and the older figures are kept as the dated record. **No cap is
-/// moved by this pass** — the prose follows the constants.
+/// (`352 ⇒ 356 ⇒ 360`); the `ER-01W`/`ER-02` rows then moved them to `87`/`82`
+/// and `ONTOLOGY-SHOULD-HAVE` units 1–2 to the `89`/`84` in force, and the older
+/// figures are kept as the dated record. **No cap is moved by this pass** — the
+/// prose follows the constants.
 const AUTH_CAP_TOTAL: u32 = 400;
 
 /// The seven `strat:` ids, in the register table's row order (§13.3: pairwise
@@ -3790,10 +3794,16 @@ fn auth_layer_budget_discipline() {
     // CAP AMENDMENT (2026-09-27): `[51, 40, 45, 75, 46, 40, 55]`, the two matrix
     // rows' caps moved `50 ⇒ 51` and `45 ⇒ 46` with their `+2` matrix cases each;
     // the superseded vector `[50, 40, 45, 75, 45, 40, 55]` is the dated record.
-    // **`ONTOLOGY-SHOULD-HAVE` unit 1 (2026-12-19):** the two matrix rows grow by
-    // `+12` each (six record rows × two states), so their caps move `75 ⇒ 87` and
-    // `70 ⇒ 82`, and the two over-provisioned non-matrix rows are trimmed by `−12`
-    // each (`45 ⇒ 33`, `75 ⇒ 63`) to keep the layer's pinned `Σ caps = 400`.
+    // **`ONTOLOGY-SHOULD-HAVE` unit 1 (2026-12-19):** the two matrix rows grew by
+    // `+12` each (six record rows × two states), so their caps moved `75 ⇒ 87` and
+    // `70 ⇒ 82`, and the two over-provisioned non-matrix rows were trimmed by
+    // `−12` each (`45 ⇒ 33`, `75 ⇒ 63`) to keep the layer's pinned `Σ caps = 400`;
+    // that landed vector was `[87, 40, 33, 63, 82, 40, 55]`.
+    // **Unit 2 (`GET /wikis/:id/incomplete`, same day):** one more non-exempt row,
+    // so the two matrix rows move `+2` each (`87 ⇒ 89`, `82 ⇒ 84`) and the same two
+    // non-matrix rows are trimmed `−2` each (`33 ⇒ 31`, `63 ⇒ 61`), keeping
+    // `Σ caps = 400`. **In force:** `[89, 40, 31, 61, 84, 40, 55]`; the unit-1
+    // vector is the dated record.
     let pinned_caps: [u32; 7] = [89, 40, 31, 61, 84, 40, 55];
     for (i, (id, _tag, cap, _executed, _strat)) in rows.iter().enumerate() {
         if *cap != pinned_caps[i] {
@@ -3826,7 +3836,7 @@ fn auth_layer_budget_discipline() {
         push_cex!(
             cexes,
             "§13.2: the AUTH layer's cap sum {cap_total} drifted from the pinned 400 \
-             (87/40/33/63/82/40/55)"
+             (89/40/31/61/84/40/55)"
         );
     }
     if cap_total > 400 {

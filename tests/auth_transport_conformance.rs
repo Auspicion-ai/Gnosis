@@ -1179,7 +1179,8 @@ async fn layer_covers_every_non_exempt_row_and_the_boot_order_is_five_moves() {
     assert_eq!(
         cases, 80,
         "§13.1 note 2: P-IM-44's matrix is 80 cases (40 non-exempt rows × 2; \
-         `ONTOLOGY-SHOULD-HAVE` unit 1 appended its six record rows and unit 2 the \"          incomplete-view read)"
+         `ONTOLOGY-SHOULD-HAVE` unit 1 appended its six record rows and unit 2 the \
+         incomplete-view read)"
     );
 
     // ---- the five classes are each covered, both SSE paths and both paged

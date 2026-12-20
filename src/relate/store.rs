@@ -54,6 +54,13 @@ use crate::relate::{rrf, RelateEngine, SpikeError, SpikeResult};
 /// `properties`).
 use serde_json::Value as JsonValue;
 
+/// The one `:Doc` scan's two products (`ONTOLOGY-SHOULD-HAVE` U2's L-3 merge):
+/// `documentId → tags` and the set-valued `factKey → bound documentIds`.
+type DocScan = (
+    HashMap<String, Vec<String>>,
+    HashMap<String, BTreeSet<String>>,
+);
+
 type GraphQueryOutcome = (
     Vec<RagResultItem>,
     Vec<GraphTraceStep>,
@@ -12946,11 +12953,11 @@ impl RelateStore {
     /// rule set (one read), the live waivers (one read), then — on the request's
     /// own connection — the **additive whole-wiki reads** this unit lands
     /// (`should_nodes_on`, `should_edges_on`, `should_facts_on`, one statement
-    /// each, SH-32's "named unit work"), one document-tag read, one
-    /// attestation-binding read and one batched instance read per **declared
-    /// custom type** a live rule names. Reads grow with the candidate set, never
-    /// with `limit` — D3-2's accepted cost, measured by SH-47's bench
-    /// (`tests/should_have_view_bench.rs`).
+    /// each, SH-32's "named unit work"), **one** merged document scan (`tags` +
+    /// the stored attestation bindings, L-3) and one batched instance read per
+    /// **declared custom type** a live rule names (deduped, L-1). Reads grow with
+    /// the candidate set, never with `limit` — D3-2's accepted cost, measured by
+    /// SH-47's bench (`tests/should_have_view_bench.rs`).
     ///
     /// **Nothing is cached and nothing is written (SH-26):** the whole
     /// evaluation runs here, per request, over the snapshot `evaluate` receives.
@@ -12965,13 +12972,13 @@ impl RelateStore {
         let watermark = self.change_cursor()?;
         let registry = self.should_registry();
         // SH-29/L-5/N-21 — an unknown or typo'd `type` is a 400 naming it, never
-        // a silent `candidates: 0`. Addressability is the declare path's rule:
-        // a built-in node token or a declared custom node type (SH-3).
+        // a silent `candidates: 0`. Addressability is the declare path's rule: a
+        // built-in node token or a declared custom node type (SH-3), and the one
+        // known-but-unaddressable token (`Community`) answers the declare path's
+        // own sentence (L-4).
         if let Some(type_name) = &query.type_filter {
-            if !incomplete::type_is_addressable(type_name, &registry) {
-                return Err(SpikeError::Store(StoreError::ValidationError(format!(
-                    "unknown type '{type_name}'"
-                ))));
+            if let Some(message) = incomplete::type_refusal(type_name, &registry) {
+                return Err(SpikeError::Store(StoreError::ValidationError(message)));
             }
         }
 
@@ -13024,9 +13031,15 @@ impl RelateStore {
         // read). The enumeration order is the rules' (`ruleKey` ascending), and
         // a subject enumerated by several rules is one candidate evaluated
         // against all of them.
+        //
+        // L-1 — the **instance read is issued once per declared type**, not once
+        // per (rule, type) pair: the declared types are collected first and the
+        // batched read runs after the rule loop, so two rules on one type share
+        // one statement (the census `should_instances_on` documents).
         let mut candidates: BTreeMap<incomplete::CandidateKey, BTreeSet<String>> = BTreeMap::new();
         let mut instances: HashMap<(String, String, String), BTreeMap<String, JsonValue>> =
             HashMap::new();
+        let mut declared_types: BTreeSet<String> = BTreeSet::new();
         for rule in &rules {
             match &rule.arm {
                 RuleArm::Fact => {
@@ -13054,31 +13067,33 @@ impl RelateStore {
                         .iter()
                         .any(|(declared, _)| declared == type_name)
                     {
-                        for ((document_id, node_id), properties) in
-                            self.should_instances_on(&mut c, type_name)?
-                        {
-                            // SH-4: a node subject is a live graph node in this
-                            // wiki — an annotation whose node is gone (or lives
-                            // in another wiki) is not a candidate.
-                            if !node_set.contains(&(document_id.clone(), node_id.clone())) {
-                                continue;
-                            }
-                            candidates
-                                .entry(incomplete::CandidateKey::Node(
-                                    document_id.clone(),
-                                    node_id.clone(),
-                                ))
-                                .or_default()
-                                .insert(type_name.clone());
-                            instances.insert((type_name.clone(), document_id, node_id), properties);
-                        }
+                        declared_types.insert(type_name.clone());
                     }
                 }
             }
         }
+        for type_name in &declared_types {
+            for ((document_id, node_id), properties) in
+                self.should_instances_on(&mut c, type_name)?
+            {
+                // SH-4: a node subject is a live graph node in this wiki — an
+                // annotation whose node is gone (or lives in another wiki) is not
+                // a candidate.
+                if !node_set.contains(&(document_id.clone(), node_id.clone())) {
+                    continue;
+                }
+                candidates
+                    .entry(incomplete::CandidateKey::Node(
+                        document_id.clone(),
+                        node_id.clone(),
+                    ))
+                    .or_default()
+                    .insert(type_name.clone());
+                instances.insert((type_name.clone(), document_id, node_id), properties);
+            }
+        }
 
-        let doc_tags = self.should_doc_tags_on(&mut c, wiki_id)?;
-        let attestations = self.should_attestation_bindings_on(&mut c, wiki_id)?;
+        let (doc_tags, attestations) = self.should_doc_scan_on(&mut c, wiki_id)?;
         let input = incomplete::EvaluationInput {
             wiki_id: wiki_id.0.clone(),
             rules,
@@ -13223,59 +13238,50 @@ impl RelateStore {
         Ok(out)
     }
 
-    /// SH-15/SH-13 — the citing documents' tags, one whole-wiki read (the
-    /// `citingFilter.documentTag` input).
-    fn should_doc_tags_on(
-        &self,
-        c: &mut relate::Connection,
-        wiki_id: &WikiId,
-    ) -> SpikeResult<HashMap<String, Vec<String>>> {
-        let mut p = BTreeMap::new();
-        p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
-        let r = self.engine.write(
-            c,
-            "MATCH (d:Doc {wiki_id: $wiki}) RETURN d.doc_id AS doc, d.tags AS tags",
-            p,
-        )?;
-        Ok(r.rows
-            .iter()
-            .filter_map(|row| {
-                let doc = as_str(&row[0])?;
-                Some((doc, as_str_list(&row[1])))
-            })
-            .collect())
-    }
-
-    /// SH-9/SH-10 — the **set-valued** fiat exclusion, read from the stored
-    /// binding on the attestation documents themselves: `factKey → every
-    /// document whose (attests_wiki, attests_fact) equals (this wiki, that key)`.
+    /// SH-13/SH-9/SH-10 — the wiki's `:Doc` rows, read **once** (L-3's merge of
+    /// the two document scans this unit first landed). One statement yields both
+    /// whole-wiki document facts the evaluation needs:
     ///
-    /// The per-record projection `attestation_of` (`src/facts/mod.rs:442`) is
-    /// deliberately **not** used: it returns one record home-first and would let
-    /// a superseded second attestation count. The `attestation` tag is cosmetic
-    /// and never consulted (a caller-created tagged document is inert).
-    fn should_attestation_bindings_on(
+    /// * the citing documents' `tags` (the `citingFilter.documentTag` input,
+    ///   SH-15/SH-13), and
+    /// * the **set-valued** fiat binding — `factKey → every document whose stored
+    ///   `(attests_wiki, attests_fact)` binds it` — read from the stored binding
+    ///   on the attestation documents themselves, never through the per-record
+    ///   projection `attestation_of` (`src/facts/mod.rs:442`), which returns one
+    ///   record home-first and would let a superseded second attestation count.
+    ///   The `attestation` tag is cosmetic and never consulted (a caller-created
+    ///   tagged document is inert).
+    fn should_doc_scan_on(
         &self,
         c: &mut relate::Connection,
         wiki_id: &WikiId,
-    ) -> SpikeResult<HashMap<String, BTreeSet<String>>> {
+    ) -> SpikeResult<DocScan> {
         let mut p = BTreeMap::new();
         p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
         let r = self.engine.write(
             c,
-            "MATCH (d:Doc {wiki_id: $wiki}) WHERE d.attests_wiki = $wiki AND \
-             d.attests_fact IS NOT NULL \
-             RETURN d.doc_id AS doc, d.attests_fact AS fact",
+            "MATCH (d:Doc {wiki_id: $wiki}) \
+             RETURN d.doc_id AS doc, d.tags AS tags, d.attests_wiki AS aw, \
+                    d.attests_fact AS af",
             p,
         )?;
-        let mut out: HashMap<String, BTreeSet<String>> = HashMap::new();
+        let mut tags: HashMap<String, Vec<String>> = HashMap::new();
+        let mut bindings: HashMap<String, BTreeSet<String>> = HashMap::new();
         for row in &r.rows {
-            let (Some(doc), Some(fact)) = (as_str(&row[0]), as_str(&row[1])) else {
+            let Some(doc) = as_str(&row[0]) else {
                 continue;
             };
-            out.entry(fact).or_default().insert(doc);
+            tags.insert(doc.clone(), as_str_list(&row[1]));
+            // The binding predicate is the two-column one, kept exactly: an
+            // `attests_fact` without this wiki's half is inert (and `approveFact`
+            // is its only writer, so it cannot be produced).
+            if as_str(&row[2]).as_deref() == Some(wiki_id.0.as_str()) {
+                if let Some(fact) = as_str(&row[3]) {
+                    bindings.entry(fact).or_default().insert(doc);
+                }
+            }
         }
-        Ok(out)
+        Ok((tags, bindings))
     }
 
     /// §4.8/N-19 test seam — insert a **live** `:ShouldWaiver` row for an

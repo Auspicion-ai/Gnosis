@@ -2,7 +2,8 @@
 //!
 //! Contract: `docs/specs/ontology-should-have-review.md` — clauses
 //! **SH-8–SH-10, SH-13, SH-14, SH-16–SH-29, SH-31, SH-32, SH-41, SH-46, SH-47**,
-//! decisions D3-1…D3-10, errata **E1** (§13), **E2** (§14) and **E3** (§15).
+//! decisions D3-1…D3-10, errata **E1** (§13), **E2** (§14), **E3** (§15) and
+//! **E4** (§16).
 //!
 //! This module owns the **derived half**: candidate enumeration over the live
 //! rules' subject arms (SH-44), the four-term score in quarter-units (SH-21/
@@ -25,6 +26,15 @@
 //!   `cursor` param is ignored like any unknown query param.
 //! * **E3-4** an unparseable `limit` is `400 validation_error` (the handler's
 //!   parse, `1..=100`, default 20).
+//!
+//! **The E4 corrections** (§16), both of them behavioural:
+//!
+//! * **E4(a)** a node subject's attestation-bound set is the **union over the
+//!   facts homed on it** — a fiat approval credits neither the fact nor the node
+//!   that hosts it (SH-9/SH-10).
+//! * **E4(b)** `required_property` reads the instance map of the **rule's own
+//!   arm type**, never the candidate's reported (lexicographically first) type: a
+//!   node annotated with two declared types has one map per type.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -33,7 +43,7 @@ use serde_json::Value as JsonValue;
 
 use crate::relate::should::{
     RuleArm, RuleSubject, ShouldRegistry, ShouldRule, ShouldWaiver, SubjectView,
-    SHOULD_BUILTIN_NODE_TOKENS,
+    SHOULD_BUILTIN_NODE_TOKENS, SHOULD_COMMUNITY_UNENUMERABLE,
 };
 use crate::{Edge, EdgeKind, Fact, Node, NodeKind, ReferenceState};
 
@@ -428,14 +438,29 @@ impl<'a> Graph<'a> {
         docs
     }
 
-    /// The attestation documents bound to **this fact** (never a node subject:
-    /// a binding is keyed `(wikiId, factKey)`, SH-9).
+    /// The documents bound to the subject by a fiat approval (SH-9/SH-10). A
+    /// binding is keyed `(wikiId, factKey)`, so a **fact** subject reads its own
+    /// key's set and a **node** subject reads the **union over the facts homed on
+    /// it** (E4): `approveFact` re-points the fact's citation to the attestation
+    /// coordinate, so an empty node-arm set would let that coordinate credit the
+    /// node that hosts the fact — a fiat approval measuring 1 and judging the
+    /// node complete, which SH-9/SH-10 forbid.
     fn attestation_docs(&self, key: &CandidateKey) -> BTreeSet<String> {
         match key {
             CandidateKey::Fact(fact_key) => {
                 self.attestations.get(fact_key).cloned().unwrap_or_default()
             }
-            CandidateKey::Node(..) => BTreeSet::new(),
+            CandidateKey::Node(doc, node) => {
+                let mut bound: BTreeSet<String> = BTreeSet::new();
+                if let Some(facts) = self.facts_by_home.get(&(doc.clone(), node.clone())) {
+                    for fact in facts {
+                        if let Some(docs) = self.attestations.get(fact.fact_key.as_str()) {
+                            bound.extend(docs.iter().cloned());
+                        }
+                    }
+                }
+                bound
+            }
         }
     }
 
@@ -567,12 +592,19 @@ impl<'a> Graph<'a> {
 
 /// SH-17 — the per-rule violation predicates. `None` means the rule is
 /// satisfied by this subject.
+///
+/// `arm_type` is the **rule's own** node-arm type (`None` on the fact arm) — the
+/// key into the instance maps, which the store populates per rule arm type
+/// (E4(b)). It is deliberately *not* the candidate's reported type: a node
+/// annotated with two declared types reports the lexicographically first one
+/// (E4's M-1 pin) while carrying one map **per type**, so passing the reported
+/// type would judge a rule on `Beta` against `Alpha`'s properties.
 fn violation_of(
     graph: &Graph<'_>,
     input: &EvaluationInput,
     rule: &ShouldRule,
     key: &CandidateKey,
-    candidate_type: Option<&str>,
+    arm_type: Option<&str>,
 ) -> Option<Violation> {
     match rule.kind.as_str() {
         "grounded_by" => {
@@ -605,15 +637,14 @@ fn violation_of(
                 .get("nonEmpty")
                 .and_then(JsonValue::as_bool)
                 .unwrap_or(false);
-            let candidate_type = candidate_type?;
+            let arm_type = arm_type?;
             let CandidateKey::Node(document_id, node_id) = key else {
                 return None;
             };
-            let properties = input.instances.get(&(
-                candidate_type.to_string(),
-                document_id.clone(),
-                node_id.clone(),
-            ));
+            let properties =
+                input
+                    .instances
+                    .get(&(arm_type.to_string(), document_id.clone(), node_id.clone()));
             let value = properties.and_then(|properties| properties.get(property));
             let absent = matches!(value, None | Some(JsonValue::Null));
             if absent {
@@ -736,9 +767,15 @@ pub fn evaluate(input: &EvaluationInput, query: &IncompleteQuery) -> IncompleteP
             if !applies {
                 continue;
             }
-            if let Some(violation) =
-                violation_of(&graph, input, rule, &candidate.key, type_name.as_deref())
-            {
+            // E4(b) — the instance map is keyed by the **rule arm's** type. The
+            // candidate's reported `type` is the lexicographically first of the
+            // types it instantiates (one item, counted once), which is the wrong
+            // key for a rule on the other type.
+            let arm_type = match &rule.arm {
+                RuleArm::Node { type_name } => Some(type_name.as_str()),
+                RuleArm::Fact => None,
+            };
+            if let Some(violation) = violation_of(&graph, input, rule, &candidate.key, arm_type) {
                 violations.push(violation);
             }
         }
@@ -844,16 +881,26 @@ fn order_tuple(item: &EvaluationItem) -> (&'static str, &str, &str, &str) {
     }
 }
 
-/// SH-45/E1-2 — a node type is addressable when it is one of the three built-in
-/// node tokens or a **declared** custom node type; `Community` is not
-/// addressable (SH-3). The `type` filter reuses the declare path's rule, so a
-/// typo is a 400 rather than a silent empty result (N-21/L-5).
-pub fn type_is_addressable(type_name: &str, registry: &ShouldRegistry) -> bool {
-    SHOULD_BUILTIN_NODE_TOKENS.contains(&type_name)
+/// SH-45/E1-2 (L-4) — the `type` filter's addressability gate, expressed as its
+/// refusal. `None` means the token is addressable: one of the three built-in node
+/// tokens or a **declared** custom node type (SH-3). A **known-but-unaddressable**
+/// token (`Community`: a `:Community` row has no `(documentId, nodeId)` identity)
+/// answers with the **declare path's own sentence** — one spelling for both entry
+/// points — and anything else is the unknown-type sentence (SH-29/L-5/N-21: a typo
+/// is a 400, never a silent `candidates: 0`).
+pub fn type_refusal(type_name: &str, registry: &ShouldRegistry) -> Option<String> {
+    if SHOULD_BUILTIN_NODE_TOKENS.contains(&type_name)
         || registry
             .node_types
             .iter()
             .any(|(name, _)| name == type_name)
+    {
+        return None;
+    }
+    if type_name == "Community" {
+        return Some(SHOULD_COMMUNITY_UNENUMERABLE.to_string());
+    }
+    Some(format!("unknown type '{type_name}'"))
 }
 
 #[cfg(test)]
