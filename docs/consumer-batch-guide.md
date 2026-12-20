@@ -327,11 +327,15 @@ bytes are unmoved for unattested facts; §14.10 clause 8; ER-01 §14). The exact
   coordinate; deleting a **superseded** record destroys that part of the audit
   trail. If you need the record, copy it (C4b/L5).
 - **Not a `should have`.** A fiat approval clears the **hard** block (the
-  coordinate exists and is auditable). It does **not** satisfy a future
-  `should have` requirement (`ONTOLOGY-SHOULD-HAVE`, review §12.2): the fact
-  stays conceptually pending the stronger grounding. The `should have` layer
-  is **not implemented**; no field on the block or the fact read claims
-  completeness. Never present an attestation as completeness.
+  coordinate exists and is auditable). It does **not** satisfy a `should have`
+  requirement (`ONTOLOGY-SHOULD-HAVE`, review §12.2): the fact stays pending the
+  stronger grounding. That layer has since **landed** — the fact remains listed
+  by `GET /wikis/:id/incomplete` under the rule the approval did not satisfy,
+  and the approval credits **neither the fact nor its home node**
+  (`engine-wire-contract.md` §14.11.1 clause 4; errata E4-1). No field on the
+  block or the fact read claims completeness. Never present an attestation as
+  completeness. **The consumer-side answer is
+  `docs/consumer-should-have-guide.md` §5.**
 
 ---
 
@@ -502,8 +506,8 @@ cursor.
 - [ ] Enforce approval authority in the shell; the engine only records it.
 - [ ] Render the `attestation` block as a current operator assertion, never as
   completeness; copy any record you must keep (the document is deletable).
-- [ ] Remember that a fiat approval does not satisfy a future `should have`
-  requirement.
+- [ ] Remember that a fiat approval does not satisfy a `should have`
+  requirement — see `docs/consumer-should-have-guide.md` §5.
 
 ---
 
