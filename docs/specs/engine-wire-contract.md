@@ -2603,6 +2603,59 @@ therefore cannot refuse, delay, downgrade or annotate any write (SH-5), cannot
 enter the batch post-state validator (SH-6), and produces no feed row (SH-26) —
 unit 2 owns the read that observes it.
 
+#### 14.11.1 `ONTOLOGY-SHOULD-HAVE` unit 2 — the incomplete view (`GET /wikis/:id/incomplete`, row 41)
+
+**Authority.** `docs/specs/ontology-should-have-review.md` §4.3–§4.5, §5.5,
+clauses **SH-8–SH-10, SH-13, SH-14, SH-16–SH-29, SH-31, SH-32, SH-41, SH-46,
+SH-47**, decisions D3-1…D3-10 and errata **E1**, **E2**, **E3 (§15)**,
+**E4 (§16)** and **E5 (§17)**.
+**Additive only:** one route row (**41**), no §11 code, no `StoreError` variant,
+no `/changes` `kind`, no `ENGINE_ENDPOINTS` row and no batch method.
+
+```
+GET /wikis/:id/incomplete?order=&limit=&offset=&type=&subjectKind=
+                                            (plain JSON; no envelope, no cursor)
+
+→ 200 { "wikiId": "wiki-1", "order": "interconnectedness", "watermark": "42",
+        "limit": 20, "offset": 0,
+        "candidates": 118, "total": 37, "waived": 4,
+        "byType": { "Claim": 37 },
+        "bySubjectKind": { "node": 37, "fact": 0 },
+        "items": [ <EvaluationItem>, … ] }
+→ 400 top-level { code: "validation_error", message }   (limit/offset/order/type/subjectKind)
+→ 404 top-level { code: "wiki_not_found", message }
+```
+
+| # | clause | what the shell may rely on | cites |
+| --- | --- | --- | --- |
+| **1** | **THE ROUTE, THE WINDOW AND THE FILTERS** | the seventh route is **row 41**, GET-only, appended after row 40. `order` is the closed one-value set (`interconnectedness`, the default). `limit` is **1..=100, default 20**; `offset` is a non-negative integer, default 0; an `offset` past the end is a **200** with `items: []` and every aggregate present. **An unparseable `limit` is the same 400 as an out-of-range one (E3-4)**, consistent with `offset`. `subjectKind` is `node`\|`fact`; `type` is node-arm only and **implies** `subjectKind=node`, so `type` with `subjectKind=fact` is **400** and an **unknown/typo'd `type` is 400 naming it** (never a silent empty result); the one **known-but-unaddressable** token (`Community`) answers the declare path's own sentence (L-4). **The response has no `cursor`; a stray `cursor` parameter is ignored like any unknown query param (E3-3)**, and a change of `order`/`type`/`subjectKind` re-pages with `200`. **A node that instantiates two rule types is ONE subject: it reports the lexicographically first enumerated type (E4-3 / M-1), `type` selects on that reported value, and `byType` buckets it once.** Every query-param refusal is **top-level** (a plain-JSON read, E2-2). | review §5.5, SH-27, SH-28, SH-29, N-21, N-26, D3-5, E3-3, E3-4, E4-3 |
+| **2** | **THE ITEM SHAPE (EXACT)** | `items[i]` is exactly `{subject, type, typeResolvable, score, components, violations}` (E3-2). `subject` is `{subjectKind, documentId, nodeId}` or `{subjectKind, wikiId, factKey}`. `type` is the type string for a node subject and **`null`** for a fact subject; `typeResolvable` is `true` for a built-in token, `true`/`false` for a custom type, **`null`** for a fact. `components` is exactly `{citationDocuments, referenceDocuments, relationPeers, communityMemberships}` — all four keys, zeros included — and `score` is exactly their weighted sum. `violations` is `ruleKey`-ascending, each `{ruleKey, kind, measuredDocuments, reason}`. | review §4.3, SH-20, SH-40, E1-2, E2-1, E3-2 |
+| **3** | **THE SCORE** | `score = C + 0.5·R + 0.5·P + 0.25·M` in integer **quarter-units**, rendered as a decimal with at most two fraction digits. `C` is the score-citation count (**distinct citing documents**, the subject's own document excluded — a fact's home is its own), `R` the distinct document ids its outgoing `link`/`embed`/`crosslink` edges target, `P` its distinct `Relation` peers (same-document peers excluded), `M` its incoming `Member` edges from a `Community` node. **`R`, `P`, `M` are each capped at `C`** in both `components` and the score, so `score ≤ 2.25·C`; **`C = 0` ⇒ `score = 0.0`** (a subject with no citations cannot rank), and a **less-cited but more-connected** subject can outrank a better-cited one — `(4,4,4,4) ⇒ 9.0` above `(8,0,0,0) ⇒ 8.0` — which is the accepted trade-off (D3-4), not a defect. `components` carries the **capped** terms, so `score` is always exactly their weighted sum. | review SH-21, SH-41, SH-23, §4.5, D3-4 |
+| **4** | **THE CITATION SET AND THE FIAT EXCLUSION** | citing documents are a **union deduped by document** (ten citations from one document are one, and a document that both owns a citation pair and links to the subject counts once). A fact's citations are its stored `citations` pairs plus the source documents of reference edges targeting its **home coordinate**; a node's are the source documents of reference edges targeting it plus the citation documents of any fact homed on it. **An approval credits nothing:** *every* document whose stored `(attests_wiki, attests_fact)` equals the subject's `(wikiId, factKey)` is removed from both counts — the exclusion is **set-valued** over the stored binding, never one projection and never the cosmetic `attestation` tag; and for a **node** subject the bound set is the **union over the facts homed on it**, so a fiat approval credits neither the fact nor its home node (E4-1/E4-4). `required_property` reads the instance map of the **rule's own arm type**, not the subject's reported type (E4-2). `measuredDocuments` is the rule's own count with its `citingFilter.documentTag` applied; on `required_property`/`reference_state` it is **`0`** (E3-1) and the kind-specific count is in `reason`. A stored citation counts whether or not its document still exists. | review SH-8, SH-9, SH-10, SH-13, SH-14, SH-15, SH-22, §4.4, E3-1, E4-1, E4-2, E4-4 |
+| **5** | **THE ORDER AND THE AGGREGATES** | the page is the `offset`/`limit` window of a **globally ranked, complete** list — no cap, no truncation, no refusal (SH-31). Order is `score` **descending**, then the **field-wise** tuple `(subjectKind, documentId, nodeId, factKey)` ascending (`fact < node`, absent fields as the empty string) — never a concatenated key. **Every response** carries aggregates over the whole filtered evaluation: `candidates` (subjects evaluated), `total` (incomplete after waiver suppression), `waived` (would be incomplete but for a live waiver), `byType` (over the incomplete node subjects; keys bounded by the live rules' node types; no zero entry, no fact key, no top-K, no `other` bucket) and `bySubjectKind` (`{node, fact}`, both keys always present). Invariants: `total = sum(byType) + bySubjectKind.fact`; `candidates ≥ total + waived`. | review SH-25, SH-29, SH-31, SH-46, N-25 |
+| **6** | **WAIVERS, DERIVATION AND READ-ONLY** | incompleteness is derived **per request**; a retired rule or waiver is excluded on the next read, and no flag is cached. A live waiver matching `(ruleKey, subject)` excludes its violation; a subject whose every violation is waived leaves `total` and is counted in `waived` (a subject with one waived and one live violation stays in `total`; a waiver on a satisfied subject is accepted, inert and counts nothing). **The read writes nothing:** no rule, waiver, cache or evaluation state persists and **no `/changes` row is emitted**. `watermark` is the commit read **at evaluation start** — a snapshot token, not a cursor — and a concurrent write during the evaluation is **not excluded** (RR-2), so a changed watermark means "restart at offset 0". | review SH-17, SH-18, SH-19, SH-26, SH-42, SH-46, E2-4, E2-6, SH-29 |
+
+**Count and census (as moved by unit 2):** `route_bijection()` 40 → **41** (one
+row appended after row 40); live `router()` 35 → **36** (one `.route(`); distinct
+paths 34 → **35**; non-exempt AUTH rows 39 → **40** (`/engine/status` stays the
+one exemption; the view is a new plain-JSON read, so the AUTH class sums
+`11 + 4 + 1 + 2 + 2 + 1 + 2 + 4 + 2 + 3 + 1 + 3 + 4 = 40`). **Unmoved:**
+`ENGINE_ENDPOINTS` **11**, the §11 code table **24**, `StoreError` variants
+**24**, the closed `/changes` `kind` set **21**, `BATCH_METHODS` **8**,
+`INIT_CONSTRAINTS` **7** and `registrySchemaVersion` **3**.
+
+**SH-47's measured cost (the DONE-row deliverable).** The bench
+(`tests/should_have_view_bench.rs`, `#[ignore]`d) seeds **500** `Claim`
+candidates with all four score terms live and **50** live waivers (450 incomplete
+after suppression) and times **10** `limit=20` requests over one unchanged store
+on an **AMD Ryzen 5 4500U**: **median 85.5 ms** at landing and **median 91.7 /
+99.0 / 92.7 ms** over three post-U2b re-runs (min 83.5–95.3, max 95.0–137.3) —
+i.e. ≈0.17–0.20 ms per candidate-evaluation, with the run-to-run spread wider
+than the deltas. The numbers are recorded in the tracker's DONE row. The
+evaluation walks the whole candidate set per request — the
+accepted price of D3-2's complete, globally ranked view — so the per-request cost
+grows with the candidate set, never with `limit`.
+
 ---
 
 ## 15. What the TestWriter derives (red-set readiness)

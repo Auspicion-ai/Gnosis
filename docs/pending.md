@@ -214,18 +214,18 @@ review's §8 C6 entry and §14.10's C6 note.
   is filed.**
 
 **The future `should have` layer (`ONTOLOGY-SHOULD-HAVE`).** **AMENDED
-2026-12-19: this paragraph is the pre-landing record. The *record* half (unit 1,
-the six rule/waiver routes) is LANDED — see the paragraph below — and only the
-*view/evaluation* half (unit 2) remains.** The unit-2 half stays a **future
-feature, not this pass**: a declaration may carry hard (`must`) and soft
-(`should`) requirements; an instance missing a `should` is **flagged
-incomplete**, not invalid, and the status/read surface would expose the flag
-(review §12.2). **A fiat approval does not satisfy a `should have`**: it clears
-the hard block and leaves the completeness signal pending the stronger
-grounding. No field of the attestation block or the fact read claims
-completeness, and no `incomplete` flag or evaluation exists. The `should`
-**rule** vocabulary does exist since unit 1 (the `severity:"should"` record),
-but nothing consumes it yet; no `must` vocabulary is implemented.
+2026-12-19 twice: this paragraph is the pre-landing record. BOTH halves are now
+LANDED** — the *record* half (unit 1, the six rule/waiver routes) and the
+*view/evaluation* half (unit 2, `GET /wikis/:id/incomplete`) — see the paragraph
+below. The unit-2 half was a **future feature, not this pass** at the time: a
+declaration may carry hard (`must`) and soft (`should`) requirements; an instance
+missing a `should` is **flagged incomplete**, not invalid, and the status/read
+surface exposes the flag (review §12.2). **A fiat approval does not satisfy a
+`should have`**: it clears the hard block and leaves the completeness signal
+pending the stronger grounding. No field of the attestation block or the fact read
+claims completeness. The `should` **rule** vocabulary exists since unit 1 (the
+`severity:"should"` record) and **is consumed by the unit-2 view**; no `must`
+vocabulary is implemented.
 
 **`ONTOLOGY-SHOULD-HAVE` is now SPECIFIED, not merely a future note.** The
 gate-1 proposal `docs/specs/ontology-should-have-review.md` (branch
@@ -241,11 +241,22 @@ paths, census **route rows 34 → 40, paths 30 → 34, live registrations 31 →
 AUTH 33 → 39**; `ENGINE_ENDPOINTS` 11, §11 24, `StoreError` 24, kinds 21,
 `BATCH_METHODS` 8, constraints 7, `registrySchemaVersion` 3 all unmoved. The
 blind set is **28/28** and the unit suite **70/0**; the full suite is
-**1282 / 0 / 3** over 78 result lines. **Unit 2 — `GET /wikis/:id/incomplete`
-(the view, the evaluation, the score, the ordering and the aggregates; row 41)
-is NOT STARTED**; its clause set is review §13.1's 24 clauses. The eight blind
-readings are pinned as **errata E2** (review §14); the three package findings
-are `docs/defects.md`'s `SHOULD-P1/P2/P3`.
+**1282 / 0 / 3** over 78 result lines. **Unit 2 landed 2026-12-19** (branch
+`feat/should-have-view`, stacked on `feat/should-have-rules`; `main` untouched)
+**— both units are now LANDED**: `GET /wikis/:id/incomplete` is **row 41** (census
+route 41, paths 35, live router 36, AUTH 40; `ENGINE_ENDPOINTS` 11, §11 24,
+`StoreError` 24, kinds 21, `BATCH_METHODS` 8, constraints 7,
+`registrySchemaVersion` 3 unmoved), the view serves the three predicates, the
+capped four-term score, the global ranking, paging and the aggregates over the
+unit's **43** cells, and the unit-2 blind set is **24/24**. The full suite is
+**1351 / 0 / 4** over 81 result lines (80 test binaries + the doctest run; the pre-blind tree is 80, so the unit adds the blind target's 24 cells and one result line). **All eight unit-1 blind readings are
+pinned as errata E2** (review §14) and **the eight unit-2 readings as errata E5**
+(review §17); the contract corrections the unit's own gate found are **E4**
+(review §16: the fiat node-arm credit and the arm-type map); the package findings
+are `docs/defects.md`'s `SHOULD-P1/P2/P3` plus the two closed/partly-closed U2
+findings `SHOULD-P4`/`SHOULD-P5` and the read census `SHOULD-P6`. **The `should`
+layer is now a consumer surface**, stated additively in the canonical contract
+`docs/specs/gnosis.md` **§4.9**.
 
 **Future config — score-on-write (`ONTOLOGY-SHOULD-HAVE-SCORE-INDEX`).** v1
 evaluates and ranks the **whole candidate set on every request** (read-side);
@@ -260,7 +271,17 @@ document delete/update, node delete, ontology property writes, rule
 declare/retire, waivers, every batch op), and a missed path is a silent wrong
 ranking. Adoption gate: SH-47's measured number exceeding an interactive budget
 the bench states, **plus** a differential property test (incremental vs full
-recompute) and a rebuild/verify path. The analysis is §4.9 of the review.
+recompute) and a rebuild/verify path. **The number SH-47 produced (2026-12-19,
+AMD Ryzen 5 4500U): median 85.5 ms at 500 candidates / 50 waivers on the U2
+landing, and median 91.7 / 99.0 / 92.7 ms over three U2b re-runs** — ≈0.17–0.20 ms
+per candidate-evaluation, i.e. tens of milliseconds per page, comfortably
+read-side. That is the figure that would justify putting the score on write: **not
+today's**, but one where a realistic wiki's candidate/waiver set (or `SHOULD-P6`'s
+store-wide per-type instance scan) pushes the median out of the interactive band —
+so the trigger is a re-measurement of this bench on a grown store, never a guess.
+The analysis is §4.9 of `docs/specs/ontology-should-have-review.md` (the score's
+evaluation strategy — distinct from the contract's own §4.9, which is the soft
+requirement section).
 
 ## UPSTREAM (imported constraints)
 

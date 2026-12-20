@@ -37,6 +37,14 @@ pub const SHOULD_KINDS: [&str; 3] = ["required_property", "grounded_by", "refere
 /// absent (its declare is a 400 naming the unenumerable set).
 pub const SHOULD_BUILTIN_NODE_TOKENS: [&str; 3] = ["Content", "Fact", "Reference"];
 
+/// SH-3/SH-44 (L-4) — the **known-but-unaddressable** token's refusal sentence.
+/// `Community` has no `(documentId, nodeId)` subject set; the declare path and
+/// the view's `type` filter answer with this one sentence, so a consumer reads the
+/// same wording at both entry points.
+pub const SHOULD_COMMUNITY_UNENUMERABLE: &str =
+    "type 'Community' has no enumerable subject set: a declared community is a :Community row, not \
+     an :N node";
+
 /// SH-16 — `reference_state.edgeKinds`'s closed set.
 pub const SHOULD_EDGE_KINDS: [&str; 3] = ["link", "crosslink", "embed"];
 
@@ -506,11 +514,7 @@ fn check_enumerable(arm: &RuleArm, registry: &ShouldRegistry) -> Result<(), Spik
         return Ok(());
     };
     if type_name == "Community" {
-        return Err(validation(
-            "type 'Community' has no enumerable subject set: a declared community is a :Community \
-             row, not an :N node"
-                .to_string(),
-        ));
+        return Err(validation(SHOULD_COMMUNITY_UNENUMERABLE.to_string()));
     }
     if SHOULD_BUILTIN_NODE_TOKENS.contains(&type_name.as_str()) {
         return Ok(());

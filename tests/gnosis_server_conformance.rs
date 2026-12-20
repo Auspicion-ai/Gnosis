@@ -340,10 +340,10 @@ fn route_bijection_has_17_rows() {
     // **O2** appends `POST /ontology/types` after row 23 (24), **O3** appends
     // rows 25/27/28, and **O4** inserts row 26; **ER-01 E1** appends the two fact
     // read rows (29/30), **ER-01W W1** the fact write row (31) and **ER-02 W3/W4**
-    // the two fact lifecycle rows (32/33), **C3** the batch row (34), and
-    // **`ONTOLOGY-SHOULD-HAVE` unit 1** the six record rows (35–40), so the
-    // in-force count is **40**.
-    assert_eq!(table.len(), 40, "the routing table has exactly 40 rows");
+    // the two fact lifecycle rows (32/33), **C3** the batch row (34),
+    // **`ONTOLOGY-SHOULD-HAVE` unit 1** the six record rows (35–40) and
+    // **unit 2** the derived view row (41), so the in-force count is **41**.
+    assert_eq!(table.len(), 41, "the routing table has exactly 41 rows");
 }
 
 /// §5.2 — the 17 paths are pairwise distinct (a bijection: each path maps to

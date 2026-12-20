@@ -1954,6 +1954,85 @@ async fn retire_waiver_handler(State(store): State<AppState>, body: String) -> R
     }
 }
 
+/// SH-27/SH-28/SH-29 + errata **E3-3/E3-4** — the view's query params. `order`
+/// is the closed one-value set; `limit` is `1..=100` default **20** (E3-4: an
+/// unparseable value is the same 400 as an out-of-range one); `offset` is a
+/// non-negative integer; `subjectKind` is `node`|`fact`; `type` implies
+/// `subjectKind=node` (a contradiction is a 400). Every other param — including
+/// a stray `cursor`, because the view has **none** (E3-3) — is ignored like any
+/// unknown query param.
+fn parse_incomplete_query(
+    params: &HashMap<String, String>,
+) -> Result<gnosis::relate::IncompleteQuery, StoreError> {
+    use gnosis::relate::{
+        IncompleteQuery, SubjectKindFilter, INCOMPLETE_LIMIT_DEFAULT, INCOMPLETE_LIMIT_MAX,
+        INCOMPLETE_ORDER,
+    };
+    if let Some(order) = params.get("order") {
+        if order != INCOMPLETE_ORDER {
+            return Err(StoreError::ValidationError(format!(
+                "order must be \"{INCOMPLETE_ORDER}\" (the only value in v1)"
+            )));
+        }
+    }
+    let limit = match params.get("limit") {
+        None => INCOMPLETE_LIMIT_DEFAULT,
+        Some(raw) => raw
+            .parse::<u64>()
+            .ok()
+            .filter(|value| (1..=INCOMPLETE_LIMIT_MAX).contains(value))
+            .ok_or_else(|| StoreError::ValidationError("limit must be in 1..=100".to_string()))?,
+    };
+    let offset = match params.get("offset") {
+        None => 0,
+        Some(raw) => raw.parse::<u64>().map_err(|_| {
+            StoreError::ValidationError("offset must be a non-negative integer".to_string())
+        })?,
+    };
+    let subject_kind = match params.get("subjectKind").map(String::as_str) {
+        None => None,
+        Some("node") => Some(SubjectKindFilter::Node),
+        Some("fact") => Some(SubjectKindFilter::Fact),
+        Some(other) => {
+            return Err(StoreError::ValidationError(format!(
+                "subjectKind must be \"node\" or \"fact\", got {other:?}"
+            )))
+        }
+    };
+    let type_filter = params.get("type").cloned();
+    if type_filter.is_some() && subject_kind == Some(SubjectKindFilter::Fact) {
+        return Err(StoreError::ValidationError(
+            "type cannot be combined with subjectKind=fact".to_string(),
+        ));
+    }
+    Ok(IncompleteQuery {
+        type_filter,
+        subject_kind,
+        limit,
+        offset,
+    })
+}
+
+/// `GET /wikis/:id/incomplete` — the derived, globally ranked incomplete view
+/// (§5.5, row **41**). Read-only: no rule, waiver, cache or evaluation state is
+/// written and no `/changes` row is emitted (SH-26).
+async fn list_incomplete_handler(
+    State(store): State<AppState>,
+    Path(wiki): Path<String>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let query = match parse_incomplete_query(&params) {
+        Ok(query) => query,
+        // E2-2's family rule: a plain-JSON read answers its query-param
+        // refusals at the top level, never inside an F2 envelope.
+        Err(e) => return transport_error_response(&e),
+    };
+    match store.incomplete_view(&WikiId(wiki), &query) {
+        Ok(page) => (StatusCode::OK, Json(page)).into_response(),
+        Err(e) => transport_error_response(&e),
+    }
+}
+
 fn router(store: Arc<Store>) -> Router {
     Router::new()
         .route("/rag/query", post(rag_query_handler))
@@ -2074,6 +2153,13 @@ fn router(store: Arc<Store>) -> Router {
             post(declare_waiver_handler).get(list_waivers_handler),
         )
         .route("/wikis/:id/waivers/retire", post(retire_waiver_handler))
+        // `ONTOLOGY-SHOULD-HAVE` unit 2 (§5.5, row **41**, E1-11) — the derived
+        // incomplete view, APPENDED after row 40 so every pre-growth row keeps
+        // its position and bytes. GET-only, its own distinct handler; registered
+        // with one more router call, so the live registration count is **36**.
+        // It reads; it never writes (SH-26) — no `/changes` row, no cursor
+        // advance.
+        .route("/wikis/:id/incomplete", get(list_incomplete_handler))
         .with_state(store)
 }
 

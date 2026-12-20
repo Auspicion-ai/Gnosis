@@ -324,7 +324,9 @@ const BATCH_ROW: &str = "POST /batch";
 
 /// §2.3's arithmetic.
 const LANDED_ROWS: usize = 17;
-const IN_FORCE_ROWS: usize = 40;
+/// **`ONTOLOGY-SHOULD-HAVE` unit 1** appended the six record rows (35–40) and
+/// **unit 2** the derived view row (41): the table now carries **41**.
+const IN_FORCE_ROWS: usize = 41;
 const ENGINE_ENDPOINT_ROWS: usize = 11;
 
 /// §3.3's token sets, in the §3.2 table's order.
@@ -2971,10 +2973,13 @@ fn p_im_43_route_surface_closed() {
     pinned.push("POST /wikis/:id/waivers");
     pinned.push("GET /wikis/:id/waivers");
     pinned.push("POST /wikis/:id/waivers/retire");
+    // **`ONTOLOGY-SHOULD-HAVE` unit 2 (2026-12-19):** the derived view read is
+    // the appended 41st row, so the closure stays exact.
+    pinned.push("GET /wikis/:id/incomplete");
     if pinned.len() != IN_FORCE_ROWS {
         push_cex!(
             cexes,
-            "§2.3: the pinned set is 40 paths, not {}",
+            "§2.3: the pinned set is 41 paths, not {}",
             pinned.len()
         );
     }
@@ -3403,7 +3408,7 @@ fn p_tp_9_count_census_and_reservation_probe() {
     // **`U5-INDEX-AVAILABILITY` RED STAGE (2026-09-27 — coupled edit (iii)):** the two
     // runtime-built needles move with the in-force literals (`22` / `17 + 5`), and so
     // does the in-force expectation prose below. `expected_class1` is NOT lowered.
-    let row_count = needle(&["4", "0"]); // 40 — the in-force `route_bijection()` row count
+    let row_count = needle(&["4", "1"]); // 41 — the in-force `route_bijection()` row count
     let arithmetic = needle(&["1", "7", " + ", "1", "7"]); // 17 + 17
     let endpoints = needle(&["1", "1"]); // 11 — the `ENGINE_ENDPOINTS` count
 

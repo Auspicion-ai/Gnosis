@@ -40,13 +40,26 @@ use crate::{
 use relate::Value;
 use time::OffsetDateTime;
 
+use crate::relate::incomplete::{self, IncompletePage, IncompleteQuery};
 use crate::relate::should::{
     rule_content_hash, validate_new_rule, validate_new_waiver, validate_rule_key,
     waiver_content_hash, Integrity, NewRule, NewWaiver, RetireStamp, RuleArm, RuleCounts, RulePage,
     RuleSubject, RuleView, ShouldRegistry, ShouldRule, ShouldWaiver, ShouldWriteOutcome,
-    WaiverCounts, WaiverPage, WaiverView, SHOULD_MAX_LIVE_RULES, SHOULD_SEVERITY,
+    WaiverCounts, WaiverPage, WaiverView, SHOULD_BUILTIN_NODE_TOKENS, SHOULD_MAX_LIVE_RULES,
+    SHOULD_SEVERITY,
 };
 use crate::relate::{rrf, RelateEngine, SpikeError, SpikeResult};
+
+/// The serde JSON value the store's record columns carry (`params`,
+/// `properties`).
+use serde_json::Value as JsonValue;
+
+/// The one `:Doc` scan's two products (`ONTOLOGY-SHOULD-HAVE` U2's L-3 merge):
+/// `documentId → tags` and the set-valued `factKey → bound documentIds`.
+type DocScan = (
+    HashMap<String, Vec<String>>,
+    HashMap<String, BTreeSet<String>>,
+);
 
 type GraphQueryOutcome = (
     Vec<RagResultItem>,
@@ -12928,6 +12941,347 @@ impl RelateStore {
             offset,
             integrity: Integrity { duplicate_keys },
         })
+    }
+
+    // -----------------------------------------------------------------------
+    // `ONTOLOGY-SHOULD-HAVE` unit 2 — the incomplete view (§5.5, SH-17…SH-46)
+    // -----------------------------------------------------------------------
+
+    /// `GET /wikis/:id/incomplete` — the derived, fully ranked incomplete view.
+    ///
+    /// **One bounded set of reads, no per-candidate call (SH-32):** the live
+    /// rule set (one read), the live waivers (one read), then — on the request's
+    /// own connection — the **additive whole-wiki reads** this unit lands
+    /// (`should_nodes_on`, `should_edges_on`, `should_facts_on`, one statement
+    /// each, SH-32's "named unit work"), **one** merged document scan (`tags` +
+    /// the stored attestation bindings, L-3) and one batched instance read per
+    /// **declared custom type** a live rule names (deduped, L-1). Reads grow with
+    /// the candidate set, never with `limit` — D3-2's accepted cost, measured by
+    /// SH-47's bench (`tests/should_have_view_bench.rs`).
+    ///
+    /// **Nothing is cached and nothing is written (SH-26):** the whole
+    /// evaluation runs here, per request, over the snapshot `evaluate` receives.
+    /// `watermark` is the commit read at evaluation start (`change_cursor`); a
+    /// concurrent write during the evaluation is not excluded (RR-2, SH-29).
+    pub fn incomplete_view(
+        &self,
+        wiki_id: &WikiId,
+        query: &IncompleteQuery,
+    ) -> SpikeResult<IncompletePage> {
+        self.require_wiki(wiki_id)?;
+        let watermark = self.change_cursor()?;
+        let registry = self.should_registry();
+        // SH-29/L-5/N-21 — an unknown or typo'd `type` is a 400 naming it, never
+        // a silent `candidates: 0`. Addressability is the declare path's rule: a
+        // built-in node token or a declared custom node type (SH-3), and the one
+        // known-but-unaddressable token (`Community`) answers the declare path's
+        // own sentence (L-4).
+        if let Some(type_name) = &query.type_filter {
+            if let Some(message) = incomplete::type_refusal(type_name, &registry) {
+                return Err(SpikeError::Store(StoreError::ValidationError(message)));
+            }
+        }
+
+        // SH-18 — retired rules and waivers are excluded from every evaluation.
+        let mut c = self.engine.connection()?;
+        let rules: Vec<ShouldRule> = self
+            .should_rule_rows_on(&mut c, &wiki_id.0, None)?
+            .into_iter()
+            .filter(|rule| rule.retired_at.is_none())
+            .collect();
+        let waivers: Vec<ShouldWaiver> = self
+            .should_waiver_rows_on(&mut c, &wiki_id.0, None, None)?
+            .into_iter()
+            .filter(|waiver| waiver.retired_at.is_none())
+            .collect();
+
+        // SH-19 — with no live rule there is no candidate set at all: every
+        // subject is complete, and the answer is a zeroed empty page.
+        if rules.is_empty() {
+            return Ok(IncompletePage {
+                wiki_id: wiki_id.0.clone(),
+                order: incomplete::INCOMPLETE_ORDER.to_string(),
+                watermark: watermark.to_string(),
+                limit: query.limit,
+                offset: query.offset,
+                candidates: 0,
+                total: 0,
+                waived: 0,
+                by_type: BTreeMap::new(),
+                by_subject_kind: incomplete::SubjectKindCounts { node: 0, fact: 0 },
+                items: Vec::new(),
+            });
+        }
+
+        // SH-32 — the whole-wiki snapshot, on the one connection opened above:
+        // one read per entity kind (the additive whole-wiki accessor this unit
+        // lands, with SH-47's bench). It never grows with `limit`.
+        let nodes = self.should_nodes_on(&mut c, wiki_id)?;
+        let edges = self.should_edges_on(&mut c, wiki_id)?;
+        let facts = self.should_facts_on(&mut c, wiki_id)?;
+        let node_set: HashSet<(String, String)> = nodes
+            .iter()
+            .map(|node| (node.document_id.0.clone(), node.node_id.0.clone()))
+            .collect();
+
+        // SH-44 — candidate enumeration, per arm, with the presence guard: a
+        // rule whose type is absent from the registry (hard-removed) contributes
+        // **no** candidates and its accessor is **not** called (it errors on an
+        // undeclared type, so calling it would turn a dead rule into a failed
+        // read). The enumeration order is the rules' (`ruleKey` ascending), and
+        // a subject enumerated by several rules is one candidate evaluated
+        // against all of them.
+        //
+        // L-1 — the **instance read is issued once per declared type**, not once
+        // per (rule, type) pair: the declared types are collected first and the
+        // batched read runs after the rule loop, so two rules on one type share
+        // one statement (the census `should_instances_on` documents).
+        let mut candidates: BTreeMap<incomplete::CandidateKey, BTreeSet<String>> = BTreeMap::new();
+        let mut instances: HashMap<(String, String, String), BTreeMap<String, JsonValue>> =
+            HashMap::new();
+        let mut declared_types: BTreeSet<String> = BTreeSet::new();
+        for rule in &rules {
+            match &rule.arm {
+                RuleArm::Fact => {
+                    for fact in &facts {
+                        candidates
+                            .entry(incomplete::CandidateKey::Fact(fact.fact_key.clone()))
+                            .or_default();
+                    }
+                }
+                RuleArm::Node { type_name } => {
+                    if SHOULD_BUILTIN_NODE_TOKENS.contains(&type_name.as_str()) {
+                        for node in &nodes {
+                            if node_kind_str(node.kind) == type_name {
+                                candidates
+                                    .entry(incomplete::CandidateKey::Node(
+                                        node.document_id.0.clone(),
+                                        node.node_id.0.clone(),
+                                    ))
+                                    .or_default()
+                                    .insert(type_name.clone());
+                            }
+                        }
+                    } else if registry
+                        .node_types
+                        .iter()
+                        .any(|(declared, _)| declared == type_name)
+                    {
+                        declared_types.insert(type_name.clone());
+                    }
+                }
+            }
+        }
+        for type_name in &declared_types {
+            for ((document_id, node_id), properties) in
+                self.should_instances_on(&mut c, type_name)?
+            {
+                // SH-4: a node subject is a live graph node in this wiki — an
+                // annotation whose node is gone (or lives in another wiki) is not
+                // a candidate.
+                if !node_set.contains(&(document_id.clone(), node_id.clone())) {
+                    continue;
+                }
+                candidates
+                    .entry(incomplete::CandidateKey::Node(
+                        document_id.clone(),
+                        node_id.clone(),
+                    ))
+                    .or_default()
+                    .insert(type_name.clone());
+                instances.insert((type_name.clone(), document_id, node_id), properties);
+            }
+        }
+
+        let (doc_tags, attestations) = self.should_doc_scan_on(&mut c, wiki_id)?;
+        let input = incomplete::EvaluationInput {
+            wiki_id: wiki_id.0.clone(),
+            rules,
+            waivers,
+            nodes,
+            edges,
+            facts,
+            doc_tags,
+            attestations,
+            instances,
+            candidates: candidates
+                .into_iter()
+                .map(|(key, types)| incomplete::Candidate { key, types })
+                .collect(),
+            registry,
+        };
+        let mut page = incomplete::evaluate(&input, query);
+        page.watermark = watermark.to_string();
+        Ok(page)
+    }
+
+    /// SH-32's additive whole-wiki read — **nodes**, one statement on the
+    /// request's own connection (the accessor `list_wiki_nodes` keeps its U4
+    /// paged shape; this is the view's batch, named unit work per SH-32). The
+    /// evaluation never depends on the row order (it keys by coordinate), so no
+    /// `ORDER BY` is paid here.
+    fn should_nodes_on(
+        &self,
+        c: &mut relate::Connection,
+        wiki_id: &WikiId,
+    ) -> SpikeResult<Vec<Node>> {
+        let mut p = BTreeMap::new();
+        p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
+        let r = self.engine.write(
+            c,
+            "MATCH (n:N {wiki_id: $wiki}) \
+             RETURN n.doc_id AS doc, n.node_id AS id, n.kind AS kind, n.value AS value, \
+                    n.fact_key AS fk, n.target_doc AS td, n.target_node AS tn",
+            p,
+        )?;
+        Ok(r.rows
+            .iter()
+            .filter_map(|row| {
+                let document_id = as_str(&row[0])?;
+                Some(node_from_row(&row[1..], &DocumentId(document_id)))
+            })
+            .collect())
+    }
+
+    /// SH-32's additive whole-wiki read — **edges**, one statement.
+    fn should_edges_on(
+        &self,
+        c: &mut relate::Connection,
+        wiki_id: &WikiId,
+    ) -> SpikeResult<Vec<Edge>> {
+        let mut p = BTreeMap::new();
+        p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
+        let r = self.engine.write(
+            c,
+            "MATCH (e:Edge {wiki_id: $wiki}) \
+             RETURN e.src_doc AS sd, e.src_node AS sn, e.tgt_doc AS td, e.tgt_node AS tn, \
+                    e.kind AS kind, e.state AS state, e.cross_wiki AS cross, \
+                    e.relation_type AS rt",
+            p,
+        )?;
+        Ok(r.rows.iter().map(|row| edge_from_row(row)).collect())
+    }
+
+    /// SH-44 — the wiki's `:Fact` rows, one statement (the `:Fact` row is the
+    /// candidate's identity; a deleted home document does not remove the fact,
+    /// which is why this reads the rows directly rather than the paged
+    /// `list_facts`' doc-joined shape).
+    fn should_facts_on(
+        &self,
+        c: &mut relate::Connection,
+        wiki_id: &WikiId,
+    ) -> SpikeResult<Vec<Fact>> {
+        let mut p = BTreeMap::new();
+        p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
+        let r = self.engine.write(
+            c,
+            "MATCH (f:Fact {wiki_id: $wiki}) \
+             RETURN f.fact_key AS key, f.value AS value, f.document_id AS doc, \
+                    f.node_id AS node, f.updated_at AS updated, f.citations AS cites, \
+                    f.auth_source AS src, f.auth_authority AS auth",
+            p,
+        )?;
+        Ok(r.rows.iter().map(|row| fact_from_row(row)).collect())
+    }
+
+    /// SH-44's batched instance read — every **node** annotation of one declared
+    /// custom type, in one statement on the request's connection (the paged
+    /// `list_ontology_instances` accessor keeps its O3 shape; this is the view's
+    /// own batch, the SH-32 "named unit work"). Only called after the type's
+    /// presence is confirmed, so the absent-type case never reaches it.
+    fn should_instances_on(
+        &self,
+        c: &mut relate::Connection,
+        type_name: &str,
+    ) -> SpikeResult<HashMap<(String, String), BTreeMap<String, JsonValue>>> {
+        let mut names: Vec<String> = self
+            .ontology_properties()
+            .into_iter()
+            .filter(|d| d.type_name == type_name && d.entity == OntologyEntity::Node)
+            .map(|d| d.name)
+            .collect();
+        names.sort();
+        names.dedup();
+        let mut projected: Vec<String> = vec![
+            "v.doc_id AS doc_id".to_string(),
+            "v.node_id AS node_id".to_string(),
+        ];
+        for (index, name) in names.iter().enumerate() {
+            projected.push(format!("v.{name} AS p{index}"));
+        }
+        let mut params = BTreeMap::new();
+        params.insert(
+            "label".to_string(),
+            Value::String(
+                annotation_label(OntologyEntity::Node, type_name)
+                    .as_str()
+                    .into(),
+            ),
+        );
+        let query = format!(
+            "MATCH (v) WHERE any(l IN labels(v) WHERE l = $label) AND v.entity = 'node' \
+             RETURN {}",
+            projected.join(", ")
+        );
+        let r = self.engine.write(c, &query, params)?;
+        let mut out = HashMap::new();
+        for row in &r.rows {
+            let (Some(document_id), Some(node_id)) = (as_str(&row[0]), as_str(&row[1])) else {
+                continue;
+            };
+            let mut properties = BTreeMap::new();
+            for (index, name) in names.iter().enumerate() {
+                properties.insert(name.clone(), stored_value_to_json(&row[2 + index]));
+            }
+            out.insert((document_id, node_id), properties);
+        }
+        Ok(out)
+    }
+
+    /// SH-13/SH-9/SH-10 — the wiki's `:Doc` rows, read **once** (L-3's merge of
+    /// the two document scans this unit first landed). One statement yields both
+    /// whole-wiki document facts the evaluation needs:
+    ///
+    /// * the citing documents' `tags` (the `citingFilter.documentTag` input,
+    ///   SH-15/SH-13), and
+    /// * the **set-valued** fiat binding — `factKey → every document whose stored
+    ///   `(attests_wiki, attests_fact)` binds it` — read from the stored binding
+    ///   on the attestation documents themselves, never through the per-record
+    ///   projection `attestation_of` (`src/facts/mod.rs:442`), which returns one
+    ///   record home-first and would let a superseded second attestation count.
+    ///   The `attestation` tag is cosmetic and never consulted (a caller-created
+    ///   tagged document is inert).
+    fn should_doc_scan_on(
+        &self,
+        c: &mut relate::Connection,
+        wiki_id: &WikiId,
+    ) -> SpikeResult<DocScan> {
+        let mut p = BTreeMap::new();
+        p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
+        let r = self.engine.write(
+            c,
+            "MATCH (d:Doc {wiki_id: $wiki}) \
+             RETURN d.doc_id AS doc, d.tags AS tags, d.attests_wiki AS aw, \
+                    d.attests_fact AS af",
+            p,
+        )?;
+        let mut tags: HashMap<String, Vec<String>> = HashMap::new();
+        let mut bindings: HashMap<String, BTreeSet<String>> = HashMap::new();
+        for row in &r.rows {
+            let Some(doc) = as_str(&row[0]) else {
+                continue;
+            };
+            tags.insert(doc.clone(), as_str_list(&row[1]));
+            // The binding predicate is the two-column one, kept exactly: an
+            // `attests_fact` without this wiki's half is inert (and `approveFact`
+            // is its only writer, so it cannot be produced).
+            if as_str(&row[2]).as_deref() == Some(wiki_id.0.as_str()) {
+                if let Some(fact) = as_str(&row[3]) {
+                    bindings.entry(fact).or_default().insert(doc);
+                }
+            }
+        }
+        Ok((tags, bindings))
     }
 
     /// §4.8/N-19 test seam — insert a **live** `:ShouldWaiver` row for an
