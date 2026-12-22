@@ -93,6 +93,11 @@ batch has no path segment: `updateFact`/`deleteFact` carry the fact key in
 - No reads, no wiki ops, **no revocation op**, and no ontology
   declarations/migrations are admitted. A later op may use an explicit id an
   earlier op created; there are no symbolic references (§14.10 clause 2).
+  **Documents and facts are built-in kinds**, and custom node types are the
+  **ontology** surface, not the batch surface: `assignOntologyInstance` can
+  annotate a node with a type that is already declared, but no batch op can
+  declare the type, its properties or its constraints
+  (`docs/consumer-ontology-guide.md` §6.2).
 
 ---
 

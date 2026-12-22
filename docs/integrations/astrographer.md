@@ -35,6 +35,16 @@ talks to it over IPC/HTTP. A future engine swap is isolated to this seam.
   implementation guide is **`docs/consumer-batch-guide.md`**; the approval
   authority stays shell-side (the engine records).
 
+## Ontology (custom node types, properties, constraints)
+
+The registry surface (`GET /ontology`, `POST /ontology/types|properties|constraints`,
+`GET|POST /ontology/instances`) landed as rows 23–28: **one global registry per
+engine store**, custom types as annotations rather than `kind` values, and a
+**capital-first** type grammar (`Block` yes, `block` no). The shell's guide is
+**`docs/consumer-ontology-guide.md`** — the naming answer up front, the three
+grammars side by side, the declare→property→constraint→instance sequence, and
+the refusals to map.
+
 ## Soft requirements (`should have`)
 
 Landed 2026-12-19 (`ONTOLOGY-SHOULD-HAVE` units 1–2) on top of the batch surface.

@@ -131,7 +131,11 @@ A committed declare answers inside the envelope (`§14.11`, `review §5.2`):
 - `appliesTo` is exactly one arm: `{"subjectKind":"node","type":T}` or
   `{"subjectKind":"fact"}`. `T` is a declared custom node type or a built-in
   **node** token `Content` / `Fact` / `Reference`. There is **no** `type` on the
-  fact arm (SH-3, E2-1).
+  fact arm (SH-3, E2-1). The grammar a custom `T` must already satisfy — and the
+  rule that `required_property` is custom-only while `grounded_by` /
+  `reference_state` may name a built-in token — are the ontology surface's, not
+  this guide's: see **`docs/consumer-ontology-guide.md`** (§3 the three naming
+  grammars side by side, §6 the custom-vs-built-in distinction).
 - Declare is **idempotent by content**: same live `(wiki, key)` + same
   `contentHash` ⇒ **200 `applied:false`** with the same view; different content
   under a live key ⇒ **409 `conflict`**; a **retired** key stays retired ⇒
