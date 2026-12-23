@@ -161,7 +161,35 @@ def cargo_metadata() -> dict:
     return json.loads(proc.stdout)
 
 
+def self_test() -> int:
+    """The traps this gate exists to catch, asserted here so they cannot be
+    'fixed' away by a later edit that only looks reasonable."""
+    cases = [
+        ("MIT/Apache-2.0", True),                    # Cargo's slash-as-choice
+        ("MIT OR Apache-2.0", True),
+        ("Apache-2.0 WITH LLVM-exception", True),
+        ("BSD-3-Clause AND BSD-2-Clause", True),     # both conjuncts allowed
+        ("MIT AND OpenLDAP AND BUSL-1.1", False),    # one MIT branch is not enough
+        ("SSPL-1.0", False),
+        ("BUSL-1.1", False),
+        ("BSL-1.0", True),                           # Boost, not Business Source
+        ("FSL-1.1-Apache-2.0", False),
+        ("AGPL-3.0", False),                         # deprecated id, not a dependency licence
+        ("MIT OR BUSL-1.1", True),                   # a genuine choice, MIT arm taken
+    ]
+    bad = 0
+    for expr, want in cases:
+        got, _ = evaluate(expr)
+        if got != want:
+            bad += 1
+            print(f"  FAIL {expr!r}: got {got}, want {want}", file=sys.stderr)
+    print(f"self-test: {'PASS' if bad == 0 else f'{bad} FAILED'} ({len(cases)} cases)")
+    return 0 if bad == 0 else 1
+
+
 def main() -> int:
+    if "--self-test" in sys.argv:
+        return self_test()
     verbose = "--verbose" in sys.argv
     violations: list[str] = []
 
