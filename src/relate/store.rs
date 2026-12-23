@@ -13633,6 +13633,11 @@ impl RelateStore {
                 .then_with(|| a.retired_at.is_some().cmp(&b.retired_at.is_some()))
                 .then_with(|| b.created_at.cmp(&a.created_at))
                 .then_with(|| b.retired_at.cmp(&a.retired_at))
+                // `W-5`/`E2-3` (as amended 2026-12-23): the last term is the
+                // **content hash**, a total-order guarantee rather than an
+                // exercised branch — `created_at` is nanosecond resolution, so two
+                // rows of one key never tie on it, and "row identity" would be
+                // degenerate here because identity is a function of `created_at`.
                 .then_with(|| a.content_hash.cmp(&b.content_hash))
         });
         let total = rows.len() as u64;

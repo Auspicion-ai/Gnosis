@@ -2150,7 +2150,14 @@ async fn declare_wiki_setting_handler(State(store): State<AppState>, body: Strin
     };
     // `WCS-3` row 9 / `M-1` — the duplicate-member-name scan reads the JSON
     // **text** (a `serde_json::Value` cannot carry a repeated name). It is a
-    // well-formedness check on `settings`, never a semantic one.
+    // well-formedness check on `settings`, never a semantic one. **`H2`:** the two
+    // checks the store would run anyway (a present object, then the 8 KiB
+    // canonical cap) are taken FIRST, so an oversized body is refused at the cap
+    // instead of being scanned — the scan is linear, but running it before the cap
+    // let an authenticated multi-megabyte body pay for it.
+    if let Err(e) = gnosis::relate::settings::precheck_settings(&args.settings) {
+        return settings_engine_error_response(method, &e);
+    }
     if let Some((path, name)) = gnosis::relate::settings::duplicate_member_in_settings(&body) {
         return settings_engine_error_response(
             method,

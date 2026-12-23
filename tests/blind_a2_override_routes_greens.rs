@@ -350,9 +350,10 @@ fn a2g02_route_surface_is_closed_at_the_pinned_paths() {
 
     assert_eq!(
         actual, expected,
-        "§13.1 P-IM-43: the table's path set equals the pinned 41-path set exactly — no extra, \
+        "§13.1 P-IM-43: the table's path set equals the pinned 44-path set exactly — no extra, \
          no missing (a read route or an excluded-override route would be an extra path; \
-         ER-01W W1's createFact row, ER-02's two lifecycle rows and C3's batch row are pinned)"
+         ER-01W W1's createFact row, ER-02's two lifecycle rows, C3's batch row and the two \
+         WIKI-COMPILATION-SETTINGS paths are pinned)"
     );
 
     // §13.1 P-IM-43's named negatives: no pagination/snapshot/revision surface rides a row.

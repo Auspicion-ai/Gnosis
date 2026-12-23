@@ -57,10 +57,16 @@
 //!    unmoved (transfer = retire + declare). The two sibling cells
 //!    `wcs5_d5_a_schema_id_collision_is_409_and_the_holder_is_unmoved` and
 //!    `wcs5_d5_the_same_schema_id_with_a_new_version_is_a_replace` pin the pair.
-//! 3. **Within a key the order is live-first (errata E2-3).** `settingKey`
-//!    ascending across keys; **within one key: the live row first, then the
-//!    retired rows newest-first by `createdAt`, then `retiredAt`, then row
-//!    identity.** (`w5_5_…` asserts the live row is `items[0]` for its key.)
+//! 3. **Within a key the order is live-first (errata E2-3, as amended
+//!    2026-12-23).** `settingKey` ascending across keys; **within one key: the
+//!    live row first, then the retired rows newest-first by `createdAt`, then
+//!    `retiredAt`, then `contentHash`.** The third term is the **content hash**,
+//!    not "row identity" — a row's identity is a function of `createdAt`, so it
+//!    would be degenerate on exactly the tie it exists to break — and it is a
+//!    **total-order guarantee, not an exercised branch**: the clock is nanosecond
+//!    resolution, so two rows of one key never share a `createdAt`, and no cell
+//!    fakes one. (`w5_5_…` asserts the live row is `items[0]` for its key, and
+//!    that the tombstones descend strictly by `createdAt`.)
 //! 4. **`W-7`'s "no `schemaId` filter" (errata E2-4).** `?schemaId=` is not a
 //!    second query surface: an unknown query parameter is **ignored**, so the
 //!    list answers `200` with the **unfiltered** page.
@@ -82,6 +88,8 @@
 use std::io::BufRead;
 use std::net::TcpListener;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -1818,6 +1826,213 @@ async fn wcs3_9_a_duplicate_member_name_is_refused() {
     );
 }
 
+/// **WCS-3 row 9 / `M-1` — the scan compares member names in their DECODED
+/// form, so an escaped spelling of a repeated name is still a duplicate.** This
+/// is the `\u0061` hazard: a raw-bytes comparison sees `a` and `\u0061` as two
+/// different names, `serde_json` resolves both to `a` (last value wins), and the
+/// caller's `1` would be **silently dropped** — the exact pruning this row
+/// exists to prevent. The refusal names `a`, and the read back proves nothing
+/// was written.
+#[tokio::test]
+async fn wcs3_9_an_escaped_duplicate_member_name_is_refused() {
+    let (guard, base, client) = spawn_server().await;
+    let _guard = guard;
+    let wiki = create_wiki(&client, &base, "Escaped Duplicate Wiki").await;
+    let cell = "wcs3_9_an_escaped_duplicate_member_name_is_refused";
+
+    // `{"a":1,"\u0061":2}` — one name spelled two ways. The parse resolves both
+    // to `a`, so a scan over RAW bytes would arm nothing and store `{"a":2}`.
+    let body = format!(
+        r#"{{"schemaVersion":1,"idFormat":"opaque-string-v1","payload":{{"method":"declareWikiSetting","args":{{"caller":"user:alice","wikiId":"{wiki}","settingKey":"escaped-dup","schemaId":"{DEFAULT_SCHEMA_ID}","schemaVersion":1,"settings":{{"a":1,"\u0061":2}},"authorship":{{"source":"Human","authority":"HumanSenior"}}}}}}}}"#
+    );
+    let (status, response) =
+        post_raw(&client, &base, &format!("/wikis/{wiki}/settings"), &body).await;
+    assert_engine_refusal(status, &response, 400, "validation_error", cell);
+    assert_names_field(engine_message(&response), "a", cell);
+    assert_no_token(&response, cell);
+
+    // ...and it names the DECODED name, not the escape it was spelled with.
+    assert!(
+        engine_message(&response).contains("\"a\""),
+        "{cell}: WCS-3 row 9 — the refusal names the resolved member `\"a\"`, never the escape \
+         (message: {:?})",
+        engine_message(&response)
+    );
+
+    // Read back: nothing was written and nothing was pruned into place.
+    let page = list_ok(&client, &base, &wiki, "includeRetired=true").await;
+    assert_eq!(
+        page["counts"]["total"],
+        json!(0),
+        "WCS-3 row 9: the refused escaped duplicate wrote nothing ({page})"
+    );
+    assert!(
+        rows_for_key(&page, "escaped-dup").is_empty(),
+        "WCS-3 row 9: the key has no row, so no `{{\"a\":2}}` was stored ({page})"
+    );
+
+    // The same content, authored unambiguously, is accepted and served whole —
+    // proving the refusal was about the ambiguity and not about the member name.
+    let (status, applied) = declare(&client, &base, &wiki, "escaped-dup", json!({"a": 2})).await;
+    assert_eq!(
+        status, 200,
+        "{cell}: the unambiguous object declares ({applied})"
+    );
+    let page = list_ok(&client, &base, &wiki, "includeRetired=true").await;
+    assert_eq!(
+        rows_for_key(&page, "escaped-dup")[0]["settings"],
+        json!({"a": 2}),
+        "WCS-7: exactly the caller's one member is served ({page})"
+    );
+    assert_eq!(
+        page["counts"]["total"],
+        json!(1),
+        "WCS-3 row 9: the escape attempt left no residue ({page})"
+    );
+
+    // (b) a SURROGATE PAIR resolves to one character, so `"\ud83d\ude80"` and a
+    // raw `🚀` are the same member name. This is the branch the four-hex-digit
+    // decoder exists for: a decoder that stopped at the high surrogate would see
+    // two different names and let the parse prune one of them.
+    let body = format!(
+        r#"{{"schemaVersion":1,"idFormat":"opaque-string-v1","payload":{{"method":"declareWikiSetting","args":{{"caller":"user:alice","wikiId":"{wiki}","settingKey":"surrogate-dup","schemaId":"{DEFAULT_SCHEMA_ID}","schemaVersion":1,"settings":{{"\ud83d\ude80":1,"🚀":2}},"authorship":{{"source":"Human","authority":"HumanSenior"}}}}}}}}"#
+    );
+    let (status, response) =
+        post_raw(&client, &base, &format!("/wikis/{wiki}/settings"), &body).await;
+    assert_engine_refusal(status, &response, 400, "validation_error", cell);
+    assert!(
+        engine_message(&response).contains("🚀"),
+        "{cell}: the refusal names the RESOLVED character, not either spelling \
+         (message: {:?})",
+        engine_message(&response)
+    );
+    let page = list_ok(&client, &base, &wiki, "includeRetired=true").await;
+    assert!(
+        rows_for_key(&page, "surrogate-dup").is_empty(),
+        "WCS-3 row 9: the surrogate-pair duplicate wrote nothing ({page})"
+    );
+}
+
+/// **WCS-3 row 9 / `M-1` — an ESCAPED spelling of the `settings` member still
+/// arms the scan.** The scan only looks for duplicates inside a `settings`
+/// object, so a raw-bytes gate sees `\u0073ettings` as a different name, never
+/// arms, and accepts **every** duplicate under it. The gate therefore compares
+/// the decoded member name too — and the duplicate inside is refused.
+#[tokio::test]
+async fn wcs3_9_an_escaped_settings_key_still_arms_the_scan() {
+    let (guard, base, client) = spawn_server().await;
+    let _guard = guard;
+    let wiki = create_wiki(&client, &base, "Escaped Settings Key Wiki").await;
+    let cell = "wcs3_9_an_escaped_settings_key_still_arms_the_scan";
+
+    // The `args` member is spelled `\u0073ettings`; serde resolves it to
+    // `settings`, so the request is well-formed and its duplicate must be caught.
+    let body = format!(
+        r#"{{"schemaVersion":1,"idFormat":"opaque-string-v1","payload":{{"method":"declareWikiSetting","args":{{"caller":"user:alice","wikiId":"{wiki}","settingKey":"escaped-key","schemaId":"{DEFAULT_SCHEMA_ID}","schemaVersion":1,"\u0073ettings":{{"a":1,"a":2}},"authorship":{{"source":"Human","authority":"HumanSenior"}}}}}}}}"#
+    );
+    let (status, response) =
+        post_raw(&client, &base, &format!("/wikis/{wiki}/settings"), &body).await;
+    assert_engine_refusal(status, &response, 400, "validation_error", cell);
+    assert_names_field(engine_message(&response), "a", cell);
+    assert_no_token(&response, cell);
+
+    let page = list_ok(&client, &base, &wiki, "includeRetired=true").await;
+    assert_eq!(
+        page["counts"]["total"],
+        json!(0),
+        "WCS-3 row 9: the escaped-`settings` duplicate wrote nothing ({page})"
+    );
+
+    // The same envelope with the member spelled plainly is refused identically —
+    // the two spellings are one request as far as the engine is concerned.
+    let body = format!(
+        r#"{{"schemaVersion":1,"idFormat":"opaque-string-v1","payload":{{"method":"declareWikiSetting","args":{{"caller":"user:alice","wikiId":"{wiki}","settingKey":"escaped-key","schemaId":"{DEFAULT_SCHEMA_ID}","schemaVersion":1,"settings":{{"a":1,"a":2}},"authorship":{{"source":"Human","authority":"HumanSenior"}}}}}}}}"#
+    );
+    let (status, response) =
+        post_raw(&client, &base, &format!("/wikis/{wiki}/settings"), &body).await;
+    assert_engine_refusal(status, &response, 400, "validation_error", cell);
+    assert_names_field(engine_message(&response), "a", cell);
+    let page = list_ok(&client, &base, &wiki, "includeRetired=true").await;
+    assert_eq!(
+        page["counts"]["total"],
+        json!(0),
+        "WCS-3 row 9: neither spelling wrote anything ({page})"
+    );
+}
+
+/// **WCS-3 row 9 — "any level" includes a duplicate inside an ARRAY ELEMENT's
+/// object.** `settings` is an object, but a member's value may be an array of
+/// objects, and a repeated name there prunes exactly as it would at the top.
+#[tokio::test]
+async fn wcs3_9_a_duplicate_inside_an_array_element_is_refused() {
+    let (guard, base, client) = spawn_server().await;
+    let _guard = guard;
+    let wiki = create_wiki(&client, &base, "Array Duplicate Wiki").await;
+    let cell = "wcs3_9_a_duplicate_inside_an_array_element_is_refused";
+
+    // `{"items":[{"a":1},{"a":2,"a":3}]}` — the second element repeats `a`.
+    let body = format!(
+        r#"{{"schemaVersion":1,"idFormat":"opaque-string-v1","payload":{{"method":"declareWikiSetting","args":{{"caller":"user:alice","wikiId":"{wiki}","settingKey":"array-dup","schemaId":"{DEFAULT_SCHEMA_ID}","schemaVersion":1,"settings":{{"items":[{{"a":1}},{{"a":2,"a":3}}]}},"authorship":{{"source":"Human","authority":"HumanSenior"}}}}}}}}"#
+    );
+    let (status, response) =
+        post_raw(&client, &base, &format!("/wikis/{wiki}/settings"), &body).await;
+    assert_engine_refusal(status, &response, 400, "validation_error", cell);
+    assert_names_field(engine_message(&response), "a", cell);
+    assert_no_token(&response, cell);
+
+    let page = list_ok(&client, &base, &wiki, "includeRetired=true").await;
+    assert_eq!(
+        page["counts"]["total"],
+        json!(0),
+        "WCS-3 row 9: the array-element duplicate wrote nothing ({page})"
+    );
+
+    // The array without the repeat is accepted and served element-by-element.
+    let settings = json!({"items": [{"a": 1}, {"a": 2}, {"b": 3}]});
+    declare_ok(&client, &base, &wiki, "array-dup", settings.clone(), cell).await;
+    let page = list_ok(&client, &base, &wiki, "includeRetired=true").await;
+    assert_eq!(
+        rows_for_key(&page, "array-dup")[0]["settings"],
+        settings,
+        "WCS-7: every array element is served intact ({page})"
+    );
+}
+
+/// **WCS-3 row 9 is about ONE object's repeated name, never about two objects
+/// that happen to carry the same member.** `{"left":{"a":1},"right":{"a":2}}` is
+/// the legal case — the same name in two different objects is ordinary JSON, and
+/// refusing it would be the engine reading a meaning into the payload (`WCS-4`).
+#[tokio::test]
+async fn wcs3_9_two_sibling_objects_may_each_hold_the_same_member() {
+    let (guard, base, client) = spawn_server().await;
+    let _guard = guard;
+    let wiki = create_wiki(&client, &base, "Sibling Members Wiki").await;
+    let cell = "wcs3_9_two_sibling_objects_may_each_hold_the_same_member";
+
+    // Authored as TEXT, so the two `a` members are provably distinct objects.
+    let body = format!(
+        r#"{{"schemaVersion":1,"idFormat":"opaque-string-v1","payload":{{"method":"declareWikiSetting","args":{{"caller":"user:alice","wikiId":"{wiki}","settingKey":"siblings","schemaId":"{DEFAULT_SCHEMA_ID}","schemaVersion":1,"settings":{{"left":{{"a":1}},"right":{{"a":2}}}},"authorship":{{"source":"Human","authority":"HumanSenior"}}}}}}}}"#
+    );
+    let (status, response) =
+        post_raw(&client, &base, &format!("/wikis/{wiki}/settings"), &body).await;
+    assert_eq!(
+        status, 200,
+        "{cell}: two sibling objects sharing a member name are legal ({response})"
+    );
+    assert_eq!(
+        response.pointer("/payload/resultVersion"),
+        Some(&json!(2)),
+        "{cell}: the declare applies ({response})"
+    );
+
+    let page = list_ok(&client, &base, &wiki, "includeRetired=true").await;
+    assert_eq!(
+        rows_for_key(&page, "siblings")[0]["settings"],
+        json!({"left": {"a": 1}, "right": {"a": 2}}),
+        "WCS-3 row 9: neither object's `a` was pruned ({page})"
+    );
+}
+
 // ===========================================================================
 // WCS-4 — what the engine does not validate (exhaustive)
 // ===========================================================================
@@ -2274,8 +2489,41 @@ async fn wcs5_retire_is_a_tombstone_and_retire_twice_is_applied_false() {
         retired["retiredAt"],
         "WCS-5: no un-retire, no update — the tombstone is unmoved"
     );
-
+    // A no-op retire overwrites NOTHING: the `caller` a consumer reads back is
+    // still the DECLARING caller (not the one the second request presented), and
+    // `retiredBy` is still the authorship of the retire that actually landed.
+    assert_eq!(
+        result_of(&second, cell)["caller"],
+        declared["caller"],
+        "WCS-5/WCS-8: a no-op retire does not rewrite the record's `caller`"
+    );
+    assert_eq!(
+        result_of(&second, cell)["caller"],
+        json!("user:alice"),
+        "WCS-5: the tombstone's `caller` is the declaring caller, never `someone-else`"
+    );
+    assert_eq!(
+        result_of(&second, cell)["retiredBy"],
+        retired["retiredBy"],
+        "WCS-8: a no-op retire does not rewrite `retiredBy`"
+    );
+    assert_eq!(
+        result_of(&second, cell)["retiredBy"],
+        authorship(),
+        "WCS-8: `retiredBy` stays the retire that landed, not the no-op's presentation"
+    );
+    // ...and the list read agrees with the no-op's echoed view.
     let page = list_ok(&client, &base, &wiki, "includeRetired=true").await;
+    assert_eq!(
+        page["settings"][0]["caller"],
+        json!("user:alice"),
+        "WCS-5: the stored tombstone still names the declaring caller ({page})"
+    );
+    assert_eq!(
+        page["settings"][0]["retiredBy"],
+        authorship(),
+        "WCS-8: the stored tombstone still names the retire that landed ({page})"
+    );
     assert_eq!(
         page["counts"]["total"],
         json!(1),
@@ -3230,13 +3478,16 @@ async fn w5_a_bad_list_parameter_is_400_naming_it() {
     }
 }
 
-/// **W-5 / `L-5`, as ruled by errata E2-3 — within one `settingKey`: the LIVE row
-/// first, then the retired rows newest-first by `createdAt` (then `retiredAt`,
-/// then row identity).** Three replacements give three tombstones; the cell
-/// asserts the live row is `items[0]` for that key, that the retired subsequence
-/// is strictly descending, and that the three timestamps are **distinct** (the
-/// clock is allowed to breathe between the writes), so a `createdAt DESC` clause
-/// cannot pass by insertion order alone.
+/// **W-5 / `L-5`, as ruled by errata E2-3 (ordering clause amended 2026-12-23) —
+/// within one `settingKey`: the LIVE row first, then the retired rows
+/// newest-first by `createdAt` (then `retiredAt`, then `contentHash`; the third
+/// term is a total-order guarantee, and a `createdAt` tie is unreachable at
+/// nanosecond resolution, so it is never exercised — this cell fakes no tie).**
+/// Three replacements give three tombstones; the cell asserts the live row is
+/// `items[0]` for that key, that the retired subsequence is strictly descending,
+/// and that the three timestamps are **distinct** (the clock is allowed to
+/// breathe between the writes), so a `createdAt DESC` clause cannot pass by
+/// insertion order alone.
 #[tokio::test]
 async fn w5_5_within_a_key_the_live_row_is_first_then_newest_first() {
     let (guard, base, client) = spawn_server().await;
@@ -4274,4 +4525,484 @@ async fn inv10_a_replace_leaves_one_live_row_and_a_failed_replace_moves_nothing(
         live_after[0]["createdAt"], live_before[0]["createdAt"],
         "INV-10: even the live row's createdAt is unmoved"
     );
+}
+
+/// **INV-10 / `D-4(C)` — a SECOND READER polling the list while a replace is in
+/// flight never observes zero live rows for the key.** The in-process cell above
+/// reads *after* the replace commits; this one holds a reader loop over HTTP
+/// **while** the replaces land (the `batched_writes` `C5` idiom: a real spawned
+/// `gnosis-server`, one pooled client, the requests genuinely overlapping), so
+/// the atomic-replace claim is asserted against the only witness a consumer has —
+/// a concurrent page of its own. If the tombstone and the new live row were two
+/// commits, some page would show the settingless window, and this cell would see
+/// `counts.live == 0` for the key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inv10_a_second_reader_never_observes_zero_live_rows() {
+    let (guard, base, client) = spawn_server().await;
+    let _guard = guard;
+    let wiki = create_wiki(&client, &base, "Concurrent Reader Wiki").await;
+    let cell = "inv10_a_second_reader_never_observes_zero_live_rows";
+    let key = "hot";
+
+    // ONE live row exists before the reader starts, so a page with zero live rows
+    // can only come from a torn replace — never from the fixture.
+    declare_ok(&client, &base, &wiki, key, json!({"gen": 0}), cell).await;
+
+    // The reader's stop flag; `Ordering::Relaxed` is enough because the loop's
+    // only requirement is eventual termination (the observations are checked by
+    // their own content, not by a cross-thread publication).
+    let stop = Arc::new(AtomicBool::new(false));
+    let reader = {
+        let stop = Arc::clone(&stop);
+        let client = client.clone();
+        let base = base.clone();
+        let wiki = wiki.clone();
+        tokio::spawn(async move {
+            let mut pages: Vec<(u64, u64)> = Vec::new(); // (live, total) per page
+            while !stop.load(Ordering::Relaxed) {
+                let (status, page) = list_settings(&client, &base, &wiki, "").await;
+                assert_eq!(status, 200, "the concurrent reader's page: {page}");
+                pages.push((
+                    page["counts"]["live"].as_u64().expect("counts.live"),
+                    page["counts"]["total"].as_u64().expect("counts.total"),
+                ));
+                tokio::task::yield_now().await;
+            }
+            pages
+        })
+    };
+
+    // REPLACES while the reader polls: each one is the same-schemaId atomic
+    // replace (tombstone + new live row in ONE transaction).
+    const REPLACES: u32 = 12;
+    for generation in 1..=REPLACES {
+        declare_ok(&client, &base, &wiki, key, json!({"gen": generation}), cell).await;
+    }
+    stop.store(true, Ordering::Relaxed);
+    let pages = reader.await.expect("the reader task");
+
+    assert!(
+        !pages.is_empty(),
+        "{cell}: the reader observed at least one page during the replace window, so the \
+         assertion below is not vacuous"
+    );
+    let zero_live: Vec<(u64, u64)> = pages
+        .iter()
+        .copied()
+        .filter(|(live, _)| *live == 0)
+        .collect();
+    assert!(
+        zero_live.is_empty(),
+        "{cell}: INV-10 — no page may show a settingless window, but {} of {} pages did \
+         {zero_live:?}",
+        zero_live.len(),
+        pages.len()
+    );
+    let not_one: Vec<(u64, u64)> = pages
+        .iter()
+        .copied()
+        .filter(|(live, _)| *live != 1)
+        .collect();
+    assert!(
+        not_one.is_empty(),
+        "{cell}: INV-10 — every observed page has EXACTLY one live row for the key (the wiki \
+         holds no other setting), but {} of {} pages carried a different count {not_one:?}",
+        not_one.len(),
+        pages.len()
+    );
+
+    // The writer's own final read: one live row, the last generation, and the
+    // twelve replaces' tombstones all readable beside it.
+    let page = list_ok(&client, &base, &wiki, "includeRetired=true").await;
+    assert_eq!(
+        page["counts"],
+        json!({"live": 1, "retired": REPLACES, "cap": 16, "total": REPLACES + 1}),
+        "{cell}: one live row plus one tombstone per replace ({page})"
+    );
+    assert_eq!(
+        live_rows(&page)[0]["settings"],
+        json!({"gen": REPLACES}),
+        "{cell}: the live row is the last replacement ({page})"
+    );
+    println!(
+        "{cell}: {} concurrent pages observed across {REPLACES} atomic replaces",
+        pages.len()
+    );
+}
+
+// ===========================================================================
+// R-5 / WCS-4 — the source census: no document or fact path names the record
+//
+// The settings record is a relate row beside documents and facts, not a field of
+// either (`WCS-4` items 5–6, `INV-9`). The wire side could not prove a *negative*
+// about the code, so this cell reads the source (the `props_a2` `P-TP-9`
+// source-census idiom: `include_str!`, comment lines stripped, needles built at
+// runtime) and asserts the settings accessors and types are named **only** by the
+// surfaces that own them.
+// ===========================================================================
+
+/// Every source file, pinned **by name** so a new file cannot appear in the tree
+/// without this census being extended deliberately.
+const SRC_TREE: &[(&str, &str)] = &[
+    ("src/auth.rs", include_str!("../src/auth.rs")),
+    (
+        "src/bin/gnosis_eval.rs",
+        include_str!("../src/bin/gnosis_eval.rs"),
+    ),
+    (
+        "src/bin/gnosis_relate_server.rs",
+        include_str!("../src/bin/gnosis_relate_server.rs"),
+    ),
+    (
+        "src/bin/gnosis_server.rs",
+        include_str!("../src/bin/gnosis_server.rs"),
+    ),
+    (
+        "src/consistency/mod.rs",
+        include_str!("../src/consistency/mod.rs"),
+    ),
+    ("src/facts/mod.rs", include_str!("../src/facts/mod.rs")),
+    ("src/graph/mod.rs", include_str!("../src/graph/mod.rs")),
+    ("src/lib.rs", include_str!("../src/lib.rs")),
+    ("src/main.rs", include_str!("../src/main.rs")),
+    ("src/ontology.rs", include_str!("../src/ontology.rs")),
+    ("src/provider.rs", include_str!("../src/provider.rs")),
+    (
+        "src/relate/incomplete.rs",
+        include_str!("../src/relate/incomplete.rs"),
+    ),
+    (
+        "src/relate/lexical.rs",
+        include_str!("../src/relate/lexical.rs"),
+    ),
+    ("src/relate/mod.rs", include_str!("../src/relate/mod.rs")),
+    ("src/relate/port.rs", include_str!("../src/relate/port.rs")),
+    (
+        "src/relate/settings.rs",
+        include_str!("../src/relate/settings.rs"),
+    ),
+    (
+        "src/relate/should.rs",
+        include_str!("../src/relate/should.rs"),
+    ),
+    (
+        "src/relate/store.rs",
+        include_str!("../src/relate/store.rs"),
+    ),
+    ("src/relate/wire.rs", include_str!("../src/relate/wire.rs")),
+    (
+        "src/retrieval/eval.rs",
+        include_str!("../src/retrieval/eval.rs"),
+    ),
+    (
+        "src/retrieval/mod.rs",
+        include_str!("../src/retrieval/mod.rs"),
+    ),
+    ("src/server.rs", include_str!("../src/server.rs")),
+    ("src/store/mod.rs", include_str!("../src/store/mod.rs")),
+    ("src/wire/batch.rs", include_str!("../src/wire/batch.rs")),
+    ("src/wire/codecs.rs", include_str!("../src/wire/codecs.rs")),
+    ("src/wire/crud.rs", include_str!("../src/wire/crud.rs")),
+    ("src/wire/decode.rs", include_str!("../src/wire/decode.rs")),
+    (
+        "src/wire/envelope.rs",
+        include_str!("../src/wire/envelope.rs"),
+    ),
+    ("src/wire/error.rs", include_str!("../src/wire/error.rs")),
+    ("src/wire/graph.rs", include_str!("../src/wire/graph.rs")),
+    ("src/wire/mod.rs", include_str!("../src/wire/mod.rs")),
+    (
+        "src/wire/ontology.rs",
+        include_str!("../src/wire/ontology.rs"),
+    ),
+    ("src/wire/query.rs", include_str!("../src/wire/query.rs")),
+    (
+        "src/wire/settings.rs",
+        include_str!("../src/wire/settings.rs"),
+    ),
+    ("src/wire/should.rs", include_str!("../src/wire/should.rs")),
+    ("src/wire/sse.rs", include_str!("../src/wire/sse.rs")),
+    ("src/wire/status.rs", include_str!("../src/wire/status.rs")),
+];
+
+/// The pinned source text of one file in [`SRC_TREE`].
+fn src_of(path: &str, cell: &str) -> &'static str {
+    SRC_TREE
+        .iter()
+        .find(|(name, _)| *name == path)
+        .map(|(_, src)| *src)
+        .unwrap_or_else(|| panic!("{cell}: the census pins `{path}`"))
+}
+
+/// `N7` — the needles are built **at runtime** from their parts, so this cell's
+/// own source text can never satisfy a needle it plants.
+fn settings_needle(parts: &[&str]) -> String {
+    parts.concat()
+}
+
+/// The settings record's accessors and types — the names `WCS-4`/`INV-9` say no
+/// document or fact path may know.
+fn settings_names() -> Vec<String> {
+    vec![
+        settings_needle(&["Wiki", "Setting"]),
+        settings_needle(&["New", "Setting"]),
+        settings_needle(&["Settings", "Page"]),
+        settings_needle(&["Settings", "Counts"]),
+        settings_needle(&["Settings", "Integrity"]),
+        settings_needle(&["Settings", "Write", "Outcome"]),
+        settings_needle(&["Settings", "Method"]),
+        settings_needle(&["Settings", "Request", "Args"]),
+        settings_needle(&["declare", "_wiki", "_setting"]),
+        settings_needle(&["retire", "_wiki", "_setting"]),
+        settings_needle(&["list", "_wiki", "_settings"]),
+        settings_needle(&["duplicate", "_member", "_in", "_settings"]),
+        settings_needle(&["SETTINGS", "_MAX", "_LIVE"]),
+        settings_needle(&["SETTINGS", "_MAX", "_CANONICAL", "_BYTES"]),
+        settings_needle(&["settings", "_canonical"]),
+        settings_needle(&["settings", "_content", "_hash"]),
+    ]
+}
+
+/// Blank the characters of every **full-line comment**, keeping each line's byte
+/// length and its newline, so a match offset is the same byte offset in the raw
+/// text. (The `a2_override_routes` `P-TP-9` idiom: a doc comment naming a type is
+/// prose *about* the record, not a site that reaches it.)
+fn blank_comments(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = bytes.to_vec();
+    let mut line_start = 0usize;
+    let mut inside_use_item = false;
+    while line_start <= bytes.len() {
+        let line_end = bytes[line_start..]
+            .iter()
+            .position(|b| *b == b'\n')
+            .map(|offset| line_start + offset)
+            .unwrap_or(bytes.len());
+        let line = &src[line_start..line_end];
+        let trimmed = line.trim_start();
+        // A `use` item is tracked so [`without_use_items`] can blank it; this
+        // pass only ever blanks comments.
+        if trimmed.starts_with("use ") || trimmed.starts_with("pub use ") {
+            inside_use_item = !trimmed.ends_with(';');
+        } else if inside_use_item && trimmed.ends_with(';') {
+            inside_use_item = false;
+        }
+        if trimmed.starts_with("//") {
+            for byte in &mut out[line_start..line_end] {
+                *byte = b' ';
+            }
+        }
+        if line_end == bytes.len() {
+            break;
+        }
+        line_start = line_end + 1;
+    }
+    String::from_utf8(out).expect("blanking ASCII comments keeps the text UTF-8")
+}
+
+/// [`blank_comments`] and then blank the `use`/`pub use` items too: an import is
+/// a name's *availability*, not a site that reaches the record.
+fn without_use_items(src: &str) -> String {
+    let masked = blank_comments(src);
+    let bytes = masked.as_bytes();
+    let mut out = bytes.to_vec();
+    let mut line_start = 0usize;
+    let mut inside_use_item = false;
+    while line_start <= bytes.len() {
+        let line_end = bytes[line_start..]
+            .iter()
+            .position(|b| *b == b'\n')
+            .map(|offset| line_start + offset)
+            .unwrap_or(bytes.len());
+        let line = &masked[line_start..line_end];
+        let trimmed = line.trim_start();
+        let opens = trimmed.starts_with("use ") || trimmed.starts_with("pub use ");
+        if opens {
+            inside_use_item = !trimmed.ends_with(';');
+        } else if inside_use_item && trimmed.ends_with(';') {
+            inside_use_item = false;
+        }
+        if opens || inside_use_item {
+            for byte in &mut out[line_start..line_end] {
+                *byte = b' ';
+            }
+        }
+        if line_end == bytes.len() {
+            break;
+        }
+        line_start = line_end + 1;
+    }
+    String::from_utf8(out).expect("blanking ASCII `use` items keeps the text UTF-8")
+}
+
+/// The byte span of the brace-balanced item whose header is `header`, found from
+/// the header itself so no line number is hard-coded.
+fn item_span(src: &str, header: &str) -> (usize, usize) {
+    let at = src
+        .find(header)
+        .unwrap_or_else(|| panic!("the source carries `{header}`"));
+    let bytes = src.as_bytes();
+    let mut depth = 0i32;
+    let mut seen_open = false;
+    let mut i = at;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            depth += 1;
+            seen_open = true;
+        } else if bytes[i] == b'}' {
+            depth -= 1;
+            if seen_open && depth == 0 {
+                return (at, i);
+            }
+        }
+        i += 1;
+    }
+    panic!("`{header}` has no balanced body");
+}
+
+/// **R-5 / `WCS-4` items 5–6 / `INV-9`, the T-12(ii) half — the source census.**
+/// The settings accessors and types are named **only** by their own module, the
+/// wire module, the two re-export modules, the port passthrough, the store block,
+/// the three handlers and the registry rows. No document path (`src/wire/crud.rs`,
+/// `src/store/mod.rs`), fact path (`src/facts/mod.rs`, `src/relate/wire.rs`) or
+/// any other module names them: a setting is not a document field, not a fact
+/// field and not a graph artifact.
+#[test]
+fn r5_the_settings_types_are_named_only_by_the_surfaces_that_own_them() {
+    let cell = "r5_the_settings_types_are_named_only_by_the_surfaces_that_own_them";
+    let needles = settings_names();
+
+    // (1) The file-set census: exactly these eight files name the record, and the
+    // thirty others name none of it. The expectation is an EQUALITY, so a new
+    // naming site anywhere in `src/` fails here rather than passing unseen.
+    let mut naming_files: Vec<&str> = Vec::new();
+    for (path, src) in SRC_TREE {
+        let code = blank_comments(src);
+        if needles.iter().any(|needle| code.contains(needle.as_str())) {
+            naming_files.push(path);
+        }
+    }
+    naming_files.sort_unstable();
+    let mut expected = vec![
+        "src/bin/gnosis_server.rs", // the three handlers (+ their support region)
+        "src/relate/mod.rs",        // the re-export
+        "src/relate/port.rs",       // the port passthrough
+        "src/relate/settings.rs",   // the record module itself
+        "src/relate/store.rs",      // the store block
+        "src/server.rs",            // the registry rows
+        "src/wire/mod.rs",          // the re-export
+        "src/wire/settings.rs",     // the wire codec
+    ];
+    expected.sort_unstable();
+    assert_eq!(
+        naming_files, expected,
+        "{cell}: R-5/WCS-4 — a setting is named only by the surface that owns it. A file outside \
+         this set naming a settings accessor or type is a document/fact/graph path reaching a \
+         record the engine keeps opaque (INV-9)"
+    );
+
+    // (2) The document and fact paths, named explicitly, so a regression's failure
+    // message reads as the rule it breaks.
+    for path in [
+        "src/wire/crud.rs",       // the document codec
+        "src/wire/graph.rs",      // the document graph codec
+        "src/store/mod.rs",       // the document store types
+        "src/facts/mod.rs",       // the fact model
+        "src/relate/wire.rs",     // the graph/fact wire types
+        "src/ontology.rs",        // the ontology surface
+        "src/consistency/mod.rs", // the consistency engine
+    ] {
+        let code = blank_comments(src_of(path, cell));
+        for needle in &needles {
+            assert!(
+                !code.contains(needle.as_str()),
+                "{cell}: WCS-4/INV-9 — `{path}` must not name `{needle}`: a setting is not a \
+                 document field, a fact field or a graph artifact"
+            );
+        }
+    }
+
+    // (3) Within the two large files the SITES are bounded, not just the files.
+    // `src/bin/gnosis_server.rs`: the settings support region (which contains the
+    // three handlers) and the router's rows — nothing else. A settings accessor
+    // read by a document, fact or ontology handler fails here.
+    let bin = without_use_items(src_of("src/bin/gnosis_server.rs", cell));
+    let region_start = bin
+        .find("fn settings_engine_error_response(")
+        .expect("the settings support region's first item");
+    let region_end = bin.find("fn router(").expect("the live router");
+    let (router_start, router_end) = item_span(&bin, "fn router(");
+    assert!(
+        region_start < region_end,
+        "{cell}: the settings support region sits before the live router"
+    );
+    for needle in &needles {
+        for (at, _) in bin.match_indices(needle.as_str()) {
+            let in_region = at >= region_start && at < region_end;
+            let in_router = at >= router_start && at <= router_end;
+            assert!(
+                in_region || in_router,
+                "{cell}: WCS-4/INV-9 — `src/bin/gnosis_server.rs` names `{needle}` outside the \
+                 settings region and the router rows (offset {at}): a document or fact handler is \
+                 reaching the settings record"
+            );
+        }
+    }
+
+    // `src/relate/store.rs`: the settings store block only.
+    let store = without_use_items(src_of("src/relate/store.rs", cell));
+    let block_start = store
+        .find("fn setting_rows_on(")
+        .expect("the settings store block's first item");
+    let block_end = store
+        .find("enum ShouldRulePlan")
+        .expect("the block's successor");
+    assert!(
+        block_start < block_end,
+        "{cell}: the settings store block sits before the rule plans"
+    );
+    for needle in &needles {
+        for (at, _) in store.match_indices(needle.as_str()) {
+            assert!(
+                at >= block_start && at < block_end,
+                "{cell}: WCS-4/INV-9 — `src/relate/store.rs` names `{needle}` outside the settings \
+                 store block (offset {at}): a document or fact path is reaching the record"
+            );
+        }
+    }
+
+    // `src/server.rs`: the registry rows only — `route_bijection()`'s three
+    // handler names, which is what makes the routes enumerable.
+    let registry = without_use_items(src_of("src/server.rs", cell));
+    let (registry_start, registry_end) = item_span(&registry, "fn route_bijection(");
+    for needle in &needles {
+        for (at, _) in registry.match_indices(needle.as_str()) {
+            assert!(
+                at >= registry_start && at <= registry_end,
+                "{cell}: WCS-4 — `src/server.rs` names `{needle}` outside `route_bijection()` \
+                 (offset {at}): the settings record's only business there is its three registry \
+                 rows"
+            );
+        }
+    }
+
+    // (4) The positive half, so the census cannot pass by the record being absent:
+    // each owning surface names at least one of the needles, and the three
+    // registry rows name their three handlers.
+    for (path, parts) in [
+        ("src/relate/settings.rs", &["Wiki", "Setting"][..]),
+        ("src/wire/settings.rs", &["Settings", "Method"][..]),
+        ("src/relate/port.rs", &["declare", "_wiki", "_setting"][..]),
+        ("src/relate/store.rs", &["list", "_wiki", "_settings"][..]),
+        (
+            "src/server.rs",
+            &["retire", "_wiki", "_setting", "_handler"][..],
+        ),
+    ] {
+        let needle = settings_needle(parts);
+        assert!(
+            blank_comments(src_of(path, cell)).contains(needle.as_str()),
+            "{cell}: the surface that owns the record names `{needle}`"
+        );
+    }
 }

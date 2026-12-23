@@ -26,6 +26,8 @@
 //! the store's declaration lock. No `/changes` row is written (`W-6`/`D-3`), so
 //! the closed `kind` set stays 21.
 
+use std::collections::HashSet;
+
 use serde::Serialize;
 use serde_json::Value;
 
@@ -297,6 +299,14 @@ pub fn validate_audit_fields(caller: &str, _authorship: &Authorship) -> Result<(
 /// check is **structural**: it scans the JSON **text** and reads no key's
 /// meaning.
 ///
+/// **Member names are compared in their DECODED form** (`\"`, `\\`, `\/`, `\b`,
+/// `\f`, `\n`, `\r`, `\t`, `\uXXXX` and surrogate pairs resolved, exactly as
+/// `serde_json` resolves them). A raw-bytes comparison would be defeated by both
+/// spellings of one name: `{"a":1,"\u0061":2}` would be stored as `{"a":2}` —
+/// the caller's `1` silently dropped, which is the pruning this row exists to
+/// prevent — and an escaped `settings` member (`"\u0073ettings"`) would never arm
+/// the scan at all, accepting **every** duplicate under it.
+///
 /// Returns the dotted path of the containing object and the duplicated name
 /// (the message names both, so a nested duplicate is attributable).
 pub fn duplicate_member_in_settings(raw: &str) -> Option<(String, String)> {
@@ -347,8 +357,10 @@ impl JsonScanner<'_> {
     }
 
     fn scan_object(&mut self, path: &mut Vec<String>) -> Option<(String, String)> {
+        // `H2` — a `HashSet` per object, not a `Vec` + `contains`: the scan is
+        // linear in the body's member count instead of quadratic in one object's.
         self.at += 1; // '{'
-        let mut seen: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
         loop {
             self.skip_ws();
             match self.bytes.get(self.at).copied() {
@@ -360,12 +372,9 @@ impl JsonScanner<'_> {
                 _ => return None,
             }
             let name = self.scan_string()?;
-            let duplicate = seen.contains(&name);
+            let duplicate = !seen.insert(name.clone());
             if duplicate && path.iter().any(|segment| segment == "settings") {
                 return Some((path.join("."), name));
-            }
-            if !duplicate {
-                seen.push(name.clone());
             }
             self.skip_ws();
             if matches!(self.bytes.get(self.at), Some(b':')) {
@@ -421,9 +430,10 @@ impl JsonScanner<'_> {
         }
     }
 
-    /// Consume one string literal and return its raw (unescaped) content. The
-    /// path segments this feeds are the caller's authored member names, and the
-    /// only comparison made on them is equality with `"settings"`.
+    /// Consume one string literal and return its **decoded** content. A member
+    /// name is one name however it is spelled: `serde_json` resolves `\u0061` to
+    /// `a` and `\u0073ettings` to `settings`, so the duplicate comparison and the
+    /// `settings` gate below both compare the decoded form (`H1`).
     fn scan_string(&mut self) -> Option<String> {
         if self.bytes.get(self.at) != Some(&b'"') {
             return None;
@@ -434,15 +444,79 @@ impl JsonScanner<'_> {
             match self.bytes.get(self.at).copied() {
                 Some(b'\\') => self.at += 2,
                 Some(b'"') => {
-                    let raw = String::from_utf8_lossy(&self.bytes[start..self.at]).into_owned();
+                    // The slice bounds fall on ASCII bytes (`\` and `"`), so it is
+                    // valid UTF-8 even when the literal carries a raw non-ASCII
+                    // character.
+                    let raw = std::str::from_utf8(&self.bytes[start..self.at]).ok()?;
                     self.at += 1;
-                    return Some(raw);
+                    return decode_member_name(raw);
                 }
                 Some(_) => self.at += 1,
                 None => return None,
             }
         }
     }
+}
+
+/// Decode a JSON string literal's escapes — `\" \\ \/ \b \f \n \r \t \uXXXX` and
+/// surrogate pairs — into the name `serde_json` would build. `None` when an
+/// escape is malformed (unreachable from the route: the body already parsed, but
+/// this is a public function).
+fn decode_member_name(raw: &str) -> Option<String> {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let current = chars[i];
+        i += 1;
+        if current != '\\' {
+            out.push(current);
+            continue;
+        }
+        let escape = *chars.get(i)?;
+        i += 1;
+        match escape {
+            '"' | '\\' | '/' => out.push(escape),
+            'b' => out.push('\u{0008}'),
+            'f' => out.push('\u{000C}'),
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            'u' => {
+                let unit = hex4(&chars, i)?;
+                i += 4;
+                let scalar = if (0xD800..=0xDBFF).contains(&unit) {
+                    // A high surrogate is only legal paired with a low one.
+                    if chars.get(i) != Some(&'\\') || chars.get(i + 1) != Some(&'u') {
+                        return None;
+                    }
+                    let low = hex4(&chars, i + 2)?;
+                    if !(0xDC00..=0xDFFF).contains(&low) {
+                        return None;
+                    }
+                    i += 6;
+                    0x1_0000 + ((u32::from(unit) - 0xD800) << 10) + (u32::from(low) - 0xDC00)
+                } else if (0xDC00..=0xDFFF).contains(&unit) {
+                    // A lone low surrogate.
+                    return None;
+                } else {
+                    u32::from(unit)
+                };
+                out.push(char::from_u32(scalar)?);
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// Four hex digits starting at `at`.
+fn hex4(chars: &[char], at: usize) -> Option<u16> {
+    let mut value: u16 = 0;
+    for offset in 0..4 {
+        value = (value << 4) | chars.get(at + offset)?.to_digit(16)? as u16;
+    }
+    Some(value)
 }
 
 /// The one declare-time validation (`WCS-3` rows 1–6; row 9 is the text scan in
@@ -460,4 +534,26 @@ pub fn validate_new_setting(new: &NewSetting) -> Result<(), SpikeError> {
     validate_settings_size(&new.settings)?;
     validate_audit_fields(&new.caller, &new.authorship)?;
     Ok(())
+}
+
+/// **`H2` — the cheap pre-check the declare route runs *before* the
+/// duplicate-name text scan.** Rows 4 (present object) and 5 (the 8 KiB canonical
+/// cap) are `O(n)` over the already-decoded value, while the text scan is `O(n)`
+/// over the whole body; running the cap first means an authenticated multi-megabyte
+/// body is refused **at the cap** instead of being scanned, and the scan only ever
+/// sees a settings object that could legally be stored. The two refusals are the
+/// ones the store would render anyway (same functions, same pinned messages, same
+/// `payload.error` placement), so this reorders work and adds no check.
+pub fn precheck_settings(settings: &Value) -> Result<(), StoreError> {
+    validate_settings_object(settings).map_err(store_error)?;
+    validate_settings_size(settings).map_err(store_error)?;
+    Ok(())
+}
+
+/// The `StoreError` an engine check carries (the checks here always build one).
+fn store_error(error: SpikeError) -> StoreError {
+    match error {
+        SpikeError::Store(error) => error,
+        other => StoreError::ValidationError(other.to_string()),
+    }
 }
