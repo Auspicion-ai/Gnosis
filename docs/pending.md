@@ -5,6 +5,44 @@ constraints owned by the Auspicion Suite top-level architecture repo that Gnosis
 must respect; (b) DEFERRED — lower-value gaps parked until a use case surfaces;
 (c) SPECULATIVE — future features with their revisit conditions.
 
+## `WIKI-EXPORT` — **GATE 1 OPEN** (proposal filed 2026-12-22; **no code, no route**)
+
+A **per-wiki export of the graph** is proposed at `docs/specs/wiki-export-review.md`,
+because the three consumers the sibling cloud-backup / remote-search service implies —
+per-wiki backup, catalog rebuild, and a local instance pulling a published wiki — need
+**one wiki as one artifact**, and the engine has none: `route_bijection()` is **41** rows
+with no export, `GET /snapshot?revision=` is **REFUSED by design** (`engine-wire-contract.md`
+§4.6), and the durable store's atomic checkpoint is a **whole-store** artifact only.
+
+The proposal adds `GET /wikis/:id/export` as **row 42** (GET-only, plain JSON, one path,
+one registration, **no method family**, no `ENGINE_ENDPOINTS` row), paged by an
+item-ordinal resume cursor with a **1 MiB** item-granular page ceiling and a **1..=100**
+`limit`; the payload is the **landed `Document` body** plus the wiki's facts (and, per the
+ruling, its ontology instances and the store-global registry snapshot); every outcome maps
+to an **existing** §11 row, so the table stays **24** and `StoreError` stays **24**, and a
+read emits **no `/changes` row** (the closed `kind` set stays **21**).
+
+**Two things this row exists to keep straight.** **(i)** The export is **read-only and
+non-mutating** and must be read under **one consistent snapshot per page** — the store's
+`get_document` reads a document in three statements with **no transaction**
+(`src/relate/store.rs:5712-5790`), a tear the export must not inherit; the per-page
+snapshot discipline and what a concurrent write does are pinned in the review's WX-3, and
+the read transaction's isolation level is **unverified from this tree** (the dependency is
+a git rev, not vendored), so the unit owes a measurement cell before relying on it.
+**(ii)** **Restore is NOT in this unit** — importing one wiki needs its own contract (id
+allocation, revision/precondition semantics, fact-key and annotation collisions, constraint
+validation) and is recorded as a **future decision**, with **whole-store restore from the
+durable checkpoint** remaining the restore path.
+
+**Status:** gate 1 **OPEN**; the seven decisions are with the owner — `D-EX-1` format/body,
+`D-EX-2` paged vs single, `D-EX-3` streamed vs paged, `D-EX-4` facts inline vs their own
+route, `D-EX-5` the store-global ontology snapshot, `D-EX-6` instances in or out,
+`D-EX-7` rules/waivers in or out (and restore as its own future decision). **No code is
+authorized**; the census (`41 / 35 / 36 / 40`) is **unmoved in this branch**. Census the
+unit would owe: **42 / 36 / 37 / 41**, everything else unmoved, plus the register literals
+(AUTH executed `267 ⇒ 271`, caps re-budgeted to stay `400`). **Revisit trigger:** the
+owner's ruling; then the unit's own go-ahead.
+
 ## BATCHED WRITES — C1–C6 LANDED AND MERGED (2026-12-19)
 
 **C1+C2 (the internal half) are LANDED** — the ordered batch executor
