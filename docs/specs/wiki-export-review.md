@@ -1053,3 +1053,45 @@ The row is filed in `docs/defects.md`'s **OPEN** table, below `P-1`. Its text,
 verbatim (the row itself is the source):
 
 > | **`WATERMARK-COMMENT-DRIFT` — the fact-read watermark's stated rationale is false: the change sequence **does** move on a fact write** | `src/relate/port.rs:505-513` (`commit_epoch`'s doc block: *"This is **not** [`Self::epoch`]/`last_token()` (the adapter's *change* sequence, which does not move on a plain fact write — facts are not change rows today)"*) and `src/facts/mod.rs:9-13` (the same claim, one paragraph) — **versus the landed fact writers, which each write a `:Change` row inside their own transaction**: the create (`kind: create_fact`, `docs/specs/engine-wire-contract.md` §14.8 clause 3), the update (`update_fact`) and the delete (`delete_fact`, §14.9 W4), each returning that row's `seq` as its `commitToken`. The families that genuinely write **no** change row are the **ontology declarations**, the **instance/annotation assignment**, the **rule/waiver records** (§14.7 clause 5, §14.11 clause 7) and the **maintenance pass** — none of which is a fact write. | **OPEN (2026-12-22, filed by `WIKI-EXPORT`'s gate-1 review, finding F-8).** The **mechanism** is unaffected — the fact pager's watermark still separates pages correctly, it is merely *broader* than the comment claims (a fact write moves both the change sequence and `commit_epoch`) — but the **reason** is wrong, and the review that would build the next watermark consumer read it and nearly inherited it: the reason to prefer a **committed-state** token is *monotonicity and restart-stability*, **not** fact visibility (and `commit_epoch` has neither: it is an `AtomicU64` written by `record_bookmark` **after** `c.commit()` returns, `src/relate/store.rs:4830-4831`, and **seeded at open from the change head**, `:4623-4625`, so it can understate and rewind across a restart). **No test is red** — this is a **comment** drift, not a behaviour change, which is exactly why it survived. **Disposition: OPEN — owner = the next unit that touches the fact reads or a watermark (a comment-only fix, `docs/`-adjacent `src/` text, no register row); trigger = any change to `commit_epoch`/`facts/mod.rs`'s watermark, or a new consumer of either token.** Cross-refs: `docs/specs/wiki-export-review.md` §1.3/WX-4/Appendix D (`WIKI-EXPORT` deliberately does **not** use `commit_epoch` because of this row's second half); `docs/defects.md` `SHOULD-P1` (the two token value spaces, the adjacent drift). |
+
+---
+
+## Date note — 2026-12-23: **`ONTOLOGY-WIKI-SCOPED` REOPENS `D-EX-5` AND `D-EX-6`** (recorded by the `WIKI-IMPORT` gate-1 rulings)
+
+**Authority.** `docs/specs/wiki-import-review.md` §8.1 **`D-WI-5`** and §8.4
+**`ONTOLOGY-WIKI-SCOPED`** — the user's ruling of 2026-12-23: *"Ontologies should be
+wiki-specific anyway."* **This is an additive dated note, not a revision of this
+document**: **no clause id, invariant, cell, decision id or census figure of the export
+contract moves**, and this review's revision numbering is untouched. The note exists
+because the two decisions it reopens were taken **here**, and a reader of this file must
+not carry them as the target state.
+
+**What changes.** **`D-EX-5`** (the store-scoped ontology **summary** — `version` +
+`registry_schema_version` + four custom counts) and **`D-EX-6`** (**instances out of v1**)
+were **both decided on the store-global registry assumption** — one `:Meta` registry node
+per engine store, keyed with no wiki term (`src/relate/mod.rs:272`, `store.rs:1405`).
+**That assumption is superseded:** custom ontologies are **wiki-scoped**, recorded as
+**`ONTOLOGY-WIKI-SCOPED`**, **decided in principle, with its own gate-1 proposal required
+before any code**. Under it, a per-wiki artifact must eventually carry a **wiki-scoped
+ontology block — the wiki's definitions _and_ its instances** — so:
+
+- **`D-EX-5`'s summary-only choice becomes a dated record, not the target state.** The
+  store-scoped `ontology` block remains the **in-force wire shape** until that decision
+  lands and this route is amended — and the amendment is **additive** in exactly the way
+  §8.3 predicted, because **the item stream is open by `kind`** (`WX-5`, `WX-11(e)`).
+- **`D-EX-6`'s instances-out choice likewise.** The accessor work it priced (a wiki term,
+  a wiki→document join, a pinned order, a count, a page-cost number) is now **required
+  work for a later export unit**, not a deferred nice-to-have.
+- **`INV-EX-9` is unaffected as a statement** — the summary *is* store-scoped metadata and
+  *is* outside the watermark's claim — **but its premise is temporary**: once the registry
+  is wiki-scoped, the `ontology` block becomes a **per-wiki** projection with a per-wiki
+  `version`, and §4.2's "store-scoped" footnote and `WX-6`'s registry paragraph must be
+  rewritten **in that pass**.
+- **`WX-6`'s exclusion list is otherwise unchanged** (rules/waivers, the registry *body*,
+  feeds, derived artifacts, durable bytes, history, secrets, `last_seq`), and the
+  artifact's **current bytes do not change**.
+
+**What this note does *not* do:** it authorises **no** export code and **no** import code.
+The ontology decision needs **its own gate-1 review** (proposal, adversarial pass, census
+re-derivation — seven affected surfaces are named in `wiki-import-review.md` §8.4), and the
+export amendment needs **its own go-ahead** after that. Nothing here is implemented.

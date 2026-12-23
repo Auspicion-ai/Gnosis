@@ -5,72 +5,121 @@ constraints owned by the Auspicion Suite top-level architecture repo that Gnosis
 must respect; (b) DEFERRED — lower-value gaps parked until a use case surfaces;
 (c) SPECULATIVE — future features with their revisit conditions.
 
-## `WIKI-IMPORT` — **PROPOSED AT GATE 1 — NOT APPROVED, NOT AUTHORISED, NOT IMPLEMENTED** (2026-12-23)
+## `WIKI-IMPORT` — **APPROVED AT GATE 1 — IMPLEMENTATION PENDING AUTHORISATION** (2026-12-23)
 
-> **What this row is.** A **proposal** for the per-wiki **import/restore** that
-> `D-EX-7` made the required follow-up to the export: *"a backup whose artifact cannot
-> be restored is only half a backup."* The contract is
-> `docs/specs/wiki-import-review.md` (**revision 2**); **gate 1 is OPEN** and **nine
-> decisions are the user's** (D-WI-1…D-WI-9, §8.1 there), **one of them — D-WI-9, the
-> request body's byte bound — deliberately left undecided**. **Nothing is in force and
-> nothing is implemented** — no route, no handler, no store accessor, no test, no
-> `engine-wire-contract.md` `§14.15`.
-> **The proposed surface.** `POST /wikis/:id/import` as **row 46** (POST-only; the
-> export's row 45 stays; one new path, one registration, one non-exempt AUTH row; the
-> **batch's frame** — `schemaVersion` + `idFormat` + a bespoke `payload` — **no method
-> token, no method family, no `ENGINE_ENDPOINTS` row**). **The `payload` is the
-> artifact the export serves, verbatim** — `format`, `format_version`, `wiki_id`,
-> `wiki`, `watermark`, **required `counts`**, optional `ontology`, `items` — **plus
-> exactly three members the export does not carry** (`caller`, `authorship`,
-> `dryRun?`); the paging members (`limit`, `cursor`, `complete`, `retry`) are accepted
-> and **ignored**. It reconstructs **one whole wiki in one transaction, under the
-> artifact's own ids, into a store that does not already hold the wiki or any id it
-> names**. Every outcome maps to an **existing** §11 row (400 `validation_error`, 409
-> `conflict`, 502 `engine_error`, 503 `persistence_unavailable`) or to the frame's own
-> decode code (400 `invalid_envelope`) or to the transport `401` — **four §11 rows +
-> one decode code + the transport**, so **the §11 table stays 24, `StoreError` stays
-> 24, and the import adds no `/changes` kind** (it writes a `create_wiki` row plus one
-> `create_document`/`create_fact` row per imported record, so the closed set stays
-> **21** and `rows = 1 + documents + facts`). **ONE THING IS DELIBERATELY OPEN:** the
-> request body's byte bound (**D-WI-9**) — the handlers buffer `body: String`, axum's
-> default limit is **2 MiB**, an over-limit request is a **plain-text 413 outside the
-> outcome set**, and a 500-document artifact is over it; the options are a route-scoped
-> limit with a `payload_too_large` transport refusal (proposed 64 MiB, recommended), a
-> documented 2 MiB limit (breaks the primary consumer), or a staged upload (a second
-> source of truth). Census owed **by the unit, at the export unit's base and unmoved
-> here**: **46 / 39 / 40 / 45** (from `45 / 38 / 39 / 44`), executed `283 ⇒ 287`, caps
-> re-budgeted to stay `400` (`P-IM-47` `45 ⇒ 41`).
+> **What this row is.** The per-wiki **import/restore** that `D-EX-7` made the required
+> follow-up to the export, now **APPROVED AT GATE 1 (2026-12-23)**: the contract is
+> `docs/specs/wiki-import-review.md` (**revision 4**), all **nine** decisions are ruled
+> (§8.1), and **§3–§6 are the contract**. **Nothing is implemented** — no route, no
+> handler, no store accessor, no test, no `engine-wire-contract.md` `§14.15` — and **no
+> implementation is authorised by the approval**: the import unit needs its own go-ahead.
+> **The surface.** `POST /wikis/:id/import` as **row 46** (POST-only; the export's row 45
+> stays; one new path, one registration, one non-exempt AUTH row; the **batch's frame** —
+> `schemaVersion` + `idFormat` + a bespoke `payload` — **no method token, no method
+> family, no `ENGINE_ENDPOINTS` row**). **The `payload` is the artifact the export
+> serves, verbatim** — `format`, `format_version`, `wiki_id`, `wiki`, `watermark`,
+> **required `counts`**, optional `ontology`, `items` — **plus exactly three members the
+> export does not carry** (`caller`, `authorship`, `dryRun?`); the paging members are
+> accepted and **ignored**. One transaction, ids preserved, into a store that holds
+> neither the wiki nor any id the artifact names. **The outcome set is four §11 rows +
+> one decode code + two transport codes** (`invalid_envelope` 400, `unauthenticated` 401,
+> `payload_too_large` 413) — **no new §11 code, no new `StoreError` variant** — and the
+> route carries its own byte bound: **`IMPORT_BODY_MAX_BYTES = 67_108_864` (64 MiB)**, on
+> this path only (D-WI-9 = A).
+> **The rulings (2026-12-23).** **(D-WI-1)** preserve ids, the counter raised to
+> `max(m.next, maxSuffix+1)` and **never lowered**, the suffix canonical and bounded,
+> collision ⇒ 409. **(D-WI-2)** state as an **initial condition** with an **ephemeral**
+> report (the durable trace is `GET /wikis/:id/edges`). **(D-WI-3)** one transaction on the
+> batch's plumbing — three locks in order, the epoch reservation for N contiguous seqs,
+> one trim after the last row — no cursor. **(D-WI-4) DECIDED WITH A CORRECTION: the
+> approval is RECONSTRUCTED.** The attestation document travels, and the binding is
+> restored **verbatim** iff, within the artifact, **exactly one** document that the fact
+> cites (or homes at) carries `attests_wiki` = this wiki and `attests_fact` = this key;
+> otherwise no binding is written and the fact is reported (`attestation: "not-bound"`).
+> The import is a **second writer of the binding**, guarded by the artifact's own
+> binding ⇔ citation self-consistency, and **the event chain is still not reproduced**;
+> with the binding restored the `should have` exclusion keeps working (T-WI-30), and
+> `H-5`'s two consequences apply only to the no-binding case. **(D-WI-5) DECIDED — AND IT
+> CHANGES THE ONTOLOGY MODEL: custom ontologies are WIKI-SCOPED**, recorded as
+> **`ONTOLOGY-WIKI-SCOPED`** (**decided in principle; its own gate-1 proposal required
+> before any code**), moving the registry key, the declaration identities, the migration
+> and `labelScope` machinery, the annotation labels, the `should have` type resolution,
+> the settings `schemaId` semantics and every registry census site; **v1 still restores no
+> annotations** (the artifact has a store-scoped summary and no instances) and
+> **`D-EX-5`/`D-EX-6` are REOPENED** with a dated note on `docs/specs/wiki-export-review.md`.
+> **(D-WI-6)** a store-level transactional path (thin variant). **(D-WI-7)** one POST, the
+> export body + three members. **(D-WI-8)** a `cross_wiki: true` citation must **resolve in
+> the wiki it names** or the import is a 400 naming both. **(D-WI-9)** a route-scoped 64 MiB
+> limit plus the classified `413 payload_too_large`; B and C rejected.
 > **What it restores, and what it cannot.** It restores **state**: documents with their
 > graphs (in order), ids, titles, tags, authors, states and `created_at`/`updated_at`;
 > facts with their keys, values, citation lists (in order), homes, `updated_at` and
-> `authorship`; the wiki record. It does **not** restore **history**: a restored
-> document sits at **`revision 0`** (the artifact's revision is echoed as
-> `source.revision_max`), a restored fact's **`last_seq` is regenerated** from its own
-> row, **edge `state` and embeddings are re-derived** (the states once, over the
-> completed wiki; the vector leg empty until a re-embed pass), **annotations/instances
-> and the registry do not travel at all**, an imported fiat **attestation is an inert
-> record** (its `attests_*` binding is not written, so the fact reads without an
-> `attestation` block — **and the `should have` completeness signal can read stronger
-> than the source's, a loss that cannot be repaired**), and **the wiki's compilation
-> settings, rules and waivers are not in the artifact** — the consumer re-applies them
-> after a restore.
-> **The recovery consequence, stated so nobody plans around the wrong path.** Import
-> is **not** a replacement for the durable checkpoint: `open` = recover-or-refuse
-> remains the **only** restore that brings back **everything**, including history, and
-> it is the **first** step of the written recovery procedure (§10.2). Import is the
-> path when the checkpoint is gone, and it has **two preconditions and an order** — the
-> target store must not already hold the wiki **or any document id the artifact names**
-> (`Doc.doc_id` is globally unique, so two aged stores both mint `doc-0`), and wikis
-> with no cross-wiki citations are restored first, because a `cross_wiki: true`
-> citation must resolve **in the wiki it names** or the import refuses with a 400
-> naming both.
+> `authorship`; **and, when the artifact is self-consistent, the fiat approval's binding**,
+> so the fact's `attestation` block and its place in the incomplete view survive. It does
+> **not** restore **history**: a restored document sits at **`revision 0`**, a restored
+> fact's **`last_seq` is regenerated** from its own row, **edge `state` and embeddings are
+> re-derived**, **annotations/instances and the registry do not travel at all**, the
+> **event chain of an approval** is not reproduced, and **the wiki's compilation settings,
+> rules and waivers are not in the artifact** — the consumer re-applies them after a
+> restore. **A fact whose binding could not be reconstructed** may then read *more
+> complete* than its source, and `approveFact` cannot repair it: keep the source artifact
+> as the audit record.
+> **The recovery consequence, stated so nobody plans around the wrong path.** Import is
+> **not** a replacement for the durable checkpoint: `open` = recover-or-refuse remains the
+> **only** restore that brings back **everything**, including history, and it is the
+> **first** step of the written recovery procedure (§10.2). Import is the path when the
+> checkpoint is gone, and it has **two preconditions and an order** — the target store must
+> not already hold the wiki **or any document id the artifact names** (`Doc.doc_id` is
+> globally unique, so two aged stores both mint `doc-0`) — and wikis with no cross-wiki
+> citations go first.
+> **What this row does NOT authorise.** No implementation of the import; and **no
+> implementation of `ONTOLOGY-WIKI-SCOPED` at all** — it is a contract change requiring
+> its own gate-1 review (proposal, adversarial pass, census re-derivation) before any
+> code.
 > **The export's wording is unchanged by this row.** `WX-12`/`N-EX-1`/§2.3/D-EX-7's
 > *"portable copy, not a restorable backup"* and *"whole-store restore from the durable
-> checkpoint remains the only restore path"* **stay in force** and stay true until
-> this contract is **ruled** *and* an import unit **lands green**.
-> **Status:** **PROPOSED — GATE 1 OPEN. NOT APPROVED. NOT AUTHORISED. NOT
-> IMPLEMENTED.** **Revisit trigger:** the user's rulings on D-WI-1…D-WI-9; then the
-> import unit's own go-ahead.
+> checkpoint remains the only restore path"* **stay in force** until an import unit
+> **lands green**.
+> **Status:** **APPROVED AT GATE 1 (2026-12-23) — IMPLEMENTATION PENDING AUTHORISATION.**
+> **Revisit trigger:** the import unit's go-ahead; the `ONTOLOGY-WIKI-SCOPED` proposal;
+> then the unit.
+
+## `ONTOLOGY-WIKI-SCOPED` — **DECIDED IN PRINCIPLE — ITS OWN GATE-1 PROPOSAL IS REQUIRED; NOTHING IS IMPLEMENTED** (2026-12-23)
+
+> **The ruling.** *"Ontologies should be wiki-specific anyway."* **One engine store may
+> hold many wikis, and each wiki owns its own ontology** — declarations, tombstones, version
+> log, migration record and `registrySchemaVersion` — superseding the **store-global registry**
+> that `docs/specs/ontology-surface-spec.md` Q2 pins (one `:Meta` node per store,
+> `src/relate/mod.rs:272`; `ontology_registry`, `store.rs:1405`).
+
+> **Status:** **DECIDED IN PRINCIPLE — AND THAT IS ALL.** It is a **contract change that
+> requires its own gate-1 review** (a proposal, an adversarial pass, a census re-derivation)
+> **before any code**; it is recorded so the import's annotation gap is visible, **not** so it
+> can be built as a side effect. **No implementation exists or is authorised.**
+
+> **The seven affected surfaces** (named so a proposal cannot be under-scoped): **(1)** the
+> registry key (store → wiki) and the registry node's identity; **(2)** type/property/constraint
+> identity and uniqueness — a name is unique per wiki (the reserved-name/token sets stay
+> store-wide: they protect the *schema*); **(3)** the migration path — `registrySchemaVersion`
+> and `labelScope` become per-wiki, a store-wide migration fans out, and an existing single
+> registry must be assigned to wikis by a recorded rule; **(4)** the annotation labels
+> (`Ont_node_<type>`/`Ont_rel_<type>` are store-global today — either the label or the row
+> gains a wiki term, a record-format change); **(5)** the `should have` `appliesTo.type`
+> resolution (a rule's type must resolve in the rule's wiki); **(6)** the settings record's
+> `schemaId` semantics; **(7)** every census site that counts registry rows — `GET /ontology`,
+> the conformance targets, the `INIT_CONSTRAINTS` guard's scope sentence, and **the export's
+> `ontology` block**.
+
+> **What it unblocks, and what it reopens.** Annotations become **restorable in principle**
+> for `WIKI-IMPORT`, but only once the ontology is wiki-scoped **and** the export carries the
+> wiki's definitions **and** instances — so **v1 still restores none**. **`D-EX-5` and `D-EX-6`
+> are REOPENED** (both decided on the store-global assumption); a dated note is on
+> `docs/specs/wiki-export-review.md`, and the summary-only / instances-out choices become a
+> dated record, not the target state.
+
+> **Authority:** `docs/specs/wiki-import-review.md` §8.1 `D-WI-5`, §8.4. **Revisit trigger:**
+> its own gate-1 proposal being queued; then the export amendment; then the import's
+> annotation item kinds.
 
 ## `WIKI-EXPORT` — **APPROVED AT GATE 1 — IMPLEMENTATION PENDING AUTHORISATION; import owed as the next unit for backup** (closed 2026-12-22)
 
