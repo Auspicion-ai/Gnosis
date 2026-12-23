@@ -47,7 +47,7 @@ removed**.
 | **F-15** | Medium | WX-12's restore reasons were incomplete | **WX-12** | three more reasons: **(g)** document **state** (publish/archive are transitions with preconditions), **(h)** a fiat **attestation without its event chain** (and re-allocated ids inside `attests_replaced_*`), **(i)** **cross-wiki citations dangle by design** |
 | **F-16** | Low | "the `FactView` minus `last_seq`" described a field the view never had | **WX-4**, **WX-5**(iii) | the item is the **`FactView` verbatim**; the **stored `:Fact.last_seq`** is not exported, and a future restore must **regenerate** preconditions (it is a write token, not content) |
 | **F-17** | Low | the `limit 1..=100 default 50` precedent was cited to the wrong family | **WX-7**, §5.2 | re-sourced to **`parse_should_list_window`** (`src/bin/gnosis_server.rs:1745-1753`, `SHOULD_LIST_LIMIT_DEFAULT/MAX`) — which is also the family's own evidence that a **bad `limit` is refused**, so only the *cursor* case diverges (F-4) |
-| **F-18** | Low | two citation drifts, one mis-classified site, and an unresolved appendix number | **§5.2**, **§10**, **R-EX-8**, **Appendix C** | the bin's comment-range citation is re-pointed **by clause name** to `fn router` (`src/bin/gnosis_server.rs:2036`, last append comment `:2131`); `tests/ontology_surface_conformance.rs:3892` is re-classified as a **derived sum** (its *expression* gains the term, its *message* is the only stale text); and **row 42 vs the unmerged §14.12** is resolved by an **ordering rule** — the unit lands **after** the settings merge, or renumbers with a dated note ***(CLOSED by REVISION 4, 2026-12-22: the settings unit merged first, this route is row 45, and §14.13 is this unit's — R-EX-8, Appendix C)*** |
+| **F-18** | Low | two citation drifts, one mis-classified site, and an unresolved appendix number | **§5.2**, **§10**, **R-EX-8**, **Appendix C** | the bin's comment-range citation is re-pointed **by clause name** to `fn router` (`src/bin/gnosis_server.rs:2036`, last append comment `:2131`); `tests/ontology_surface_conformance.rs:3892` is re-classified as a **derived sum** (its *expression* gains the term, its *message* is the only stale text); and **row 42 vs the unmerged §14.12** is resolved by an **ordering rule** — the unit lands **after** the settings merge, or renumbers with a dated note ***(CLOSED by REVISION 4, 2026-12-22: the settings unit merged first, this route is row 45, and §14.14 is this unit's — R-EX-8, Appendix C)*** |
 
 **What did *not* change:** the route, its verb, its position (row 42 **then** — row **45** since the 2026-12-22 ordering decision, REVISION 4), the
 census delta (§5.1), the no-new-code rule, the no-family rule, the restore
@@ -95,7 +95,7 @@ stream), and §5's figures are untouched.
 **What this closure does *not* do — the load-bearing sentence:** **no
 implementation is authorised by this closure.** §3–§6 are now the **contract**;
 the **export unit needs its own go-ahead** from the user, and **import is the
-next unit for this feature** after it (§10). The `§14.13` wire appendix stays
+next unit for this feature** after it (§10). The `§14.14` wire appendix stays
 **drafted, not landed** (Appendix C), and `engine-wire-contract.md` is **not
 touched** by this commit.
 
@@ -727,7 +727,7 @@ untouched and no new vector is owed.
 | **R-EX-5** | **Format drift.** `provident-graph/1` is not defined in this repo (§4.4). | The exported body **is** the `result` member of `GET /documents/:id`; a change to that body is a **`format_version` bump** and a gate-1 amendment; the reconciliation is an upstream ask (§7.3 U-2). |
 | **R-EX-6** | **The attestation record is silently lost.** A mirror that reconstructs documents *without* the C4b `attests_*` fields loses the audit binding (the fields are `skip_serializing_if`-present, so a naive rebuild drops them). | WX-5(ii) exports the **landed body**, so the fields ride along by construction; T-EX-13 asserts it. **And the deeper limit is stated, not fixed (F-15(h)):** the fields record *what* was replaced, not the **event chain** that replaced it — a restore can preserve the binding and still be factually wrong (WX-12(h)). |
 | **R-EX-7** | **"Export implies import."** A consumer will assume the artifact restores. | WX-12 (now **nine** reasons) + N-EX-1 + §2.3 state it; the unit owes a `docs/HANDOFF.md` notice. **No response field is invented to police it** (a `restorable: false` flag would be a wire promise about a route that does not exist). |
-| **R-EX-8** | **The appendix number** — **CLOSED by the ordering decision (2026-12-22).** The settings unit landed first, so its refusal note holds **§14.12** and **§14.13 is this unit's number**, not a provisional one. | **Resolved:** `spec/wiki-compilation-settings` merged (PR #22) with its **§14.12** note, and this route is **row 45** — so Appendix C's `§14.13` lands **with this unit** and needs no renumbering. **The number remains not the contract** (the clause name is the anchor — the §8.1 precedent), so a later unit that inserts between §14.12 and §14.13 renumbers with a dated note. |
+| **R-EX-8** | **The appendix number** — **CLOSED by the ordering decision (2026-12-22).** The settings unit landed first, so its refusal note holds **§14.12** and **§14.14 is this unit's number**, not a provisional one. | **Resolved:** `spec/wiki-compilation-settings` merged (PR #22) with its **§14.12** note, and this route is **row 45** — so Appendix C's `§14.14` lands **with this unit** and needs no renumbering. **The number remains not the contract** (the clause name is the anchor — the §8.1 precedent), so a later unit that inserts between §14.12 and §14.14 renumbers with a dated note. |
 | **R-EX-9** | **The registry summary can lag or lead by one declaration.** `version`/`counts` are refreshed by the declaration write path, so a declaration committed between two exports **must** change the bytes (G5) — but a *reader* may see the pair mid-flight relative to a concurrent declaration. | Stated as **metadata, not a state claim** (INV-EX-9): the values are a summary, they are **not** covered by `watermark`, and a consumer must not use them to prove anything about the wiki's rows. The alternative — omitting them — is D-EX-5's third option. |
 | **R-EX-10** | **The page is unbounded in bytes (F-2, promoted to High).** A wiki with 50 × 20 MB documents returns a 1 GB page. The engine has **no** per-document or per-response cap: **`P-1` is OPEN** (`docs/defects.md:174` — no `DefaultBodyLimit`/length cap anywhere in the bin, no over-cap fail-state, owner = a later transport unit). | **Named, not mitigated.** The item-count bound is the only bound (WX-7, INV-EX-4). The follow-up that restores a byte claim is **F-2(i)**: a **write-side per-document serialized-body cap** refused as the existing `validation_error` (no new §11 row), landed as its own unit **before** any clause here promises bytes (§10). Until then, a deployment that exports very large wikis is bounded by the process, exactly as `P-1` already says for every other route. |
 | **R-EX-11** | **The token's read cost.** Each page reads the head twice (token → content → token), on a connection it opens itself. | Two cheap queries (`:Change` max + a `Meta` row) per page, and the per-document reads dominate. The bench (§9.3) records the page cost; a page with one document is three-plus-two statements. |
@@ -931,7 +931,7 @@ and the audit follows it.
   `docs/defects.md` row (Appendix D — the stale watermark comment, **F-8**).
   **Nothing else.** No route, no wire code, no `StoreError` variant, no
   `/changes` kind, no `src/` byte, no test, and **`engine-wire-contract.md` is
-  not touched** (Appendix C: the `§14.13` appendix stays **drafted, not
+  not touched** (Appendix C: the `§14.14` appendix stays **drafted, not
   landed**).
 - **What the export unit owes:** the route row + the handler; **WX-3's
   mechanism** (the committed-head accessor **on the connection**, the
@@ -945,7 +945,7 @@ and the audit follows it.
   **43 ⇒ 44**, executed **279 ⇒ 283**, caps re-budgeted to stay **400** via
   `P-IM-47` `49 ⇒ 45`, plus the conformance target's `+2`, plus the **parsed
   `NON_EXEMPT_ROWS`** site); the §9 cells; the `P-EX` register + executed layer
-  + audit; the bench; `R-L11`; the `HANDOFF` notice; and the **`§14.13`**
+  + audit; the bench; `R-L11`; the `HANDOFF` notice; and the **`§14.14`**
   appendix (R-EX-8, **closed by the ordering decision**).
 - **The named dependency that would make the response byte-bounded (F-2(i)):**
   the **write-side per-document serialized-body cap**, refused as the existing
@@ -954,9 +954,9 @@ and the audit follows it.
   lands the export's bound is **item-count only** and the byte gap is
   **`P-1`**'s (`docs/defects.md:174`). It is named in `docs/pending.md` as a
   dependency rather than left as a footnote.
-- **The `§14.13` appendix (Appendix C) lands WITH THIS UNIT, not before it.**
+- **The `§14.14` appendix (Appendix C) lands WITH THIS UNIT, not before it.**
   The ordering decision fixed the number: the settings unit merged first and
-  holds **§14.12**, so **§14.13 is this unit's**, and **row 45 is derived from
+  holds **§14.12**, so **§14.14 is this unit's**, and **row 45 is derived from
   the post-settings base** (§5.2's list is the mechanical form of "derived":
   every literal is re-derived at red time, not copied from §5.1). A later unit
   that inserts between the two renumbers with a dated note — **the number is not
@@ -1061,14 +1061,14 @@ record. Its text, verbatim:
 
 *(**Drafted, NOT landed — it lands WITH this unit** (R-EX-8, closed by the
 2026-12-22 ordering decision): the settings unit merged first (PR #22) and holds
-**§14.12**, so **§14.13 is this unit's number**, not a provisional one. **Row 45
+**§14.12**, so **§14.14 is this unit's number**, not a provisional one. **Renumbered again at the settings unit's authorisation (2026-12-22):** the settings unit's **three record routes** take **§14.13** (they land first), so this appendix is **§14.14** — the ordering decision moved it by one, and the record is dated rather than silently overwritten. **Row 45
 is derived from the post-settings base** — the landing pass re-derives it (and
 §5.2's literals) from the tree rather than copying §5.1's figures. A later unit
-that inserts between §14.12 and §14.13 renumbers with a dated note; the number
+that inserts between §14.12 and §14.14 renumbers with a dated note; the number
 is not the contract. **`engine-wire-contract.md` is deliberately untouched by
 this commit.** Kept here so the landing pass has nothing to invent.)*
 
-> ### 14.13 Appendix — the per-wiki **export** (`WIKI-EXPORT`, `GET /wikis/:id/export`, row 45)
+> ### 14.14 Appendix — the per-wiki **export** (`WIKI-EXPORT`, `GET /wikis/:id/export`, row 45)
 >
 > **Authority.** `docs/specs/wiki-export-review.md` §3 (clauses **WX-1…WX-13**),
 > §5 (census and the pinned assertion sites), §6 (invariants **INV-EX-1…9**),
