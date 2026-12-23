@@ -1371,11 +1371,11 @@ async fn autg17_every_non_exempt_row_is_behind_the_layer() {
     let pairs = row_pairs();
     assert_eq!(
         route_table_size(),
-        41,
-        "§2.2: the table carries the 41 pinned rows (the layer is not a route; O1/O2/O3/O4 append \
+        44,
+        "§2.2: the table carries the 44 pinned rows (the layer is not a route; O1/O2/O3/O4 append \
          the ontology rows, ER-01 E1 the two fact read rows, ER-01W W1 the fact write row, \
          ER-02 W3/W4 the two fact lifecycle rows, C3 the batch row, SHOULD-HAVE U1 the six \
-         record rows and U2 the view read)"
+         record rows, U2 the view read and WIKI-COMPILATION-SETTINGS the three settings rows)"
     );
     let mut non_exempt = 0usize;
     let mut query_rows = 0usize;
@@ -1410,8 +1410,8 @@ async fn autg17_every_non_exempt_row_is_behind_the_layer() {
         );
     }
     assert_eq!(
-        non_exempt, 40,
-        "§2.5: `11 + 4 + 1 + 2 + 2 + 1 + 2 + 4 + 2 + 3 + 1 + 3 + 4 = 40` non-exempt rows"
+        non_exempt, 43,
+        "§2.5: `11 + 4 + 1 + 2 + 2 + 1 + 2 + 4 + 2 + 3 + 1 + 4 + 6 = 43` non-exempt rows"
     );
     assert_eq!(query_rows, 1, "§2.5 C3: the query POST is one row");
     assert_eq!(sse_rows, 2, "§2.5 C4: BOTH SSE rows are covered");
@@ -1429,10 +1429,11 @@ fn autg18_the_layer_is_not_a_route() {
     let pairs = row_pairs();
     assert_eq!(
         route_table_size(),
-        41,
-        "§2.2: the table keeps 41 rows (22 landed + O1/O2/O3/O4's ontology rows + ER-01 E1's two \
+        44,
+        "§2.2: the table keeps 44 rows (22 landed + O1/O2/O3/O4's ontology rows + ER-01 E1's two \
          fact read rows + ER-01W W1's fact write row + ER-02 W3/W4's two fact lifecycle rows + \
-         C3's batch row + SHOULD-HAVE U1's six record rows + U2's view row)"
+         C3's batch row + SHOULD-HAVE U1's six record rows + U2's view row + the three settings \
+         rows)"
     );
     // §2.2's arithmetic, re-derived from the table rather than carried: the rows
     // sit on fewer distinct paths because six paths carry two verbs, and the
@@ -1443,20 +1444,21 @@ fn autg18_the_layer_is_not_a_route() {
     distinct_rows.dedup();
     assert_eq!(
         distinct_rows.len(),
-        41,
-        "§2.2: the 41 `(verb, path)` rows are pairwise distinct"
+        44,
+        "§2.2: the 44 `(verb, path)` rows are pairwise distinct"
     );
     let mut paths: Vec<String> = pairs.iter().map(|(_, p)| p.clone()).collect();
     paths.sort();
     paths.dedup();
     assert_eq!(
         paths.len(),
-        35,
-        "§2.2: the 41 rows sit on 35 distinct paths (`8` CRUD + the trio + `3` U4 + `4` `A2` + \
+        37,
+        "§2.2: the 44 rows sit on 37 distinct paths (`8` CRUD + the trio + `3` U4 + `4` `A2` + \
          the maintenance row + the six ontology rows + the two fact read rows + W1's fact write \
          row + ER-02's two lifecycle rows + C3's batch row + SHOULD-HAVE U1's six rows over four \
-         paths + U2's view row); six paths carry two verbs, so the path count is NOT the `.route()` \
-         call count (that is 36: the 35 paths plus `/ontology/instances` registered as two calls)"
+         paths + U2's view row + the settings family's three rows over two paths); seven paths \
+         carry two verbs, so the path count is NOT the `.route()` call count (that is 38: the 37 \
+         paths plus `/ontology/instances` registered as two calls)"
     );
     for (verb, path) in &pairs {
         let lower = path.to_ascii_lowercase();
@@ -1470,8 +1472,8 @@ fn autg18_the_layer_is_not_a_route() {
     let region = router_region();
     assert_eq!(
         count_of(&region, ".route("),
-        36,
-        "§2.1 (F-1): `fn router`'s own region declares 36 `.route(` calls mapping to the 41 rows \
+        38,
+        "§2.1 (F-1): `fn router`'s own region declares 38 `.route(` calls mapping to the 44 rows \
          (a needle pinned at the pre-`A2` 14 would pass on a stale tree)"
     );
     for (i, line) in region.lines().filter(|l| l.contains(".route(")).enumerate() {

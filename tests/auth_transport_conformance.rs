@@ -180,10 +180,11 @@ const EXEMPT_PATH: &str = "/engine/status";
 /// `POST /ontology/properties` + the two `/ontology/instances` rows; **O4**
 /// inserted `POST /ontology/constraints` (the pre-unit `24 / 23` reading is the
 /// dated record).
-const TOTAL_ROWS: usize = 41;
-// `ONTOLOGY-SHOULD-HAVE` unit 2 (2026-12-19) appends `GET /wikis/:id/incomplete`
-// (row 41); `/engine/status` stays the one exempt row (41 − 1 = 40).
-const NON_EXEMPT_ROWS: usize = 40;
+const TOTAL_ROWS: usize = 44;
+// `WIKI-COMPILATION-SETTINGS` (2026-12-22) appends three rows (42–44: the
+// settings declare, list and retire); `/engine/status` stays the one exempt row
+// (44 − 1 = 43).
+const NON_EXEMPT_ROWS: usize = 43;
 
 /// §2.1/§2.2/§15 — the live `router()`'s `.route(` call count, **unmoved** by this
 /// unit (the layer is not a route). **A needle pinned at the pre-`A2` `14` would
@@ -193,7 +194,7 @@ const NON_EXEMPT_ROWS: usize = 40;
 /// /ontology/types`); **O3** appends the 22nd–24th (`POST
 /// /ontology/properties`, `GET /ontology/instances`, `POST /ontology/instances`)
 /// so the in-force count is **25**.
-const ROUTER_ROUTE_CALLS: usize = 36;
+const ROUTER_ROUTE_CALLS: usize = 38;
 
 /// §2.2 — the **path-set** property of the 28-row table, spelled as its own
 /// constant because `route_bijection()`'s tuple is `("VERB /path", "handler")`:
@@ -203,17 +204,19 @@ const ROUTER_ROUTE_CALLS: usize = 36;
 /// distinctness and printed a false "21 distinct paths" message.)* **O1** added
 /// `GET /ontology`; **O2** added `POST /ontology/types`; **O3** adds
 /// `POST /ontology/properties` and the two-verb `/ontology/instances` path.
-const DISTINCT_PATHS: usize = 35;
+const DISTINCT_PATHS: usize = 37;
 
-/// The **four** paths that carry two verbs each — the whole of the
-/// `30 − 26 = 4` difference, pinned so the path-set property is checked rather
-/// than described.
-const TWO_VERB_PATHS: [&str; 6] = [
+/// The **seven** paths that carry two verbs each — the whole of the
+/// `44 − 37 = 7` difference, pinned so the path-set property is checked rather
+/// than described. `/wikis/:id/settings` is the seventh (the settings declare
+/// and list share one `.post().get()` registration).
+const TWO_VERB_PATHS: [&str; 7] = [
     "/documents",
     "/documents/:id",
     "/ontology/instances",
     "/wikis",
     "/wikis/:id/rules",
+    "/wikis/:id/settings",
     "/wikis/:id/waivers",
 ];
 
@@ -267,10 +270,12 @@ const CLASS_BATCH: usize = 1;
 /// 1 + 2 + 4 = 39 == NON_EXEMPT_ROWS`.
 /// **`ONTOLOGY-SHOULD-HAVE` unit 2 (2026-12-19):** the derived view read
 /// (`GET /wikis/:id/incomplete`) is a plain-JSON paged read with query params,
-/// so it joins the twelfth class: `2 ⇒ 3`. **The IDENTITY becomes:** `11 + 4 +
-/// 1 + 2 + 2 + 1 + 2 + 4 + 2 + 3 + 1 + 3 + 4 = 40 == NON_EXEMPT_ROWS`.
-const CLASS_SHOULD_READ: usize = 3;
-const CLASS_SHOULD_WRITE: usize = 4;
+/// so it joins the twelfth class: `2 ⇒ 3`. **`WIKI-COMPILATION-SETTINGS`
+/// (2026-12-22)** adds the settings list to the same class (`3 ⇒ 4`) and its two
+/// envelope writes to the thirteenth (`4 ⇒ 6`). **The IDENTITY becomes:** `11 +
+/// 4 + 1 + 2 + 2 + 1 + 2 + 4 + 2 + 3 + 1 + 4 + 6 = 43 == NON_EXEMPT_ROWS`.
+const CLASS_SHOULD_READ: usize = 4;
+const CLASS_SHOULD_WRITE: usize = 6;
 
 /// §3.3/§7.3 — the hand-over frame's fixed prefix. The token is the **only**
 /// variable part.
@@ -1177,10 +1182,10 @@ async fn layer_covers_every_non_exempt_row_and_the_boot_order_is_five_moves() {
         );
     }
     assert_eq!(
-        cases, 80,
-        "§13.1 note 2: P-IM-44's matrix is 80 cases (40 non-exempt rows × 2; \
+        cases, 86,
+        "§13.1 note 2: P-IM-44's matrix is 86 cases (43 non-exempt rows × 2; \
          `ONTOLOGY-SHOULD-HAVE` unit 1 appended its six record rows and unit 2 the \
-         incomplete-view read)"
+         incomplete-view read, and `WIKI-COMPILATION-SETTINGS` appended its three)"
     );
 
     // ---- the five classes are each covered, both SSE paths and both paged
@@ -1456,11 +1461,12 @@ async fn layer_covers_every_non_exempt_row_and_the_boot_order_is_five_moves() {
         count_occurrences(&bin, "try_from_declared_bytes")
     );
     assert_eq!(
-        cases, 89,
-        "§13.1 note 2: P-IM-44's terms are 80 matrix cases + 1 route-table check + 1 bin source-text \
+        cases, 95,
+        "§13.1 note 2: P-IM-44's terms are 86 matrix cases + 1 route-table check + 1 bin source-text \
          sweep + 1 five-move textual-order check + 6 near-miss spelling cases (the AUTH PBT audit's \
-         owed generator) = 89 — the declared literal moves with the 41-row table (SHOULD-HAVE U1's \
-         six record rows and U2's view read add the two matrix cases each)"
+         owed generator) = 95 — the declared literal moves with the 44-row table (SHOULD-HAVE U1's \
+         six record rows and U2's view read add the two matrix cases each, and \
+         WIKI-COMPILATION-SETTINGS' three rows add three more pairs)"
     );
     assert_eq!(
         skipped_counter(),
@@ -2828,11 +2834,12 @@ async fn auth_hermetic_seam_default_off_and_one_wrapper() {
          minus 32), {unusable} of them `UnusableToken`"
     );
     assert_eq!(
-        cases, 84,
-        "§13.1 note 2: P-IM-48's terms are 40 OFF-default rows + 40 ON rows + 1 unusable-token arm \
+        cases, 90,
+        "§13.1 note 2: P-IM-48's terms are 43 OFF-default rows + 43 ON rows + 1 unusable-token arm \
          + 1 GENERATED length corpus (the AUTH PBT audit's owed generator) + 1 env-read sweep + \
-         1 signature assertion = 84 — the declared literal moves with the 41-row table \
-         (SHOULD-HAVE U1 appends six non-exempt rows and U2 the view read)"
+         1 signature assertion = 90 — the declared literal moves with the 44-row table \
+         (SHOULD-HAVE U1 appends six non-exempt rows, U2 the view read, and \
+         WIKI-COMPILATION-SETTINGS its three settings rows)"
     );
     println!(
         "[P-IM-48] the OFF limb asserts the TEST-OWNED router only (AUTH-R2-5): the lib-level \

@@ -24,6 +24,10 @@ pub mod graph;
 pub mod ontology;
 // §7.2 P2 U2 — the shared `ragQuery` decode seam (RED-stage stub).
 pub mod query;
+// `WIKI-COMPILATION-SETTINGS` — the opaque per-wiki settings record family's
+// two mutating methods, its args (both CLOSED), the applied/no-op/error codecs.
+// A separate family: `ENGINE_ENDPOINTS` stays 11, the §11 table stays 24.
+pub mod settings;
 pub mod should;
 pub mod sse;
 pub mod status;
@@ -61,5 +65,12 @@ pub use self::should::{
     decode_should_request, encode_should_applied, encode_should_error, encode_should_noop,
     should_refusal, should_result_value, DeclareRuleArgs, DeclareWaiverArgs, RetireRuleArgs,
     RetireWaiverArgs, ShouldMethod, ShouldRequestArgs,
+};
+// `WIKI-COMPILATION-SETTINGS` — the settings record family's decoder, the
+// applied/no-op/error envelope codecs and its method discriminator.
+pub use self::settings::{
+    closed_args_violation, decode_settings_request, encode_settings_applied, encode_settings_error,
+    encode_settings_noop, settings_result_value, DeclareWikiSettingArgs, RetireWikiSettingArgs,
+    SettingsMethod, SettingsRequestArgs, DECLARE_SETTING_ARGS, RETIRE_SETTING_ARGS,
 };
 pub use self::status::HealthReport;

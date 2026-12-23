@@ -41,6 +41,11 @@ use relate::Value;
 use time::OffsetDateTime;
 
 use crate::relate::incomplete::{self, IncompletePage, IncompleteQuery};
+use crate::relate::settings::{
+    settings_content_hash, validate_new_setting, validate_setting_key, NewSetting, SettingsCounts,
+    SettingsIntegrity, SettingsPage, SettingsWriteOutcome, WikiSetting, WikiSettingView,
+    SETTINGS_MAX_LIVE,
+};
 use crate::relate::should::{
     rule_content_hash, validate_new_rule, validate_new_waiver, validate_rule_key,
     waiver_content_hash, Integrity, NewRule, NewWaiver, RetireStamp, RuleArm, RuleCounts, RulePage,
@@ -13344,6 +13349,448 @@ impl RelateStore {
             .and_then(RelateEngine::commit_seq_of)
             .unwrap_or(0))
     }
+}
+
+// ===========================================================================
+// `WIKI-COMPILATION-SETTINGS` — the opaque per-wiki settings record
+// (`docs/specs/wiki-compilation-settings-review.md` §4/§5; errata E2)
+// ===========================================================================
+//
+// The **record** routes only: declare/list/retire. A setting is a relate row
+// labelled `:WikiSetting` — a first-class record keyed by `(wikiId, settingKey)`
+// with **at most one live row**, its retired rows history (the waiver branch).
+// `schemaId` is **ownership** (a different one under a live key is a 409) and
+// `schemaVersion`/`settings` are **content** (a change under the same owner is
+// the `D-4(C)` atomic replace — tombstone and new live row in ONE transaction).
+// No `/changes` row is written (`W-6`/`D-3`), and the engine never interprets,
+// defaults or executes a setting (`WCS-4`, `INV-1`…`INV-9`).
+impl RelateStore {
+    fn setting_rows_on(
+        &self,
+        c: &mut relate::Connection,
+        wiki: &str,
+        only_key: Option<&str>,
+    ) -> SpikeResult<Vec<WikiSetting>> {
+        let mut p = BTreeMap::new();
+        p.insert("wiki".to_string(), Value::String(wiki.into()));
+        let query = match only_key {
+            Some(key) => {
+                p.insert("key".to_string(), Value::String(key.into()));
+                SETTING_ROW_QUERY_LIMITED
+            }
+            None => SETTING_ROW_QUERY,
+        };
+        let r = self.engine.write(c, query, p)?;
+        Ok(r.rows
+            .iter()
+            .filter_map(|row| wiki_setting_from_row(row, wiki))
+            .collect())
+    }
+
+    fn count_live_settings_on(&self, c: &mut relate::Connection, wiki: &str) -> SpikeResult<u64> {
+        let mut p = BTreeMap::new();
+        p.insert("wiki".to_string(), Value::String(wiki.into()));
+        let r = self.engine.write(
+            c,
+            "MATCH (s:WikiSetting {wiki_id: $wiki}) WHERE s.retired_at IS NULL \
+             RETURN count(s) AS n",
+            p,
+        )?;
+        Ok(r.rows
+            .first()
+            .and_then(|row| as_i64(&row[0]))
+            .filter(|n| *n >= 0)
+            .unwrap_or(0) as u64)
+    }
+
+    /// `WCS-5`/`W-4`/`W-2` — declare a setting. The branches, in order:
+    /// a live row under the same `schemaId` with the same content is
+    /// `applied:false`; a live row under the **same** `schemaId` with changed
+    /// content is the `D-4(C)` **atomic replace** (tombstone + new live row in
+    /// one transaction); a live row under a **different** `schemaId` is the
+    /// `409 conflict` of ownership (`E2-1`), the holder unmoved; otherwise a new
+    /// live row is inserted unless the wiki already holds the 16-live cap.
+    pub fn declare_wiki_setting(
+        &self,
+        wiki_id: &WikiId,
+        new: &NewSetting,
+    ) -> SpikeResult<SettingsWriteOutcome<WikiSettingView>> {
+        let _guard = self.lock_should_declarations();
+        let mut c = self.engine.connection()?;
+        c.begin()?;
+        let plan = (|| -> SpikeResult<SettingsPlan> {
+            self.require_wiki_on(&mut c, wiki_id)?;
+            validate_new_setting(new)?;
+            let hash = settings_content_hash(&new.schema_id, new.schema_version, &new.settings);
+            let rows = self.setting_rows_on(&mut c, &wiki_id.0, Some(&new.setting_key))?;
+            if let Some(live) = rows.iter().find(|row| row.retired_at.is_none()) {
+                if live.schema_id != new.schema_id {
+                    return Ok(SettingsPlan::Conflict(format!(
+                        "settingKey '{}' is held by a different schemaId; ownership transfer is \
+                         retire + declare",
+                        new.setting_key
+                    )));
+                }
+                if live.content_hash == hash {
+                    return Ok(SettingsPlan::Unchanged(live.clone()));
+                }
+                // `D-4(C)` — the tombstone and the new live row commit together.
+                self.retire_live_setting_on(&mut c, &wiki_id.0, &new.setting_key, &new.authorship)?;
+                let record = self.new_setting_row(wiki_id, new, hash);
+                self.insert_wiki_setting_on(&mut c, &record)?;
+                return Ok(SettingsPlan::Applied(record));
+            }
+            let live = self.count_live_settings_on(&mut c, &wiki_id.0)?;
+            if live >= SETTINGS_MAX_LIVE as u64 {
+                return Err(SpikeError::Store(StoreError::ValidationError(format!(
+                    "a wiki may hold at most {SETTINGS_MAX_LIVE} live settings; this wiki has \
+                     {live} — retire one before declaring another"
+                ))));
+            }
+            let record = self.new_setting_row(wiki_id, new, hash);
+            self.insert_wiki_setting_on(&mut c, &record)?;
+            Ok(SettingsPlan::Applied(record))
+        })();
+        match plan {
+            Ok(SettingsPlan::Unchanged(record)) => {
+                let _ = c.rollback();
+                Ok(SettingsWriteOutcome::Unchanged {
+                    record: record.view(),
+                })
+            }
+            Ok(SettingsPlan::Conflict(message)) => {
+                let _ = c.rollback();
+                Ok(SettingsWriteOutcome::Conflict { message })
+            }
+            Ok(SettingsPlan::NotFound(message)) => {
+                let _ = c.rollback();
+                Ok(SettingsWriteOutcome::NotFound { message })
+            }
+            Ok(SettingsPlan::Applied(record)) => {
+                let token = self.commit_should_write(&mut c)?;
+                Ok(SettingsWriteOutcome::Applied {
+                    record: record.view(),
+                    token,
+                })
+            }
+            Err(e) => {
+                let _ = c.rollback();
+                Err(e)
+            }
+        }
+    }
+
+    fn new_setting_row(&self, wiki_id: &WikiId, new: &NewSetting, hash: String) -> WikiSetting {
+        WikiSetting {
+            wiki_id: wiki_id.0.clone(),
+            setting_key: new.setting_key.clone(),
+            schema_id: new.schema_id.clone(),
+            schema_version: new.schema_version,
+            settings: new.settings.clone(),
+            authorship: new.authorship,
+            caller: new.caller.clone(),
+            created_at: now(),
+            retired_at: None,
+            retired_by: None,
+            content_hash: hash,
+        }
+    }
+
+    /// The one tombstone statement (the live row only). Shared by the replace
+    /// and the retire route so both write the same fields. `WCS-8`: the
+    /// tombstone records the retire's presented **authorship**; `caller` is a
+    /// decode-layer presence check only and is not part of the record's
+    /// `retiredBy` (`§4.1` types it `{source, authority}`).
+    fn retire_live_setting_on(
+        &self,
+        c: &mut relate::Connection,
+        wiki: &str,
+        setting_key: &str,
+        authorship: &Authorship,
+    ) -> SpikeResult<String> {
+        let at = now();
+        let mut p = BTreeMap::new();
+        p.insert("wiki".to_string(), Value::String(wiki.into()));
+        p.insert("key".to_string(), Value::String(setting_key.into()));
+        p.insert("at".to_string(), Value::String(at.as_str().into()));
+        p.insert(
+            "src".to_string(),
+            Value::String(authorship_source_str(authorship.source).into()),
+        );
+        p.insert(
+            "auth".to_string(),
+            Value::String(authorship_authority_str(authorship.authority).into()),
+        );
+        self.engine.write(c, SETTING_RETIRE, p)?;
+        Ok(at)
+    }
+
+    fn insert_wiki_setting_on(
+        &self,
+        c: &mut relate::Connection,
+        record: &WikiSetting,
+    ) -> SpikeResult<()> {
+        let mut p = wiki_setting_params(record);
+        p.insert(
+            "uid".to_string(),
+            Value::String(
+                format!(
+                    "{}\u{1f}{}\u{1f}{}",
+                    record.wiki_id, record.setting_key, record.created_at
+                )
+                .into(),
+            ),
+        );
+        self.engine.write(c, SETTING_INSERT, p)?;
+        Ok(())
+    }
+
+    /// `WCS-5`/`W-8` — retire a setting: a tombstone, never a delete. Retiring
+    /// an already-retired key is `applied:false` (the newest tombstone); a key
+    /// with **no row at all** is `404 not_found`.
+    pub fn retire_wiki_setting(
+        &self,
+        wiki_id: &WikiId,
+        setting_key: &str,
+        // `WCS-8`: `caller` is a decode-layer presence check only — the engine
+        // records the retire's **authorship** and never arbitrates the caller.
+        _caller: &str,
+        authorship: &Authorship,
+    ) -> SpikeResult<SettingsWriteOutcome<WikiSettingView>> {
+        let _guard = self.lock_should_declarations();
+        let mut c = self.engine.connection()?;
+        c.begin()?;
+        let plan = (|| -> SpikeResult<SettingsPlan> {
+            self.require_wiki_on(&mut c, wiki_id)?;
+            validate_setting_key(setting_key)?;
+            let rows = self.setting_rows_on(&mut c, &wiki_id.0, Some(setting_key))?;
+            let Some(existing) = rows.iter().find(|row| row.retired_at.is_none()) else {
+                // History-only: the no-op answers with the newest tombstone; no
+                // row at all is the 404.
+                return match rows.iter().max_by(|a, b| a.created_at.cmp(&b.created_at)) {
+                    Some(retired) => Ok(SettingsPlan::Unchanged(retired.clone())),
+                    None => Ok(SettingsPlan::NotFound(format!(
+                        "setting '{setting_key}' not found in wiki {}",
+                        wiki_id.0
+                    ))),
+                };
+            };
+            let at = self.retire_live_setting_on(&mut c, &wiki_id.0, setting_key, authorship)?;
+            let mut retired = existing.clone();
+            retired.retired_at = Some(at);
+            retired.retired_by = Some(*authorship);
+            Ok(SettingsPlan::Applied(retired))
+        })();
+        match plan {
+            Ok(SettingsPlan::Unchanged(record)) => {
+                let _ = c.rollback();
+                Ok(SettingsWriteOutcome::Unchanged {
+                    record: record.view(),
+                })
+            }
+            Ok(SettingsPlan::Conflict(message)) => {
+                let _ = c.rollback();
+                Ok(SettingsWriteOutcome::Conflict { message })
+            }
+            Ok(SettingsPlan::NotFound(message)) => {
+                let _ = c.rollback();
+                Ok(SettingsWriteOutcome::NotFound { message })
+            }
+            Ok(SettingsPlan::Applied(record)) => {
+                let token = self.commit_should_write(&mut c)?;
+                Ok(SettingsWriteOutcome::Applied {
+                    record: record.view(),
+                    token,
+                })
+            }
+            Err(e) => {
+                let _ = c.rollback();
+                Err(e)
+            }
+        }
+    }
+
+    /// `W-5` — the paged list. `counts` describes the **wiki** (every row, not
+    /// the page and not `includeRetired`); `includeRetired` filters only the
+    /// array. Ordering: `settingKey` ascending; **within one key the live row
+    /// first, then the retired rows newest-first by `createdAt`, then
+    /// `retiredAt`, then row identity** (`E2-3`). `integrity.duplicateKeys`
+    /// counts only keys with more than one **live** row.
+    pub fn list_wiki_settings(
+        &self,
+        wiki_id: &WikiId,
+        include_retired: bool,
+        limit: u64,
+        offset: u64,
+    ) -> SpikeResult<SettingsPage> {
+        self.require_wiki(wiki_id)?;
+        let mut c = self.engine.connection()?;
+        let mut rows = self.setting_rows_on(&mut c, &wiki_id.0, None)?;
+        rows.sort_by(|a, b| {
+            a.setting_key
+                .cmp(&b.setting_key)
+                // `false` (a live row) sorts before `true` (a tombstone).
+                .then_with(|| a.retired_at.is_some().cmp(&b.retired_at.is_some()))
+                .then_with(|| b.created_at.cmp(&a.created_at))
+                .then_with(|| b.retired_at.cmp(&a.retired_at))
+                .then_with(|| a.content_hash.cmp(&b.content_hash))
+        });
+        let total = rows.len() as u64;
+        let retired = rows.iter().filter(|row| row.retired_at.is_some()).count() as u64;
+        let live = total.saturating_sub(retired);
+        let mut per_key: BTreeMap<&str, u64> = BTreeMap::new();
+        for row in rows.iter().filter(|row| row.retired_at.is_none()) {
+            *per_key.entry(row.setting_key.as_str()).or_insert(0) += 1;
+        }
+        let duplicate_keys = per_key.values().filter(|n| **n > 1).count() as u64;
+        let settings: Vec<WikiSettingView> = rows
+            .iter()
+            .filter(|row| include_retired || row.retired_at.is_none())
+            .skip(usize::try_from(offset).unwrap_or(usize::MAX))
+            .take(usize::try_from(limit).unwrap_or(usize::MAX))
+            .map(|row| row.view())
+            .collect();
+        Ok(SettingsPage {
+            wiki_id: wiki_id.0.clone(),
+            settings,
+            counts: SettingsCounts {
+                live,
+                retired,
+                cap: SETTINGS_MAX_LIVE as u64,
+                total,
+            },
+            limit,
+            offset,
+            integrity: SettingsIntegrity { duplicate_keys },
+        })
+    }
+}
+
+enum SettingsPlan {
+    Applied(WikiSetting),
+    Unchanged(WikiSetting),
+    Conflict(String),
+    NotFound(String),
+}
+
+const SETTING_ROW_QUERY: &str = "MATCH (s:WikiSetting {wiki_id: $wiki}) \
+     RETURN s.setting_key AS setting_key, s.schema_id AS schema_id, \
+            s.schema_version AS schema_version, s.settings AS settings, \
+            s.auth_source AS auth_source, s.auth_authority AS auth_authority, \
+            s.caller AS caller, s.created_at AS created_at, s.retired_at AS retired_at, \
+            s.retired_by_source AS rb_source, s.retired_by_authority AS rb_authority, \
+            s.content_hash AS content_hash \
+     ORDER BY s.setting_key, s.created_at DESC";
+
+const SETTING_ROW_QUERY_LIMITED: &str =
+    "MATCH (s:WikiSetting {wiki_id: $wiki, setting_key: $key}) \
+     RETURN s.setting_key AS setting_key, s.schema_id AS schema_id, \
+            s.schema_version AS schema_version, s.settings AS settings, \
+            s.auth_source AS auth_source, s.auth_authority AS auth_authority, \
+            s.caller AS caller, s.created_at AS created_at, s.retired_at AS retired_at, \
+            s.retired_by_source AS rb_source, s.retired_by_authority AS rb_authority, \
+            s.content_hash AS content_hash \
+     ORDER BY s.created_at DESC";
+
+const SETTING_INSERT: &str =
+    "CREATE (s:WikiSetting {uid: $uid, wiki_id: $wiki, setting_key: $key, \
+     schema_id: $schema_id, schema_version: $schema_version, settings: $settings, \
+     auth_source: $auth_source, auth_authority: $auth_authority, caller: $caller, \
+     created_at: $created_at, retired_at: null, \
+     retired_by_source: null, retired_by_authority: null, content_hash: $content_hash})";
+
+const SETTING_RETIRE: &str =
+    "MATCH (s:WikiSetting {wiki_id: $wiki, setting_key: $key}) WHERE s.retired_at IS NULL \
+     SET s.retired_at = $at, s.retired_by_source = $src, \
+         s.retired_by_authority = $auth";
+
+fn wiki_setting_params(record: &WikiSetting) -> BTreeMap<String, Value> {
+    let mut p = BTreeMap::new();
+    p.insert(
+        "wiki".to_string(),
+        Value::String(record.wiki_id.as_str().into()),
+    );
+    p.insert(
+        "key".to_string(),
+        Value::String(record.setting_key.as_str().into()),
+    );
+    p.insert(
+        "schema_id".to_string(),
+        Value::String(record.schema_id.as_str().into()),
+    );
+    p.insert(
+        "schema_version".to_string(),
+        Value::Int(record.schema_version),
+    );
+    p.insert(
+        "settings".to_string(),
+        Value::String(canonical_setting_text(&record.settings).into()),
+    );
+    p.insert(
+        "auth_source".to_string(),
+        Value::String(authorship_source_str(record.authorship.source).into()),
+    );
+    p.insert(
+        "auth_authority".to_string(),
+        Value::String(authorship_authority_str(record.authorship.authority).into()),
+    );
+    p.insert(
+        "caller".to_string(),
+        Value::String(record.caller.as_str().into()),
+    );
+    p.insert(
+        "created_at".to_string(),
+        Value::String(record.created_at.as_str().into()),
+    );
+    p.insert(
+        "content_hash".to_string(),
+        Value::String(record.content_hash.as_str().into()),
+    );
+    p
+}
+
+fn canonical_setting_text(settings: &JsonValue) -> String {
+    crate::relate::settings::settings_canonical(settings)
+}
+
+/// `WCS-8` — the tombstone's `retiredBy` is the A1 record (`{source,
+/// authority}`), present only when both columns are present.
+fn setting_retired_by_from_row(
+    source: Option<String>,
+    authority: Option<String>,
+) -> Option<Authorship> {
+    let source = source?;
+    let authority = authority?;
+    Some(Authorship {
+        source: parse_authorship_source(&source),
+        authority: parse_authorship_authority(&authority),
+    })
+}
+
+fn wiki_setting_from_row(row: &[Value], wiki: &str) -> Option<WikiSetting> {
+    let setting_key = as_str(&row[0])?;
+    let schema_version = as_i64(&row[2])?;
+    Some(WikiSetting {
+        wiki_id: wiki.to_string(),
+        setting_key,
+        schema_id: as_str(&row[1]).unwrap_or_default(),
+        schema_version,
+        // WCS-7: the stored column is the **canonical** serialisation; parsing
+        // it back preserves every value (including integer-vs-fractional number
+        // kinds) and serves the same bytes on every read.
+        settings: as_str(&row[3])
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_else(|| JsonValue::Object(serde_json::Map::new())),
+        authorship: Authorship {
+            source: parse_authorship_source(&as_str(&row[4]).unwrap_or_default()),
+            authority: parse_authorship_authority(&as_str(&row[5]).unwrap_or_default()),
+        },
+        caller: as_str(&row[6]).unwrap_or_default(),
+        created_at: as_str(&row[7]).unwrap_or_default(),
+        retired_at: as_str(&row[8]),
+        retired_by: setting_retired_by_from_row(as_str(&row[9]), as_str(&row[10])),
+        content_hash: as_str(&row[11]).unwrap_or_default(),
+    })
 }
 
 /// The two in-transaction declaration plans. `Conflict`/`NotFound` carry the

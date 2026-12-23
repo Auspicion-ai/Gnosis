@@ -764,6 +764,50 @@ impl PortStore {
             .map_err(store_error)
     }
 
+    // -----------------------------------------------------------------------
+    // `WIKI-COMPILATION-SETTINGS` — the three record operations (§4/§5)
+    // -----------------------------------------------------------------------
+
+    /// `W-2` — declare a wiki setting (`POST /wikis/:id/settings`).
+    pub fn declare_wiki_setting(
+        &self,
+        wiki_id: &WikiId,
+        new: &crate::relate::NewSetting,
+    ) -> Result<crate::relate::SettingsWriteOutcome<crate::relate::WikiSettingView>, StoreError>
+    {
+        self.inner
+            .declare_wiki_setting(wiki_id, new)
+            .map_err(store_error)
+    }
+
+    /// `W-8` — retire a wiki setting
+    /// (`POST /wikis/:id/settings/:setting_key/retire`).
+    pub fn retire_wiki_setting(
+        &self,
+        wiki_id: &WikiId,
+        setting_key: &str,
+        caller: &str,
+        authorship: &crate::Authorship,
+    ) -> Result<crate::relate::SettingsWriteOutcome<crate::relate::WikiSettingView>, StoreError>
+    {
+        self.inner
+            .retire_wiki_setting(wiki_id, setting_key, caller, authorship)
+            .map_err(store_error)
+    }
+
+    /// `W-5` — the paged wiki settings list (`GET /wikis/:id/settings`).
+    pub fn list_wiki_settings(
+        &self,
+        wiki_id: &WikiId,
+        include_retired: bool,
+        limit: u64,
+        offset: u64,
+    ) -> Result<crate::relate::SettingsPage, StoreError> {
+        self.inner
+            .list_wiki_settings(wiki_id, include_retired, limit, offset)
+            .map_err(store_error)
+    }
+
     /// O3 test seam — set an undeclared column on an existing annotation,
     /// standing in for a hand-edited store (the read must ignore it).
     #[doc(hidden)]

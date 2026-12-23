@@ -65,6 +65,11 @@ use gnosis::wire::ontology::{
     decode_ontology_request, encode_ontology_applied, encode_ontology_error, encode_ontology_noop,
     ontology_result_value, OntologyMethod, OntologyRequestArgs,
 };
+use gnosis::wire::settings::{
+    closed_args_violation, decode_settings_request, encode_settings_applied, encode_settings_error,
+    encode_settings_noop, settings_result_value, SettingsMethod, SettingsRequestArgs,
+    DECLARE_SETTING_ARGS, RETIRE_SETTING_ARGS,
+};
 use gnosis::wire::should::{
     decode_should_request, encode_should_applied, encode_should_error, encode_should_noop,
     should_result_value, DeclareRuleArgs, ShouldMethod, ShouldRequestArgs,
@@ -2033,6 +2038,233 @@ async fn list_incomplete_handler(
     }
 }
 
+// ---------------------------------------------------------------------------
+// `WIKI-COMPILATION-SETTINGS` (`docs/specs/wiki-compilation-settings-review.md`
+// §5; rows 42–44). Three routes over two paths:
+//
+//   POST|GET /wikis/:id/settings
+//   POST     /wikis/:id/settings/:setting_key/retire
+//
+// Writes are the F2 envelope with the token-carrying applied shape or the
+// read-only no-op shape; the list is plain JSON. An engine refusal sits at
+// `payload.error`; a transport refusal is top-level. **No `/changes` row is
+// written** (`W-6`/`D-3`) and the engine never interprets a setting.
+// ---------------------------------------------------------------------------
+
+/// Render an engine refusal through the landed §11 map, at the settings
+/// family's `payload.error` placement (`W-3`).
+fn settings_engine_error_response(method: SettingsMethod, e: &StoreError) -> Response {
+    let (status, _) = server_status(e).unwrap_or((500, "engine_error"));
+    (
+        StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+        Json(encode_settings_error(method, e.wire_code(), &e.to_string())),
+    )
+        .into_response()
+}
+
+/// Render one settings outcome: applied (token) / no-op (`applied:false`) / the
+/// two record refusals (409 `conflict`, 404 `not_found`).
+fn settings_write_response<T: serde::Serialize>(
+    method: SettingsMethod,
+    outcome: gnosis::relate::SettingsWriteOutcome<T>,
+) -> Response {
+    use gnosis::relate::SettingsWriteOutcome::*;
+    match outcome {
+        Applied { record, token } => (
+            StatusCode::OK,
+            Json(encode_settings_applied(
+                method,
+                settings_result_value(&record),
+                token,
+            )),
+        )
+            .into_response(),
+        Unchanged { record } => (
+            StatusCode::OK,
+            Json(encode_settings_noop(method, settings_result_value(&record))),
+        )
+            .into_response(),
+        Conflict { message } => (
+            StatusCode::CONFLICT,
+            Json(encode_settings_error(method, "conflict", &message)),
+        )
+            .into_response(),
+        NotFound { message } => (
+            StatusCode::NOT_FOUND,
+            Json(encode_settings_error(method, "not_found", &message)),
+        )
+            .into_response(),
+    }
+}
+
+/// `W-5` — the settings list's window: `limit` 1..=100 (default 50), `offset`
+/// ≥ 0, `includeRetired` exactly `true`/`false` (case-insensitive). **Unknown
+/// query params are ignored** (`E2-4`: there is no `schemaId` filter).
+fn parse_settings_list_window(
+    params: &HashMap<String, String>,
+) -> Result<(bool, u64, u64), StoreError> {
+    let limit = match params.get("limit") {
+        None => gnosis::relate::SETTINGS_LIST_LIMIT_DEFAULT,
+        Some(raw) => raw
+            .parse::<u64>()
+            .ok()
+            .filter(|value| (1..=gnosis::relate::SETTINGS_LIST_LIMIT_MAX).contains(value))
+            .ok_or_else(|| StoreError::ValidationError("limit must be in 1..=100".to_string()))?,
+    };
+    let offset = match params.get("offset") {
+        None => 0,
+        Some(raw) => raw.parse::<u64>().map_err(|_| {
+            StoreError::ValidationError("offset must be a non-negative integer".to_string())
+        })?,
+    };
+    let include_retired = match params.get("includeRetired") {
+        None => false,
+        Some(raw) if raw.eq_ignore_ascii_case("true") => true,
+        Some(raw) if raw.eq_ignore_ascii_case("false") => false,
+        Some(_) => {
+            return Err(StoreError::ValidationError(
+                "includeRetired must be \"true\" or \"false\"".to_string(),
+            ))
+        }
+    };
+    Ok((include_retired, limit, offset))
+}
+
+/// `POST /wikis/:id/settings` — `declareWikiSetting` (`W-2`).
+async fn declare_wiki_setting_handler(State(store): State<AppState>, body: String) -> Response {
+    let method = SettingsMethod::Declare;
+    let env = match Envelope::from_json(&body) {
+        Ok(env) => env,
+        Err(e) => return decode_error_response(&e),
+    };
+    // The envelope echoes the **route's** method, never the declared one.
+    let (_, args) = match decode_settings_request(&env) {
+        Ok(pair) => pair,
+        Err(e) => return decode_error_response(&e),
+    };
+    let SettingsRequestArgs::Declare(args) = args else {
+        return settings_engine_error_response(
+            method,
+            &StoreError::ValidationError("the request method does not match the route".into()),
+        );
+    };
+    // `WCS-3` row 9 / `M-1` — the duplicate-member-name scan reads the JSON
+    // **text** (a `serde_json::Value` cannot carry a repeated name). It is a
+    // well-formedness check on `settings`, never a semantic one.
+    if let Some((path, name)) = gnosis::relate::settings::duplicate_member_in_settings(&body) {
+        return settings_engine_error_response(
+            method,
+            &StoreError::ValidationError(format!(
+                "settings contains a duplicate member name {name:?} at {path}"
+            )),
+        );
+    }
+    // `E2-5` — the declare's args are a CLOSED set: any member beyond the seven
+    // (including the derived `contentHash`) is a 400 naming it.
+    let raw_args = env
+        .payload
+        .get("args")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    if let Some(member) = closed_args_violation(&raw_args, &DECLARE_SETTING_ARGS) {
+        return settings_engine_error_response(
+            method,
+            &StoreError::ValidationError(format!(
+                "unknown declareWikiSetting arg {member:?}: the args are a closed set"
+            )),
+        );
+    }
+    let schema_version =
+        match gnosis::relate::settings::validate_schema_version(&args.schema_version) {
+            Ok(version) => version,
+            Err(gnosis::relate::SpikeError::Store(e)) => {
+                return settings_engine_error_response(method, &e)
+            }
+            Err(_) => {
+                return settings_engine_error_response(
+                    method,
+                    &StoreError::ValidationError("schemaVersion is invalid".to_string()),
+                )
+            }
+        };
+    let new = gnosis::relate::NewSetting {
+        setting_key: args.setting_key,
+        schema_id: args.schema_id,
+        schema_version,
+        settings: args.settings,
+        caller: args.caller,
+        authorship: args.authorship.into(),
+    };
+    let wiki = WikiId(args.wiki_id);
+    match store.declare_wiki_setting(&wiki, &new) {
+        Ok(outcome) => settings_write_response(method, outcome),
+        Err(e) => settings_engine_error_response(method, &e),
+    }
+}
+
+/// `GET /wikis/:id/settings` — the paged settings list (`W-5`).
+async fn list_wiki_settings_handler(
+    State(store): State<AppState>,
+    Path(wiki): Path<String>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let (include_retired, limit, offset) = match parse_settings_list_window(&params) {
+        Ok(window) => window,
+        Err(e) => return transport_error_response(&e),
+    };
+    match store.list_wiki_settings(&WikiId(wiki), include_retired, limit, offset) {
+        Ok(page) => (StatusCode::OK, Json(page)).into_response(),
+        Err(e) => transport_error_response(&e),
+    }
+}
+
+/// `POST /wikis/:id/settings/:setting_key/retire` — `retireWikiSetting`
+/// (`W-8`). The key is the path segment and is authoritative there; `args` is a
+/// CLOSED set and `args.wikiId` is authoritative for the wiki.
+async fn retire_wiki_setting_handler(
+    State(store): State<AppState>,
+    Path((_wiki, setting_key)): Path<(String, String)>,
+    body: String,
+) -> Response {
+    let method = SettingsMethod::Retire;
+    let env = match Envelope::from_json(&body) {
+        Ok(env) => env,
+        Err(e) => return decode_error_response(&e),
+    };
+    let (_, args) = match decode_settings_request(&env) {
+        Ok(pair) => pair,
+        Err(e) => return decode_error_response(&e),
+    };
+    let SettingsRequestArgs::Retire(args) = args else {
+        return settings_engine_error_response(
+            method,
+            &StoreError::ValidationError("the request method does not match the route".into()),
+        );
+    };
+    let raw_args = env
+        .payload
+        .get("args")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    if let Some(member) = closed_args_violation(&raw_args, &RETIRE_SETTING_ARGS) {
+        return settings_engine_error_response(
+            method,
+            &StoreError::ValidationError(format!(
+                "unknown retireWikiSetting arg {member:?}: the args are a closed set"
+            )),
+        );
+    }
+    match store.retire_wiki_setting(
+        &WikiId(args.wiki_id),
+        &setting_key,
+        &args.caller,
+        &args.authorship.into(),
+    ) {
+        Ok(outcome) => settings_write_response(method, outcome),
+        Err(e) => settings_engine_error_response(method, &e),
+    }
+}
+
 fn router(store: Arc<Store>) -> Router {
     Router::new()
         .route("/rag/query", post(rag_query_handler))
@@ -2160,6 +2392,20 @@ fn router(store: Arc<Store>) -> Router {
         // It reads; it never writes (SH-26) — no `/changes` row, no cursor
         // advance.
         .route("/wikis/:id/incomplete", get(list_incomplete_handler))
+        // `WIKI-COMPILATION-SETTINGS` (§5.1/§14.13; rows 42–44) — the opaque
+        // per-wiki settings record, APPENDED after row 41 so every pre-growth row
+        // keeps its position and bytes. One registration per path (the two-verb
+        // `/settings` path chains `.post().get()`, the pinned style), so the live
+        // registration count is 38 for 44 rows. No `/changes` row is written and
+        // the engine never interprets a setting.
+        .route(
+            "/wikis/:id/settings",
+            post(declare_wiki_setting_handler).get(list_wiki_settings_handler),
+        )
+        .route(
+            "/wikis/:id/settings/:setting_key/retire",
+            post(retire_wiki_setting_handler),
+        )
         .with_state(store)
 }
 

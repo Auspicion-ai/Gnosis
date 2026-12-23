@@ -794,8 +794,9 @@ pub fn validate_new_waiver(new: &NewWaiver) -> Result<RuleSubject, SpikeError> {
 // Content hashes (§4.1/§4.6, E1-3)
 // ---------------------------------------------------------------------------
 
-/// FNV-1a over a byte stream (the adapter's declaration-hash shape).
-fn fnv1a(bytes: impl IntoIterator<Item = u8>) -> String {
+/// FNV-1a over a byte stream (the adapter's declaration-hash shape). Shared
+/// with the settings record family (`WCS-9`): one hash function in the engine.
+pub(crate) fn fnv1a(bytes: impl IntoIterator<Item = u8>) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in bytes {
         hash ^= u64::from(byte);
@@ -805,8 +806,9 @@ fn fnv1a(bytes: impl IntoIterator<Item = u8>) -> String {
 }
 
 /// Canonical JSON: object keys sorted, so the authored form's hash is stable
-/// regardless of the wire's key order.
-fn canonical_json(value: &Value) -> String {
+/// regardless of the wire's key order. **Shared by name** with the wiki
+/// settings family (`WCS-9` item 1 — one canonical form in the engine).
+pub(crate) fn canonical_json(value: &Value) -> String {
     match value {
         Value::Object(map) => {
             let mut keys: Vec<&String> = map.keys().collect();

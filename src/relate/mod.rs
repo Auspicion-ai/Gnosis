@@ -26,6 +26,7 @@ use relate::{Database, Value};
 pub mod incomplete;
 mod lexical;
 mod port;
+pub mod settings;
 pub mod should;
 mod store;
 mod wire;
@@ -37,6 +38,11 @@ pub use incomplete::{
 };
 pub use lexical::LexicalIndex;
 pub use port::PortStore;
+pub use settings::{
+    NewSetting, SettingsCounts, SettingsIntegrity, SettingsPage, SettingsWriteOutcome, WikiSetting,
+    WikiSettingView, SETTINGS_LIST_LIMIT_DEFAULT, SETTINGS_LIST_LIMIT_MAX,
+    SETTINGS_MAX_CANONICAL_BYTES, SETTINGS_MAX_LIVE, SETTINGS_SCHEMA_VERSION_MAX,
+};
 pub use should::{
     NewRule, NewWaiver, RuleArm, RuleCounts, RulePage, RuleSubject, RuleView, ShouldRegistry,
     ShouldRule, ShouldWaiver, ShouldWriteOutcome, WaiverCounts, WaiverPage, WaiverView,
