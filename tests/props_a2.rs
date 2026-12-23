@@ -687,7 +687,7 @@ fn scoped_test_files() -> Vec<PathBuf> {
     // falsifiability — a *second* such site appearing inside a pre-`A2` file still
     // fails it — is untouched. `AUTH` asserts the same two invariants in its own
     // register (`P-IM-44`'s route-table check, `P-TP-10`'s closed-set limb).
-    const EXCLUDED: [&str; 10] = [
+    const EXCLUDED: [&str; 11] = [
         "a2_override_routes_conformance.rs",
         "props_a2.rs",
         "blind_a2_override_routes_greens.rs",
@@ -741,6 +741,24 @@ fn scoped_test_files() -> Vec<PathBuf> {
         // a pre-`A2` file still fails this probe. `tests/props_batch.rs` adds no
         // `route_bijection()`/`ENGINE_ENDPOINTS` count, so it stays in scope.
         "blind_batch_greens.rs",
+        // **`WIKI-EXPORT` (close-out, 2026-12-23) — the export's blind target joins the
+        // exclusion by NAME, and the pinned `11 = 4 + 7` does NOT move.** The file is
+        // **new** (it does not exist on `main`, on the blind base, or on the pre-`A2`
+        // corpus), so it is a post-`A2` file rather than a member of the set this
+        // census documents. It carries exactly **ONE** site: the **class-1**
+        // `table.len(), ROW_COUNT` in
+        // `wx1_route_bijection_carries_the_export_as_row_45_on_one_new_path`
+        // (`let table = gnosis::route_bijection();` — step 3 resolves the receiver's
+        // class from the enclosing fn's code). Unregistered the sweep would read
+        // `12 = 5 + 7` against the pinned `11 = 4 + 7`, and the site's literal is the
+        // **constant** `ROW_COUNT`, which this row's literal check would additionally
+        // report STALE even though it carries the correct figure — the blind writer
+        // owned that constant, not this census. Registering it is the
+        // `AUTH`/O1/U5/R8a/C6 precedent and **weakens nothing**: no count over the
+        // pre-`A2` set moves, and a *second* such site inside a pre-`A2` file still
+        // fails this probe. The export's own census home is the unit's contract
+        // (`docs/specs/wiki-export-review.md` §5.1/§5.2) and `tests/wiki_export.rs`.
+        "blind_wiki_export_greens.rs",
     ];
     let dir = repo_root().join("tests");
     let mut files: Vec<PathBuf> = fs::read_dir(&dir)
@@ -3382,11 +3400,12 @@ async fn p_sm_11_override_exclusions_unmoved() {
 /// **The needle rule, in this row's own words (§13.1's `P-TP-9`, N7):** the
 /// probe's needle literals are built **AT RUNTIME** from their parts, so the
 /// probe's own source text cannot match itself; the sweep's scope is the pre-`A2`
-/// file set (every file under `tests/` **minus** the nine names `EXCLUDED` carries —
+/// file set (every file under `tests/` **minus** the eleven names `EXCLUDED` carries —
 /// this unit's three targets, `AUTH`'s two, `U5-INDEX-AVAILABILITY`'s two (retired,
-/// kept as the dated record), `ONTOLOGY-SURFACE`'s one, and `R8a`'s one (added by
-/// `R8c`, 2026-12-18) — all excluded BY NAME) and the sweeping file is excluded
-/// from its own match count.
+/// kept as the dated record), `ONTOLOGY-SURFACE`'s one, `R8a`'s one (added by
+/// `R8c`, 2026-12-18), `C6`'s one (the batch blind target) and `WIKI-EXPORT`'s one
+/// (its blind target, added at that unit's close-out, 2026-12-23) — all excluded
+/// BY NAME) and the sweeping file is excluded from its own match count.
 ///
 /// **The declared expectation, and why both terms are stated:** §4.1's scope
 /// marker pins the **scope** (the pre-`A2` file set) and the census pins the
