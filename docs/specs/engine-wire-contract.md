@@ -2656,6 +2656,81 @@ evaluation walks the whole candidate set per request — the
 accepted price of D3-2's complete, globally ranked view — so the per-request cost
 grows with the candidate set, never with `limit`.
 
+### 14.12 REFUSED — engine document→bytes compilation for a consumer schema (inbound `FR-GNOSIS-01`); the compile duty is the CONSUMER's (2026-12-22)
+
+**Authority.** `docs/specs/wiki-compilation-settings-review.md` — **§3** (clauses
+**R-1…R-6**, the refusal in terms) and **§10** (the five gate-1 rulings, all as
+recommended, 2026-12-22) — with decision rows **`WIKI-COMPILATION-REFUSED`**
+(the ruling) and **`WIKI-COMPILATION-SETTINGS`** (the opaque settings record,
+approved at the same gate) in `docs/decisions.md`. **The user's ruling is
+Option 0 — *"Take 0 for now"***, taken after two independent reviews of the FR
+recommended refusal (engine-side **20** findings, consumer-side **16**; both
+consumer-side artifacts are cross-repo). **A `docs`-only pass, the justified
+zero-row exemption (`PBT-GATE-MANDATORY`): no rule change, no §11 row, no
+register row, no red set, no `src/`/`tests/` change.**
+
+> **REFUSED: the engine does NOT compile a stored document graph to bytes — or
+> to text — for any consumer schema, at any version, under any route, method or
+> configuration name.** There is no compile route, no renderer, no template
+> evaluation and no "preview". **The three grounds, recorded:**
+>
+> **(a) It is a schema-agnostic backend.** The engine's model is the
+> node/edge/property contract (`docs/specs/gnosis.md` §4.2.1–§4.2.3), **closed
+> at four node kinds** — `content`, `fact`, `reference`, `community`
+> (§4.2.8.3) — **and nine edge kinds** — the seven structural
+> `link`/`embed`/`crosslink`/`doc-head`/`next-section`/`doc-end`/`doc-child`
+> plus the semantic `relation` (§4.2.7.2) and the `member` edge a community is
+> declared with (§4.2.8.3). **None of them is a `line` kind**, so "line nodes"
+> are not an engine concept and a compiler would have to invent one, i.e. change
+> the contract for one consumer's document schema.
+>
+> **(b) The conformance oracle would live in another repository.** Correctness
+> of the emitted bytes is defined by the consumer's schema, which this repo
+> cannot test against, so the engine would ship an artifact whose conformance it
+> cannot judge — and a compile output is neither a graph structure nor a
+> **rebuildable derived index** over one (`gnosis.md` §4.2.7.2). Every revision
+> of that schema would also become a Gnosis unit, making this repo's cadence a
+> function of another repo's schema history.
+>
+> **(c) The information is already served; the policy is what was missing.** The
+> sufficient read is **`getDocument`** (`GET /documents/:id`, §14.2 row 2 — the
+> `Document` body whose `graph` carries the document's nodes and edges,
+> `gnosis.md` §4.1.1), with the adjacency primitives (§4.2.5), the fact reads
+> (§14.8/§14.9) and the wiki's document list for traversal-shaped assembly.
+> **One caveat the consumer must know (`L-7`):** that route is a **GET carrying
+> an F2 body** — the `documentId` is read from `payload.args`, not from the path
+> — so a proxy or client that strips a GET body turns the read into
+> `400 invalid_json`. **Compilation happens in the consumer's process, against
+> the consumer's schema, with the consumer's conformance vectors**; `Document`
+> and the graph reads it already serves are all the engine emits.
+>
+> **The one wiki-scoped compilation surface the engine does expose is the
+> settings record** — `docs/specs/engine-wire-contract.md`'s sibling appendix at
+> `docs/specs/wiki-compilation-settings-review.md` §4–§5 (`POST`/`GET
+> /wikis/:id/settings`, `POST /wikis/:id/settings/:setting_key/retire`; rows
+> 42–44 when that unit lands) — and it stores the consumer's own settings as
+> **opaque** data the engine **never interprets, validates for meaning, defaults
+> or executes**. That record is where a per-wiki policy lives; it is not a
+> compiler and must never be read as a partial one.
+
+**Census — UNMOVED by this note, stated so it cannot be mistaken for a surface
+change:** `route_bijection()` rows **41**, distinct paths **35**, live
+`router()` registrations **36**, non-exempt AUTH rows **40**, the §11 code table
+**24**, `StoreError` variants **24**, the closed `/changes` `kind` set **21**,
+`ENGINE_ENDPOINTS` **11**, `BATCH_METHODS` **8**, `INIT_CONSTRAINTS` **7**,
+`registrySchemaVersion` **3**. §14.1–§14.11 are untouched; the settings record's
+own census delta (rows **41 → 44**, paths **35 → 37**, registrations
+**36 → 38**, AUTH **40 → 43**, registers as `wiki-compilation-settings-review.md`
+§6.1) belongs to **that** unit, not to this note.
+
+**Cross-references:** `docs/specs/gnosis.md` §4.2.1–§4.2.3 (the closed kinds),
+§4.2.7.2 (single source of truth; derived indexes are rebuildable), §5.5 (the
+Emerald edge is graph editing, not rendering); §14.1 (the `GRQ-8` refusal
+precedent); §14.2 row 2 and its *"a body is required on every path"* posture
+(the `L-7` caveat); decision rows `WIKI-COMPILATION-REFUSED`,
+`WIKI-COMPILATION-SETTINGS`; the FR's own "Fix shape" branch (a documented
+refusal naming the duty) is what this note discharges.
+
 ---
 
 ## 15. What the TestWriter derives (red-set readiness)

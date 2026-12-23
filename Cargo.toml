@@ -3,7 +3,7 @@ name = "gnosis"
 version = "0.1.0"
 edition = "2021"
 description = "Production graph/vector engine for the Auspicion Suite (document store, knowledge graph, fact/citation, consistency, RAG/agent-memory retrieval)"
-license = "AGPL-3.0"
+license = "AGPL-3.0-only"
 
 [dependencies]
 # serde for the store/graph serialization + the IPC transport

@@ -39,7 +39,7 @@ removed**.
 | **F-7** | Medium | determinism was claimed unconditionally, over a token that was not committed state | **G5**, **WX-8**, **INV-EX-3**, T-EX-10 | scoped once: **an unchanged wiki *and* an unchanged registry** ⇒ byte-identical; **monotonicity is stated as a property of the committed-head token** (a max over persisted state, never rewound by a trim), and a registry change is a **store event that must** change the bytes |
 | **F-8** | Medium | the rationale for the watermark was **false**: fact writes **do** move the change sequence (`create_fact`/`update_fact`/`delete_fact` each write a `:Change`); the writes that do not are ontology declarations, instance/annotation assignment, rule/waiver records and the maintenance pass | **WX-4**, §1.3, **Appendix D** (`docs/defects.md` row) | the rationale is corrected (the reason to use the **committed head** is F-1: committed, monotone, restart-stable — not fact visibility); the two **stale comments** (`port.rs:505-513`, `facts/mod.rs:9-13`) are filed as a defect row rather than left to mislead the unit |
 | **F-9** | Medium | "byte-identical to `GET /documents/:id`" named the wrong thing: that route is **envelope-shaped**, so the claim is about its **`result` member**, not the route body | **G2**, **WX-5**(ii), **WX-11**(a), **T-EX-13**, §4.4 | one sentence, four places: the item's `document` **is the `result` member** of `GET /documents/:id` (`{schemaVersion, idFormat, payload:{method, resultVersion, result}}`), and the export's own response has **no envelope at all** |
-| **F-10** | Medium | the census had no base and read as if it were live forever | **§0**, **§5.1**, §5.2, §10 | the base is named (**`main` @ `20ffcd6`**: 41/35/36/40, executed **267**, caps **400**); §5.1/§5.3's numbers are marked **dated**; **the site list is the durable artifact** and every literal is re-derived at red time |
+| **F-10** | Medium | the census had no base and read as if it were live forever | **§0**, **§5.1**, §5.2, §10 | the base is named (**`main` @ `4aadb66`**, after PR #21/#22: 41/35/36/40, executed **267**, caps **400**); §5.1/§5.3's numbers are marked **dated**; **the site list is the durable artifact** and every literal is re-derived at red time |
 | **F-11** | Medium | one pinned site was missing: `tests/props_gnosis_server.rs:942` (`NON_EXEMPT_ROWS == 40`) | **§5.2** | the site is added, as its own row (it is a **parsed** literal like `:935`/`:939`, not part of the loop that re-derives the other four) |
 | **F-12** | Medium | three cells were missing, one cell was not falsifiable, two were sloppy | **§9.1/§9.2** | added **T-EX-15** (delete-during-export **and** that it moves the token), **T-EX-16** (the ontology counts are store-scoped, not wiki-scoped), **T-EX-17** (cursor restart under a live writer); **P-EX-5** loses its "unless a single item does" escape; **T-EX-3**'s one-page cross-check is size-aware; **T-EX-9** is made non-vacuous (dirty-write-then-export **and** a source census excluding `revalidate`) |
 | **F-13** | Medium | retry exhaustion answered **503 `engine_unavailable`**, which is FS-8 "not ready" — the wrong class | **WX-3**, **WX-7**, **WX-9**, S-EX-11 | **200 with the same cursor and `retry: true`**, no new code; the consumer **must not** treat it as progress; FS-8 leaves the outcome set because the route never gates on READY |
@@ -112,8 +112,8 @@ touched** by this commit.
 | --- | --- |
 | document | gate-1 proposal review — *a per-wiki export of the graph* (**REVISION 2.1**) |
 | **status** | **APPROVED / GATE 1 CLOSED — 2026-12-22.** The user ruled **D-EX-1…D-EX-6 as recommended** and **D-EX-7 with a correction: the primary consumer is BACKUP, and import is the required follow-up unit** (§8, REVISION 3). §3–§6 are the **contract**. **No implementation is authorised by this closure** — the **export unit needs its own go-ahead**, and **import is the next unit** after it (§10). |
-| branch | `spec/wiki-export`, off `main` @ `20ffcd6` |
-| **base (the census's authority)** | **`main` @ `20ffcd6`**, 2026-12-22: `route_bijection()` **41** rows / **35** distinct paths / live `router()` **36** / non-exempt AUTH **40** / §11 codes **24** / `StoreError` **24** / closed `kind` set **21** / `ENGINE_ENDPOINTS` **11** / `BATCH_METHODS` **8** / `INIT_CONSTRAINTS` **7** / `registrySchemaVersion` **3** / AUTH executed **267** / AUTH caps **400** |
+| branch | `spec/wiki-export`, off `main` @ `20ffcd6`; **rebased onto `4aadb66`** (PR #21 licence, PR #22 settings proposal) |
+| **base (the census's authority)** | **`main` @ `4aadb66`**, 2026-12-22 — the settings proposal is merged (docs only: its three routes are **not** implemented, so the route table is still **41** rows): `route_bijection()` **41** rows / **35** distinct paths / live `router()` **36** / non-exempt AUTH **40** / §11 codes **24** / `StoreError` **24** / closed `kind` set **21** / `ENGINE_ENDPOINTS` **11** / `BATCH_METHODS` **8** / `INIT_CONSTRAINTS` **7** / `registrySchemaVersion` **3** / AUTH executed **267** / AUTH caps **400** |
 | date | 2026-12-22 |
 | revision | **3** (the gate-1 close-out) — revision 1 was `bb633cd`; **2** applied the independent review's **1 Blocker / 5 High / 9 Medium / 3 Low** in full (the table above), **added one clause** (`WX-13`), **added one invariant** (`INV-EX-9`), **struck one invariant's byte half** (`INV-EX-4`), **rescoped two** (`INV-EX-2`, `INV-EX-3`) and **added three cells** (`T-EX-15…17`); **2.1** applied the confirmation pass's **N-1 (Medium) / N-2 (Medium) / N-3 (Low)** in place (the second table above); **3** records the user's rulings and closes gate 1 (REVISION 3), adding **one requirement** (the open `kind` stream) and **one cell** (T-EX-18), and changing **no clause id, invariant, census figure or file**. No decision id was added, removed or renumbered. |
 | author-role | spec_writer |
@@ -514,7 +514,7 @@ behavioural cell that a second request is served while a first is in flight.
 
 ## 5. Census delta and the pinned assertion sites
 
-### 5.1 The delta, derived (not assumed) — **figures dated 2026-12-22 at base `main` @ `20ffcd6`**
+### 5.1 The delta, derived (not assumed) — **figures dated 2026-12-22 at base `main` @ `4aadb66`**
 
 | figure | now | after | derivation |
 | --- | --- | --- | --- |
@@ -535,6 +535,23 @@ above; the **durable artifact is §5.2's site list**, and every literal there is
 re-derived at red time. A later unit that moves the table before this one lands
 does not falsify this document — it falsifies a *number* in it, and §5.2 is where
 the number lives.
+
+**Ordering (added at the merge, 2026-12-22).** The settings proposal is merged and
+pins **three** record routes to rows **42–44**. It is a proposal, not an
+implementation, so nothing has moved yet — but **this document's row 42 and the
+settings routes' 42–44 cannot both hold if both units land.** Pin the order
+before either unit starts:
+- **settings unit first** (recommended: its census is explicit and already
+  merged): this route becomes row **45**, and rows/paths/registrations/AUTH shift
+  by `+3` from the figures below (`45 / 38 / 39 / 44`), with the AUTH registers
+  moving by the settings unit's `+6` **plus** this unit's `+2` on each matrix row
+  and the cap vector re-budgeted to hold `Σ = 400`;
+- **export unit first**: row **42** as written below, and the settings routes
+  become 43–45.
+
+Either way the *final* table is the same size; only this route's row number
+differs. The row number is therefore **order-dependent**, and this paragraph is
+the record of that dependency.
 
 **The arithmetic, stated without an invented identity:** `rows 42 = paths 36 +
 6` (the six two-verb paths: `/documents`, `/documents/:id`, `/wikis`,
