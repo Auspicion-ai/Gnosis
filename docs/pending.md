@@ -8,8 +8,8 @@ must respect; (b) DEFERRED — lower-value gaps parked until a use case surfaces
 ## `WIKI-EXPORT` — **APPROVED AT GATE 1 — IMPLEMENTATION PENDING AUTHORISATION; import owed as the next unit for backup** (closed 2026-12-22)
 
 A **per-wiki export of the graph** is **approved at gate 1** at
-`docs/specs/wiki-export-review.md` (**REVISION 3**): `GET /wikis/:id/export` as
-**row 42** (GET-only, plain JSON, one path, one registration, **no method family**, no
+`docs/specs/wiki-export-review.md` (**REVISION 4**): `GET /wikis/:id/export` as
+**row 45** (GET-only, plain JSON, one path, one registration, **no method family**, no
 `ENGINE_ENDPOINTS` row), paged by an item-ordinal resume cursor at `limit` **1..=100**
 (default 50); each document as the **`result` member of `GET /documents/:id`** (labelled
 `provident-graph/1` v1), each fact as the **E1 `FactView` verbatim**, the wiki's
@@ -20,8 +20,9 @@ validity, errors, version log or declared names). Every outcome maps to an **exi
 `persistence_unavailable` 503) plus the transport `401` and a **`200 retry:true`** "the
 store moved" outcome; the §11 table stays **24**, `StoreError` **24**, and a read emits
 **no `/changes` row** (the closed `kind` set stays **21**). Census owed by the export
-unit, **unmoved in this branch**: **42 / 36 / 37 / 41**, executed `267 ⇒ 271`, caps
-re-budgeted to stay `400`.
+unit, at its own **post-settings** base and **unmoved in this branch**: **45 / 38 / 39 / 44**
+(from `44 / 37 / 38 / 43`), executed `279 ⇒ 283`, caps re-budgeted to stay `400`
+(`P-IM-47` `49 ⇒ 45`).
 
 **The user's rulings (in force).** **D-EX-1** the `result` member of `GET /documents/:id`
 as `provident-graph/1` v1 · **D-EX-2** paged · **D-EX-3** paged JSON with the item-ordinal
@@ -32,6 +33,13 @@ summary = counts + `version` + `registry_schema_version` only · **D-EX-6** inst
 **additive** to the contract and none scoped here, made non-breaking by the new rule that
 **a consumer must ignore an unknown item `kind`**; **D-EX-1's new-DTO and D-EX-2's
 single-response alternatives are REJECTED**, not speculative.
+
+**ORDERING (2026-12-22): the settings unit lands FIRST, then this one.** The settings unit takes
+rows **42–44**, so **this route is row 45** and every position figure shifts **+3** from the
+document's earlier reading; identity **`45 rows = 38 paths + 7`** two-verb paths (the export is
+GET-only and adds no eighth), and the registers move `P-IM-44` 86 ⇒ 88 (cap 95 ⇒ 97), `P-IM-48`
+90 ⇒ 92 (cap 90 ⇒ 92), executed `279 ⇒ 283`, offset `P-IM-47` `49 ⇒ 45` to hold `Σ caps = 400`.
+The pre-ordering figures (row 42, `41 → 42`, `267 → 271`) are a dated record only.
 
 **D-EX-7 — the load-bearing correction: the PRIMARY CONSUMER IS BACKUP.** A backup whose
 artifact cannot be restored is only **half a backup**, so **import is the REQUIRED
