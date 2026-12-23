@@ -33,3 +33,7 @@ archive/
 # local working clone of the relate fork (untracked; the product dependency
 # is a pinned git rev, never this directory)
 /relate/
+
+# python bytecode from the build-time scripts
+__pycache__/
+*.pyc

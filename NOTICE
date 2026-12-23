@@ -1,0 +1,38 @@
+NOTICE
+======
+
+Gnosis — production graph/vector engine for the Auspicion Suite.
+
+Copyright (C) 2026 the Gnosis contributors.
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU Affero General Public License as published by the Free
+Software Foundation, version 3 of the License only (SPDX: AGPL-3.0-only).
+
+The full licence text is in `LICENSE` in this repository. There is no warranty,
+to the extent permitted by law.
+
+Third-party components
+----------------------
+
+Gnosis links third-party libraries resolved through Cargo. The authoritative
+list is `Cargo.lock` plus the dependency graph; the licence census and its
+gate are `scripts/licenses-lint.py`, which evaluates each dependency's full
+SPDX expression against an allowlist and fails closed on anything that is not
+open source.
+
+No third-party binary is bundled in this repository's source distribution. If a
+binary or container image is distributed, the distributor must:
+
+  1. include this NOTICE and `LICENSE`;
+  2. include the licence text of every component compiled into that artifact;
+  3. convey the corresponding source of every bundled component, or a written
+     offer valid for at least three years; and
+  4. state prominently, with a date, any modification made to a bundled
+     component (AGPL-3.0 §5(a)); an unmodified, separately run component is an
+     aggregate (§5) and keeps its own licence.
+
+The AGPL's remote-network obligation (§13) applies to a **modified** version
+offered over a network: such a deployment must offer its corresponding source
+to the users interacting with it. Hosting Gnosis unmodified imposes no such
+offer.
