@@ -47,9 +47,9 @@ removed**.
 | **F-15** | Medium | WX-12's restore reasons were incomplete | **WX-12** | three more reasons: **(g)** document **state** (publish/archive are transitions with preconditions), **(h)** a fiat **attestation without its event chain** (and re-allocated ids inside `attests_replaced_*`), **(i)** **cross-wiki citations dangle by design** |
 | **F-16** | Low | "the `FactView` minus `last_seq`" described a field the view never had | **WX-4**, **WX-5**(iii) | the item is the **`FactView` verbatim**; the **stored `:Fact.last_seq`** is not exported, and a future restore must **regenerate** preconditions (it is a write token, not content) |
 | **F-17** | Low | the `limit 1..=100 default 50` precedent was cited to the wrong family | **WX-7**, §5.2 | re-sourced to **`parse_should_list_window`** (`src/bin/gnosis_server.rs:1745-1753`, `SHOULD_LIST_LIMIT_DEFAULT/MAX`) — which is also the family's own evidence that a **bad `limit` is refused**, so only the *cursor* case diverges (F-4) |
-| **F-18** | Low | two citation drifts, one mis-classified site, and an unresolved appendix number | **§5.2**, **§10**, **R-EX-8**, **Appendix C** | the bin's comment-range citation is re-pointed **by clause name** to `fn router` (`src/bin/gnosis_server.rs:2036`, last append comment `:2131`); `tests/ontology_surface_conformance.rs:3892` is re-classified as a **derived sum** (its *expression* gains the term, its *message* is the only stale text); and **row 42 vs the unmerged §14.12** is resolved by an **ordering rule** — the unit lands **after** the settings merge, or renumbers with a dated note |
+| **F-18** | Low | two citation drifts, one mis-classified site, and an unresolved appendix number | **§5.2**, **§10**, **R-EX-8**, **Appendix C** | the bin's comment-range citation is re-pointed **by clause name** to `fn router` (`src/bin/gnosis_server.rs:2036`, last append comment `:2131`); `tests/ontology_surface_conformance.rs:3892` is re-classified as a **derived sum** (its *expression* gains the term, its *message* is the only stale text); and **row 42 vs the unmerged §14.12** is resolved by an **ordering rule** — the unit lands **after** the settings merge, or renumbers with a dated note ***(CLOSED by REVISION 4, 2026-12-22: the settings unit merged first, this route is row 45, and §14.13 is this unit's — R-EX-8, Appendix C)*** |
 
-**What did *not* change:** the route, its verb, its position (row 42), the
+**What did *not* change:** the route, its verb, its position (row 42 **then** — row **45** since the 2026-12-22 ordering decision, REVISION 4), the
 census delta (§5.1), the no-new-code rule, the no-family rule, the restore
 exclusion, and every settled item that no finding touched.
 
@@ -104,6 +104,44 @@ touched** by this commit.
 (§4.2, WX-11(f), **T-EX-18**). That is what makes §8.3's speculative additions
 **additive** rather than breaking.
 
+## REVISION 4 — THE ORDERING DECISION (2026-12-22): settings first, export at **row 45**
+
+**The user has ruled the order: the settings unit lands FIRST, then the export
+unit.** The settings proposal pins its three record routes to rows **42–44**
+(`wiki-compilation-settings-review.md` §6.2), so this route is **row 45**, not
+row 42, and every figure derived from that position moves with it. **The
+settings documents are untouched by this revision** — their `41 → 44` census
+stands as approved and unimplemented, and this document consumes it as its
+**base**.
+
+| what | before (pre-ordering) | **in force (post-settings base)** |
+| --- | --- | --- |
+| this route's row | 42 | **45** (appended **after row 44**) |
+| `route_bijection()` rows | 41 → 42 | **44 → 45** |
+| distinct paths | 35 → 36 | **37 → 38** |
+| live `router()` registrations | 36 → 37 | **38 → 39** |
+| non-exempt AUTH rows | 40 → 41 | **43 → 44** |
+| `P-IM-44` cases / cap | 80 → 82 / 89 → 91 | **86 → 88 / 95 → 97** |
+| `P-IM-48` cases / cap | 84 → 86 / 84 → 86 | **90 → 92 / 90 → 92** |
+| `AUTH_EXECUTED_TOTAL` | 267 → 271 | **279 → 283** |
+| the offset (`P-IM-47` cap) | 61 → 57 | **49 → 45** |
+
+**The identity, checked rather than invented:** post-settings `44 rows = 37
+paths + 7` two-verb paths (`/documents`, `/documents/:id`, `/wikis`,
+`/ontology/instances`, `/wikis/:id/rules`, `/wikis/:id/waivers`,
+**`/wikis/:id/settings`** — the settings unit's seventh, `TWO_VERB_PATHS`
+`[&str; 7]`); after this route `45 rows = 38 paths + 7`, because the export is
+**GET-only** and adds **one path and no two-verb path**, so the difference stays
+**7**. **No clause, invariant, cell or decision id changed:** §5's figures move,
+§5.2's site *list* keeps its structure and only its literals move, and the route
+position moves from 42 to 45 everywhere it is named.
+
+**Why the numbers are not simply "the old ones plus three":** the AUTH registers
+are **cap-equal** and the layer's ceiling is `Σ caps = 400`, so the settings unit
+already spent the headroom (`P-IM-47` `61 → 49`). This unit's `+2` on each matrix
+row therefore needs its **own** offset (`P-IM-47` `49 → 45`), and the sum is
+checked at the foot of §5.3 — `97 + 40 + 31 + 45 + 92 + 40 + 55 = 400`.
+
 ---
 
 ## 0. Status block
@@ -113,15 +151,15 @@ touched** by this commit.
 | document | gate-1 proposal review — *a per-wiki export of the graph* (**REVISION 2.1**) |
 | **status** | **APPROVED / GATE 1 CLOSED — 2026-12-22.** The user ruled **D-EX-1…D-EX-6 as recommended** and **D-EX-7 with a correction: the primary consumer is BACKUP, and import is the required follow-up unit** (§8, REVISION 3). §3–§6 are the **contract**. **No implementation is authorised by this closure** — the **export unit needs its own go-ahead**, and **import is the next unit** after it (§10). |
 | branch | `spec/wiki-export`, off `main` @ `20ffcd6`; **rebased onto `4aadb66`** (PR #21 licence, PR #22 settings proposal) |
-| **base (the census's authority)** | **`main` @ `4aadb66`**, 2026-12-22 — the settings proposal is merged (docs only: its three routes are **not** implemented, so the route table is still **41** rows): `route_bijection()` **41** rows / **35** distinct paths / live `router()` **36** / non-exempt AUTH **40** / §11 codes **24** / `StoreError` **24** / closed `kind` set **21** / `ENGINE_ENDPOINTS` **11** / `BATCH_METHODS` **8** / `INIT_CONSTRAINTS` **7** / `registrySchemaVersion` **3** / AUTH executed **267** / AUTH caps **400** |
+| **base (the census's authority)** | **`main` @ `44e4857`**, 2026-12-22 — **both** proposals are merged as docs (PR #22 settings, PR #23 export) and **neither is implemented**, so the route table is still **41** rows: `route_bijection()` **41** rows / **35** distinct paths / live `router()` **36** / non-exempt AUTH **40** / §11 codes **24** / `StoreError` **24** / closed `kind` set **21** / `ENGINE_ENDPOINTS` **11** / `BATCH_METHODS` **8** / `INIT_CONSTRAINTS` **7** / `registrySchemaVersion` **3** / AUTH executed **267** / AUTH caps **400** |
 | date | 2026-12-22 |
-| revision | **3** (the gate-1 close-out) — revision 1 was `bb633cd`; **2** applied the independent review's **1 Blocker / 5 High / 9 Medium / 3 Low** in full (the table above), **added one clause** (`WX-13`), **added one invariant** (`INV-EX-9`), **struck one invariant's byte half** (`INV-EX-4`), **rescoped two** (`INV-EX-2`, `INV-EX-3`) and **added three cells** (`T-EX-15…17`); **2.1** applied the confirmation pass's **N-1 (Medium) / N-2 (Medium) / N-3 (Low)** in place (the second table above); **3** records the user's rulings and closes gate 1 (REVISION 3), adding **one requirement** (the open `kind` stream) and **one cell** (T-EX-18), and changing **no clause id, invariant, census figure or file**. No decision id was added, removed or renumbered. |
+| revision | **4** (the ordering decision) — revision 1 was `bb633cd`; **2** applied the independent review's **1 Blocker / 5 High / 9 Medium / 3 Low** in full (the table above), **added one clause** (`WX-13`), **added one invariant** (`INV-EX-9`), **struck one invariant's byte half** (`INV-EX-4`), **rescoped two** (`INV-EX-2`, `INV-EX-3`) and **added three cells** (`T-EX-15…17`); **2.1** applied the confirmation pass's **N-1 (Medium) / N-2 (Medium) / N-3 (Low)** in place (the second table above); **3** records the user's rulings and closes gate 1 (REVISION 3), adding **one requirement** (the open `kind` stream) and **one cell** (T-EX-18), and changing **no clause id, invariant, census figure or file**. **4** records the **ordering decision**: the settings unit lands first, so this route is **row 45** and §5's figures are restated at the post-settings base (`44 ⇒ 45` rows, `37 ⇒ 38` paths, `38 ⇒ 39` registrations, `43 ⇒ 44` AUTH, executed `279 ⇒ 283`, caps `400` via `P-IM-47` `49 ⇒ 45`), with the pre-ordering figures kept as a **dated record**; **no clause, invariant, cell, decision id or settings figure changed**. No decision id was added, removed or renumbered. |
 | author-role | spec_writer |
 | shape | docs-only. This branch lands **this file**, one `docs/decisions.md` row now **ACTIVE** (Appendix A), one `docs/pending.md` row (Appendix B, *approved at gate 1 — implementation pending authorisation*) and **one `docs/defects.md` row** (Appendix D, required by **F-8**). It lands **no** route, **no** wire code, **no** `StoreError` variant, **no** `/changes` kind, **no** `src/` byte and **no** test. |
 | trigger | the owner's brief: a sibling service will offer *optional* cloud backup and remote search for Gnosis wikis; per-wiki backup, catalog rebuild and a local instance pulling a published wiki all need **a per-wiki export of the graph**, and the engine has none. |
 | contract cross-refs | `docs/specs/gnosis.md` §4.1.1–§4.1.3 (documents), §4.1.4 (optimistic concurrency), §4.2.1–§4.2.3 (graph), §4.2.7.2 (derived-never-authoritative), §4.3.1–§4.3.2 (facts), §4.4 (consistency), §4.6 (the refused revisioned projection), §4.9 (the `should`-have records); `docs/specs/engine-wire-contract.md` §4.6 (case (iii), the amended cursor rule), §11 (the 24-row code map), §14.2 (the CRUD transport posture), §14.10/§14.11/§14.11.1 (the appendix style, the paging idioms and the census convention); `docs/specs/durable-store-spec.md` §2.4 (atomic commit), §2.5 (`open` = recover-or-refuse), §2.6/§2.13 (revision and commit-token semantics), §2.14 (the failed-commit outcome), §2.15 (retention floor); `docs/specs/er-01-fact-read-surface-review.md` §11/§13 (the snapshot-paged envelope, the watermark, `ER-01-WATERMARK-CHURN`); `docs/specs/ontology-surface-spec.md` §3.1/§3.6/§6.1 (route append discipline, no new §11 row, the registry record); `docs/specs/wiki-compilation-settings-review.md` §6.1 (**the model for §5.2's pinned-assertion list** — read from branch `spec/wiki-compilation-settings` at commit `6fa2a1d`; **that file does not exist on this branch's `main`**, see §7.3 U-6). |
 | census **in this branch** | **nothing moves** (§0's base figures stand as stated). |
-| census **owed by the unit, if authorized** | rows **41 ⇒ 42**, distinct paths **35 ⇒ 36**, live `router()` **36 ⇒ 37**, non-exempt AUTH **40 ⇒ 41**; everything else **unmoved**; plus the register literals of §5.2 (**AUTH executed `267 ⇒ 271`**, caps re-budgeted to stay **400**, plus the conformance target's own `+2` — **`+6` executed across the AUTH instruments**, §5.3). |
+| census **owed by the unit, if authorized** | **at its own base (post-settings, REVISION 4):** rows **44 ⇒ 45**, distinct paths **37 ⇒ 38**, live `router()` **38 ⇒ 39**, non-exempt AUTH **43 ⇒ 44**; everything else **unmoved**; plus the register literals of §5.2 (**AUTH executed `279 ⇒ 283`**, caps re-budgeted to stay **400** via `P-IM-47` `49 ⇒ 45`, plus the conformance target's own `+2` — **`+6` executed across the AUTH instruments**, §5.3). |
 | authority for the census | `src/server.rs::route_bijection` (41 rows, counted at the base), `route_bijection()`'s own doc block, `docs/specs/engine-wire-contract.md` §14.11.1's closing paragraph, `docs/decisions.md` `ONTOLOGY-SHOULD-HAVE-U2-LANDED` (`41 / 35 / 36 / 40`). |
 
 **One-sentence summary (the approved contract).** The engine can already checkpoint *the whole store*
@@ -323,7 +361,7 @@ consumer obligation rather than a hope.
 **The wire shape, stated once.**
 
 ```
-GET /wikis/:id/export?limit=<1..=100>&cursor=<opaque>      (route_bijection() row 42, GET-only)
+GET /wikis/:id/export?limit=<1..=100>&cursor=<opaque>      (route_bijection() row 45, GET-only)
 
 → 200 {
     "format": "provident-graph/1",
@@ -355,7 +393,7 @@ GET /wikis/:id/export?limit=<1..=100>&cursor=<opaque>      (route_bijection() ro
 
 | # | clause | what the consumer may rely on | cites |
 | --- | --- | --- | --- |
-| **WX-1** | **THE ROUTE AND ITS POSITION** | `GET /wikis/:id/export` is **one** row, appended after row **41** as **row 42**, over **one** new distinct path, with **one** `.route(` registration in the bin's `router()`. It is GET-only and carries **no F2 envelope**, no `method` token, no `args` and **no method family** (§4.1 derives the cost of a family and why this route must not be one). `:id` is the wiki and is **authoritative** — there is no second copy to disagree with it (the write family's *"`args.wikiId` is authoritative, `:id` decorative"* rule exists because those routes carry both; this one carries one). Rows 1–41 keep their positions and bytes. | §14.11.1's append discipline; `src/server.rs::route_bijection`; §5.1 |
+| **WX-1** | **THE ROUTE AND ITS POSITION** | `GET /wikis/:id/export` is **one** row, appended **after row 44** as **row 45** (the settings unit takes 42–44 — REVISION 4), over **one** new distinct path, with **one** `.route(` registration in the bin's `router()`. It is GET-only and carries **no F2 envelope**, no `method` token, no `args` and **no method family** (§4.1 derives the cost of a family and why this route must not be one). `:id` is the wiki and is **authoritative** — there is no second copy to disagree with it (the write family's *"`args.wikiId` is authoritative, `:id` decorative"* rule exists because those routes carry both; this one carries one). Rows 1–44 keep their positions and bytes. | §14.11.1's append discipline; `src/server.rs::route_bijection`; §5.1 |
 | **WX-2** | **READ-ONLY, NO SIDE EFFECTS** | An export **writes nothing and moves nothing**: no document's `revision`, `updated_at` or `state`; no `:Change` row; no `journal` sequence; no `epoch()`/`commit_epoch()` advance; no cursor or retention-floor move; no derived-index rebuild or swap; no `state_annotations` write; no community `STALE` flip. **And — F-5 — the route must not revalidate the ontology:** it may not call `ontology_registry()` or `ontology_status()` (both call `revalidate_ontology_if_dirty`, which `swap(false)`s the dirty flag, runs a graph-scan validation and **overwrites** `valid`/`errors`, `store.rs:4225-4243`), so an export cannot clear a pending revalidation or answer a validity question it was not asked. The read opens a connection and issues **plain reads**: it opens **no** transaction (so there is no rollback to make and no lock class to hold — N-2(a)), **no lock is held after the response**, and no lock is held across pages (WX-3). The engine's query-audit log is **not** written: its shape is `{query, filters, mode, resultCount, timestamp, requester}` (§4.3.4) and a bulk export is not a query. **The residual is stated, not hidden:** an export leaves no engine-side trace, so "who exported what" is a **shell-side** audit obligation. | §4.3.4; §4.2.7.2; `SHARDED-RWLOCK-STORE`; **`store.rs:4225-4243`** (the revalidation side effect); durable-store §2.4.2's state rule |
 | **WX-3** | **ONE COMMITTED SNAPSHOT PER PAGE — the mechanism (F-1; N-1/N-2/N-3)** | **The token is committed store state, read on the page's own connection, and it is the same pair the open path restores from:** `watermark W = max( Meta{name:'head'}.seq , max(:Change.seq) )` — the two queries `restore_change_meta` runs at open (`src/relate/store.rs:4602-4625`), with the same `max`, so a **trimmed** `:Change` row can never rewind it. **Why this works and the old token did not:** `write_change_on` writes the `:Change` row **and** `MERGE (m:Meta {name:'head'}) SET m.seq = $seq` **inside the caller's open transaction** (`store.rs:4738-4785`), so the head moves **atomically with the data commit** — there is no window in which committed data exists and the head has not moved, and no window in which the head has moved and the data has not. **The order is token → content → token on one connection:** read `w1`; read the page's content; read `w2`; **report `w1` only if `w1 == w2`**. If they differ a commit landed inside the window: retry, **bounded at 3 attempts**, and then answer **`200` with `retry: true`, `items: []`, `complete: false` and the *same* cursor** (WX-7, S-EX-11) — **never** a 503, because nothing is "not ready" (F-13). **What a concurrent write does:** a commit that **writes a change row** before `w1` is in the page; one that lands after `w2 == w1` is **not**, and the next page's watermark moves so the consumer restarts (WX-11); one that lands **inside** the window triggers the retry. **A write that writes no change row — narrowed (N-1):** an ontology declaration, an instance/annotation assignment, a rule/waiver record or the maintenance pass (F-8) **does not move `W`, and changes no byte the watermark claims** — the `items` and the `counts`. **The store-scoped `ontology` summary is read from registry state and is explicitly OUTSIDE `W`'s claim (INV-EX-9):** a declaration **bumps `ontology.version` and the counts while `watermark` stays put**, and that is correct behaviour, not an exception — so no clause here may say "no served byte changed" of such a write. **The premise, scoped (N-3):** "a commit that changes a byte *the watermark claims* writes a change row" is a property of the **served mutating routes**, **not of the store** — the in-process plain mutators (`src/relate/port.rs`'s inherent methods, `store.rs`'s `change: None` paths) write **no** change row — so the mechanism also assumes **the served surface is the only writer** (one writer per durable store: the single-writer posture). **The per-document read is a plain read (N-2(a)):** the document item's three statements (`get_document`'s head/nodes/edges) run **without a transaction**, and **the sandwich is what excludes the tear** — a document write is a change-rowing *served* mutation, so it cannot land inside a window in which `w1 == w2`. That removes an unverifiable isolation dependency and a per-document lock class in one line: no transaction, no lock, no writer starvation. The **page** is likewise **not** one transaction (a page-wide transaction cannot contain a meaningful committed-state token, which is the Blocker's core). **What this is still not:** not a point-in-time read of the store (§4.6's refusal stands) and not a guarantee that **all** pages share a watermark — pages are separate requests, so the watermark is the consumer's check. | **`store.rs:4602-4625`** (the committed pair, and the trim-proof `max`); **`store.rs:4738-4785`** (`write_change_on`: row **and** head inside the writer's txn); **`store.rs:4830-4831`** (`record_bookmark` is after the commit — the reason `commit_epoch()` is unusable); §1.3; §4.6's refusal; N-1/N-3's scope |
 | **WX-4** | **THE SNAPSHOT TOKEN SET** | the head carries **`format`** (`"provident-graph/1"`), **`format_version`** (`1`), **`wiki_id`** (the field's spelling of §4.1.1's `wikiId`), **`watermark`** (**WX-3's committed change head**, a decimal string), **`limit`**, **`cursor`**, **`complete`**, **`retry`**, **`counts`** and **`ontology`** (WX-5/v). Each item carries its own `revision` (documents) or its fact's `updated_at` (facts). **`watermark` is monotone and restart-stable by construction** (F-1/F-7): it is a **max over persisted state** — the `Meta{name:'head'}` row is written in place, never trimmed, and the row-max term is the trim guard — so a reopen cannot rewind it and a stale cursor cannot be re-accepted after a restart. **The value's space, stated:** it is the adapter's **change sequence** — the same number a `commitToken` and the feed cursor carry, because that is what `write_change_on` writes and what the open path restores — and **not** relate's `relate:<n>` bookmark. The export uses it as a **coherence token only**: it is never a feed position, there is no `resync_required` and no floor check, and the un-trimmed `Meta{head}` term is what makes it trim-proof. **`cursor` is `"<watermark>:<ordinal>"`** — the same `<decimal>:<decimal>` shape as the landed U4/ER-01 resume token, where the second term is the **item ordinal already delivered** (not a page number, §4.3). **No `last_seq` and no `commitToken` is exported** per fact: `FactView` carries **neither** (F-16) — the **stored `:Fact.last_seq`** is not exported, it is a *write precondition*, and a future restore must **regenerate** preconditions rather than import them (`SHOULD-P1`'s two value spaces are the reason it must not travel). **Corrected rationale (F-8):** the watermark is **not** chosen because "the change sequence does not move on a fact write" — fact writes **do** write change rows (`create_fact`/`update_fact`/`delete_fact`); it is chosen because it is **committed state that is monotone and restart-stable**, which `commit_epoch()` is not. **Accepted churn:** any committed change-rowing write (any wiki) moves it, so a live export restarts (`ER-01-WATERMARK-CHURN`). | WX-3's citations; ER-01 §11/§13; `src/facts/mod.rs:77-87` (`FactView` has no `last_seq`); `docs/defects.md` `SHOULD-P1`, **`WATERMARK-COMMENT-DRIFT`** (Appendix D); `src/bin/gnosis_server.rs:1006` (the cursor shape) |
@@ -514,14 +552,31 @@ behavioural cell that a second request is served while a first is in flight.
 
 ## 5. Census delta and the pinned assertion sites
 
-### 5.1 The delta, derived (not assumed) — **figures dated 2026-12-22 at base `main` @ `4aadb66`**
+### 5.1 The delta at the export unit's own base (post-settings) — **figures dated 2026-12-22, base `main` @ `44e4857`, DECIDED order**
 
-| figure | now | after | derivation |
+**Ordering — DECIDED (user, 2026-12-22): the settings unit lands FIRST, then
+this one.** The settings proposal pins **three** record routes to rows
+**42–44**, and its own approved-but-unimplemented census is
+**`41 → 44` rows / `35 → 37` paths / `36 → 38` registrations / `40 → 43`
+non-exempt AUTH, executed `267 → 279`, caps re-budgeted to `400` via `P-IM-47`
+`61 → 49`** (`wiki-compilation-settings-review.md` §6.1/§6.2 — **consumed as
+given; no figure of that document is edited here**). Therefore **this route is
+row 45, appended after row 44**, and the figures below are stated **against that
+base**, not against `main`'s 41 rows.
+
+**The pre-ordering figures are a DATED RECORD, not guidance.** Before the
+decision this document said `41 → 42` rows, `35 → 36` paths, `36 → 37`
+registrations, `40 → 41` AUTH, executed `267 → 271`, offset `P-IM-47` `61 → 57`.
+**Those apply only if the order were reversed** (export first, settings routes
+then 43–45); they are kept so a reader of the revision history is not misled, and
+they must not be used as the unit's target.
+
+| figure | at base (post-settings) | after | derivation |
 | --- | --- | --- | --- |
-| `route_bijection()` rows | **41** | **42** | one row appended after row 41 (`GET /wikis/:id/export`). **The row count is the authority.** |
-| distinct paths | **35** | **36** | one new path; the route is GET-only, so it is **not** a seventh two-verb path — `TWO_VERB_PATHS` stays `[&str; 6]`, and `42 − 36 = 6` holds. |
-| live `router()` registrations | **36** | **37** | one `.route(` per new path (the pinned style); the pre-growth `+1` "one legacy path registered twice" term is unmoved. |
-| non-exempt AUTH rows | **40** | **41** | rows − 1: `GET /engine/status` stays the single exemption. |
+| `route_bijection()` rows | **44** | **45** | one row appended **after row 44** (`GET /wikis/:id/export`). **The row count is the authority.** |
+| distinct paths | **37** | **38** | one new path; the route is GET-only, so it is **not** an eighth two-verb path — `TWO_VERB_PATHS` stays `[&str; 7]`, and `45 − 38 = 7` holds. |
+| live `router()` registrations | **38** | **39** | one `.route(` per new path (the pinned style); the pre-growth `+1` "one legacy path registered twice" term is unmoved. |
+| non-exempt AUTH rows | **43** | **44** | rows − 1: `GET /engine/status` stays the single exemption. |
 | `ENGINE_ENDPOINTS` | **11** | **11** | CRUD table only; no CRUD path is added (N-EX-5). |
 | §11 wire codes / `code_table()` | **24** | **24** | WX-9's argument; nothing is unrepresentable. |
 | `StoreError` variants | **24** | **24** | same. |
@@ -529,6 +584,10 @@ behavioural cell that a second request is served while a first is in flight.
 | `BATCH_METHODS` | **8** | **8** | the batch allowlist is **writes**; a read is not an op. |
 | `INIT_CONSTRAINTS` | **7** | **7** | no eighth constraint. |
 | `registrySchemaVersion` | **3** | **3** | no record-format change (the export reads a summary, it does not migrate anything). |
+| `P-IM-44` cases / executed / cap | **86** / **95** / **95** | **88** / **97** / **97** | the matrix is `NON_EXEMPT_ROWS × 2`: `43 × 2 = 86 → 44 × 2 = 88`; the row is **cap-equal**, so its cap follows its executed count (§5.3). |
+| `P-IM-48` cases / executed / cap | **90** / **90** / **90** | **92** / **92** / **92** | `+2` on the seam/corpus row; cap-equal again (§5.3). |
+| `AUTH_EXECUTED_TOTAL` | **279** | **283** | `+2 +2` in the capped layer (`279 + 4`), plus the conformance target's uncapped `+2` ⇒ **`+6` across the instruments** (§5.3). |
+| `AUTH_CAP_TOTAL` / `pinned_caps` | **400** / `[95,40,31,49,90,40,55]` | **400** / `[97,40,31,45,92,40,55]` | the two cap-equal rows move and `P-IM-47` is the offset: `97+40+31+45+92+40+55 = **400**` (§5.3). |
 
 **These figures are a reading, not a promise (F-10).** They are dated at the base
 above; the **durable artifact is §5.2's site list**, and every literal there is
@@ -536,29 +595,16 @@ re-derived at red time. A later unit that moves the table before this one lands
 does not falsify this document — it falsifies a *number* in it, and §5.2 is where
 the number lives.
 
-**Ordering (added at the merge, 2026-12-22).** The settings proposal is merged and
-pins **three** record routes to rows **42–44**. It is a proposal, not an
-implementation, so nothing has moved yet — but **this document's row 42 and the
-settings routes' 42–44 cannot both hold if both units land.** Pin the order
-before either unit starts:
-- **settings unit first** (recommended: its census is explicit and already
-  merged): this route becomes row **45**, and rows/paths/registrations/AUTH shift
-  by `+3` from the figures below (`45 / 38 / 39 / 44`), with the AUTH registers
-  moving by the settings unit's `+6` **plus** this unit's `+2` on each matrix row
-  and the cap vector re-budgeted to hold `Σ = 400`;
-- **export unit first**: row **42** as written below, and the settings routes
-  become 43–45.
-
-Either way the *final* table is the same size; only this route's row number
-differs. The row number is therefore **order-dependent**, and this paragraph is
-the record of that dependency.
-
-**The arithmetic, stated without an invented identity:** `rows 42 = paths 36 +
-6` (the six two-verb paths: `/documents`, `/documents/:id`, `/wikis`,
-`/ontology/instances`, `/wikis/:id/rules`, `/wikis/:id/waivers`);
-`registrations 37 = paths 36 + 1` (the one legacy path registered twice — that
-`+1` is that path's registration form, not an invariant); `AUTH 41 = rows 42 −
-1`.
+**The arithmetic, checked rather than invented:** **`rows 45 = paths 38 + 7`**
+two-verb paths — `/documents`, `/documents/:id`, `/wikis`,
+`/ontology/instances`, `/wikis/:id/rules`, `/wikis/:id/waivers` and the settings
+unit's **`/wikis/:id/settings`** (`TWO_VERB_PATHS` `[&str; 7]`). The export adds
+one path and no two-verb path, so the difference **stays 7**; the settings
+document implies the same identity at its own base (`44 = 37 + 7`) even though it
+does not print it, and **this document states it here because a reader must be
+able to check the sum, not trust it**. Then **`registrations 39 = paths 38 + 1`**
+(the one legacy path registered twice — that `+1` is that path's registration
+form, not an invariant) and **`AUTH 44 = rows 45 − 1`**.
 
 ### 5.2 The pinned assertion sites the unit must re-pin
 
@@ -574,29 +620,29 @@ re-derives the number.
 
 | site / literal | now | after | where (reading at the base) |
 | --- | --- | --- | --- |
-| `route_bijection()`'s table | 41 rows | **42** | `src/server.rs:149` (the table) **and** its own doc block above it (which states 41/35/36 and the unmoved set) |
-| the bin's `router()` | 36 `.route(` | **37** | **`fn router`, `src/bin/gnosis_server.rs:2036`** (the counted registration span; the last append-discipline comment is at `:2131`) — *the revision-1 `:2055`–`:2131` range is re-pointed here by the clause, F-18* |
-| `TOTAL_ROWS` | **41** | **42** | `tests/auth_transport_conformance.rs:183`, `tests/props_auth.rs:459` (**two** independent copies) |
-| `NON_EXEMPT_ROWS` | **40** | **41** | `tests/auth_transport_conformance.rs:186`, `tests/props_auth.rs:462` |
-| `NON_EXEMPT_ROWS`, **parsed from source** | **40** | **41** | **`tests/props_gnosis_server.rs:942`** — the census probe asserts the literal `== 40` for **both** AUTH files (F‑11: it is its own site, alongside the parsed `TOTAL_ROWS` at `:939-941`) |
-| `ROUTER_ROUTE_CALLS` | **36** | **37** | `tests/auth_transport_conformance.rs:196`, `tests/props_auth.rs:467` (`tests/props_gnosis_server.rs:947` **parses** it from source, so it needs no edit) |
-| `DISTINCT_PATHS` | **35** | **36** | `tests/auth_transport_conformance.rs:206`, `tests/props_auth.rs:473` |
-| `TWO_VERB_PATHS` | `[&str; 6]` | **unmoved** | `tests/auth_transport_conformance.rs:211`, `tests/props_auth.rs` — **the export is GET-only and must not be added here**; a unit that adds it has mis-modelled the route |
-| the request-encoding partition | 13 terms `= 40` | **14 terms `= 41`** | `tests/auth_transport_conformance.rs:222-273`'s `CLASS_*` constants and the `11 + 4 + … = 40` identity comments: one new class `CLASS_EXPORT_READ = 1` (a plain-JSON, item-bounded read with a resume cursor), **or** the export joins `CLASS_PAGED_READ` `2 ⇒ 3`; the new class is recommended and either way the sum is 41 |
-| `P-IM-44` cases | **80** (`40 × 2`) | **82** (`41 × 2`) | `tests/props_auth.rs:1200-1206`'s message prints the corpus size; the matrix is `NON_EXEMPT_ROWS × 2`. **Its cap equals its executed count**, so the cap moves `89 ⇒ 91` |
-| `P-IM-44` cap / `B_AUTH_IM44` | **89** | **91** | `tests/props_auth.rs:292` (`B_AUTH_IM44`), `:3807`'s `pinned_caps[0]` |
-| `P-IM-48` cases / cap | **84** | **86** | `tests/props_auth.rs:333` (`AUTH_EXECUTED_IM48 = 84`), `:296` (`B_AUTH_IM48 = 84`), `:3807`'s `pinned_caps[4]`, and `tests/auth_transport_conformance.rs:2834`'s message |
-| `AUTH_EXECUTED_TOTAL` | **267** | **271** | `tests/props_auth.rs:350` — `89 + 35 + 8 + 12 + 84 + 26 + 13 = 267`; the two matrix rows move `89 ⇒ 91` and `84 ⇒ 86`, so the total gains **4** (`267 + 2 + 2`) |
-| `AUTH_CAP_TOTAL` / `pinned_caps` | **400** / `[89,40,31,61,84,40,55]` | **400** / re-budgeted (below) | `tests/props_auth.rs:360` (`AUTH_CAP_TOTAL`), `:3807` |
-| the **offset** cap that holds `Σ caps = 400` | `P-IM-47` **61** | **57** | `tests/props_auth.rs:3807`'s `pinned_caps[3]` — executed `12`, so a 57-cap leaves 41 cases of headroom; **a unit that raises a cap without naming its offset lands a red register** (§5.3) |
-| `IN_FORCE_ROWS` — the **composed** constant | composition, `= 41` | **`+ EXPORT_ROW_GROWTH = 1`** | `tests/a2_override_routes_conformance.rs:243-256` — the unit **adds its own term** (`EXPORT_ROW_GROWTH`), it does not hand-edit the sum |
-| `IN_FORCE_ROWS` — the **bare** literal | **41** | **42** | `tests/props_a2.rs:329` (a **second, independent** constant of the same name; asserted at `:1241`, `:1586`, `:2979`, whose message text also reads "41 paths") |
-| the 405-class message | `(40 − 4 − 11 = 25)` | `(41 − 4 − 11 = 26)` | `tests/a2_override_routes_conformance.rs:924-930`'s assertion message |
-| `p_im_3_route_bijection`'s bare literals | `41` / `35` / `6` / `36` | `42` / `36` / `6` / `37` | `tests/props_gnosis_server.rs:784`, `:877`, `:881`, `:883` |
-| `table.len() == 41` | **41** | **42** | `tests/gnosis_server_conformance.rs:346`; `tests/ontology_live.rs:972` ("all 41 rows are routed"); `tests/blind_p2_gnosis_server_greens.rs:385`; `tests/batched_writes.rs:3816`; `tests/blind_batch_greens.rs:403`; `tests/blind_a2_override_routes_greens.rs:250`, `:288`, `:298` |
-| the **derived-sum** site (F-18) | expression `… + 1` | **`… + 1 + 1`** and the message | `tests/ontology_surface_conformance.rs:3888-3896` — the **expected value is a sum** (`PRE_ONTOLOGY_ROWS.len() + ONTOLOGY_ROWS.len() + 2 + 1 + 2 + 1 + 6 + 1`), so **only the expression gains a term and only the message text is stale**; it is **not** a pinned `41` and must not be "fixed" as one |
-| the other 41-row **sum messages** (each enumerates the growth terms) | `… = 41` | `… + 1 = 42` | `tests/blind_a2_override_routes_greens.rs:252`, `tests/blind_batch_greens.rs:415` ("41 rows over 35 distinct paths" ⇒ 42/36) |
-| the docs' own census cells | 41/35/36/40 | 42/36/37/41 | `docs/decisions.md` (the unit's row), `engine-wire-contract.md`'s **new appendix**, `docs/HANDOFF.md`'s notice |
+| `route_bijection()`'s table | 44 rows | **45** | `src/server.rs:149` (the table) **and** its own doc block above it (which states 44/37/38 after the settings unit and the unmoved set) |
+| the bin's `router()` | 38 `.route(` | **39** | **`fn router`, `src/bin/gnosis_server.rs:2036`** (the counted registration span; the last append-discipline comment is at `:2131`) — *the revision-1 `:2055`–`:2131` range is re-pointed here by the clause, F-18* |
+| `TOTAL_ROWS` | **44** | **45** | `tests/auth_transport_conformance.rs:183`, `tests/props_auth.rs:459` (**two** independent copies) |
+| `NON_EXEMPT_ROWS` | **43** | **44** | `tests/auth_transport_conformance.rs:186`, `tests/props_auth.rs:462` |
+| `NON_EXEMPT_ROWS`, **parsed from source** | **43** | **44** | **`tests/props_gnosis_server.rs:942`** — the census probe asserts the literal `== 43` for **both** AUTH files (F‑11: it is its own site, alongside the parsed `TOTAL_ROWS` at `:939-941`) |
+| `ROUTER_ROUTE_CALLS` | **38** | **39** | `tests/auth_transport_conformance.rs:196`, `tests/props_auth.rs:467` (`tests/props_gnosis_server.rs:947` **parses** it from source, so it needs no edit) |
+| `DISTINCT_PATHS` | **37** | **38** | `tests/auth_transport_conformance.rs:206`, `tests/props_auth.rs:473` |
+| `TWO_VERB_PATHS` | `[&str; 7]` (the settings unit's seventh is `/wikis/:id/settings`) | **unmoved** | `tests/auth_transport_conformance.rs:211`, `tests/props_auth.rs` — **the export is GET-only and must not be added here**; a unit that adds it has mis-modelled the route |
+| the request-encoding partition | 15 terms `= 43` (the settings unit's two write + one read terms) | **16 terms `= 44`** | `tests/auth_transport_conformance.rs:222-273`'s `CLASS_*` constants and the `11 + 4 + … = 43` identity comments: one new class `CLASS_EXPORT_READ = 1` (a plain-JSON, item-bounded read with a resume cursor), **or** the export joins `CLASS_PAGED_READ` `2 ⇒ 3`; the new class is recommended and either way the sum is **44** |
+| `P-IM-44` cases | **86** (`43 × 2`) | **88** (`44 × 2`) | `tests/props_auth.rs:1200-1206`'s message prints the corpus size; the matrix is `NON_EXEMPT_ROWS × 2`. **Its cap equals its executed count**, so the cap moves `95 ⇒ 97` |
+| `P-IM-44` cap / `B_AUTH_IM44` | **95** | **97** | `tests/props_auth.rs:292` (`B_AUTH_IM44`), `:3807`'s `pinned_caps[0]` |
+| `P-IM-48` cases / cap | **90** | **92** | `tests/props_auth.rs:333` (`AUTH_EXECUTED_IM48`, `90` after the settings unit), `:296` (`B_AUTH_IM48`, `90`), `:3807`'s `pinned_caps[4]`, and `tests/auth_transport_conformance.rs:2834`'s message |
+| `AUTH_EXECUTED_TOTAL` | **279** | **283** | `tests/props_auth.rs:350` — post-settings the sum reads `95 + 35 + 8 + 12 + 90 + 26 + 13 = 279`; the two matrix rows move `95 ⇒ 97` and `90 ⇒ 92`, so the total gains **4** (`279 + 2 + 2`) |
+| `AUTH_CAP_TOTAL` / `pinned_caps` | **400** / `[95,40,31,49,90,40,55]` (the settings unit's vector) | **400** / `[97,40,31,45,92,40,55]` (below) | `tests/props_auth.rs:360` (`AUTH_CAP_TOTAL`), `:3807` |
+| the **offset** cap that holds `Σ caps = 400` | `P-IM-47` **49** (the settings unit's offset) | **45** | `tests/props_auth.rs:3807`'s `pinned_caps[3]` — executed `12`, so a 45-cap leaves 33 cases of headroom; **a unit that raises a cap without naming its offset lands a red register** (§5.3) |
+| `IN_FORCE_ROWS` — the **composed** constant | composition, `= 44` after the settings unit's own term | **`+ EXPORT_ROW_GROWTH = 1`** | `tests/a2_override_routes_conformance.rs:243-256` — the unit **adds its own term** (`EXPORT_ROW_GROWTH`), it does not hand-edit the sum |
+| `IN_FORCE_ROWS` — the **bare** literal | **44** | **45** | `tests/props_a2.rs:329` (a **second, independent** constant of the same name; asserted at `:1241`, `:1586`, `:2979`, whose message text also reads "44 paths") |
+| the 405-class message | `(43 − 4 − 11 = 28)` | `(44 − 4 − 11 = 29)` | `tests/a2_override_routes_conformance.rs:924-930`'s assertion message |
+| `p_im_3_route_bijection`'s bare literals | `44` / `37` / `7` / `38` | `45` / `38` / `7` / `39` | `tests/props_gnosis_server.rs:784`, `:877`, `:881`, `:883` |
+| `table.len() == 44` | **44** | **45** | `tests/gnosis_server_conformance.rs:346`; `tests/ontology_live.rs:972` ("all 44 rows are routed" after the settings unit); `tests/blind_p2_gnosis_server_greens.rs:385`; `tests/batched_writes.rs:3816`; `tests/blind_batch_greens.rs:403`; `tests/blind_a2_override_routes_greens.rs:250`, `:288`, `:298` |
+| the **derived-sum** site (F-18) | expression `… + 1` (post-settings: `… + 6 + 1 + 3`) | **the expression gains `+ 1`** and the message reads `45` | `tests/ontology_surface_conformance.rs:3888-3896` — the **expected value is a sum** (`PRE_ONTOLOGY_ROWS.len() + ONTOLOGY_ROWS.len() + 2 + 1 + 2 + 1 + 6 + 1 + SETTINGS_ROW_GROWTH`), so **only the expression gains this unit's term and only the message text is stale**; it is **not** a pinned row count and must not be "fixed" as one |
+| the other row **sum messages** (each enumerates the growth terms) | `… = 44` | `… + 1 = 45` | `tests/blind_a2_override_routes_greens.rs:252`, `tests/blind_batch_greens.rs:415` ("44 rows over 37 distinct paths" ⇒ 45/38) |
+| the docs' own census cells | 44/37/38/43 | 45/38/39/44 | `docs/decisions.md` (the unit's row), `engine-wire-contract.md`'s **new appendix**, `docs/HANDOFF.md`'s notice |
 
 **Two names are deliberately listed twice** (`IN_FORCE_ROWS` composed *and* bare;
 `TOTAL_ROWS`/`NON_EXEMPT_ROWS`/`DISTINCT_PATHS`/`ROUTER_ROUTE_CALLS` in **both**
@@ -604,34 +650,40 @@ AUTH files) because **two different constants carry each name** — and
 `NON_EXEMPT_ROWS` appears **three** times once the parsed probe is counted
 (F-11). A composition-only note reaches green and reddens a later unit.
 
-### 5.3 The AUTH registers: **+6 executed**, and the cap re-budget
+### 5.3 The AUTH registers: **+4 in the capped layer, +6 across the instruments**, at the post-settings base
 
-The AUTH instruments move in **three** places, and the total is **six executed
-cases** — not four, and certainly not the `+6/+6` a **three-row** unit like the
-settings family moves:
+The base is the **settings unit's** vector, not `main`'s — that unit already moved
+both matrix rows (+6 each) and spent the headroom. This unit's move is therefore
+**smaller and must find its own offset**:
 
-| instrument | row | cases now | after | capped? |
+| instrument | row | cases at base | after | capped? |
 | --- | --- | --- | --- | --- |
-| `tests/props_auth.rs` | `P-IM-44` (the on-path matrix, `NON_EXEMPT_ROWS × 2`) | **80** | **82** | **yes** — cap `89 ⇒ 91` |
-| `tests/props_auth.rs` | `P-IM-48` (the seam/corpus row) | **84** | **86** | **yes** — cap `84 ⇒ 86` |
-| `tests/auth_transport_conformance.rs` | the on-path probe (`401` + `200`, one pair per non-exempt row) | 40 pairs | **41 pairs** | **no** — the target carries no cap |
+| `tests/props_auth.rs` | `P-IM-44` (the on-path matrix, `NON_EXEMPT_ROWS × 2`) | **86** (`43 × 2`) | **88** (`44 × 2`) | **yes** — cap `95 ⇒ 97` |
+| `tests/props_auth.rs` | `P-IM-48` (the seam/corpus row) | **90** | **92** | **yes** — cap `90 ⇒ 92` |
+| `tests/auth_transport_conformance.rs` | the on-path probe (`401` + `200`, one pair per non-exempt row) | 43 pairs | **44 pairs** | **no** — the target carries no cap |
 
-So: **`AUTH_EXECUTED_TOTAL` `267 ⇒ 271`** in the capped layer (+2 +2), and **`+2`
-in the conformance target** — **`+6` executed across the AUTH instruments**, of
-which **four** are inside the ≤ 400 budget.
+So: **`AUTH_EXECUTED_TOTAL` `279 ⇒ 283`** in the capped layer (`+2 +2`), and
+**`+2`** in the conformance target — **`+6` executed across the AUTH
+instruments**, of which **four** are inside the ≤ 400 budget.
 
-**The re-budget, as a rule.** Two cap-equal register rows move (`P-IM-44`
-`89 ⇒ 91`, `P-IM-48` `84 ⇒ 86`), adding **4** to `Σ caps`; the layer's ceiling is
-`Σ caps ≤ 400` (with `AUTH_CAP_TOTAL` pinned at exactly 400), so the move is
-**offset, not absorbed**: **`P-IM-47`'s cap goes `61 ⇒ 57`** (executed 12, so 41
-cases of headroom remain) and `Σ caps` lands **on 400**:
-`91 + 40 + 31 + 57 + 86 + 40 + 55 = 400`. The executed total and the cap total
-therefore move for **different** reasons: executed `267 ⇒ 271`, caps `400 ⇒ 400`.
+**The re-budget, as a rule and as arithmetic.** Two cap-equal register rows move
+(`P-IM-44` `95 ⇒ 97`, `P-IM-48` `90 ⇒ 92`), adding **4** to `Σ caps`; the layer's
+ceiling is `Σ caps = 400` (with `AUTH_CAP_TOTAL` pinned at exactly 400), so the
+move is **offset, not absorbed**: **`P-IM-47`'s cap goes `49 ⇒ 45`** (executed
+`12`, so 33 cases of headroom remain) and the vector lands **on 400** —
+checked, term by term:
 
-**The `§14.11.1`-style AUTH class sum** (13 terms `= 40`) becomes **14 terms
-`= 41`** — one term, whichever class constant the unit chooses (§5.2). The docs
-identity in `engine-wire-contract.md` §14.11.1 and in the new appendix must be
-restated with it; **that prose is a site**, not a comment.
+`97 + 40 + 31 + 45 + 92 + 40 + 55 = 400` ✔
+
+The executed total and the cap total therefore move for **different** reasons:
+executed `279 ⇒ 283`, caps `400 ⇒ 400`. **A unit that raises a cap without
+naming its offset lands a RED register** — the PBT audit reads the sum.
+
+**The `§14.11.1`-style AUTH class sum** (15 terms `= 43` after the settings
+unit's two write + one read terms) becomes **16 terms `= 44`** — one term,
+whichever class constant the unit chooses (§5.2). The docs identity in
+`engine-wire-contract.md` §14.11.1 and in the new appendix must be restated with
+it; **that prose is a site**, not a comment.
 
 ### 5.4 What does not move, and why (the no-new-code argument, restated as a census)
 
@@ -675,7 +727,7 @@ untouched and no new vector is owed.
 | **R-EX-5** | **Format drift.** `provident-graph/1` is not defined in this repo (§4.4). | The exported body **is** the `result` member of `GET /documents/:id`; a change to that body is a **`format_version` bump** and a gate-1 amendment; the reconciliation is an upstream ask (§7.3 U-2). |
 | **R-EX-6** | **The attestation record is silently lost.** A mirror that reconstructs documents *without* the C4b `attests_*` fields loses the audit binding (the fields are `skip_serializing_if`-present, so a naive rebuild drops them). | WX-5(ii) exports the **landed body**, so the fields ride along by construction; T-EX-13 asserts it. **And the deeper limit is stated, not fixed (F-15(h)):** the fields record *what* was replaced, not the **event chain** that replaced it — a restore can preserve the binding and still be factually wrong (WX-12(h)). |
 | **R-EX-7** | **"Export implies import."** A consumer will assume the artifact restores. | WX-12 (now **nine** reasons) + N-EX-1 + §2.3 state it; the unit owes a `docs/HANDOFF.md` notice. **No response field is invented to police it** (a `restorable: false` flag would be a wire promise about a route that does not exist). |
-| **R-EX-8** | **The appendix number collides.** This unit's consumer appendix should be `engine-wire-contract.md` **§14.13**, but **§14.12 is unmerged** (it lives on `spec/wiki-compilation-settings`). | **The ordering rule (F-18):** the unit lands **after** the settings branch merges, **or** renumbers at that moment with a dated note; Appendix C names it **§14.13 provisionally**. The **number is not the contract** (the clause name is the anchor — the §8.1 precedent). |
+| **R-EX-8** | **The appendix number** — **CLOSED by the ordering decision (2026-12-22).** The settings unit landed first, so its refusal note holds **§14.12** and **§14.13 is this unit's number**, not a provisional one. | **Resolved:** `spec/wiki-compilation-settings` merged (PR #22) with its **§14.12** note, and this route is **row 45** — so Appendix C's `§14.13` lands **with this unit** and needs no renumbering. **The number remains not the contract** (the clause name is the anchor — the §8.1 precedent), so a later unit that inserts between §14.12 and §14.13 renumbers with a dated note. |
 | **R-EX-9** | **The registry summary can lag or lead by one declaration.** `version`/`counts` are refreshed by the declaration write path, so a declaration committed between two exports **must** change the bytes (G5) — but a *reader* may see the pair mid-flight relative to a concurrent declaration. | Stated as **metadata, not a state claim** (INV-EX-9): the values are a summary, they are **not** covered by `watermark`, and a consumer must not use them to prove anything about the wiki's rows. The alternative — omitting them — is D-EX-5's third option. |
 | **R-EX-10** | **The page is unbounded in bytes (F-2, promoted to High).** A wiki with 50 × 20 MB documents returns a 1 GB page. The engine has **no** per-document or per-response cap: **`P-1` is OPEN** (`docs/defects.md:174` — no `DefaultBodyLimit`/length cap anywhere in the bin, no over-cap fail-state, owner = a later transport unit). | **Named, not mitigated.** The item-count bound is the only bound (WX-7, INV-EX-4). The follow-up that restores a byte claim is **F-2(i)**: a **write-side per-document serialized-body cap** refused as the existing `validation_error` (no new §11 row), landed as its own unit **before** any clause here promises bytes (§10). Until then, a deployment that exports very large wikis is bounded by the process, exactly as `P-1` already says for every other route. |
 | **R-EX-11** | **The token's read cost.** Each page reads the head twice (token → content → token), on a connection it opens itself. | Two cheap queries (`:Change` max + a `Meta` row) per page, and the per-document reads dominate. The bench (§9.3) records the page cost; a page with one document is three-plus-two statements. |
@@ -738,7 +790,7 @@ are **additive** to this contract.
 
 | # | settled | why it is not a choice |
 | --- | --- | --- |
-| **S-EX-1** | **The route, verb, path and position**: `GET /wikis/:id/export`, row 42, one path, one registration, no family | the census arithmetic (§5.1) and N-EX-5; any envelope/method form costs a family for no gain (§4.1). |
+| **S-EX-1** | **The route, verb, path and position**: `GET /wikis/:id/export`, **row 45** (after the settings unit's 42–44 — REVISION 4), one path, one registration, no family | the census arithmetic (§5.1) and N-EX-5; any envelope/method form costs a family for no gain (§4.1). |
 | **S-EX-2** | **No new §11 code, no `StoreError` variant** | WX-9: every outcome is representable; adding a code would be a fabricated variant. |
 | **S-EX-3** | **No `/changes` row, no `kind`, no cursor advance** | it is a read (WX-2); the closed set stays 21. |
 | **S-EX-4** | **Read-only — including *no ontology revalidation*** | the brief's constraint 1 plus F-5; a read that clears a dirty flag is not read-only (`store.rs:4225-4243`). |
@@ -785,7 +837,7 @@ below, derived from §3–§6 **alone** — a TestWriter must not read §7's rat
 
 | # | cell | asserts |
 | --- | --- | --- |
-| **T-EX-1** | route and position (WX-1) | `route_bijection()` row 42 is exactly `("GET /wikis/:id/export", <its own handler>)`; the path is **not** in `TWO_VERB_PATHS`; the live `router()` carries one `.route(` for it; `POST /wikis/:id/export` is **405**; rows 1–41 byte-identical to their pre-unit values |
+| **T-EX-1** | route and position (WX-1) | `route_bijection()` row **45** is exactly `("GET /wikis/:id/export", <its own handler>)` and rows **42–44** are the settings unit's three record routes; the path is **not** in `TWO_VERB_PATHS` (`[&str; 7]`); the live `router()` carries one `.route(` for it; `POST /wikis/:id/export` is **405**; rows 1–44 byte-identical to their pre-unit values |
 | **T-EX-2** | the first page's head (WX-4/WX-5/WX-8) | `format`, `format_version: 1`, `wiki_id`, `wiki`, a decimal-string `watermark`, `limit`, a `cursor` (when incomplete), `complete`, `retry: false`, `counts{documents,facts}` and `ontology{version,registry_schema_version,counts{…}}` are all present; **`counts` has no `instances`**; the first item is the **lowest `document_id`**; a re-request with no cursor repeats the page byte-for-byte |
 | **T-EX-3** | the partition (WX-7, INV-EX-5) | walking `cursor` from a cold start yields each item **exactly once**; **the cross-check is size-aware**: the concatenation equals a single `limit=100` sweep **only when the wiki fits one page by `limit`** — otherwise the check is over a wiki built to fit (the cell states which), because a second page's boundary depends only on `limit`; `complete: true` **iff** on the last page; `counts` matches the concatenation; an ordinal at/past the end is `200` with `items: []` and `complete: true` |
 | **T-EX-4** | the `limit` refusals (WX-7, WX-9) | `limit=0`, `101`, `-1`, `abc` each ⇒ **one** `400 validation_error` naming `limit` and `1..=100`; `limit=1` and `limit=100` are accepted; a `200` body is never returned with a refused parameter |
@@ -866,11 +918,12 @@ and the audit follows it.
   re-allocated ids inside `attests_replaced_*`, **(i)** **cross-wiki citations
   dangling by design** — each of which is a contract decision, not a task. It
   gets its own gate-1 review, its own clauses and its own census; **D-EX-1's
-  contract does not shrink it.** **Ordering:** the export unit may land first
-  (the artifact is useful to the catalog and the mirror meanwhile), but the
-  **backup story is not complete until import lands**, and **until then
-  whole-store restore from the durable checkpoint remains the only restore
-  path** (§2.5).
+  contract does not shrink it.** **Ordering, now decided on both axes (2026-12-22):** the **settings unit lands
+  first** and the export unit follows it as **row 45** (REVISION 4); and
+  **import follows the export** — the two are independent orders, and neither
+  lets the backup story close early: **it is not complete until import lands**,
+  and **until then whole-store restore from the durable checkpoint remains the
+  only restore path** (§2.5).
 - **What this branch lands:** this review; one `docs/decisions.md` row
   **ACTIVE** (Appendix A); one `docs/pending.md` row (Appendix B, *approved at
   gate 1 — implementation pending authorisation*, with **import owed** and the
@@ -887,12 +940,13 @@ and the audit follows it.
   watermark claims can land without moving the token* (**T-EX-15**) plus the
   restart/trim side (**T-EX-17**); **the non-revalidating ontology accessor**
   (F-5); the paging/cursor/`retry` behaviour and the **open-`kind`** requirement
-  (**T-EX-18**); the §5.2 pinned-assertion list re-derived at red time (rows
-  **41 ⇒ 42**, paths **35 ⇒ 36**, registrations **36 ⇒ 37**, AUTH **40 ⇒ 41**,
-  executed **267 ⇒ 271**, caps re-budgeted to stay **400**, plus the conformance
-  target's `+2`, plus the **parsed `NON_EXEMPT_ROWS`** site); the §9 cells; the
-  `P-EX` register + executed layer + audit; the bench; `R-L11`; the `HANDOFF`
-  notice; and the **`§14.13`** appendix **under R-EX-8's ordering rule**.
+  (**T-EX-18**); the §5.2 pinned-assertion list re-derived at red time **against the post-settings
+  base** (rows **44 ⇒ 45**, paths **37 ⇒ 38**, registrations **38 ⇒ 39**, AUTH
+  **43 ⇒ 44**, executed **279 ⇒ 283**, caps re-budgeted to stay **400** via
+  `P-IM-47` `49 ⇒ 45`, plus the conformance target's `+2`, plus the **parsed
+  `NON_EXEMPT_ROWS`** site); the §9 cells; the `P-EX` register + executed layer
+  + audit; the bench; `R-L11`; the `HANDOFF` notice; and the **`§14.13`**
+  appendix (R-EX-8, **closed by the ordering decision**).
 - **The named dependency that would make the response byte-bounded (F-2(i)):**
   the **write-side per-document serialized-body cap**, refused as the existing
   `validation_error` (no new §11 row). It is **not** in the export unit and
@@ -900,12 +954,13 @@ and the audit follows it.
   lands the export's bound is **item-count only** and the byte gap is
   **`P-1`**'s (`docs/defects.md:174`). It is named in `docs/pending.md` as a
   dependency rather than left as a footnote.
-- **The `§14.13` appendix (Appendix C) stays drafted, not landed.** It lands
-  **when `spec/wiki-compilation-settings` — which owns `§14.12` — merges
-  first**, and **row 42 is derived from that base** (§5.2's list is the
-  mechanical form of "derived": every literal is re-derived at red time, not
-  copied from §5.1). If the merge order changes, the number is renumbered with a
-  dated note — **the number is not the contract** (R-EX-8).
+- **The `§14.13` appendix (Appendix C) lands WITH THIS UNIT, not before it.**
+  The ordering decision fixed the number: the settings unit merged first and
+  holds **§14.12**, so **§14.13 is this unit's**, and **row 45 is derived from
+  the post-settings base** (§5.2's list is the mechanical form of "derived":
+  every literal is re-derived at red time, not copied from §5.1). A later unit
+  that inserts between the two renumbers with a dated note — **the number is not
+  the contract** (R-EX-8).
 - **What this branch does *not* settle, and says so:** the plain-read visibility
   of committed state (U-1), the `provident-graph/1` identity (U-2), the head
   row's trim monotonicity **as an executed test** (U-3, a code reading here), the
@@ -919,7 +974,7 @@ and the audit follows it.
 One row is added at the head of the Gnosis-local decisions table, **marked
 PENDING** so it cannot be read as in force. Its text, verbatim:
 
-> | **`WIKI-EXPORT-APPROVED`** (per-wiki graph export — gate 1 closed) | 2026-12-22 | **APPROVED AT GATE 1 (REVISION 3); the decisions below are IN FORCE and no implementation is authorised by this row.** **The user ruled:** **D-EX-1** the `result` member of `GET /documents/:id` labelled `provident-graph/1` v1; **D-EX-2** paged; **D-EX-3** paged JSON with the item-ordinal cursor; **D-EX-4** facts inline as the `FactView` verbatim; **D-EX-5** the store-scoped ontology summary = counts + `version` + `registry_schema_version` only; **D-EX-6** instances **out** of v1. **D-EX-7 — the load-bearing correction: the PRIMARY CONSUMER IS BACKUP**, and because a backup whose artifact cannot be restored is only half a backup, **import is the REQUIRED FOLLOW-UP UNIT for the backup story** (not speculative, not 'optionally later'); catalog rebuild, the shell-rendered mirror and pull-to-live remain **valid secondary consumers**, and **until import lands the artifact is a _portable copy_ while whole-store restore from the durable checkpoint remains the only restore path**. The four **reversible** alternatives are recorded as **future speculative features** (SSE stream, separate facts route, full `OntologyBody`, instances in) — each **additive** to this contract, none scoped here, made non-breaking by the new rule that **a consumer must ignore an unknown item `kind`**; **D-EX-1's new-DTO and D-EX-2's single-response alternatives are REJECTED**, not speculative (either would change the artifact's shape, so it is a new gate-1 review). The engine gains (on its own unit's go-ahead) **one read-only route**, `GET /wikis/:id/export` (**row 42**): a wiki as an ordered, **item-bounded** sequence of pages whose content is pinned to a **committed change head** (`max(Meta{name:'head'}.seq, max(:Change.seq))`, read **on the page's own connection**; order **token → content → token**; the document item a **plain multi-statement read**, the sandwich — not a transaction — excluding the tear) — the head moves **inside the writer's transaction**, so a commit **on the served surface** that changes a byte **the watermark claims** (`items`/`counts`) cannot land without moving it; the **store-scoped `ontology` summary is outside that claim** (a declaration bumps `version`/counts while `watermark` stays put), and the token is **monotone and restart-stable**. Head: `format: "provident-graph/1"`, `format_version: 1`, `wiki_id`, decimal `watermark`, `limit` (1..=100, default 50), item-ordinal resume `cursor`, `complete`, `retry`, `counts{documents,facts}` and a **store-scoped** `ontology` summary (`version`, `registry_schema_version`, four **custom** counts — **no** definitions, built-ins, validity, errors, version log or names). Items: each document as the **`result` member of `GET /documents/:id`** (the C4b `attests_*` binding included), each fact as the **E1 `FactView` verbatim** (the `attestation` block included; `FactView` has no `last_seq`). **Out of v1:** ontology **instances/annotations** (the accessor is type-scoped and wiki-blind — new work), rules/waivers, the registry body, feeds/cursors, derived artifacts, durable bytes, history, secrets, `last_seq`. **No** F2 envelope, **no** method family, **no** `ENGINE_ENDPOINTS` row, **no** new §11 code or `StoreError` variant; every outcome is an existing row (`validation_error` 400, `wiki_not_found` 404, `engine_error` 502, `persistence_unavailable` 503) plus the transport `401` and a **`200 retry:true`** 'the store moved' outcome (**no** 503 for that — FS-8 is 'not ready', which is false here). **No lock** after the response; **no ontology revalidation** on the read path; nothing moves. **The page is bounded in ITEMS only — there is no byte bound** (the engine has none: `P-1` OPEN); the write-side per-document cap that would restore a byte claim is a named follow-up. Two exports of an unchanged wiki **and unchanged registry** are **byte-identical**. **`restore` is explicitly NOT in the unit** — nine named reasons (id allocation, revision/preconditions, fact-key/annotation collisions, constraint validation, the store-global registry, feed/token meaning, document state transitions, the attestation event chain, cross-wiki citations dangling); the artifact is a **portable copy, not a restorable backup**, and whole-store restore from the durable checkpoint remains the restore path. **Census owed by the unit, not moved here:** rows 41 ⇒ **42**, distinct paths 35 ⇒ **36**, live `router()` 36 ⇒ **37**, non-exempt AUTH 40 ⇒ **41**; §11 24, `StoreError` 24, kinds 21, `ENGINE_ENDPOINTS` 11, `BATCH_METHODS` 8, `INIT_CONSTRAINTS` 7, `registrySchemaVersion` 3 all **unmoved**; the AUTH registers move **+6 executed** (`props_auth` 267 ⇒ 271 plus the conformance target's `+2`) with the cap vector re-budgeted to stay **400**. **Authority:** `docs/specs/wiki-export-review.md` (REVISION 3 — §3 clauses **WX-1…WX-13** incl. the §4.6 case-(iii) **divergence record**, §5 census and the pinned assertion sites, §6 **INV-EX-1…9**, §8 decisions **D-EX-1…D-EX-7**, §9 test shape). **Trigger:** the export unit's own go-ahead (approval of the contract is not authorisation of a unit); **then import, which the backup story requires**. |
+> | **`WIKI-EXPORT-APPROVED`** (per-wiki graph export — gate 1 closed) | 2026-12-22 | **APPROVED AT GATE 1 (REVISION 3); the decisions below are IN FORCE and no implementation is authorised by this row.** **The user ruled:** **D-EX-1** the `result` member of `GET /documents/:id` labelled `provident-graph/1` v1; **D-EX-2** paged; **D-EX-3** paged JSON with the item-ordinal cursor; **D-EX-4** facts inline as the `FactView` verbatim; **D-EX-5** the store-scoped ontology summary = counts + `version` + `registry_schema_version` only; **D-EX-6** instances **out** of v1. **D-EX-7 — the load-bearing correction: the PRIMARY CONSUMER IS BACKUP**, and because a backup whose artifact cannot be restored is only half a backup, **import is the REQUIRED FOLLOW-UP UNIT for the backup story** (not speculative, not 'optionally later'); catalog rebuild, the shell-rendered mirror and pull-to-live remain **valid secondary consumers**, and **until import lands the artifact is a _portable copy_ while whole-store restore from the durable checkpoint remains the only restore path**. The four **reversible** alternatives are recorded as **future speculative features** (SSE stream, separate facts route, full `OntologyBody`, instances in) — each **additive** to this contract, none scoped here, made non-breaking by the new rule that **a consumer must ignore an unknown item `kind`**; **D-EX-1's new-DTO and D-EX-2's single-response alternatives are REJECTED**, not speculative (either would change the artifact's shape, so it is a new gate-1 review). **(ORDERING, 2026-12-22 — the user's second decision: the settings unit lands FIRST, then this one.)** The settings unit takes rows **42–44** (its own approved census `41 → 44` rows / `35 → 37` paths / `36 → 38` registrations / `40 → 43` non-exempt AUTH, executed `267 → 279`, caps re-budgeted to `400` via `P-IM-47` `61 → 49` — `wiki-compilation-settings-review.md` §6.1/§6.2, unedited here), so **this route is row 45** and the shift is **+3** on every position figure; the identity is **`45 rows = 38 paths + 7`** two-verb paths (the export is GET-only and adds no eighth). The register arithmetic moves with it: **`P-IM-44` 86 ⇒ 88** (cap `95 ⇒ 97`), **`P-IM-48` 90 ⇒ 92** (cap `90 ⇒ 92`), **`AUTH_EXECUTED_TOTAL` 279 ⇒ 283**, offset **`P-IM-47` 49 ⇒ 45** to hold **`Σ caps = 400`** (`97+40+31+45+92+40+55 = 400`; `+6` executed across the instruments with the conformance target's `+2`). The pre-ordering figures (row 42, 41→42, 267→271, `61 ⇒ 57`) are a **dated record** that applies only if the order were reversed. The engine gains (on its own unit's go-ahead) **one read-only route**, `GET /wikis/:id/export` (**row 45** — ORDERING above): a wiki as an ordered, **item-bounded** sequence of pages whose content is pinned to a **committed change head** (`max(Meta{name:'head'}.seq, max(:Change.seq))`, read **on the page's own connection**; order **token → content → token**; the document item a **plain multi-statement read**, the sandwich — not a transaction — excluding the tear) — the head moves **inside the writer's transaction**, so a commit **on the served surface** that changes a byte **the watermark claims** (`items`/`counts`) cannot land without moving it; the **store-scoped `ontology` summary is outside that claim** (a declaration bumps `version`/counts while `watermark` stays put), and the token is **monotone and restart-stable**. Head: `format: "provident-graph/1"`, `format_version: 1`, `wiki_id`, decimal `watermark`, `limit` (1..=100, default 50), item-ordinal resume `cursor`, `complete`, `retry`, `counts{documents,facts}` and a **store-scoped** `ontology` summary (`version`, `registry_schema_version`, four **custom** counts — **no** definitions, built-ins, validity, errors, version log or names). Items: each document as the **`result` member of `GET /documents/:id`** (the C4b `attests_*` binding included), each fact as the **E1 `FactView` verbatim** (the `attestation` block included; `FactView` has no `last_seq`). **Out of v1:** ontology **instances/annotations** (the accessor is type-scoped and wiki-blind — new work), rules/waivers, the registry body, feeds/cursors, derived artifacts, durable bytes, history, secrets, `last_seq`. **No** F2 envelope, **no** method family, **no** `ENGINE_ENDPOINTS` row, **no** new §11 code or `StoreError` variant; every outcome is an existing row (`validation_error` 400, `wiki_not_found` 404, `engine_error` 502, `persistence_unavailable` 503) plus the transport `401` and a **`200 retry:true`** 'the store moved' outcome (**no** 503 for that — FS-8 is 'not ready', which is false here). **No lock** after the response; **no ontology revalidation** on the read path; nothing moves. **The page is bounded in ITEMS only — there is no byte bound** (the engine has none: `P-1` OPEN); the write-side per-document cap that would restore a byte claim is a named follow-up. Two exports of an unchanged wiki **and unchanged registry** are **byte-identical**. **`restore` is explicitly NOT in the unit** — nine named reasons (id allocation, revision/preconditions, fact-key/annotation collisions, constraint validation, the store-global registry, feed/token meaning, document state transitions, the attestation event chain, cross-wiki citations dangling); the artifact is a **portable copy, not a restorable backup**, and whole-store restore from the durable checkpoint remains the restore path. **Census owed by the unit, not moved here (at its own post-settings base — see ORDERING above):** rows 44 ⇒ **45**, distinct paths 37 ⇒ **38**, live `router()` 38 ⇒ **39**, non-exempt AUTH 43 ⇒ **44**; §11 24, `StoreError` 24, kinds 21, `ENGINE_ENDPOINTS` 11, `BATCH_METHODS` 8, `INIT_CONSTRAINTS` 7, `registrySchemaVersion` 3 all **unmoved**; the AUTH registers move **+6 executed** (`props_auth` 279 ⇒ 283 plus the conformance target's `+2`) with the cap vector re-budgeted to stay **400** via `P-IM-47` `49 ⇒ 45`. **Authority:** `docs/specs/wiki-export-review.md` (REVISION 4 — §3 clauses **WX-1…WX-13** incl. the §4.6 case-(iii) **divergence record**, §5 census and the pinned assertion sites, §6 **INV-EX-1…9**, §8 decisions **D-EX-1…D-EX-7**, §9 test shape). **Trigger:** the export unit's own go-ahead (approval of the contract is not authorisation of a unit); **then import, which the backup story requires**. |
 
 ## Appendix B — the `docs/pending.md` row (landed in this pass)
 
@@ -929,8 +984,8 @@ record. Its text, verbatim:
 > ## `WIKI-EXPORT` — **APPROVED AT GATE 1 — IMPLEMENTATION PENDING AUTHORISATION; import owed as the next unit for backup** (closed 2026-12-22)
 >
 > A **per-wiki export of the graph** is **approved at gate 1** at
-> `docs/specs/wiki-export-review.md` (**REVISION 3**): `GET /wikis/:id/export` as
-> **row 42** (GET-only, plain JSON, one path, one registration, **no method family**, no
+> `docs/specs/wiki-export-review.md` (**REVISION 4**): `GET /wikis/:id/export` as
+> **row 45** (GET-only, plain JSON, one path, one registration, **no method family**, no
 > `ENGINE_ENDPOINTS` row), paged by an item-ordinal resume cursor at `limit` **1..=100**
 > (default 50); each document as the **`result` member of `GET /documents/:id`** (labelled
 > `provident-graph/1` v1), each fact as the **E1 `FactView` verbatim**, the wiki's
@@ -941,8 +996,9 @@ record. Its text, verbatim:
 > `persistence_unavailable` 503) plus the transport `401` and a **`200 retry:true`** "the
 > store moved" outcome; the §11 table stays **24**, `StoreError` **24**, and a read emits
 > **no `/changes` row** (the closed `kind` set stays **21**). Census owed by the export
-> unit, **unmoved in this branch**: **42 / 36 / 37 / 41**, executed `267 ⇒ 271`, caps
-> re-budgeted to stay `400`.
+> unit, at its own **post-settings** base and **unmoved in this branch**: **45 / 38 / 39 / 44**
+> (from `44 / 37 / 38 / 43`), executed `279 ⇒ 283`, caps re-budgeted to stay `400`
+> (`P-IM-47` `49 ⇒ 45`).
 >
 > **The user's rulings (in force).** **D-EX-1** the `result` member of `GET /documents/:id`
 > as `provident-graph/1` v1 · **D-EX-2** paged · **D-EX-3** paged JSON with the item-ordinal
@@ -953,6 +1009,13 @@ record. Its text, verbatim:
 > **additive** to the contract and none scoped here, made non-breaking by the new rule that
 > **a consumer must ignore an unknown item `kind`**; **D-EX-1's new-DTO and D-EX-2's
 > single-response alternatives are REJECTED**, not speculative.
+>
+> **ORDERING (2026-12-22): the settings unit lands FIRST, then this one.** The settings unit takes
+> rows **42–44**, so **this route is row 45** and every position figure shifts **+3** from the
+> document's earlier reading; identity **`45 rows = 38 paths + 7`** two-verb paths (the export is
+> GET-only and adds no eighth), and the registers move `P-IM-44` 86 ⇒ 88 (cap 95 ⇒ 97), `P-IM-48`
+> 90 ⇒ 92 (cap 90 ⇒ 92), executed `279 ⇒ 283`, offset `P-IM-47` `49 ⇒ 45` to hold `Σ caps = 400`.
+> The pre-ordering figures (row 42, `41 → 42`, `267 → 271`) are a dated record only.
 >
 > **D-EX-7 — the load-bearing correction: the PRIMARY CONSUMER IS BACKUP.** A backup whose
 > artifact cannot be restored is only **half a backup**, so **import is the REQUIRED
@@ -996,17 +1059,16 @@ record. Its text, verbatim:
 
 ## Appendix C — the consumer appendix, drafted for the unit (**not** landed in this pass)
 
-*(**Drafted, NOT landed — and it stays that way in this commit.** It lands in
-`docs/specs/engine-wire-contract.md` as **§14.13** **when
-`spec/wiki-compilation-settings` — which owns `§14.12` — merges first**; **row
-42 is derived from that base**, and the landing pass re-derives it (and §5.2's
-literals) from the post-merge tree rather than copying §5.1's figures. If the
-merge order changes, this appendix is renumbered with a dated note — the number
-is not the contract (R-EX-8). **`engine-wire-contract.md` is deliberately
-untouched by this commit.** Kept here so the landing pass has nothing to
-invent.)*
+*(**Drafted, NOT landed — it lands WITH this unit** (R-EX-8, closed by the
+2026-12-22 ordering decision): the settings unit merged first (PR #22) and holds
+**§14.12**, so **§14.13 is this unit's number**, not a provisional one. **Row 45
+is derived from the post-settings base** — the landing pass re-derives it (and
+§5.2's literals) from the tree rather than copying §5.1's figures. A later unit
+that inserts between §14.12 and §14.13 renumbers with a dated note; the number
+is not the contract. **`engine-wire-contract.md` is deliberately untouched by
+this commit.** Kept here so the landing pass has nothing to invent.)*
 
-> ### 14.13 Appendix — the per-wiki **export** (`WIKI-EXPORT`, `GET /wikis/:id/export`, row 42)
+> ### 14.13 Appendix — the per-wiki **export** (`WIKI-EXPORT`, `GET /wikis/:id/export`, row 45)
 >
 > **Authority.** `docs/specs/wiki-export-review.md` §3 (clauses **WX-1…WX-13**),
 > §5 (census and the pinned assertion sites), §6 (invariants **INV-EX-1…9**),
@@ -1019,7 +1081,7 @@ invent.)*
 > **The wire shape, stated once.**
 >
 > ```
-> GET /wikis/:id/export?limit=<1..=100>&cursor=<opaque>   (row 42, GET-only)
+> GET /wikis/:id/export?limit=<1..=100>&cursor=<opaque>   (row 45, GET-only)
 >
 > → 200 { format: "provident-graph/1", format_version: 1, wiki_id, wiki: {wiki_id, name},
 >         watermark: "<decimal>", limit, cursor: "<watermark>:<ordinal>" | null,
@@ -1036,7 +1098,7 @@ invent.)*
 >
 > | # | clause | what the shell may rely on | cites |
 > | --- | --- | --- | --- |
-> | **1** | **THE ROUTE AND THE CENSUS** | row **42**, GET-only, one new path (`35 ⇒ 36`), one registration (`36 ⇒ 37`), non-exempt AUTH `40 ⇒ 41`; `ENGINE_ENDPOINTS` **11**, the §11 map **24**, `StoreError` **24**, the closed `kind` set **21**, `BATCH_METHODS` **8**, `INIT_CONSTRAINTS` **7**, `registrySchemaVersion` **3** — all unmoved. `:id` is authoritative (no second copy exists). | review §5 |
+> | **1** | **THE ROUTE AND THE CENSUS** | row **45** (appended after the settings unit's 42–44), GET-only, one new path (`37 ⇒ 38`), one registration (`38 ⇒ 39`), non-exempt AUTH `43 ⇒ 44`; `ENGINE_ENDPOINTS` **11**, the §11 map **24**, `StoreError` **24**, the closed `kind` set **21**, `BATCH_METHODS` **8**, `INIT_CONSTRAINTS` **7**, `registrySchemaVersion` **3** — all unmoved. `:id` is authoritative (no second copy exists). | review §5 |
 > | **2** | **READ-ONLY** | nothing moves: no `revision`, no `updated_at`, no `:Change` row, no `epoch()`/`commit_epoch()`, no cursor/floor, no derived index, no audit row, **and no ontology revalidation** (the dirty flag is not cleared); no lock held after the response. | review WX-2, INV-EX-1 |
 > | **3** | **THE MECHANISM** | `watermark` is the **committed change head** read on the page's connection; the token is reported only if the read **after** the content equals the read before it; the document item is a **plain multi-statement read** (the sandwich, not a transaction, excludes the tear); a commit that changes a byte **the watermark claims** — the `items` and `counts` — **cannot land without moving the token**, while the store-scoped `ontology` summary is **outside that claim** and may change while `watermark` stays put; when the window keeps moving the answer is `200 retry:true` with the same cursor. | review WX-3, INV-EX-2, INV-EX-9 |
 > | **4** | **THE TOKENS** | `watermark` is monotone and restart-stable (a max over persisted state); `cursor` is `"<watermark>:<ordinal>"` and is **opaque**; each document carries its own `revision`; **no `last_seq`/`commitToken`** is in the body (`FactView` has neither). | review WX-4 |
