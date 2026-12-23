@@ -1,9 +1,10 @@
 # Per-wiki graph export — gate-1 proposal review (docs-only)
 
 *(Gate-1 proposal review (`AGENTS.md` §Process gates 1–2). **No code, no route, no
-`src/`, no `tests/`, no commit of an implementation.** This document is the gate-1
-input for the user's ruling; nothing in §3–§6 is in force until the owner rules
-§8 and a code unit for it is separately authorized.)*
+`src/`, no `tests/`, no commit of an implementation.** **Gate 1 is CLOSED —
+APPROVED 2026-12-22** (REVISION 3, §0): §3–§6 are the **contract**, §8 records the
+user's rulings, and **no implementation is authorised by this document** — the
+export unit needs its own go-ahead, and **import is the next unit** after it.)*
 
 ## REVISION 2 — the independent review's findings, applied
 
@@ -73,6 +74,36 @@ and **WX-3**'s first version said the document item is read *in one
 transaction*. That reading is **superseded by N-2(a)** — the read is plain, the
 sandwich does the work — and the F-1 cell is left verbatim as the 2.0 record.
 
+## REVISION 3 — THE GATE-1 CLOSE-OUT (2026-12-22)
+
+**The user has ruled, and gate 1 is closed.** The rulings are **decisions, not
+recommendations**, and §8 records them in force. **No clause, invariant, cell,
+census figure or file moves:** the clause set stays **13** (`WX-1…WX-13`), the
+invariants **9**, the cells **18** (one added, **T-EX-18**, for the open `kind`
+stream), and §5's figures are untouched.
+
+| # | ruling | recorded in |
+| --- | --- | --- |
+| **D-EX-1** | **as recommended** — the `result` member of `GET /documents/:id`, labelled `provident-graph/1` v1 | §8.1 (DECIDED); the new-DTO alternative is **REJECTED**, not speculative |
+| **D-EX-2** | **as recommended** — paged | §8.1 (DECIDED); the single-response alternative is **REJECTED**, not speculative |
+| **D-EX-3** | **as recommended** — paged JSON with the item-ordinal cursor | §8.1 (DECIDED); the **SSE stream** variant becomes a **future speculative feature** (§8.3) |
+| **D-EX-4** | **as recommended** — facts inline, `FactView` verbatim | §8.1 (DECIDED); the **separate facts route** becomes a **future speculative feature** (§8.3) |
+| **D-EX-5** | **as recommended** — counts + `version` + `registry_schema_version` only | §8.1 (DECIDED); the **full `OntologyBody`** becomes a **future speculative feature** (§8.3) |
+| **D-EX-6** | **as recommended** — instances **out of v1** | §8.1 (DECIDED); **instances in** becomes a **future speculative feature** (§8.3) |
+| **D-EX-7** | **THE PRIMARY CONSUMER IS BACKUP — and `D-EX-7`'s own recommendation is CORRECTED by the ruling:** a backup whose artifact cannot be restored is only half a backup, so **import is the required follow-up unit** for the backup story (not a speculative feature, not "optionally later"). The shell-rendered mirror, catalog rebuild and pull-to-live remain **valid secondary consumers**, but backup is first and import completes it. | §8.1 (DECIDED, with the correction named); §1.2, §2.3, §10, WX-12 |
+
+**What this closure does *not* do — the load-bearing sentence:** **no
+implementation is authorised by this closure.** §3–§6 are now the **contract**;
+the **export unit needs its own go-ahead** from the user, and **import is the
+next unit for this feature** after it (§10). The `§14.13` wire appendix stays
+**drafted, not landed** (Appendix C), and `engine-wire-contract.md` is **not
+touched** by this commit.
+
+**One new requirement landed with the rulings:** the item stream is **open by
+`kind`** — a consumer **must ignore** an item whose `kind` it does not recognise
+(§4.2, WX-11(f), **T-EX-18**). That is what makes §8.3's speculative additions
+**additive** rather than breaking.
+
 ---
 
 ## 0. Status block
@@ -80,22 +111,21 @@ sandwich does the work — and the F-1 cell is left verbatim as the 2.0 record.
 | field | value |
 | --- | --- |
 | document | gate-1 proposal review — *a per-wiki export of the graph* (**REVISION 2.1**) |
-| **status** | **PROPOSAL — GATE 1 OPEN.** Seven decisions are put to the owner in **§8** (`D-EX-1`…`D-EX-7`); until they are ruled, §3's clauses are a **proposed** contract and **no code is authorized** — not even the store read. |
+| **status** | **APPROVED / GATE 1 CLOSED — 2026-12-22.** The user ruled **D-EX-1…D-EX-6 as recommended** and **D-EX-7 with a correction: the primary consumer is BACKUP, and import is the required follow-up unit** (§8, REVISION 3). §3–§6 are the **contract**. **No implementation is authorised by this closure** — the **export unit needs its own go-ahead**, and **import is the next unit** after it (§10). |
 | branch | `spec/wiki-export`, off `main` @ `20ffcd6` |
 | **base (the census's authority)** | **`main` @ `20ffcd6`**, 2026-12-22: `route_bijection()` **41** rows / **35** distinct paths / live `router()` **36** / non-exempt AUTH **40** / §11 codes **24** / `StoreError` **24** / closed `kind` set **21** / `ENGINE_ENDPOINTS` **11** / `BATCH_METHODS` **8** / `INIT_CONSTRAINTS` **7** / `registrySchemaVersion` **3** / AUTH executed **267** / AUTH caps **400** |
 | date | 2026-12-22 |
-| revision | **2.1** — revision 1 was `bb633cd`; **2** applied the independent review's **1 Blocker / 5 High / 9 Medium / 3 Low** in full (the table above), **added one clause** (`WX-13`), **added one invariant** (`INV-EX-9`), **struck one invariant's byte half** (`INV-EX-4`), **rescoped two** (`INV-EX-2`, `INV-EX-3`) and **added three cells** (`T-EX-15…17`); **2.1** applies the confirmation pass's **N-1 (Medium) / N-2 (Medium) / N-3 (Low)** in place (the second table above) with **no clause id, invariant, census figure or file changed**. No decision id was added, removed or renumbered. |
+| revision | **3** (the gate-1 close-out) — revision 1 was `bb633cd`; **2** applied the independent review's **1 Blocker / 5 High / 9 Medium / 3 Low** in full (the table above), **added one clause** (`WX-13`), **added one invariant** (`INV-EX-9`), **struck one invariant's byte half** (`INV-EX-4`), **rescoped two** (`INV-EX-2`, `INV-EX-3`) and **added three cells** (`T-EX-15…17`); **2.1** applied the confirmation pass's **N-1 (Medium) / N-2 (Medium) / N-3 (Low)** in place (the second table above); **3** records the user's rulings and closes gate 1 (REVISION 3), adding **one requirement** (the open `kind` stream) and **one cell** (T-EX-18), and changing **no clause id, invariant, census figure or file**. No decision id was added, removed or renumbered. |
 | author-role | spec_writer |
-| shape | docs-only. This branch lands **this file**, one `docs/decisions.md` row marked **PENDING GATE-1** (Appendix A), one `docs/pending.md` row (Appendix B) and **one `docs/defects.md` row** (Appendix D, required by **F-8**). It lands **no** route, **no** wire code, **no** `StoreError` variant, **no** `/changes` kind, **no** `src/` byte and **no** test. |
+| shape | docs-only. This branch lands **this file**, one `docs/decisions.md` row now **ACTIVE** (Appendix A), one `docs/pending.md` row (Appendix B, *approved at gate 1 — implementation pending authorisation*) and **one `docs/defects.md` row** (Appendix D, required by **F-8**). It lands **no** route, **no** wire code, **no** `StoreError` variant, **no** `/changes` kind, **no** `src/` byte and **no** test. |
 | trigger | the owner's brief: a sibling service will offer *optional* cloud backup and remote search for Gnosis wikis; per-wiki backup, catalog rebuild and a local instance pulling a published wiki all need **a per-wiki export of the graph**, and the engine has none. |
 | contract cross-refs | `docs/specs/gnosis.md` §4.1.1–§4.1.3 (documents), §4.1.4 (optimistic concurrency), §4.2.1–§4.2.3 (graph), §4.2.7.2 (derived-never-authoritative), §4.3.1–§4.3.2 (facts), §4.4 (consistency), §4.6 (the refused revisioned projection), §4.9 (the `should`-have records); `docs/specs/engine-wire-contract.md` §4.6 (case (iii), the amended cursor rule), §11 (the 24-row code map), §14.2 (the CRUD transport posture), §14.10/§14.11/§14.11.1 (the appendix style, the paging idioms and the census convention); `docs/specs/durable-store-spec.md` §2.4 (atomic commit), §2.5 (`open` = recover-or-refuse), §2.6/§2.13 (revision and commit-token semantics), §2.14 (the failed-commit outcome), §2.15 (retention floor); `docs/specs/er-01-fact-read-surface-review.md` §11/§13 (the snapshot-paged envelope, the watermark, `ER-01-WATERMARK-CHURN`); `docs/specs/ontology-surface-spec.md` §3.1/§3.6/§6.1 (route append discipline, no new §11 row, the registry record); `docs/specs/wiki-compilation-settings-review.md` §6.1 (**the model for §5.2's pinned-assertion list** — read from branch `spec/wiki-compilation-settings` at commit `6fa2a1d`; **that file does not exist on this branch's `main`**, see §7.3 U-6). |
 | census **in this branch** | **nothing moves** (§0's base figures stand as stated). |
 | census **owed by the unit, if authorized** | rows **41 ⇒ 42**, distinct paths **35 ⇒ 36**, live `router()` **36 ⇒ 37**, non-exempt AUTH **40 ⇒ 41**; everything else **unmoved**; plus the register literals of §5.2 (**AUTH executed `267 ⇒ 271`**, caps re-budgeted to stay **400**, plus the conformance target's own `+2` — **`+6` executed across the AUTH instruments**, §5.3). |
 | authority for the census | `src/server.rs::route_bijection` (41 rows, counted at the base), `route_bijection()`'s own doc block, `docs/specs/engine-wire-contract.md` §14.11.1's closing paragraph, `docs/decisions.md` `ONTOLOGY-SHOULD-HAVE-U2-LANDED` (`41 / 35 / 36 / 40`). |
 
-**One-sentence summary.** The engine can already checkpoint *the whole store*
-atomically, but it cannot hand out *one wiki* as a self-describing artifact; this
-proposal adds **one read-only GET route** that serves a wiki as an ordered,
+**One-sentence summary (the approved contract).** The engine can already checkpoint *the whole store*
+atomically, but it cannot hand out *one wiki* as a self-describing artifact; the approved route adds **one read-only GET route** that serves a wiki as an ordered,
 item-bounded sequence of pages whose content is pinned to a **committed change
 head read on the same connection**, in the same document bytes the engine
 already serves, carrying enough provenance (`format`, `format_version`,
@@ -128,31 +158,39 @@ a feed row or a restore path.
   **committed-state watermark** (WX-3) and says plainly that it is **not** a
   point-in-time read of the store.
 
-**1.2 The three consumers, restated honestly (F-3).**
+**1.2 The consumers, with the primary one corrected (F-3; the 2026-12-22 ruling).**
 
-Revision 1 claimed three consumers were served by one export. Two of them are
-served **only on a condition the owner must accept**. Stated plainly:
+Revision 1 claimed three consumers were served by one export and ranked them by
+what happened to be easiest to serve. **The user's ruling reverses that: the
+primary consumer is BACKUP** (D-EX-7), and that is the load-bearing correction
+of this whole document — **a backup whose artifact cannot be restored is only
+half a backup.**
 
-1. **Catalog rebuild — fully served.** The service indexes titles, tags, authors,
-   document states, fact keys, values and citations for remote search. It needs
-   no engine and no indexes. **This consumer is the one the proposal serves
-   without qualification.**
-2. **Per-wiki backup — a portable copy, not a restorable backup.** The artifact
-   can be stored, addressed by `(wikiId, watermark)`, re-taken and compared
-   byte-for-byte. It **cannot be loaded back into an engine** (WX-12): id
-   allocation, revision semantics, fact-key and annotation collisions, the
-   store-global registry, document state transitions and the attestation event
-   chain are all unresolved, and **whole-store restore from the durable
-   checkpoint remains the restore path** (§2.5). Calling this "backup" is only
-   honest with the word **portable**: it survives the loss of the source
-   instance's *store*, but restoring it is a different unit's job.
+1. **Per-wiki backup — PRIMARY, and it needs the follow-up unit.** The sibling
+   service wants to store one wiki's artifact, re-take it later and prove it is
+   the same wiki. This export is that half. **It is not the other half:**
+   restoring a per-wiki artifact needs its **own contract** (WX-12's nine
+   reasons), so **import is the required follow-up unit for the backup story**
+   — not a speculative feature and not "optionally later" (§10). **Until import
+   lands, the artifact is a _portable copy_**: it survives the loss of the
+   source instance's store, and **whole-store restore from the durable
+   checkpoint remains the only restore path** (§2.5). Calling it a backup is
+   honest only with the word **portable** attached, and this document says so
+   every time it can.
+2. **Catalog rebuild — fully served.** The service indexes titles, tags, authors,
+   document states, fact keys, values and citations for remote search, with no
+   engine and no indexes. A **valid secondary consumer**, served without
+   qualification.
 3. **Pull-to-keep-live — served by the *shell*, not the engine.** A local
    instance pulls the artifact and the **shell renders the mirrored wiki from
-   it, with the engine not involved** in serving that mirror. If the owner
-   instead wants the *engine* to serve a pulled wiki (write it into a local
-   store and read it back through the normal routes), then **import is a
-   prerequisite and must be sequenced before this unit's consumer story closes**
-   — that is **D-EX-7**, and it is the owner's call, not this document's.
+   it, with the engine not involved** in serving that mirror. Also a **valid
+   secondary consumer** — and the one that would be *upgraded* to an
+   engine-served mirror by the import unit, not by this one.
+
+**What the ranking does not change:** all three consume the **same** artifact
+(no consumer gets a different body), and none of them may treat it as a source
+of truth (§3 WX-11). The ranking changes **priority and sequencing** — backup
+first, import next — not the wire.
 
 **1.3 The hazard the new route must not inherit — a structural reading.**
 
@@ -236,7 +274,7 @@ F2 body** (§14.2 row 2), so a proxy that strips a GET body turns it into a
 
 | # | not doing | why |
 | --- | --- | --- |
-| **N-EX-1** | **per-wiki *restore* / import** | §3 **WX-12**, §8 **D-EX-7**. Export alone does **not** give restore; the import contract is a different artifact with its own gate. Whole-store restore from the durable checkpoint stays the restore path (§2.5). |
+| **N-EX-1** | **per-wiki *restore* / import — out of *this* unit, and the required *next* one** | §3 **WX-12**, §8 **D-EX-7**, §10. Export alone does **not** give restore, and the user's ruling makes the consequence explicit: because the **primary consumer is backup**, **import is the required follow-up unit** (with its own gate and its own contract — WX-12's nine reasons). It is **not** a speculative feature. Until it lands, whole-store restore from the durable checkpoint stays the only restore path (§2.5). |
 | **N-EX-2** | a revisioned projection (`?revision=`, `stale_revision`, "the wiki as of N") | REFUSED by §4.6 and by `GNOSIS-CHANGE-CURSOR`; unchanged here. The export's `watermark` is a **committed-state token for this page**, never an as-of-N request. |
 | **N-EX-3** | a new §11 code, a new `StoreError` variant, or a route-level code | §3 **WX-9**; every outcome maps to an existing row (§5.4). |
 | **N-EX-4** | a `/changes` row, a new `kind`, or a cursor advance | §3 WX-2/WX-6; the closed `kind` set stays **21**. |
@@ -248,29 +286,35 @@ F2 body** (§14.2 row 2), so a proxy that strips a GET body turns it into a
 | **N-EX-10** | gating the export on policy (who may export a wiki) | the engine holds **no user-facing credentials and does no authorization** (`gnosis.md` §4.6, `:898-903`; the A1/C5 posture). It requires the boot's transport token and records nothing; **policy is the shell's**. |
 | **N-EX-11** | **a per-document or per-response byte cap** (F-2) | the engine has none, and adding one is a **write-side, request-side** contract of its own — `P-1` is the open row for exactly that gap (`docs/defects.md:174`: no `DefaultBodyLimit`/length cap anywhere in the bin, no over-cap fail-state). This route **inherits** the gap rather than claiming a bound it does not have; the follow-up that restores a byte claim is named in §10. |
 
-### 2.3 What a restore-less export *is* for (F-3)
+### 2.3 What this export is for — backup first, import to complete it (F-3 + the ruling)
 
-Stated plainly, so nobody builds it expecting import:
+Stated plainly, so nobody builds it expecting import **and** nobody mistakes the
+artifact for a finished backup:
 
-- **A catalog source** — fully served: titles, tags, authors, states, fact keys,
+- **The primary use is per-wiki backup, and it is half the feature.** The
+  artifact is storable, addressable by `(wikiId, watermark)`, re-takeable and
+  comparable byte-for-byte. **It is a _portable copy_, not a restorable
+  backup:** loading it back is a separate contract (WX-12) and a separate unit
+  — **the required next unit for this feature** (§10). **Until import lands,
+  whole-store restore from the durable checkpoint remains the only restore
+  path** (§2.5). A consumer that needs a restorable backup today must keep using
+  the checkpoint.
+- **A catalog source (secondary)** — titles, tags, authors, states, fact keys,
   values and citations, without a live engine and without indexes.
-- **A portable copy of one wiki** — storable, addressable by
-  `(wikiId, watermark)`, re-takeable and comparable byte-for-byte. **Portable is
-  not restorable**: it is a copy of the wiki's authoritative bytes, and loading
-  it back is a separate contract (WX-12).
-- **A mirror source for the shell** — a local shell renders a published wiki from
-  the artifact; "unchanged" is *provable* (identical bytes), "changed" is
-  *detectable* (a different `watermark`, or a different `ontology.version`).
-  **The engine is not involved in serving that mirror.**
-- **A drift oracle** — two instances holding the same wiki compare artifacts;
-  a different watermark, or different bytes at the same watermark, is a signal
-  (the second case being a defect worth filing).
+- **A mirror source for the shell (secondary)** — a local shell renders a
+  published wiki from the artifact; "unchanged" is *provable* (identical bytes),
+  "changed" is *detectable* (a different `watermark`, or a different
+  `ontology.version`). **The engine is not involved in serving that mirror**;
+  the import unit is what would upgrade this to an engine-served mirror.
+- **A drift oracle (secondary)** — two instances holding the same wiki compare
+  artifacts; a different watermark, or different bytes at the same watermark, is
+  a signal (the second case being a defect worth filing).
 
 **What it is not.** It is not an import, not a merge, not a write path, not a
-source of truth, and **not a backup you can restore**. An instance that mirrors a
-wiki **must** keep the watermark with the bytes and **must not** answer "is this
-current?" without a fresh export — §3 WX-11 makes that a consumer obligation
-rather than a hope.
+source of truth, and **not — by itself — a restorable backup**. An instance that
+mirrors a wiki **must** keep the watermark with the bytes and **must not**
+answer "is this current?" without a fresh export — §3 WX-11 makes that a
+consumer obligation rather than a hope.
 
 ---
 
@@ -315,14 +359,14 @@ GET /wikis/:id/export?limit=<1..=100>&cursor=<opaque>      (route_bijection() ro
 | **WX-2** | **READ-ONLY, NO SIDE EFFECTS** | An export **writes nothing and moves nothing**: no document's `revision`, `updated_at` or `state`; no `:Change` row; no `journal` sequence; no `epoch()`/`commit_epoch()` advance; no cursor or retention-floor move; no derived-index rebuild or swap; no `state_annotations` write; no community `STALE` flip. **And — F-5 — the route must not revalidate the ontology:** it may not call `ontology_registry()` or `ontology_status()` (both call `revalidate_ontology_if_dirty`, which `swap(false)`s the dirty flag, runs a graph-scan validation and **overwrites** `valid`/`errors`, `store.rs:4225-4243`), so an export cannot clear a pending revalidation or answer a validity question it was not asked. The read opens a connection and issues **plain reads**: it opens **no** transaction (so there is no rollback to make and no lock class to hold — N-2(a)), **no lock is held after the response**, and no lock is held across pages (WX-3). The engine's query-audit log is **not** written: its shape is `{query, filters, mode, resultCount, timestamp, requester}` (§4.3.4) and a bulk export is not a query. **The residual is stated, not hidden:** an export leaves no engine-side trace, so "who exported what" is a **shell-side** audit obligation. | §4.3.4; §4.2.7.2; `SHARDED-RWLOCK-STORE`; **`store.rs:4225-4243`** (the revalidation side effect); durable-store §2.4.2's state rule |
 | **WX-3** | **ONE COMMITTED SNAPSHOT PER PAGE — the mechanism (F-1; N-1/N-2/N-3)** | **The token is committed store state, read on the page's own connection, and it is the same pair the open path restores from:** `watermark W = max( Meta{name:'head'}.seq , max(:Change.seq) )` — the two queries `restore_change_meta` runs at open (`src/relate/store.rs:4602-4625`), with the same `max`, so a **trimmed** `:Change` row can never rewind it. **Why this works and the old token did not:** `write_change_on` writes the `:Change` row **and** `MERGE (m:Meta {name:'head'}) SET m.seq = $seq` **inside the caller's open transaction** (`store.rs:4738-4785`), so the head moves **atomically with the data commit** — there is no window in which committed data exists and the head has not moved, and no window in which the head has moved and the data has not. **The order is token → content → token on one connection:** read `w1`; read the page's content; read `w2`; **report `w1` only if `w1 == w2`**. If they differ a commit landed inside the window: retry, **bounded at 3 attempts**, and then answer **`200` with `retry: true`, `items: []`, `complete: false` and the *same* cursor** (WX-7, S-EX-11) — **never** a 503, because nothing is "not ready" (F-13). **What a concurrent write does:** a commit that **writes a change row** before `w1` is in the page; one that lands after `w2 == w1` is **not**, and the next page's watermark moves so the consumer restarts (WX-11); one that lands **inside** the window triggers the retry. **A write that writes no change row — narrowed (N-1):** an ontology declaration, an instance/annotation assignment, a rule/waiver record or the maintenance pass (F-8) **does not move `W`, and changes no byte the watermark claims** — the `items` and the `counts`. **The store-scoped `ontology` summary is read from registry state and is explicitly OUTSIDE `W`'s claim (INV-EX-9):** a declaration **bumps `ontology.version` and the counts while `watermark` stays put**, and that is correct behaviour, not an exception — so no clause here may say "no served byte changed" of such a write. **The premise, scoped (N-3):** "a commit that changes a byte *the watermark claims* writes a change row" is a property of the **served mutating routes**, **not of the store** — the in-process plain mutators (`src/relate/port.rs`'s inherent methods, `store.rs`'s `change: None` paths) write **no** change row — so the mechanism also assumes **the served surface is the only writer** (one writer per durable store: the single-writer posture). **The per-document read is a plain read (N-2(a)):** the document item's three statements (`get_document`'s head/nodes/edges) run **without a transaction**, and **the sandwich is what excludes the tear** — a document write is a change-rowing *served* mutation, so it cannot land inside a window in which `w1 == w2`. That removes an unverifiable isolation dependency and a per-document lock class in one line: no transaction, no lock, no writer starvation. The **page** is likewise **not** one transaction (a page-wide transaction cannot contain a meaningful committed-state token, which is the Blocker's core). **What this is still not:** not a point-in-time read of the store (§4.6's refusal stands) and not a guarantee that **all** pages share a watermark — pages are separate requests, so the watermark is the consumer's check. | **`store.rs:4602-4625`** (the committed pair, and the trim-proof `max`); **`store.rs:4738-4785`** (`write_change_on`: row **and** head inside the writer's txn); **`store.rs:4830-4831`** (`record_bookmark` is after the commit — the reason `commit_epoch()` is unusable); §1.3; §4.6's refusal; N-1/N-3's scope |
 | **WX-4** | **THE SNAPSHOT TOKEN SET** | the head carries **`format`** (`"provident-graph/1"`), **`format_version`** (`1`), **`wiki_id`** (the field's spelling of §4.1.1's `wikiId`), **`watermark`** (**WX-3's committed change head**, a decimal string), **`limit`**, **`cursor`**, **`complete`**, **`retry`**, **`counts`** and **`ontology`** (WX-5/v). Each item carries its own `revision` (documents) or its fact's `updated_at` (facts). **`watermark` is monotone and restart-stable by construction** (F-1/F-7): it is a **max over persisted state** — the `Meta{name:'head'}` row is written in place, never trimmed, and the row-max term is the trim guard — so a reopen cannot rewind it and a stale cursor cannot be re-accepted after a restart. **The value's space, stated:** it is the adapter's **change sequence** — the same number a `commitToken` and the feed cursor carry, because that is what `write_change_on` writes and what the open path restores — and **not** relate's `relate:<n>` bookmark. The export uses it as a **coherence token only**: it is never a feed position, there is no `resync_required` and no floor check, and the un-trimmed `Meta{head}` term is what makes it trim-proof. **`cursor` is `"<watermark>:<ordinal>"`** — the same `<decimal>:<decimal>` shape as the landed U4/ER-01 resume token, where the second term is the **item ordinal already delivered** (not a page number, §4.3). **No `last_seq` and no `commitToken` is exported** per fact: `FactView` carries **neither** (F-16) — the **stored `:Fact.last_seq`** is not exported, it is a *write precondition*, and a future restore must **regenerate** preconditions rather than import them (`SHOULD-P1`'s two value spaces are the reason it must not travel). **Corrected rationale (F-8):** the watermark is **not** chosen because "the change sequence does not move on a fact write" — fact writes **do** write change rows (`create_fact`/`update_fact`/`delete_fact`); it is chosen because it is **committed state that is monotone and restart-stable**, which `commit_epoch()` is not. **Accepted churn:** any committed change-rowing write (any wiki) moves it, so a live export restarts (`ER-01-WATERMARK-CHURN`). | WX-3's citations; ER-01 §11/§13; `src/facts/mod.rs:77-87` (`FactView` has no `last_seq`); `docs/defects.md` `SHOULD-P1`, **`WATERMARK-COMMENT-DRIFT`** (Appendix D); `src/bin/gnosis_server.rs:1006` (the cursor shape) |
-| **WX-5** | **WHAT A WIKI EXPORT CONTAINS** | **(i) the wiki record** (`{wiki_id, name}`, §4.1.2); **(ii) every document in the wiki**, in the **`result` member of `GET /documents/:id`** (F-9) — `document_id`, `wiki_id`, `revision`, `state`, `graph {nodes, edges}`, `title`, `created_at`, `updated_at`, `tags`, `author`, plus the **C4b `attests_*` binding fields where present** — so a fiat attestation document is exported as an **ordinary document** (its binding rides in the body; there is **no** separate "reference state" item to look for); **(iii) the wiki's facts**, as the **E1 `FactView` verbatim** (F-16) — including the `attestation` block where the fact's coordinate was set by `approveFact`, so a fact's fiat provenance travels with the fact; **(iv) the wiki's size**, `counts {documents, facts}` (the wiki's, not the page's — the E1-4 rule); **(v) the store's registry summary**, `ontology {version, registry_schema_version, counts {node_types, relationship_types, properties, constraints}}` — **counts of custom entries only** (the seven built-ins are never counted, `src/ontology.rs:366-372`), **no errors, no `valid`, no versions log, no built-in definitions, no declared names** (F-5), explicitly **store-scoped metadata**, not a state claim about this wiki's rows (INV-EX-9). **Ontology instances/annotations are NOT in v1** (F-6, D-EX-6). **An empty wiki is not a `404`:** it is a `200` with `items: []` and `complete: true`. | §4.1.1–§4.1.3; §4.3.1–§4.3.2; `src/store/mod.rs:197-240` (`Document`); `src/facts/mod.rs:77-87`; §14.10 clause 8 (the C4b binding); **`src/ontology.rs:419-438`** (camelCase body — the divergence in §4.2); §8 D-EX-5/D-EX-6 |
+| **WX-5** | **WHAT A WIKI EXPORT CONTAINS** | **(i) the wiki record** (`{wiki_id, name}`, §4.1.2); **(ii) every document in the wiki**, in the **`result` member of `GET /documents/:id`** (F-9) — `document_id`, `wiki_id`, `revision`, `state`, `graph {nodes, edges}`, `title`, `created_at`, `updated_at`, `tags`, `author`, plus the **C4b `attests_*` binding fields where present** — so a fiat attestation document is exported as an **ordinary document** (its binding rides in the body; there is **no** separate "reference state" item to look for); **(iii) the wiki's facts**, as the **E1 `FactView` verbatim** (F-16) — including the `attestation` block where the fact's coordinate was set by `approveFact`, so a fact's fiat provenance travels with the fact; **(iv) the wiki's size**, `counts {documents, facts}` (the wiki's, not the page's — the E1-4 rule); **(v) the store's registry summary**, `ontology {version, registry_schema_version, counts {node_types, relationship_types, properties, constraints}}` — **counts of custom entries only** (the seven built-ins are never counted, `src/ontology.rs:366-372`), **no errors, no `valid`, no versions log, no built-in definitions, no declared names** (F-5), explicitly **store-scoped metadata**, not a state claim about this wiki's rows (INV-EX-9). **The item stream is OPEN by `kind`:** a consumer **must ignore** an item whose `kind` it does not recognise — it must not refuse the page, drop the rest of it or fail the artifact — because that is what makes a later **additive** item family (e.g. §8.3's `instance`) non-breaking (**T-EX-18**). **Ontology instances/annotations are NOT in v1** (F-6, D-EX-6). **An empty wiki is not a `404`:** it is a `200` with `items: []` and `complete: true`. | §4.1.1–§4.1.3; §4.3.1–§4.3.2; `src/store/mod.rs:197-240` (`Document`); `src/facts/mod.rs:77-87`; §14.10 clause 8 (the C4b binding); **`src/ontology.rs:419-438`** (camelCase body — the divergence in §4.2); §8 D-EX-5/D-EX-6 |
 | **WX-6** | **WHAT IT DELIBERATELY DOES NOT CONTAIN** | **excluded, each with its reason:** **ontology instances/annotations** — v1 out (F-6): the only accessor is **type-scoped, document-filtered and wiki-blind** (`list_ontology_instances(type_name, page, page_size, document_id?, node_id?)`, `store.rs:3752-3759`), so a per-wiki projection needs a **new accessor, a wiki join, a pinned order and a count** that do not exist; **the registry body** — definitions, built-ins, `valid`, `errors` and the `versions` log are **out** (F-5): it is a **cross-wiki** artifact and a revalidating read, and only the four counts + `version` + `registry_schema_version` survive; **rules and waivers** — consumer-authored `should` policy records (§4.9), not graph content, and a mirror must not silently inherit another instance's policy (D-EX-7); **the query-audit log**, **the change feed**, **cursors, the retention floor** — instance-local; **every derived artifact** — vector/lexical indexes, fusion scores, the incomplete view, a community's derived state (§4.2.7.2, and not portable); **the durable store's on-disk artifacts** — checkpoint, WAL/journal files, format headers, epochs (§2.5); **document history** — the current revision only (N-EX-8); **secrets and host state** — the boot token, provider configuration, file paths, environment; **`last_seq`/`commitToken`** per fact (WX-4). **The registry's scope is a finding, not a preference:** `declare_ontology_type`/`_property`/`_constraint` are keyed by `(entity, type, …)` with **no wiki term** (`store.rs:1372/1467/1680/1969`), so there is **no "this wiki's ontology"** — a per-wiki subset would have to be invented, and inventing it is how a second source of truth starts. | §4.2.7.2; §4.9; §2.5; `store.rs:3752` (the instance accessor's signature); `store.rs:1372` (`ontology_registry` is store-wide and revalidating); §8 D-EX-5/D-EX-6/D-EX-7 |
 | **WX-7** | **THE PAGE, THE CURSOR AND THE OVER-CAP OUTCOME** | `limit` is **1..=100, default 50** — **an unparseable, a zero and an over-100 `limit` are all the same `400 validation_error` naming the parameter and the bound**, which is the **record family's own practice** (`parse_should_list_window`, `src/bin/gnosis_server.rs:1745-1753`; F-17), not a new rule. `cursor` is absent (start at ordinal 0) or `"<watermark>:<ordinal>"`; a **malformed** cursor (`"abc"`, `"1:"`, `":2"`, `"1:2:3"`, negative) is **`400 validation_error`**; a cursor whose watermark **differs** from the freshly-read one **restarts at ordinal 0** with the current watermark (the landed `effective_page` rule, `:1042`), and the consumer **must** treat that as "discard what you have" (WX-11). **The `400` is a deliberate divergence from §4.6 case (iii)** and is recorded as such in **WX-13**. **The `retry` outcome (F-13):** when WX-3's window keeps moving, the answer is **`200`, `retry: true`, `items: []`, `complete: false`, and the cursor the request carried** — the consumer **must not** treat it as progress, and the route never answers 503 for it. **Boundedness (F-2):** a page carries **at most `limit` items** and **there is no byte bound** — the engine has none (**P-1**), and this route inherits that gap (**R-EX-10**, N-EX-11) rather than borrowing a *request* cap (`MAX_BATCH_BODY_BYTES` is a request bound, `src/wire/batch.rs:93`) for a response. The reader materialises **one document at a time**; `complete` is `true` **iff** this page contains the last item of the walk; an ordinal at/past the end is a `200` with `items: []` and `complete: true` (the family's past-the-end rule), never a 404/416. | `parse_should_list_window` (`:1745-1753`); `:1042` (`effective_page`); §14.11 clause 1 (page bounds, past-the-end); **`docs/defects.md:174` (`P-1`)**; **WX-13**; §6 INV-EX-4 |
 | **WX-8** | **THE ORDER AND THE DETERMINISM** | Items are ordered **documents** (`document_id` ascending, the store's string order), then **facts** (`fact_key` ascending) — the same order the family's own reads use (`ORDER BY doc, id`). **Nothing time-varying is in the body:** no `exportedAt`, no request id, no random salt, no `HashMap` iteration order, no clock read. Therefore two exports of an **unchanged wiki** are byte-identical — head, `watermark`, `cursor`, `counts`, `ontology` and items — **provided the registry is unchanged too** (G5/F-7): a declaration changes `ontology.version`/`counts`, and that **must** change the bytes, because it is a change to the store's vocabulary. **`watermark` is part of that identity**, so "same bytes" is a claim about **one** wiki at **one** committed head, which is the only claim worth making. | ER-01 §13's stable ordering; `list_wiki_nodes`'s `ORDER BY doc, id`; §2.1 G5; §6 INV-EX-3 |
 | **WX-9** | **NO NEW ERROR CODE — ARGUED, AND TOTAL (F-14)** | The §11 table **stays 24 rows** and `StoreError` **24 variants**. The set is **complete for this route** and each member is an existing row: **`400 validation_error`** — the `limit` and the malformed-cursor shapes (`ValidationError` is exactly a request-shape failure); **`404 wiki_not_found`** (FS-2); **`502 engine_error`** (FS-9) — a stored row that cannot be decoded into a `Document`/`FactView`; **`503 persistence_unavailable`** (the fold's row) — the fenced handle, i.e. a relate `Storage` error surfaced through `store_error`'s one mapping (`port.rs:1545-1550`), **nothing landed**; **`401 unauthenticated`** — **transport**, §14.5's closed outcome, **never** a §11 row; and **`200 retry: true`** for WX-3's moving window (F-13), which is **not** an error at all. **`engine_unavailable` (FS-8) is deliberately absent:** the route **never gates on READY**, so "not ready" cannot arise — that is precisely why revision 1's 503 was the wrong class. **Specifically refused:** no `stale_revision` (§4.6 + `RESERVED-ERRVARIANTS-DISCIPLINE`); no `export_too_large` (there is no unservable request — the bound is item-count and one item always fits, WX-7); no `export_incomplete` (incompleteness is normal traffic, carried by `complete`); no `resync_required` (**the export is not the feed**); no `not_found`/`fact_not_found` (the route addresses a wiki, never a document or a fact). **The reverse lookup and the enumerators are untouched**, so `code_table()`, `from_wire`, `server_status`, the golden vectors and every hand-maintained variant list stay green. | §11 (the 24 rows), §5 (the map's closure rule); durable-store §2.14; §14.5; `port.rs:1545-1550` (`store_error`'s mapping); er-01 §3.6 |
 | **WX-10** | **THE TRANSPORT BOUNDARY AND THE REFUSAL NESTING** | A **plain-JSON** read: `Content-Type: application/json` exactly, **no F2 envelope**, and **every** refusal is the **top-level** `{code, message}` shape (the paged-read convention: `GET /changes`, `GET /wikis/:id/nodes`, the fact reads) — the envelope's `payload.error` nesting belongs to the write families and is **not** used here. The route requires the boot's Bearer token like every non-exempt row (only `GET /engine/status` is exempt); a token-less request is the closed **`401 unauthenticated`**, not a §11 row and not a policy decision. **No consumer may parse a `message`** (its wording is unpinned, the `WCS` M-6 precedent). | §14.5; §14.11 clause 7; P1a's NEW-2 transport posture |
-| **WX-11** | **CONSUMER OBLIGATIONS** | a consumer **may** rely on: (a) **every document item's `document` being exactly the `result` member of `GET /documents/:id`** (F-9), so an existing document decoder works unchanged once it is pointed at the member; (b) **all pages of one artifact sharing one `watermark`** *if it checks it* — and the obligation is the check: **a page whose `watermark` differs from the first page's means "discard and restart", not "append"**; (c) the concatenation of all pages from a cold start containing **each item exactly once** (INV-EX-5); (d) `counts` describing **the wiki**, not the page (the E1-4 rule), computed in the same window. A consumer **must not**: treat the artifact as a source of truth or reconcile *engine-ward* from it (INV-EX-7); assume a document's `state`/reference `state` is a *fresh* derivation on its own store (it is the **exporter's** derivation at that watermark); read `ontology` as wiki-scoped or as a claim about this wiki's rows (WX-5/v, INV-EX-9); assume `last_seq`/`commitToken` is anywhere in the body (WX-4); **treat `retry: true` as progress** (WX-7); parse a `message`. **Retention:** an export is **not** a retention guarantee — the engine may trim its journal (§2.15) and may delete documents between two exports; a consumer that needs a copy **keeps its copy**. | ER-01 §13 (E1-4); §2.15; WX-4/WX-5/WX-7; §6 INV-EX-5/INV-EX-7/INV-EX-9 |
-| **WX-12** | **WHAT THIS UNIT DOES NOT DO — RESTORE IS NOT IN IT** | **An export is not an import, and this unit adds no restore path.** Importing a single wiki needs **its own contract**, and **nine** reasons are named so nobody assumes one: **(a) id allocation** — the receiver's `documentId`/`wikiId` come from the store's monotonic counter (`ID-SCHEME-RECONCILE-MONOTONIC`), so a restored document either keeps a foreign id (colliding with the receiver's `next_id` after a reopen, §2.7) or is re-allocated, which breaks every citation **and every `attests_replaced_document`** that names it; **(b) revision and precondition semantics** — a restored document lands at what `revision`, and what does a caller's `base_revision` mean across the restore (§4.1.4, §2.6)? **(c) fact-key and annotation collisions** — `(wikiId, factKey)` is unique per wiki (§4.3.1) and the annotation label is entity-scoped (`Ont_<entity>_<type>`); **(d) constraint validation** — the receiver's native constraints and `INIT_CONSTRAINTS` (7) must hold over the imported rows; **(e) the store-global registry** — an imported wiki's types may not exist on the receiver, and declaring them mutates **other wikis'** vocabulary (WX-6); **(f) feed and token meaning** — would an import write `:Change` rows (with which `seq`?), and what does a `commitToken` mean across a restore (§2.13)? **(g) document state (F-15)** — `publish`/`archive` are **transitions with preconditions** (§4.1.1: `DRAFT→PUBLISHED→ARCHIVED`, `ARCHIVED` terminal, `Unpublished` only from `PUBLISHED`), so an artifact that records `state` does not record **how** the document got there, and a restore must decide what a `PUBLISHED` or `ARCHIVED` import *is* (a transition? an initial state? a refused import?); **(h) the fiat attestation's event chain (F-15)** — an attestation document and the fact's re-pointed coordinate are exported, but the **approval event** (which op, which caller, which prior coordinate, in which order relative to other ops) is not a record in the artifact, and the `attests_replaced_*` ids name documents that may be re-allocated on the receiver — so the audit trail can be **structurally preserved and factually wrong**; **(i) cross-wiki citations dangle by design (F-15)** — a fact's citation into another wiki is exported **marked** (WX-5/INV-EX-6), not followed, so a restored wiki points at documents that do not exist on the receiver, and the receiver's `UnresolvedReference` gate (§4.4.3) would refuse the publish that the source instance answered `200` for. **Whole-store restore from the durable checkpoint remains the restore path** (§2.5: `open` = recover-or-refuse, the only recovery path). **This is recorded as a future decision, not designed here** (D-EX-7's second half). | §4.1.1/§4.1.4, §2.5–§2.7, §2.13, §2.15; §4.3.1, §4.4.3; `decisions.md` `ID-SCHEME-RECONCILE-MONOTONIC`; §4.2.7.2; §14.10 clause 8 (the attestation) |
+| **WX-11** | **CONSUMER OBLIGATIONS** | a consumer **may** rely on: (a) **every document item's `document` being exactly the `result` member of `GET /documents/:id`** (F-9), so an existing document decoder works unchanged once it is pointed at the member; (b) **all pages of one artifact sharing one `watermark`** *if it checks it* — and the obligation is the check: **a page whose `watermark` differs from the first page's means "discard and restart", not "append"**; (c) the concatenation of all pages from a cold start containing **each item exactly once** (INV-EX-5); (d) `counts` describing **the wiki**, not the page (the E1-4 rule), computed in the same window; (e) the item stream being **open by `kind`** — **a consumer must ignore an item whose `kind` it does not recognise**, never refuse the page or fail the artifact on it (WX-5, **T-EX-18**; this is the rule that lets §8.3's additions stay additive). A consumer **must not**: treat the artifact as a source of truth or reconcile *engine-ward* from it (INV-EX-7); assume a document's `state`/reference `state` is a *fresh* derivation on its own store (it is the **exporter's** derivation at that watermark); read `ontology` as wiki-scoped or as a claim about this wiki's rows (WX-5/v, INV-EX-9); assume `last_seq`/`commitToken` is anywhere in the body (WX-4); **treat `retry: true` as progress** (WX-7); parse a `message`. **Retention:** an export is **not** a retention guarantee — the engine may trim its journal (§2.15) and may delete documents between two exports; a consumer that needs a copy **keeps its copy**. | ER-01 §13 (E1-4); §2.15; WX-4/WX-5/WX-7; §6 INV-EX-5/INV-EX-7/INV-EX-9 |
+| **WX-12** | **WHAT THIS UNIT DOES NOT DO — RESTORE IS NOT IN IT** | **An export is not an import, and this unit adds no restore path.** Importing a single wiki needs **its own contract**, and **nine** reasons are named so nobody assumes one: **(a) id allocation** — the receiver's `documentId`/`wikiId` come from the store's monotonic counter (`ID-SCHEME-RECONCILE-MONOTONIC`), so a restored document either keeps a foreign id (colliding with the receiver's `next_id` after a reopen, §2.7) or is re-allocated, which breaks every citation **and every `attests_replaced_document`** that names it; **(b) revision and precondition semantics** — a restored document lands at what `revision`, and what does a caller's `base_revision` mean across the restore (§4.1.4, §2.6)? **(c) fact-key and annotation collisions** — `(wikiId, factKey)` is unique per wiki (§4.3.1) and the annotation label is entity-scoped (`Ont_<entity>_<type>`); **(d) constraint validation** — the receiver's native constraints and `INIT_CONSTRAINTS` (7) must hold over the imported rows; **(e) the store-global registry** — an imported wiki's types may not exist on the receiver, and declaring them mutates **other wikis'** vocabulary (WX-6); **(f) feed and token meaning** — would an import write `:Change` rows (with which `seq`?), and what does a `commitToken` mean across a restore (§2.13)? **(g) document state (F-15)** — `publish`/`archive` are **transitions with preconditions** (§4.1.1: `DRAFT→PUBLISHED→ARCHIVED`, `ARCHIVED` terminal, `Unpublished` only from `PUBLISHED`), so an artifact that records `state` does not record **how** the document got there, and a restore must decide what a `PUBLISHED` or `ARCHIVED` import *is* (a transition? an initial state? a refused import?); **(h) the fiat attestation's event chain (F-15)** — an attestation document and the fact's re-pointed coordinate are exported, but the **approval event** (which op, which caller, which prior coordinate, in which order relative to other ops) is not a record in the artifact, and the `attests_replaced_*` ids name documents that may be re-allocated on the receiver — so the audit trail can be **structurally preserved and factually wrong**; **(i) cross-wiki citations dangle by design (F-15)** — a fact's citation into another wiki is exported **marked** (WX-5/INV-EX-6), not followed, so a restored wiki points at documents that do not exist on the receiver, and the receiver's `UnresolvedReference` gate (§4.4.3) would refuse the publish that the source instance answered `200` for. **Whole-store restore from the durable checkpoint remains the restore path** (§2.5: `open` = recover-or-refuse, the only recovery path). **This is not designed here and it is not optional:** under the user's 2026-12-22 ruling the **primary consumer is backup**, so **import is the required follow-up unit** (D-EX-7) — these nine reasons are its scope, and it will need its own gate, its own clauses and its own census (D-EX-1's contract does not shrink it). | §4.1.1/§4.1.4, §2.5–§2.7, §2.13, §2.15; §4.3.1, §4.4.3; `decisions.md` `ID-SCHEME-RECONCILE-MONOTONIC`; §4.2.7.2; §14.10 clause 8 (the attestation) |
 | **WX-13** | **THE DIVERGENCE RECORD — §4.6 case (iii) is amended for this route (F-4)** | **The rule being diverged from:** §4.6 case (iii) and its landed implementation (`effective_page`, `src/bin/gnosis_server.rs:1042-1070`) treat an **uninterpretable** cursor as *"start at the first page"* — a silent restart, which is right for a **list** whose pages stand alone. **The divergence:** on this route a **malformed** cursor is **`400 validation_error`** (WX-7), and **only** a cursor whose *watermark differs* restarts. **Why:** an export's pages are **concatenated into one artifact**, and its cursor position is an **item ordinal**, not a page number — so a silent restart on a *garbage* cursor would re-serve items the consumer has already appended, i.e. **duplicate content in a backup path**, which is a data-integrity defect rather than a convenience. The two cases are therefore **split by cause**: *uninterpretable* is a caller error and refused; *stale watermark* is normal traffic and restarts (as landed). **The amendment is scoped to this route only** — `GET /changes`, `GET /wikis/:id/nodes`, `/edges`, `/facts` and `/incomplete` keep case (iii) unchanged — and it is **citable by this clause id**, so a later unit either keeps it or re-opens it deliberately. **Asserted by T-EX-5(ii)**, which pins both sides: the `400` here, and the restart behaviour on the sibling pager. | §4.6 case (iii); `src/bin/gnosis_server.rs:1042-1070`; WX-7; T-EX-5; S-EX-9 |
 
 ---
@@ -385,6 +429,17 @@ revalidation with it.
 **`counts` has exactly two members** — `documents`, `facts` — and **no
 `instances`** (F-6: instances are out of v1, so there is nothing to count and
 nothing to promise).
+
+**The item stream is open by `kind` (a close-out requirement, 2026-12-22).**
+`items[i].kind` is a **discriminator, not a closed set**: a consumer **must
+ignore** an item whose `kind` it does not recognise — it must not refuse the
+page, skip the rest of the page, or fail the artifact — and a producer that adds
+a kind later is therefore **additive**. This is the single rule that lets
+§8.3's speculative families (`instance`, and any future one) ship without a
+breaking change, and it is why the four speculative items are priced as
+*additive* rather than as **D-EX-1's** and **D-EX-2's** rejected alternatives
+(which would have changed the artifact's shape itself). **T-EX-18** asserts it
+with an injected unknown kind.
 
 ### 4.3 Paging, the cursor, and the over-cap outcome
 
@@ -644,17 +699,23 @@ recommendations changed where the review showed the old price was wrong. The
 items settled here are listed in §8.2 so the owner can see what is *not* being
 asked.
 
-### 8.1 The seven
+### 8.1 The seven — **RULED 2026-12-22** (decisions, not recommendations)
 
-| # | question | recommendation | the alternative, priced |
+**Gate 1 closed with these rulings.** They are **in force**; §3–§6 are the
+contract built on them. Two alternatives are **rejected** (a rejection is not
+reversible without a new gate-1 review, because it changes the artifact's
+shape); four are recorded as **future speculative features** (§8.3) because they
+are **additive** to this contract.
+
+| # | question | **RULED (2026-12-22)** | the alternative, and its disposition |
 | --- | --- | --- | --- |
-| **D-EX-1** | **The format and the per-document payload.** | **The `result` member of `GET /documents/:id`, byte-identical, labelled `format: "provident-graph/1"`, `format_version: 1`** (F-9's wording). No second serialisation, existing decoders work, and §4.4's upstream gap is named rather than invented around. | **Author a new canonical export serialisation** (a flat node/edge list, sorted keys, its own version). Price: a second representation of the same graph — a §4.2.7.2 problem in spirit, a permanent dual-format burden, a canonicaliser + golden vectors (the WCS-9 cost), and a consumer that must support both. |
-| **D-EX-2** | **Paged or single response.** | **Paged** (G6). | **Single response**: refused (A-EX-1) — it materialises the wiki and has no bound. There is no third option that is not a stream. |
-| **D-EX-3** | **Streamed or paged.** | **Paged JSON** with an item-ordinal resume cursor (WX-7). | **SSE stream** (A-EX-2): parked; a new frame family + reconnect/backpressure semantics; a bigger unit. If the owner prefers it, WX-7's cursor disappears and the watermark moves into a `start` frame — a **different** unit, not a flag. |
-| **D-EX-4** | **Facts: inline in the export, or a per-wiki route of their own?** | **Inline**, in the same cursor space (WX-5(iii)), carrying the E1 `FactView` verbatim (F-16: it has no `last_seq`). A wiki's facts are part of the wiki; one artifact missing them is not a copy. | **Their own route** (a second row, or reuse `GET /wikis/:id/facts` with a `cursor`): a **second artifact** to keep in step, a second cursor, and no single watermark over the pair — so "one wiki, one artifact, one state" (G1) is lost. **Omitted**: the catalog cannot be rebuilt and the copy is incomplete. |
-| **D-EX-5** | **The store-level ontology summary — *what* travels (F-5, repriced).** | **`version` + `registry_schema_version` + the four custom counts, and nothing else** — no definitions, no built-ins, no `valid`, no `errors`, no versions log, no declared names (WX-5/v, INV-EX-9). It is honest, tiny, discloses only the store's vocabulary **sizes**, and needs **no** revalidating read. **Cost:** a non-revalidating accessor is unit work, and the summary is explicitly **not** wiki-scoped (a consumer must not read it as "this wiki's types"). | **The whole `OntologyBody`** (revision 1's shape): it is a **cross-wiki disclosure** — every declared type, every built-in, the migration log and the validation errors of **other** wikis — inside an artifact that leaves the instance, **and** it calls `ontology_registry()`, which **clears the dirty flag and rewrites validity** (F-5). Refused. **A pointer only** (`registry_schema_version`): the artifact stops being self-describing and the consumer needs a second read against a different moment — but it is *no longer* claimed to break INV-EX-2 (F-5: a count is not a state claim). Cheap, second-best. |
-| **D-EX-6** | **Ontology instances (annotations) (F-6, repriced).** | **OUT of v1.** The only accessor is type-scoped, document-filtered and **wiki-blind** (`list_ontology_instances(type_name, page, page_size, document_id?, node_id?)`, `store.rs:3752-3759`), with no per-wiki count — so "in" is not a record read but **new work**: an accessor with a wiki term, a wiki→document join, a pinned order, a count, and a page-cost number. **Recommended: out**, leaving a **stated rendering gap** (a mirrored wiki renders without instance properties) that the **catalog** can close later with its own read if a consumer needs it. | **In**: the four pieces of new work above, plus a `counts.instances` promise, in **this** unit — which would double its wire surface for a consumer story (the shell renderer) that does not exist yet. The price is not the join; it is that the export would then carry a family whose ordering, paging and count are all new contracts. |
-| **D-EX-7** | **What the artifact is *for* — and therefore whether restore is sequenced (F-3) — plus rules/waivers.** | **(a) The consumer story: export-only, shell-rendered mirror** — the catalog is served outright, "backup" is a **portable copy** (restore stays the checkpoint's), and the mirror is rendered by the **shell**, with the engine uninvolved. **(b) Rules/waivers: OUT** (WX-6) — `should` policy records, not graph content, and a mirror must not inherit another instance's authority (§4.9). **(c) Restore is its own future decision** — recorded now, designed later, never implied. | **(a) An engine-served local pull**: then **import must be sequenced first** — id allocation, revisions, collisions, constraints, state transitions, the attestation chain and the store-global registry (WX-12's nine reasons) become a **prerequisite unit**, and this proposal's second consumer story waits on it. **(b) Rules/waivers in**: the artifact becomes policy as well as content, and a mirror applying it would enforce another instance's rules. Nothing in the census moves either way (a record read is a read). |
+| **D-EX-1** | **The format and the per-document payload.** | **DECIDED as recommended: the `result` member of `GET /documents/:id`, byte-identical, labelled `format: "provident-graph/1"`, `format_version: 1`** (F-9's wording). No second serialisation, existing decoders work, and §4.4's upstream gap is named rather than invented around. | **A new canonical export serialisation** (a flat node/edge list, sorted keys, its own version): **REJECTED — not reversible.** It is a second representation of the same graph (§4.2.7.2 in spirit), a permanent dual-format burden, a canonicaliser + golden vectors (the WCS-9 cost), and every consumer would have to support both. Re-opening it is a new gate-1 review, not an additive feature. |
+| **D-EX-2** | **Paged or single response.** | **DECIDED as recommended: paged** (G6). | **A single response**: **REJECTED — not reversible.** It materialises the whole wiki, has no bound at all (and the byte gap is P-1's, R-EX-10), and would make a large wiki unservable. |
+| **D-EX-3** | **Streamed or paged.** | **DECIDED as recommended: paged JSON** with the item-ordinal resume cursor (WX-7). | **An SSE stream** (A-EX-2): **future speculative feature** (§8.3) — additive, because it adds a transport for the *same* items. |
+| **D-EX-4** | **Facts: inline, or a per-wiki route of their own?** | **DECIDED as recommended: inline**, in the same cursor space (WX-5(iii)), carrying the E1 `FactView` verbatim (F-16: it has no `last_seq`). A wiki's facts are part of the wiki; one artifact missing them is not a copy. | **A separate facts route**: **future speculative feature** (§8.3) — additive, because it adds a *read*, not a different artifact. |
+| **D-EX-5** | **The store-level ontology summary — what travels (F-5).** | **DECIDED as recommended: `version` + `registry_schema_version` + the four custom counts, and nothing else** — no definitions, no built-ins, no `valid`, no `errors`, no versions log, no declared names (WX-5/v, INV-EX-9). Honest, tiny, no cross-wiki disclosure of names, and it needs **no** revalidating read. **Cost accepted:** a non-revalidating accessor is unit work, and the summary is explicitly **not** wiki-scoped. | **The whole `OntologyBody`** (revision 1's shape): **future speculative feature** (§8.3) — additive *only because* the summary is not token-covered (N-1) and the registry has a version: a later unit could add the body beside the counts without changing the existing keys. **The pointer-only variant** (registry format alone) is **not taken**: the ruled summary already carries `registry_schema_version`, and dropping the counts would weaken the artifact for nothing. |
+| **D-EX-6** | **Ontology instances (annotations) (F-6).** | **DECIDED as recommended: OUT of v1.** The only accessor is type-scoped, document-filtered and **wiki-blind** (`list_ontology_instances(type_name, page, page_size, document_id?, node_id?)`, `store.rs:3752-3759`), with no per-wiki count — so "in" is **new work** (accessor with a wiki term, wiki→document join, pinned order, count, page-cost number), and it buys a consumer story (the shell renderer) that does not exist yet. **The stated gap:** a mirrored wiki renders **without** instance properties, and the catalog can close that later with its own read. | **Instances in**: **future speculative feature** (§8.3) — additive *because* WX-5's item stream is **open by `kind`** (a consumer must ignore an unknown kind), so an `instance` item can land as a new kind with no breaking change to the two existing ones. |
+| **D-EX-7** | **What the artifact is *for* — and therefore whether import is sequenced — plus rules/waivers.** | **DECIDED — and the ruling CORRECTS this document's recommendation: the primary consumer is BACKUP.** A backup whose artifact cannot be restored is **only half a backup**, so **import is the required follow-up unit** for the backup story — **not** a speculative feature, **not** "optionally later". The catalog rebuild, the shell-rendered mirror and pull-to-live remain **valid secondary consumers**, but backup is first and **import completes it** (§10). **(b) Rules/waivers: OUT** (WX-6) — `should` policy records, not graph content, and a mirror must not inherit another instance's authority (§4.9). **(c) Until import lands the artifact is a _portable copy_** — whole-store restore from the durable checkpoint remains the **only** restore path (§2.5). | **Revision 1–2's own framing** — "export-only, with import sequenced only if the owner wants an engine-served pull" — is **superseded by the ruling**: it treated the backup story as complete without import, which is exactly the half-backup the ruling refuses. **Rules/waivers in** is **not** offered and not parked: it is a policy-artifact decision that would need its own gate. |
 
 ### 8.2 Settled here, not offered to the user (so the list above is not padded)
 
@@ -668,10 +729,32 @@ asked.
 | **S-EX-6** | **Determinism: nothing time-varying in the body, scoped to an unchanged wiki *and* registry** | G5/INV-EX-3/F-7. A timestamp or a nonce would make the artifact uncomparable; hiding a registry change would make two stores' artifacts identical. |
 | **S-EX-7** | **No `last_seq`/`commitToken` per fact; no `exportedAt`; no hash field** | WX-4 (`SHOULD-P1`'s value-space hazard; and `FactView` has no such field — F-16); a hash/manifest is a canonicaliser decision (N-EX-9). |
 | **S-EX-8** | **Restore is out of scope** | WX-12/N-EX-1 (nine reasons). |
-| **S-EX-9** | **A stale *watermark* restarts at ordinal 0 (the landed `effective_page` rule); a *malformed* cursor is `400`** | F-4/F-13: the two cases are split by cause (WX-13 records the divergence from §4.6 case (iii)) — a silent restart on garbage would duplicate items in a backup path. **The owner may overrule the `400` at the gate**; it costs one clause and no code. |
+| **S-EX-9** | **A stale *watermark* restarts at ordinal 0 (the landed `effective_page` rule); a *malformed* cursor is `400`** | F-4/F-13: the two cases are split by cause (WX-13 records the divergence from §4.6 case (iii)) — a silent restart on garbage would duplicate items in a backup path. **In force, and no longer overrulable at will:** gate 1 closed on 2026-12-22 **without** overruling it, so the split is **contract** and re-opening it is a new gate-1 review of **WX-13** (one clause, no code). |
 | **S-EX-10** | **The item-count bound is the only bound; the byte gap is `P-1`'s** (F-2(ii)) | a borrowed **request** cap cannot bound a **response**, and inventing a per-document cap here would be a write-side contract hidden inside a read unit (N-EX-11, R-EX-10). The follow-up (F-2(i)) is named in §10. |
 | **S-EX-11** | **The retry outcome is `200` + `retry: true` + the same cursor** (F-13) | `503 engine_unavailable` is FS-8 "not ready", which is **false** here: the engine is ready and serving; the *store moved*. A read that answers 503 teaches the consumer to retry with backoff against a healthy server, and a read that answers 200 with an explicit flag tells the truth in the shape the family can already parse. No new code. |
 | **S-EX-12** | **The ontology summary is metadata and must not revalidate** (F-5) | INV-EX-9; a validity answer the caller did not ask for is a side effect (WX-2), and a validity answer computed mid-export is a claim about *other* wikis' rows. |
+
+### 8.3 Future speculative features (the reversible alternatives)
+
+**Recorded as speculative, not as open decisions.** Each is **additive to this
+contract**: it would add a member, a read or a transport for the same wiki
+content, and **none of them changes an existing key, item kind or clause**. None
+is scoped, priced or promised here — each needs its own proposal and its own
+go-ahead, and the first two (D-EX-5's body, D-EX-6's instances) would land
+**after** import, if at all.
+
+| # | feature | what would be added | why it is additive (and therefore reversible) |
+| --- | --- | --- | --- |
+| **SP-EX-1** | **An SSE export stream** (D-EX-3's alternative, A-EX-2) | a `text/event-stream` transport for the **same** items — a frame family (`document`/`fact`/`done`/`error`), its codec and the shell's client switch; **a new route**, or a media-type variant of this one, is that unit's call | the **content** is unchanged: the same ordered items, the same watermark and the same provenance. Nothing in this contract's body or keys moves; a consumer that speaks the paged form keeps working. |
+| **SP-EX-2** | **A separate per-wiki facts route** (D-EX-4's alternative) | one more **read** — `GET /wikis/:id/facts` with the export's cursor shape, or a dedicated row — serving the facts the export already carries | it adds a **read**, not a different artifact: the export stays the one-artifact path, and a consumer that wants facts alone gets a second way to ask. No key, kind or clause of this contract changes. |
+| **SP-EX-3** | **The full `OntologyBody` alongside the summary** (D-EX-5's alternative) | the definitions, built-ins, validity, errors and version log as an **additional** member (e.g. `ontology.body`) — **and** a non-revalidating way to serve it (F-5's constraint survives any such unit) | it **adds a member** beside the ruled four fields and changes none of them; the summary is explicitly outside the watermark's claim (N-1), so nothing about `W` or the artifact's identity moves. **It would be a cross-wiki disclosure decision of its own** — that is why it is speculative and not parked. |
+| **SP-EX-4** | **Instances in the item stream** (D-EX-6's alternative) | a new item kind (`{"kind": "instance", …}`) plus the accessor work D-EX-6 priced (wiki term, join, order, count, page cost) | **the open-`kind` requirement makes it additive by construction** (WX-5/WX-11(e), T-EX-18): an existing consumer **ignores** the unknown kind and still decodes every document and fact. This is the one speculative item whose *shape* is already legal today. |
+
+**What is *not* in this list, and why:** D-EX-1's new-DTO and D-EX-2's
+single-response alternatives are **rejected**, not speculative, because either
+one would change the artifact's **shape** — every consumer's decoder, the
+identity claim (F-9) and the paging model — so it is a **new gate-1 review**,
+not an additive feature.
 
 ---
 
@@ -702,6 +785,7 @@ below, derived from §3–§6 **alone** — a TestWriter must not read §7's rat
 | **T-EX-15** | **the token moves iff a byte *it claims* changed** (**NEW**, F-1/F-12, R-EX-1; honest form per **N-1**) | for **each** mutating route whose output the watermark claims (`createDocument`, `updateDocument`, `deleteDocument`, `publish`/`unpublish`/`archive`, `createFact`, `updateFact`, `deleteFact`): commit it, then export, and assert `watermark` **strictly increased**; **and a delete during an export** lands either wholly in or wholly out of a page (no half-document, no stale item) *and* moves the token; **and the honest complement** — an **ontology declaration** changes the `ontology` block (`version`/counts) **while `watermark` stays exactly where it was**, and an instance/annotation assignment or a rule/waiver record likewise moves no watermark. The cell asserts **both** directions, so a route that starts writing a change row where it did not, or a declaration that starts moving the token, reddens it |
 | **T-EX-16** | **the ontology summary is store-scoped** (**NEW**, F-5/F-6/F-12) | two wikis in one store export **identical** `ontology` blocks (version, registry format, the four counts) — proving the summary is store-level and not per-wiki; the counts equal the store's **custom** entries only (the seven built-ins are not counted, `src/ontology.rs:366-372`); **no declared name, no `valid`, no `errors`, no version-log entry** appears anywhere in the body; and the export path contains **no** call to `ontology_registry`/`ontology_status` |
 | **T-EX-17** | **the watermark across a restart** (**NEW**, F-1/F-7/F-12) | export a page; **reopen** the store; export again with the old cursor — the watermark is **≥** the pre-restart value (never rewound), so the cursor is either still valid or restarts; and a **trimmed** journal (a retention `n` smaller than the change count) does not rewind it either (the `Meta{head}` term) |
+| **T-EX-18** | **the item stream is open by `kind`** (**NEW**, the close-out requirement; WX-5/WX-11(e)) | an export whose page carries an item with an **unknown `kind`** (a fault-injected item, since no produced kind is unknown today) is **skipped by the consumer** and the rest of the page still decodes: the cell asserts (i) the response itself is untouched (the server produces only known kinds, so this is a **consumer-side** cell over a hand-built body), (ii) a decoder that knows only `document`/`fact` yields both and ignores the third, and (iii) nothing in the contract makes the unknown kind an **error** — so §8.3's `instance` family can land without a breaking change |
 
 ### 9.2 The property layer (five rows; the shape `PBT-GATE-MANDATORY` wants)
 
@@ -745,139 +829,165 @@ and the audit follows it.
 
 ## 10. Gate state
 
-- **Gate 1: OPEN.** §8's **seven** decisions are with the owner. Until they are
-  ruled, §3's clauses are **proposed**, and **no code is authorized** — not the
-  store read, not the route, not the tests.
-- **Revision 2 is the gate-1 input.** The independent review's **1 Blocker / 5
-  High / 9 Medium / 3 Low** are applied in full (the table at the head); **no
-  finding is left as a condition**, and the three findings that required a
-  *decision* rather than an edit (F-3, F-4, F-6) carry the supervisor's ruling
-  and, where they remain the owner's (F-3, F-6's price), a repriced decision
-  (§8.1).
-- **What this branch lands:** this review; one `docs/decisions.md` row marked
-  **PENDING GATE-1** (Appendix A); one `docs/pending.md` row (Appendix B); and
-  **one `docs/defects.md` row** (Appendix D — the stale watermark comment,
-  required by **F-8**). **Nothing else.** No route, no wire code, no
-  `StoreError` variant, no `/changes` kind, no `src/` byte, no test, no
-  `engine-wire-contract.md` edit.
-- **What approval would authorize:** §3's contract, and **only then** a code
-  unit (whose go-ahead is a separate act, per the house rule that approving a
-  contract is not authorizing a unit).
-- **What the unit then owes:** the route row + the handler; **WX-3's mechanism**
-  (the committed-head accessor **on the connection**, the token→content→token
-  order, the per-document **plain read** of N-2(a)) and **the one measurement it rests on** —
-  *no served commit can land without moving the token* (**T-EX-15**) plus the
-  restart/trim side (**T-EX-17**); **the
-  non-revalidating ontology accessor** (F-5); the paging/cursor/`retry`
-  behaviour; the §5.2 pinned-assertion list re-derived at red time (rows **41 ⇒
-  42**, paths **35 ⇒ 36**, registrations **36 ⇒ 37**, AUTH **40 ⇒ 41**, executed
-  **267 ⇒ 271**, caps re-budgeted to stay **400**, plus the conformance target's
-  `+2`, plus the **parsed `NON_EXEMPT_ROWS`** site); the §9 cells; the `P-EX`
-  register + executed layer + audit; the bench; `R-L11`; the `HANDOFF` notice;
-  and the **`§14.13`** appendix **under R-EX-8's ordering rule** (after
-  `§14.12` merges, or renumbered with a dated note).
-- **The follow-up this unit does *not* contain, and names (F-2(i)):** a
-  **write-side per-document serialized-body cap**, refused as the existing
-  `validation_error` (no new §11 row), which is what would let a **later**
-  amendment restore INV-EX-4's byte half. Until it lands, the export's bound is
-  **item-count only** and the byte gap is **`P-1`**'s (`docs/defects.md:174`).
+- **Gate 1: CLOSED — APPROVED, 2026-12-22.** The user ruled **D-EX-1…D-EX-6 as
+  recommended** and **D-EX-7 with a correction** (REVISION 3, §8.1): **the
+  primary consumer is BACKUP, and import is the required follow-up unit.**
+  §3–§6 are the **contract**; §8.3 lists the four **speculative** additions and
+  §8.1 marks the two **rejected** alternatives.
+- **What is NOT in force, and this is the load-bearing sentence:**
+  **no implementation is authorised by this closure.** There is no route, no
+  handler, no accessor and no test; the export is **approved and
+  unimplemented**. The **export unit needs its own go-ahead** from the user.
+- **The next unit for this feature is IMPORT, and it is required** (D-EX-7):
+  because backup is the primary consumer, a per-wiki artifact that cannot be
+  loaded back is **half a backup**. Import is therefore **not** speculative and
+  **not** "optionally later"; its scope is WX-12's **nine** reasons — **(a)** id
+  allocation, **(b)** revision and precondition semantics, **(c)** fact-key and
+  annotation collisions, **(d)** constraint validation, **(e)** the
+  store-global registry, **(f)** feed and commit-token meaning, **(g)** document
+  **state** transitions, **(h)** the fiat attestation's **event chain** and
+  re-allocated ids inside `attests_replaced_*`, **(i)** **cross-wiki citations
+  dangling by design** — each of which is a contract decision, not a task. It
+  gets its own gate-1 review, its own clauses and its own census; **D-EX-1's
+  contract does not shrink it.** **Ordering:** the export unit may land first
+  (the artifact is useful to the catalog and the mirror meanwhile), but the
+  **backup story is not complete until import lands**, and **until then
+  whole-store restore from the durable checkpoint remains the only restore
+  path** (§2.5).
+- **What this branch lands:** this review; one `docs/decisions.md` row
+  **ACTIVE** (Appendix A); one `docs/pending.md` row (Appendix B, *approved at
+  gate 1 — implementation pending authorisation*, with **import owed** and the
+  **write-side per-document body cap** named as a dependency); and one
+  `docs/defects.md` row (Appendix D — the stale watermark comment, **F-8**).
+  **Nothing else.** No route, no wire code, no `StoreError` variant, no
+  `/changes` kind, no `src/` byte, no test, and **`engine-wire-contract.md` is
+  not touched** (Appendix C: the `§14.13` appendix stays **drafted, not
+  landed**).
+- **What the export unit owes:** the route row + the handler; **WX-3's
+  mechanism** (the committed-head accessor **on the connection**, the
+  token→content→token order, the per-document **plain read** of N-2(a)) and
+  **the one measurement it rests on** — *no commit that changes a byte the
+  watermark claims can land without moving the token* (**T-EX-15**) plus the
+  restart/trim side (**T-EX-17**); **the non-revalidating ontology accessor**
+  (F-5); the paging/cursor/`retry` behaviour and the **open-`kind`** requirement
+  (**T-EX-18**); the §5.2 pinned-assertion list re-derived at red time (rows
+  **41 ⇒ 42**, paths **35 ⇒ 36**, registrations **36 ⇒ 37**, AUTH **40 ⇒ 41**,
+  executed **267 ⇒ 271**, caps re-budgeted to stay **400**, plus the conformance
+  target's `+2`, plus the **parsed `NON_EXEMPT_ROWS`** site); the §9 cells; the
+  `P-EX` register + executed layer + audit; the bench; `R-L11`; the `HANDOFF`
+  notice; and the **`§14.13`** appendix **under R-EX-8's ordering rule**.
+- **The named dependency that would make the response byte-bounded (F-2(i)):**
+  the **write-side per-document serialized-body cap**, refused as the existing
+  `validation_error` (no new §11 row). It is **not** in the export unit and
+  **not** in the import unit by default — it is its own change, and until it
+  lands the export's bound is **item-count only** and the byte gap is
+  **`P-1`**'s (`docs/defects.md:174`). It is named in `docs/pending.md` as a
+  dependency rather than left as a footnote.
+- **The `§14.13` appendix (Appendix C) stays drafted, not landed.** It lands
+  **when `spec/wiki-compilation-settings` — which owns `§14.12` — merges
+  first**, and **row 42 is derived from that base** (§5.2's list is the
+  mechanical form of "derived": every literal is re-derived at red time, not
+  copied from §5.1). If the merge order changes, the number is renumbered with a
+  dated note — **the number is not the contract** (R-EX-8).
 - **What this branch does *not* settle, and says so:** the plain-read visibility
   of committed state (U-1), the `provident-graph/1` identity (U-2), the head
   row's trim monotonicity **as an executed test** (U-3, a code reading here), the
   per-page cost (U-4), the registry summary's freshness (U-5, a code reading),
   the settings-file base (U-6), and `get_document`'s tear as a *reproduced* event
-  (U-7). Five are measurements the unit owes; one (**U-2**) is an upstream ask.
-- **Restore is not here.** It remains a future decision (WX-12's nine reasons,
-  D-EX-7's second half), and **whole-store restore from the durable checkpoint
-  stays the restore path**.
-
----
+  (U-7). Five are measurements the export unit owes; one (**U-2**) is an
+  upstream ask.
 
 ## Appendix A — the `docs/decisions.md` row (landed in this pass, **PENDING**)
 
 One row is added at the head of the Gnosis-local decisions table, **marked
 PENDING** so it cannot be read as in force. Its text, verbatim:
 
-> | **`WIKI-EXPORT-PROPOSED`** (per-wiki graph export) — **PENDING GATE-1 — NOT IN FORCE** | 2026-12-22 | **A proposal (REVISION 2), awaiting the owner's ruling on seven decisions; nothing here governs any code.** The engine would gain **one read-only route**, `GET /wikis/:id/export` (**row 42**): a wiki as an ordered, **item-bounded** sequence of pages whose content is pinned to a **committed change head** (`max(Meta{name:'head'}.seq, max(:Change.seq))`, read **on the page's own connection**; order **token → content → token**; the document item a **plain multi-statement read**, the sandwich — not a transaction — excluding the tear) — the head moves **inside the writer's transaction**, so a commit **on the served surface** that changes a byte **the watermark claims** (`items`/`counts`) cannot land without moving it; the **store-scoped `ontology` summary is outside that claim** (a declaration bumps `version`/counts while `watermark` stays put), and the token is **monotone and restart-stable**. Head: `format: "provident-graph/1"`, `format_version: 1`, `wiki_id`, decimal `watermark`, `limit` (1..=100, default 50), item-ordinal resume `cursor`, `complete`, `retry`, `counts{documents,facts}` and a **store-scoped** `ontology` summary (`version`, `registry_schema_version`, four **custom** counts — **no** definitions, built-ins, validity, errors, version log or names). Items: each document as the **`result` member of `GET /documents/:id`** (the C4b `attests_*` binding included), each fact as the **E1 `FactView` verbatim** (the `attestation` block included; `FactView` has no `last_seq`). **Out of v1:** ontology **instances/annotations** (the accessor is type-scoped and wiki-blind — new work), rules/waivers, the registry body, feeds/cursors, derived artifacts, durable bytes, history, secrets, `last_seq`. **No** F2 envelope, **no** method family, **no** `ENGINE_ENDPOINTS` row, **no** new §11 code or `StoreError` variant; every outcome is an existing row (`validation_error` 400, `wiki_not_found` 404, `engine_error` 502, `persistence_unavailable` 503) plus the transport `401` and a **`200 retry:true`** 'the store moved' outcome (**no** 503 for that — FS-8 is 'not ready', which is false here). **No lock** after the response; **no ontology revalidation** on the read path; nothing moves. **The page is bounded in ITEMS only — there is no byte bound** (the engine has none: `P-1` OPEN); the write-side per-document cap that would restore a byte claim is a named follow-up. Two exports of an unchanged wiki **and unchanged registry** are **byte-identical**. **`restore` is explicitly NOT in the unit** — nine named reasons (id allocation, revision/preconditions, fact-key/annotation collisions, constraint validation, the store-global registry, feed/token meaning, document state transitions, the attestation event chain, cross-wiki citations dangling); the artifact is a **portable copy, not a restorable backup**, and whole-store restore from the durable checkpoint remains the restore path. **Census owed by the unit, not moved here:** rows 41 ⇒ **42**, distinct paths 35 ⇒ **36**, live `router()` 36 ⇒ **37**, non-exempt AUTH 40 ⇒ **41**; §11 24, `StoreError` 24, kinds 21, `ENGINE_ENDPOINTS` 11, `BATCH_METHODS` 8, `INIT_CONSTRAINTS` 7, `registrySchemaVersion` 3 all **unmoved**; the AUTH registers move **+6 executed** (`props_auth` 267 ⇒ 271 plus the conformance target's `+2`) with the cap vector re-budgeted to stay **400**. **Authority:** `docs/specs/wiki-export-review.md` (REVISION 2 — §3 clauses **WX-1…WX-13** incl. the §4.6 case-(iii) **divergence record**, §5 census and the pinned assertion sites, §6 **INV-EX-1…9**, §8 decisions **D-EX-1…D-EX-7**, §9 test shape). **Trigger:** the owner's ruling; the unit's code then needs its own go-ahead. |
+> | **`WIKI-EXPORT-APPROVED`** (per-wiki graph export — gate 1 closed) | 2026-12-22 | **APPROVED AT GATE 1 (REVISION 3); the decisions below are IN FORCE and no implementation is authorised by this row.** **The user ruled:** **D-EX-1** the `result` member of `GET /documents/:id` labelled `provident-graph/1` v1; **D-EX-2** paged; **D-EX-3** paged JSON with the item-ordinal cursor; **D-EX-4** facts inline as the `FactView` verbatim; **D-EX-5** the store-scoped ontology summary = counts + `version` + `registry_schema_version` only; **D-EX-6** instances **out** of v1. **D-EX-7 — the load-bearing correction: the PRIMARY CONSUMER IS BACKUP**, and because a backup whose artifact cannot be restored is only half a backup, **import is the REQUIRED FOLLOW-UP UNIT for the backup story** (not speculative, not 'optionally later'); catalog rebuild, the shell-rendered mirror and pull-to-live remain **valid secondary consumers**, and **until import lands the artifact is a _portable copy_ while whole-store restore from the durable checkpoint remains the only restore path**. The four **reversible** alternatives are recorded as **future speculative features** (SSE stream, separate facts route, full `OntologyBody`, instances in) — each **additive** to this contract, none scoped here, made non-breaking by the new rule that **a consumer must ignore an unknown item `kind`**; **D-EX-1's new-DTO and D-EX-2's single-response alternatives are REJECTED**, not speculative (either would change the artifact's shape, so it is a new gate-1 review). The engine gains (on its own unit's go-ahead) **one read-only route**, `GET /wikis/:id/export` (**row 42**): a wiki as an ordered, **item-bounded** sequence of pages whose content is pinned to a **committed change head** (`max(Meta{name:'head'}.seq, max(:Change.seq))`, read **on the page's own connection**; order **token → content → token**; the document item a **plain multi-statement read**, the sandwich — not a transaction — excluding the tear) — the head moves **inside the writer's transaction**, so a commit **on the served surface** that changes a byte **the watermark claims** (`items`/`counts`) cannot land without moving it; the **store-scoped `ontology` summary is outside that claim** (a declaration bumps `version`/counts while `watermark` stays put), and the token is **monotone and restart-stable**. Head: `format: "provident-graph/1"`, `format_version: 1`, `wiki_id`, decimal `watermark`, `limit` (1..=100, default 50), item-ordinal resume `cursor`, `complete`, `retry`, `counts{documents,facts}` and a **store-scoped** `ontology` summary (`version`, `registry_schema_version`, four **custom** counts — **no** definitions, built-ins, validity, errors, version log or names). Items: each document as the **`result` member of `GET /documents/:id`** (the C4b `attests_*` binding included), each fact as the **E1 `FactView` verbatim** (the `attestation` block included; `FactView` has no `last_seq`). **Out of v1:** ontology **instances/annotations** (the accessor is type-scoped and wiki-blind — new work), rules/waivers, the registry body, feeds/cursors, derived artifacts, durable bytes, history, secrets, `last_seq`. **No** F2 envelope, **no** method family, **no** `ENGINE_ENDPOINTS` row, **no** new §11 code or `StoreError` variant; every outcome is an existing row (`validation_error` 400, `wiki_not_found` 404, `engine_error` 502, `persistence_unavailable` 503) plus the transport `401` and a **`200 retry:true`** 'the store moved' outcome (**no** 503 for that — FS-8 is 'not ready', which is false here). **No lock** after the response; **no ontology revalidation** on the read path; nothing moves. **The page is bounded in ITEMS only — there is no byte bound** (the engine has none: `P-1` OPEN); the write-side per-document cap that would restore a byte claim is a named follow-up. Two exports of an unchanged wiki **and unchanged registry** are **byte-identical**. **`restore` is explicitly NOT in the unit** — nine named reasons (id allocation, revision/preconditions, fact-key/annotation collisions, constraint validation, the store-global registry, feed/token meaning, document state transitions, the attestation event chain, cross-wiki citations dangling); the artifact is a **portable copy, not a restorable backup**, and whole-store restore from the durable checkpoint remains the restore path. **Census owed by the unit, not moved here:** rows 41 ⇒ **42**, distinct paths 35 ⇒ **36**, live `router()` 36 ⇒ **37**, non-exempt AUTH 40 ⇒ **41**; §11 24, `StoreError` 24, kinds 21, `ENGINE_ENDPOINTS` 11, `BATCH_METHODS` 8, `INIT_CONSTRAINTS` 7, `registrySchemaVersion` 3 all **unmoved**; the AUTH registers move **+6 executed** (`props_auth` 267 ⇒ 271 plus the conformance target's `+2`) with the cap vector re-budgeted to stay **400**. **Authority:** `docs/specs/wiki-export-review.md` (REVISION 3 — §3 clauses **WX-1…WX-13** incl. the §4.6 case-(iii) **divergence record**, §5 census and the pinned assertion sites, §6 **INV-EX-1…9**, §8 decisions **D-EX-1…D-EX-7**, §9 test shape). **Trigger:** the export unit's own go-ahead (approval of the contract is not authorisation of a unit); **then import, which the backup story requires**. |
 
 ## Appendix B — the `docs/pending.md` row (landed in this pass)
 
 A `##` section is added at the head of the file, above the batched-writes
 record. Its text, verbatim:
 
-> ## `WIKI-EXPORT` — **GATE 1 OPEN** (REVISION 2 filed 2026-12-22; **no code, no route**)
+> ## `WIKI-EXPORT` — **APPROVED AT GATE 1 — IMPLEMENTATION PENDING AUTHORISATION; import owed as the next unit for backup** (closed 2026-12-22)
 >
-> A **per-wiki export of the graph** is proposed at `docs/specs/wiki-export-review.md`
-> (**REVISION 2**), because the three consumers the sibling cloud-backup / remote-search
-> service implies need **one wiki as one artifact**, and the engine has none:
-> `route_bijection()` is **41** rows with no export, `GET /snapshot?revision=` is
-> **REFUSED by design** (`engine-wire-contract.md` §4.6), and the durable store's atomic
-> checkpoint is a **whole-store** artifact only. **The three consumers are not equally
-> served, and the row says so:** catalog rebuild is served outright; "per-wiki backup" is a
-> **portable copy, not a restorable backup** (whole-store restore from the checkpoint stays
-> the restore path); "pull to keep live" means the **shell renders the mirrored wiki from
-> the artifact, the engine uninvolved** — if the owner wants the engine to serve a pulled
-> wiki, **import must be sequenced first**.
+> A **per-wiki export of the graph** is **approved at gate 1** at
+> `docs/specs/wiki-export-review.md` (**REVISION 3**): `GET /wikis/:id/export` as
+> **row 42** (GET-only, plain JSON, one path, one registration, **no method family**, no
+> `ENGINE_ENDPOINTS` row), paged by an item-ordinal resume cursor at `limit` **1..=100**
+> (default 50); each document as the **`result` member of `GET /documents/:id`** (labelled
+> `provident-graph/1` v1), each fact as the **E1 `FactView` verbatim**, the wiki's
+> `counts{documents,facts}`, and a **store-scoped** `ontology` summary (`version` +
+> `registry_schema_version` + four **custom** counts — **no** definitions, built-ins,
+> validity, errors, version log or declared names). Every outcome maps to an **existing**
+> §11 row (`validation_error` 400, `wiki_not_found` 404, `engine_error` 502,
+> `persistence_unavailable` 503) plus the transport `401` and a **`200 retry:true`** "the
+> store moved" outcome; the §11 table stays **24**, `StoreError` **24**, and a read emits
+> **no `/changes` row** (the closed `kind` set stays **21**). Census owed by the export
+> unit, **unmoved in this branch**: **42 / 36 / 37 / 41**, executed `267 ⇒ 271`, caps
+> re-budgeted to stay `400`.
 >
-> The proposal adds `GET /wikis/:id/export` as **row 42** (GET-only, plain JSON, one path,
-> one registration, **no method family**, no `ENGINE_ENDPOINTS` row), paged by an
-> item-ordinal resume cursor at `limit` **1..=100** (default 50); the payload is each
-> document as the **`result` member of `GET /documents/:id`**, each fact as the **E1
-> `FactView` verbatim**, the wiki's `counts{documents,facts}`, and a **store-scoped**
-> `ontology` summary (`version` + `registry_schema_version` + four **custom** counts —
-> **no** definitions, built-ins, validity, errors, version log or declared names). Every
-> outcome maps to an **existing** §11 row (`validation_error` 400, `wiki_not_found` 404,
-> `engine_error` 502, `persistence_unavailable` 503) plus the transport `401` and a
-> **`200 retry:true`** "the store moved" outcome; the §11 table stays **24**, `StoreError`
-> stays **24**, and a read emits **no `/changes` row** (the closed `kind` set stays **21**).
+> **The user's rulings (in force).** **D-EX-1** the `result` member of `GET /documents/:id`
+> as `provident-graph/1` v1 · **D-EX-2** paged · **D-EX-3** paged JSON with the item-ordinal
+> cursor · **D-EX-4** facts inline as the `FactView` verbatim · **D-EX-5** the ontology
+> summary = counts + `version` + `registry_schema_version` only · **D-EX-6** instances
+> **out** of v1. The four **reversible** alternatives are **future speculative features**
+> (SSE stream, a separate facts route, the full `OntologyBody`, instances in) — each
+> **additive** to the contract and none scoped here, made non-breaking by the new rule that
+> **a consumer must ignore an unknown item `kind`**; **D-EX-1's new-DTO and D-EX-2's
+> single-response alternatives are REJECTED**, not speculative.
 >
-> **Three things this row exists to keep straight.**
+> **D-EX-7 — the load-bearing correction: the PRIMARY CONSUMER IS BACKUP.** A backup whose
+> artifact cannot be restored is only **half a backup**, so **import is the REQUIRED
+> FOLLOW-UP UNIT** for the backup story — **not** a speculative feature and **not**
+> "optionally later". Catalog rebuild, the shell-rendered mirror and pull-to-live remain
+> **valid secondary consumers**; backup is first and import completes it. **Until import
+> lands the artifact is a _portable copy_, and whole-store restore from the durable
+> checkpoint remains the only restore path.** Import's scope is the review's WX-12's nine
+> reasons (id allocation; revision/precondition semantics; fact-key and annotation
+> collisions; constraint validation; the store-global registry; feed/token meaning;
+> document **state** transitions; the fiat attestation's **event chain**; **cross-wiki
+> citations dangling by design**) — its own gate, its own clauses, its own census.
 >
-> **(i) The mechanism (revision 1's Blocker).** The `watermark` is the **committed change
-> head** — `max(Meta{name:'head'}.seq, max(:Change.seq))` — read **on the page's own
-> connection**, in the order **token → content → token**, with the token reported only when
-> the read after the content equals the read before it; the **document** item is a **plain
-> multi-statement read** and the **page** is not a transaction either — the sandwich is what
-> excludes the tear. The head is written **inside the writer's transaction**
-> (`write_change_on`), so a commit **on the served surface** that changes a byte **the
-> watermark claims** (`items`/`counts`) **cannot land without moving the token**; the
-> **store-scoped `ontology` summary is outside that claim** (an ontology declaration bumps
-> `version`/counts while `watermark` stays put — the N-1 narrowing), and the token is
-> **monotone and restart-stable** (a max over persisted state), which
-> `commit_epoch()` is not (it is an atomic written *after* the commit and *seeded* from the
-> change head at open). When the window keeps moving the answer is `200 retry:true` with the
-> same cursor — **not** a 503.
+> **Named dependency (not this unit, not import's by default): the write-side per-document
+> serialized-body cap.** The export is bounded in **items only**; there is **no byte bound**
+> anywhere — **`P-1` is OPEN** (no `DefaultBodyLimit`/length cap in the bin, no over-cap
+> fail-state) — so a large wiki can return a large page. The write-side per-document cap,
+> refused as the existing `validation_error` (no new §11 row), is what would let a later
+> amendment make the response **byte-bounded**; it is its own change and this row records it
+> as a dependency rather than a footnote.
 >
-> **(ii) The bound is items, not bytes.** A page carries at most `limit` items; there is
-> **no byte bound**, because the engine has none anywhere — **`P-1` is OPEN** (no
-> `DefaultBodyLimit`/length cap in the bin, no over-cap fail-state) — and this route
-> **inherits** that gap rather than borrowing a *request* cap for a response. The write-side
-> per-document cap that would restore a byte claim is a named follow-up, not this unit.
+> **Two things this row keeps straight.** **(i) The mechanism (revision 1's Blocker).** The
+> `watermark` is the **committed change head** — `max(Meta{name:'head'}.seq,
+> max(:Change.seq))` — read **on the page's own connection**, in the order **token →
+> content → token**, with the token reported only when the read after the content equals the
+> read before it; the **document** item is a **plain multi-statement read** and the **page**
+> is not a transaction either — the sandwich is what excludes the tear. The head is written
+> **inside the writer's transaction** (`write_change_on`), so a commit **on the served
+> surface** that changes a byte **the watermark claims** (`items`/`counts`) **cannot land
+> without moving the token**; the **store-scoped `ontology` summary is outside that claim**
+> (an ontology declaration bumps `version`/counts while `watermark` stays put — the N-1
+> narrowing), and the token is **monotone and restart-stable** (a max over persisted state).
+> When the window keeps moving the answer is `200 retry:true` with the same cursor — **not**
+> a 503. **(ii) The item stream is open by `kind`:** a consumer **must ignore** an item whose
+> kind it does not recognise, which is what makes the speculative additions additive.
 >
-> **(iii) Restore is NOT in this unit.** Importing one wiki needs its own contract and nine
-> reasons are named in the review (id allocation; revision/precondition semantics; fact-key
-> and annotation collisions; constraint validation; the store-global registry; feed/token
-> meaning; document **state** transitions; the fiat attestation's **event chain**;
-> **cross-wiki citations dangling by design**). The artifact is a **portable copy, not a
-> restorable backup**, and **whole-store restore from the durable checkpoint** remains the
-> restore path.
->
-> **Status:** gate 1 **OPEN**; the seven decisions are with the owner — `D-EX-1` format/body,
-> `D-EX-2` paged vs single, `D-EX-3` streamed vs paged, `D-EX-4` facts inline vs their own
-> route, `D-EX-5` the store-level ontology summary (**counts + version only**), `D-EX-6`
-> instances **out of v1** (repriced: "in" needs a new accessor, a wiki join, a pinned order,
-> a count and a page-cost number), `D-EX-7` the **consumer story** (export-only shell-rendered
-> mirror — or import sequenced first) and rules/waivers **out**. **No code is authorized**;
-> the census (`41 / 35 / 36 / 40`, executed `267`, caps `400`) is **unmoved in this branch**.
-> Census the unit would owe: **42 / 36 / 37 / 41**, everything else unmoved, plus the register
-> literals (AUTH executed `267 ⇒ 271`, caps re-budgeted to stay `400`). **Revisit trigger:**
-> the owner's ruling; then the unit's own go-ahead.
+> **Status:** **gate 1 CLOSED — APPROVED (2026-12-22); implementation PENDING
+> AUTHORISATION.** No implementation is authorised by the approval: the **export unit needs
+> its own go-ahead**, and **import is the next unit for this feature** after it. **Revisit
+> trigger:** the export unit's go-ahead; then import's own gate-1 review.
 
 ## Appendix C — the consumer appendix, drafted for the unit (**not** landed in this pass)
 
-*(To land in `docs/specs/engine-wire-contract.md` as **§14.13** — **provisionally**,
-under R-EX-8's ordering rule — with the unit's code, not with this review. Kept
-here so the landing pass has nothing to invent.)*
+*(**Drafted, NOT landed — and it stays that way in this commit.** It lands in
+`docs/specs/engine-wire-contract.md` as **§14.13** **when
+`spec/wiki-compilation-settings` — which owns `§14.12` — merges first**; **row
+42 is derived from that base**, and the landing pass re-derives it (and §5.2's
+literals) from the post-merge tree rather than copying §5.1's figures. If the
+merge order changes, this appendix is renumbered with a dated note — the number
+is not the contract (R-EX-8). **`engine-wire-contract.md` is deliberately
+untouched by this commit.** Kept here so the landing pass has nothing to
+invent.)*
 
 > ### 14.13 Appendix — the per-wiki **export** (`WIKI-EXPORT`, `GET /wikis/:id/export`, row 42)
 >

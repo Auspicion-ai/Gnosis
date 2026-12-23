@@ -5,73 +5,73 @@ constraints owned by the Auspicion Suite top-level architecture repo that Gnosis
 must respect; (b) DEFERRED — lower-value gaps parked until a use case surfaces;
 (c) SPECULATIVE — future features with their revisit conditions.
 
-## `WIKI-EXPORT` — **GATE 1 OPEN** (REVISION 2 filed 2026-12-22; **no code, no route**)
+## `WIKI-EXPORT` — **APPROVED AT GATE 1 — IMPLEMENTATION PENDING AUTHORISATION; import owed as the next unit for backup** (closed 2026-12-22)
 
-A **per-wiki export of the graph** is proposed at `docs/specs/wiki-export-review.md`
-(**REVISION 2**), because the three consumers the sibling cloud-backup / remote-search
-service implies need **one wiki as one artifact**, and the engine has none:
-`route_bijection()` is **41** rows with no export, `GET /snapshot?revision=` is
-**REFUSED by design** (`engine-wire-contract.md` §4.6), and the durable store's atomic
-checkpoint is a **whole-store** artifact only. **The three consumers are not equally
-served, and the row says so:** catalog rebuild is served outright; "per-wiki backup" is a
-**portable copy, not a restorable backup** (whole-store restore from the checkpoint stays
-the restore path); "pull to keep live" means the **shell renders the mirrored wiki from
-the artifact, the engine uninvolved** — if the owner wants the engine to serve a pulled
-wiki, **import must be sequenced first**.
+A **per-wiki export of the graph** is **approved at gate 1** at
+`docs/specs/wiki-export-review.md` (**REVISION 3**): `GET /wikis/:id/export` as
+**row 42** (GET-only, plain JSON, one path, one registration, **no method family**, no
+`ENGINE_ENDPOINTS` row), paged by an item-ordinal resume cursor at `limit` **1..=100**
+(default 50); each document as the **`result` member of `GET /documents/:id`** (labelled
+`provident-graph/1` v1), each fact as the **E1 `FactView` verbatim**, the wiki's
+`counts{documents,facts}`, and a **store-scoped** `ontology` summary (`version` +
+`registry_schema_version` + four **custom** counts — **no** definitions, built-ins,
+validity, errors, version log or declared names). Every outcome maps to an **existing**
+§11 row (`validation_error` 400, `wiki_not_found` 404, `engine_error` 502,
+`persistence_unavailable` 503) plus the transport `401` and a **`200 retry:true`** "the
+store moved" outcome; the §11 table stays **24**, `StoreError` **24**, and a read emits
+**no `/changes` row** (the closed `kind` set stays **21**). Census owed by the export
+unit, **unmoved in this branch**: **42 / 36 / 37 / 41**, executed `267 ⇒ 271`, caps
+re-budgeted to stay `400`.
 
-The proposal adds `GET /wikis/:id/export` as **row 42** (GET-only, plain JSON, one path,
-one registration, **no method family**, no `ENGINE_ENDPOINTS` row), paged by an
-item-ordinal resume cursor at `limit` **1..=100** (default 50); the payload is each
-document as the **`result` member of `GET /documents/:id`**, each fact as the **E1
-`FactView` verbatim**, the wiki's `counts{documents,facts}`, and a **store-scoped**
-`ontology` summary (`version` + `registry_schema_version` + four **custom** counts —
-**no** definitions, built-ins, validity, errors, version log or declared names). Every
-outcome maps to an **existing** §11 row (`validation_error` 400, `wiki_not_found` 404,
-`engine_error` 502, `persistence_unavailable` 503) plus the transport `401` and a
-**`200 retry:true`** "the store moved" outcome; the §11 table stays **24**, `StoreError`
-stays **24**, and a read emits **no `/changes` row** (the closed `kind` set stays **21**).
+**The user's rulings (in force).** **D-EX-1** the `result` member of `GET /documents/:id`
+as `provident-graph/1` v1 · **D-EX-2** paged · **D-EX-3** paged JSON with the item-ordinal
+cursor · **D-EX-4** facts inline as the `FactView` verbatim · **D-EX-5** the ontology
+summary = counts + `version` + `registry_schema_version` only · **D-EX-6** instances
+**out** of v1. The four **reversible** alternatives are **future speculative features**
+(SSE stream, a separate facts route, the full `OntologyBody`, instances in) — each
+**additive** to the contract and none scoped here, made non-breaking by the new rule that
+**a consumer must ignore an unknown item `kind`**; **D-EX-1's new-DTO and D-EX-2's
+single-response alternatives are REJECTED**, not speculative.
 
-**Three things this row exists to keep straight.**
+**D-EX-7 — the load-bearing correction: the PRIMARY CONSUMER IS BACKUP.** A backup whose
+artifact cannot be restored is only **half a backup**, so **import is the REQUIRED
+FOLLOW-UP UNIT** for the backup story — **not** a speculative feature and **not**
+"optionally later". Catalog rebuild, the shell-rendered mirror and pull-to-live remain
+**valid secondary consumers**; backup is first and import completes it. **Until import
+lands the artifact is a _portable copy_, and whole-store restore from the durable
+checkpoint remains the only restore path.** Import's scope is the review's WX-12's nine
+reasons (id allocation; revision/precondition semantics; fact-key and annotation
+collisions; constraint validation; the store-global registry; feed/token meaning;
+document **state** transitions; the fiat attestation's **event chain**; **cross-wiki
+citations dangling by design**) — its own gate, its own clauses, its own census.
 
-**(i) The mechanism (revision 1's Blocker).** The `watermark` is the **committed change
-head** — `max(Meta{name:'head'}.seq, max(:Change.seq))` — read **on the page's own
-connection**, in the order **token → content → token**, with the token reported only when
-the read after the content equals the read before it; the **document** item is a **plain
-multi-statement read** and the **page** is not a transaction either — the sandwich is what
-excludes the tear. The head is written **inside the writer's transaction**
-(`write_change_on`), so a commit **on the served surface** that changes a byte **the
-watermark claims** (`items`/`counts`) **cannot land without moving the token**; the
-**store-scoped `ontology` summary is outside that claim** (an ontology declaration bumps
-`version`/counts while `watermark` stays put — the N-1 narrowing), and the token is
-**monotone and restart-stable** (a max over persisted state), which
-`commit_epoch()` is not (it is an atomic written *after* the commit and *seeded* from the
-change head at open). When the window keeps moving the answer is `200 retry:true` with the
-same cursor — **not** a 503.
+**Named dependency (not this unit, not import's by default): the write-side per-document
+serialized-body cap.** The export is bounded in **items only**; there is **no byte bound**
+anywhere — **`P-1` is OPEN** (no `DefaultBodyLimit`/length cap in the bin, no over-cap
+fail-state) — so a large wiki can return a large page. The write-side per-document cap,
+refused as the existing `validation_error` (no new §11 row), is what would let a later
+amendment make the response **byte-bounded**; it is its own change and this row records it
+as a dependency rather than a footnote.
 
-**(ii) The bound is items, not bytes.** A page carries at most `limit` items; there is
-**no byte bound**, because the engine has none anywhere — **`P-1` is OPEN** (no
-`DefaultBodyLimit`/length cap in the bin, no over-cap fail-state) — and this route
-**inherits** that gap rather than borrowing a *request* cap for a response. The write-side
-per-document cap that would restore a byte claim is a named follow-up, not this unit.
+**Two things this row keeps straight.** **(i) The mechanism (revision 1's Blocker).** The
+`watermark` is the **committed change head** — `max(Meta{name:'head'}.seq,
+max(:Change.seq))` — read **on the page's own connection**, in the order **token →
+content → token**, with the token reported only when the read after the content equals the
+read before it; the **document** item is a **plain multi-statement read** and the **page**
+is not a transaction either — the sandwich is what excludes the tear. The head is written
+**inside the writer's transaction** (`write_change_on`), so a commit **on the served
+surface** that changes a byte **the watermark claims** (`items`/`counts`) **cannot land
+without moving the token**; the **store-scoped `ontology` summary is outside that claim**
+(an ontology declaration bumps `version`/counts while `watermark` stays put — the N-1
+narrowing), and the token is **monotone and restart-stable** (a max over persisted state).
+When the window keeps moving the answer is `200 retry:true` with the same cursor — **not**
+a 503. **(ii) The item stream is open by `kind`:** a consumer **must ignore** an item whose
+kind it does not recognise, which is what makes the speculative additions additive.
 
-**(iii) Restore is NOT in this unit.** Importing one wiki needs its own contract and nine
-reasons are named in the review (id allocation; revision/precondition semantics; fact-key
-and annotation collisions; constraint validation; the store-global registry; feed/token
-meaning; document **state** transitions; the fiat attestation's **event chain**;
-**cross-wiki citations dangling by design**). The artifact is a **portable copy, not a
-restorable backup**, and **whole-store restore from the durable checkpoint** remains the
-restore path.
-
-**Status:** gate 1 **OPEN**; the seven decisions are with the owner — `D-EX-1` format/body,
-`D-EX-2` paged vs single, `D-EX-3` streamed vs paged, `D-EX-4` facts inline vs their own
-route, `D-EX-5` the store-level ontology summary (**counts + version only**), `D-EX-6`
-instances **out of v1** (repriced: "in" needs a new accessor, a wiki join, a pinned order,
-a count and a page-cost number), `D-EX-7` the **consumer story** (export-only shell-rendered
-mirror — or import sequenced first) and rules/waivers **out**. **No code is authorized**;
-the census (`41 / 35 / 36 / 40`, executed `267`, caps `400`) is **unmoved in this branch**.
-Census the unit would owe: **42 / 36 / 37 / 41**, everything else unmoved, plus the register
-literals (AUTH executed `267 ⇒ 271`, caps re-budgeted to stay `400`). **Revisit trigger:**
-the owner's ruling; then the unit's own go-ahead.
+**Status:** **gate 1 CLOSED — APPROVED (2026-12-22); implementation PENDING
+AUTHORISATION.** No implementation is authorised by the approval: the **export unit needs
+its own go-ahead**, and **import is the next unit for this feature** after it. **Revisit
+trigger:** the export unit's go-ahead; then import's own gate-1 review.
 
 ## BATCHED WRITES — C1–C6 LANDED AND MERGED (2026-12-19)
 
