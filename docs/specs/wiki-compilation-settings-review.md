@@ -79,20 +79,22 @@ decision changed.
 | field | value |
 | --- | --- |
 | document | gate-1 proposal review — *wiki-specific custom compilation settings for docs* (**REVISION 2.1**) |
-| branch | `spec/wiki-compilation-settings`, off `main` @ `20ffcd6` (local, **not pushed**) |
+| **status** | **APPROVED / GATE 1 CLOSED, 2026-12-22.** The user ruled **all five decisions as recommended** (**D-1…D-5**, recorded verbatim in **§10.2** and in `docs/decisions.md`'s **`WIKI-COMPILATION-SETTINGS`** row — ACTIVE — and the refusal's **`WIKI-COMPILATION-REFUSED`** row, whose §14.12 note **landed** with this closure). **No implementation is authorised by this closure:** §4–§5 are now the **contract** for the settings record, and the **first code unit needs its own go-ahead** from the user (P4, §8). |
+| branch | `spec/wiki-compilation-settings`, off `main` @ `20ffcd6` (local, **not pushed** until the close-out commit) |
 | date | 2026-12-22 |
-| revision | **2.1** — revision 2 applied the independent review's **0 Blocker / 3 High / 9 Medium / 8 Low** in full; **2.1** applies the confirmation pass's **N-1 (High: census arithmetic)** / **N-2 (Medium: a missed literal)** / **N-3, N-4, N-5 (Low)**, with **no clause id or count changed** (REVISION 2.1 block above). Revision 1 was `394acca`; revision 2 was `61b54f1`. |
-| shape | docs-only; the justified zero-row `PBT-GATE-MANDATORY` exemption (`engine-wire-contract.md` §14.1's precedent). No red set is owed by **this** branch; the engine unit this review would authorize owes its own (§11). |
+| revision | **2.1** — revision 2 applied the independent review's **0 Blocker / 3 High / 9 Medium / 8 Low** in full; **2.1** applies the confirmation pass's **N-1 (High: census arithmetic)** / **N-2 (Medium: a missed literal)** / **N-3, N-4, N-5 (Low)**, with **no clause id or count changed** (REVISION 2.1 block above). Revision 1 was `394acca`; revision 2 was `61b54f1`. **The gate-1 close-out is a status change only: no clause, count, census figure or register literal moves.** |
+| shape | docs-only; the justified zero-row `PBT-GATE-MANDATORY` exemption (`engine-wire-contract.md` §14.1's precedent). No red set is owed by **this** branch; the engine unit this approval would authorise owes its own (§11). |
 | trigger (a) | inbound **`FR-GNOSIS-01`** — Emerald asks Gnosis to compile a stored `emerald-code-graph/1` document graph to text |
 | trigger (b) | the user's ruling on that ask: **Option 0 — *"Take 0 for now"*** — the engine adds **no** document→bytes compiler |
 | trigger (c) | the user's follow-on ask: *"a process for adding wiki-specific custom compilation settings for docs"* |
-| proposed verdict | **PROCEED — with the refusal recorded first** (§3), one additive opaque record family (§4–§5), and a seven-step process (§8) |
-| what this branch lands | this file; two `docs/decisions.md` rows (§Appendix A, one of them marked *pending the user's gate-1 approval*); one `docs/HANDOFF.md` consumer notice (§Appendix B); **one defect row (`docs/defects.md` `WCS-P4`)** and **two tracker rows** (`next-steps.md` CURRENT WORK, `pending.md`) — M-4/M-5 |
-| what this branch does **not** land | any route, any wire code, any `StoreError` variant, any `/changes` kind, any `src/` byte, any test, any §14.12 note (it is **owed** at approval — M-4) |
-| census **in this branch** | **nothing moves** (§6 states the figures an approved engine unit *would* move, and §6.1 enumerates **every derived literal**, so the next unit re-derives rather than guesses) |
-| census **on approval** | rows 41 → **44**, distinct paths 35 → **37**, live `router()` 36 → **38**, non-exempt AUTH 40 → **43**; `ENGINE_ENDPOINTS` 11, §11 codes 24, `StoreError` 24, `/changes` kinds 21, `BATCH_METHODS` 8, `INIT_CONSTRAINTS` 7, `registrySchemaVersion` 3 **unmoved**; plus the register literals of §6.1 |
-| gate state | **GATE 1 OPEN.** Awaiting the user's rulings on **D-1 … D-5** (§10 — five, not six: two are settled by this spec). No code is authorized; the spec gate is not open; no TDD stage has started. |
-| authority | `docs/specs/gnosis.md` §4.1.1/§4.1.3, §4.2.1–§4.2.5, §4.2.7.2, §4.2.8, §4.9.2, §5.5; `docs/specs/engine-wire-contract.md` §14.1, §14.2 row 2, §14.11, §14.11.1, §4.6/§4.7, §11; `docs/decisions.md` `GNOSIS-OWNS-ITS-CONTRACT`, `ONTOLOGY-SHOULD-HAVE-U2-LANDED`; `docs/specs/ontology-surface-spec.md` §3.4 |
+| verdict | **APPROVED at gate 1 (2026-12-22)** — the refusal recorded first (§3, landed as `engine-wire-contract.md` **§14.12**), one additive opaque record family (§4–§5, now contract), and a seven-step process (§8) |
+| what this branch lands | this file; **two `docs/decisions.md` rows — both now ACTIVE** (`WIKI-COMPILATION-REFUSED`, `WIKI-COMPILATION-SETTINGS`); the **`engine-wire-contract.md` §14.12 refusal note**; one `docs/HANDOFF.md` consumer notice (§Appendix B); **one defect row (`docs/defects.md` `WCS-P4`)** and **two tracker rows** (`next-steps.md` CURRENT WORK, `pending.md`) — M-4/M-5 |
+| what this branch does **not** land | any route, any wire code, any `StoreError` variant, any `/changes` kind, any `src/` byte, any test — and **no implementation authority**: approval of the *contract* is not authorisation of a *unit*** |
+| census **in this branch** | **nothing moves** (§6 states the figures the approved engine unit *would* move, and §6.1 enumerates **every derived literal**, so that unit re-derives rather than guesses) |
+| census **at the close-out** | rows **41**, paths **35**, registrations **36**, AUTH **40**, §11 codes **24**, `StoreError` **24**, kinds **21**, `ENGINE_ENDPOINTS` **11**, `BATCH_METHODS` **8**, `INIT_CONSTRAINTS` **7**, `registrySchemaVersion` **3** — all **unmoved**, the §14.12 note included |
+| census **owed by the unit, when authorised** | rows 41 → **44**, distinct paths 35 → **37**, live `router()` 36 → **38**, non-exempt AUTH 40 → **43**; the rest unmoved; plus the register literals of §6.1 (executed **267 → 279**, caps re-budgeted to stay **400**) |
+| gate state | **GATE 1 CLOSED (2026-12-22).** Contract in force; **spec gate not open, no code authorised, no TDD stage started.** The next action is the user's go-ahead for the settings-record unit (P4). |
+| authority | `docs/specs/gnosis.md` §4.1.1/§4.1.3, §4.2.1–§4.2.5, §4.2.7.2, §4.2.8, §4.9.2, §5.5; `docs/specs/engine-wire-contract.md` §14.1, §14.2 row 2, **§14.12 (this closure's note)**, §14.11, §14.11.1, §4.6/§4.7, §11; `docs/decisions.md` `GNOSIS-OWNS-ITS-CONTRACT`, `ONTOLOGY-SHOULD-HAVE-U2-LANDED`, **`WIKI-COMPILATION-REFUSED`**, **`WIKI-COMPILATION-SETTINGS`**; `docs/specs/ontology-surface-spec.md` §3.4 |
 
 **One-sentence summary.** The engine refuses to compile anything, and buys its
 refusal credibility by instead **storing** the consumer's compilation settings
@@ -221,8 +223,10 @@ For the record's benefit, since R-3 is a consumer obligation:
 
 ### 3.4 The `§14.12` appendix entry, drafted verbatim
 
-*(Ready to land as an additive subsection after §14.11.1. No route, no code, no
-census row moves.)*
+*(**LANDED 2026-12-22** as an additive subsection after §14.11.1 — the
+gate-1 close-out's deliverable. This block is kept as the drafting record; the
+landed text in `docs/specs/engine-wire-contract.md` is the source. No route, no
+code, no census row moves.)*
 
 > ### 14.12 REFUSED — engine document→text compilation for a consumer schema (inbound `FR-GNOSIS-01`); the compile duty is the CONSUMER's (2026-12-22)
 >
@@ -686,13 +690,16 @@ surprise at green.
 
 ### 6.2 Where this review's own rows live (M-4)
 
-This branch lands the review, two `docs/decisions.md` rows, the `HANDOFF`
-notice, **`docs/defects.md` `WCS-P4`** (tombstone growth — M-5) and **two
-tracker rows**: `docs/next-steps.md`'s CURRENT WORK (gate 1 open, D-1…D-5
-awaited) and `docs/pending.md` (the settings-surface proposal, with its trigger
-the user's ruling). **No `engine-wire-contract.md` §14.12 note lands here** —
-`WIKI-COMPILATION-REFUSED` records the ruling and **owes** the note at approval;
-the drafted text is §3.4.
+This branch lands the review, two `docs/decisions.md` rows (**both ACTIVE** as of
+the 2026-12-22 close-out — `WIKI-COMPILATION-REFUSED` and
+`WIKI-COMPILATION-SETTINGS`), the **`engine-wire-contract.md` §14.12** refusal
+note, the `HANDOFF` notice, **`docs/defects.md` `WCS-P4`** (tombstone growth —
+M-5) and **two tracker rows**: `docs/next-steps.md`'s CURRENT WORK (gate 1
+**closed** 2026-12-22; the five rulings recorded; **no code authorised**) and
+`docs/pending.md` (approved, implementation pending authorisation — the
+`WCS-P4` trigger stays). The §14.12 note is **landed**, so M-4's debt is
+discharged; §3.4's drafted text is kept as the pass's record of what landed and
+is not a second source.
 
 ---
 
@@ -993,13 +1000,16 @@ detect change).
 
 ---
 
-## 10. Decisions for the user
+## 10. Decisions for the user — **RULED 2026-12-22 (all five, as recommended)**
 
-*Recommendation first, each with its cost. **D-1 … D-5 are the gate-1 rulings;
-nothing in §4–§5 is in force until they are given.** There are **five**, not
-six: two items from the first draft are **settled by this spec** and are
-recorded below rather than offered — offering them would have been a false
-choice (RV-1).*
+*Approved at gate 1. **The five rulings are recorded verbatim in §10.2 and in
+`docs/decisions.md`'s `WIKI-COMPILATION-SETTINGS` row (ACTIVE)** — neither can be
+read without the other. Nothing in §4–§5 is a proposal any longer: it is the
+**contract**. **No implementation is authorised by this approval** — the first
+code unit needs its own go-ahead (§8 P4, §12).*
+
+*Two items from the first draft are **settled by this spec** and were never
+offered — offering them would have been a false choice (RV-1).*
 
 ### 10.1 Settled here, not offered to the user (RV-1)
 
@@ -1012,7 +1022,24 @@ choice (RV-1).*
 was decided unilaterally: the five below are genuinely the user's, because each
 is a policy choice about the wire, the store's growth or a consumer's naming.*
 
-### 10.2 The five decisions
+### 10.2 The five decisions — **as ruled**
+
+**RULED 2026-12-22, all five as recommended.** The table is the ruling of record
+(and is repeated, word for word, in `docs/decisions.md`'s
+`WIKI-COMPILATION-SETTINGS` row); the paragraphs below it are the reasoned
+record, and where one says *Recommend*, read ***Ruled***.
+
+| # | **the ruling, as given** |
+| --- | --- |
+| **D-1** | `schemaId` = **`^[a-z][a-z0-9._-]{0,63}$`** — dots legal, **slash refused**, the version decomposed into `schemaVersion` |
+| **D-2** | canonical `settings` ≤ **8192 bytes**; **16 live keys per wiki**; `schemaVersion ∈ [1, 2^31−1]` |
+| **D-3** | **no** `/changes` row, no new `kind` (21 stays 21), no cursor advance |
+| **D-4** | **atomic replace (option C)** — one transaction writes the tombstone and the new live row, **one token**, append-only history, **no observable settingless window** (INV-10) |
+| **D-5** | **no `schemaId` sharing** — `(wikiId, settingKey)` is the identity, one `schemaId` per key at a time; a collision is a **409 that does not name the holder** (read `GET /wikis/:id/settings` and inspect `schemaId`) |
+
+*The consequence of D-4(C) is now the in-force reading of WCS-5/W-4: the changed
+declare is the **replace**, and the `409` branch is reachable only through the
+test seed (§11 T-9/T-18).*
 
 **D-1 — the `schemaId` grammar (dots, or not).**
 *Recommend:* **`^[a-z][a-z0-9._-]{0,63}$`** — dots **legal**, **slash
@@ -1135,63 +1162,67 @@ executable statement of what a setting *means*.
 
 ## 12. Gate state
 
-- **Gate 1 (proposal review): OPEN.** This document is the validity ∥ critique
-  → architecture-review → change-analysis artifact for the *settings surface*
-  half; the *refusal* half is already ruled (`Option 0`) and is recorded here
-  and in `docs/decisions.md` (§Appendix A) — **with the `§14.12` note still
-  OWED** (M-4: the decision row says so, and §3.4 carries the text to land).
-- **Revision 2 state:** the independent review's **0 Blocker / 3 High / 9 Medium
-  / 8 Low** are all applied (see the table at the head of this document), and
-  the decision list is restructured to the **five** that are genuinely the
-  user's (two were settled here — §10.1). **READY-WITH-CONDITIONS ⇒ the
-  conditions are closed; the gate now waits on the rulings only.**
-- **Awaiting:** the user's rulings **D-1 … D-5** (§10.2). No engine code is
-  authorized. The spec gate is **not** open.
-- **If the user approves:** the next unit is **P4** (an engine unit whose scope
-  is three route rows, two paths, one record family, the canonicaliser
-  reuse/hash of WCS-9 and the **six** property rows of §11.2) — and it must pass
-  the full chain: spec gate (reviewer loop empty) → TDD red → green →
+- **Gate 1 (proposal review): CLOSED — APPROVED, 2026-12-22.** The user ruled
+  **all five decisions as recommended** (§10.2, recorded verbatim there and in
+  `docs/decisions.md`'s `WIKI-COMPILATION-SETTINGS` row, now **ACTIVE**). The
+  *refusal* half stays as ruled (`Option 0`) and its **`§14.12` note has
+  LANDED** in `docs/specs/engine-wire-contract.md` with this closure (M-4's
+  debt is discharged; the note is additive, no route, no code, census unmoved).
+- **What is in force:** §4–§5 are the **contract** for the wiki settings record;
+  §8's P1–P7 is **the process** for adding a setting; §3's R-1…R-6 is the
+  refusal; §7's invariants (INV-1…INV-10, INV-10 in force under D-4(C)).
+- **What is NOT in force, and this is the load-bearing sentence:**
+  **no implementation is authorised by this closure.** There is no route, no
+  codec, no store column, no register row and no test; the settings record is
+  **approved and unimplemented**. The **first code unit needs its own
+  go-ahead** from the user.
+- **The next action, when that go-ahead is given:** **P4**, the settings-record
+  engine unit (three route rows, two paths, one record family, the
+  canonicaliser reuse/hash of WCS-9 and the **six** property rows of §11.2),
+  through the full chain: spec gate (reviewer loop empty) → TDD red → green →
   adversarial → blind-greens → live-scenario → proofreader → post-greens doc
-  review → trio → trackers. Its own census work is **§6.1's list**, re-derived
-  at red time.
-- **If the user refuses D-1/D-3/D-4/D-5 in a way that changes the record's
-  shape:** this review is remanded (a new gate-1 artifact), not patched in
-  flight.
+  review → trio → trackers. Its census work is **§6.1's list**, re-derived at
+  red time: rows **41 → 44**, paths **35 → 37**, registrations **36 → 38**,
+  AUTH **40 → 43**, executed **267 → 279**, caps re-budgeted to stay **400**.
+- **Revision 2 / 2.1 state:** the independent review's **0 Blocker / 3 High / 9
+  Medium / 8 Low** and the confirmation pass's **N-1…N-5** are all applied (the
+  two tables at the head of this document); nothing was left as a condition.
 - **A new *setting* never reaches this gate.** It is P1 → P2 → P3 and it costs
   this repo zero code — that is the process the user asked for, and it is the
   reason the record is opaque.
-- **What this branch does not claim:** no census row, no wire code, no
-  `StoreError` variant, no `/changes` kind, no route, no golden, no test, and no
-  `§14.12` note. The three residuals it inherits (`SHOULD-P1`/`P2`/`P3`) stay as
-  `docs/defects.md` records and are cited, not re-filed; **the one row it files
-  is `WCS-P4`** (tombstone growth, M-5), whose trigger is the first wiki whose
-  `counts.retired` exceeds 1 000.
+- **What this branch claims, and what it does not:** it lands the review, the
+  two decision rows, the **§14.12** note, the `HANDOFF` notice, `WCS-P4` and the
+  two tracker rows — and **no** census row, wire code, `StoreError` variant,
+  `/changes` kind, route, golden or test. The three residuals it inherits
+  (`SHOULD-P1`/`P2`/`P3`) stay as `docs/defects.md` records and are cited, not
+  re-filed; **the one row it files is `WCS-P4`** (tombstone growth, M-5), whose
+  trigger is the first wiki whose `counts.retired` exceeds 1 000.
 
 ---
 
 ## Appendix A — the `docs/decisions.md` rows (landed in the same commit)
 
-Two rows are added at the head of the Gnosis-local decisions table. **Revision 2
-corrected row (a)'s status word (M-4):** it is **not** "ACTIVE because the
-`§14.12` note exists" — the note does **not** exist yet. The landed wording is:
+Two rows are added at the head of the Gnosis-local decisions table, and **both
+became ACTIVE at the 2026-12-22 gate-1 close-out.** The landed wording is:
 
 - **`WIKI-COMPILATION-REFUSED` (FR-GNOSIS-01, the user's Option 0)** — the ruling
-  is **in force** (the user ruled it), and the row reads: *recorded here; **owes**
-  the additive `engine-wire-contract.md` §14.12 refusal note at approval* (the
-  text is drafted in §3.4; no route, no code, no census move). It records the
-  engine compiles no document graph to text for any consumer schema at any
-  version; the reasons (schema-agnostic backend, **no `line` kind** among the
-  four node kinds / nine edge kinds — M-3, version coupling, the oracle in
-  another repo); the consumer's compile duty documented via `getDocument` (with
-  R-3's GET-with-body warning) plus the adjacency/fact reads; and the boundary —
-  what is **not** refused.
+  is **in force**, and the row now records that the additive
+  `engine-wire-contract.md` **§14.12 refusal note LANDED** with the closure
+  (additive, no route, no code, census unmoved). It records the engine compiles
+  no document graph to text for any consumer schema at any version; the reasons
+  (schema-agnostic backend, **no `line` kind** among the four node kinds / nine
+  edge kinds — M-3, version coupling, the oracle in another repo); the
+  consumer's compile duty documented via `getDocument` (with R-3's GET-with-body
+  warning) plus the adjacency/fact reads; and the boundary — what is **not**
+  refused.
 - **`WIKI-COMPILATION-SETTINGS` (the opaque per-wiki settings record)** —
-  **pending the user's gate-1 approval**; records the record shape, identity,
-  the structural-only validation (**nine closed checks**, including the
-  duplicate-member refusal), the opacity guarantee **with the canonicaliser and
-  the hash preimage pinned (WCS-9)**, the three routes (including the retire's
-  own shape, W-8), the §6/§6.1 census delta, the seven-step process, and **the
-  five decision numbers it waits on**.
+  **ACTIVE**: approved at gate 1 on 2026-12-22 with **the five rulings recorded
+  verbatim in the row itself** (D-1…D-5, §10.2). It carries the record shape,
+  identity, the structural-only validation (**nine closed checks**, including
+  the duplicate-member refusal), the opacity guarantee **with the canonicaliser
+  and the hash preimage pinned (WCS-9)**, the three routes (including the
+  retire's own shape and closed args, W-8), the §6/§6.1 census delta, the
+  seven-step process, and the sentence that **no code is authorised**.
 
 ## Appendix B — the `docs/HANDOFF.md` consumer notice (landed in the same commit)
 
