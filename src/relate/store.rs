@@ -137,6 +137,23 @@ pub struct RelateStore {
     /// committed, so the refusal exercises the `applied:true` path and its op
     /// attribution without changing production semantics.
     lexical_fail_at: std::sync::atomic::AtomicUsize,
+    /// **`WIKI-EXPORT` E1b (H-3)** — the retry seam: the next `n` export
+    /// **attempts** (`0` disables) have their **second** watermark read answered
+    /// one higher than the first, so "the store moved under this page" (WX-3/WX-7)
+    /// is reachable deterministically instead of by racing a writer. Production
+    /// never sets it.
+    export_window_move_attempts: std::sync::atomic::AtomicU32,
+    /// **`WIKI-EXPORT` E1b (H-1/H-3)** — the in-window-delete seam: the next `n`
+    /// export attempts (`0` disables) find the first item of their window
+    /// **absent**, exactly the shape a served delete leaves between the ordered
+    /// id-list read and the item body read. The page must treat that as "the
+    /// window moved" (retry), never as an unreadable row (502).
+    export_row_vanish_attempts: std::sync::atomic::AtomicU32,
+    /// **`WIKI-EXPORT` E1b (H-3)** — the attempts the **last**
+    /// [`Self::export_wiki_page`] call spent, so a cell can prove the bounded
+    /// retry loop actually re-ran (and stopped at its bound) rather than
+    /// returning on the first pass.
+    export_page_attempts: std::sync::atomic::AtomicU32,
     /// The transport sets this when a NON-CORE subsystem (the embedding
     /// provider) is configured but unreachable: the landed `Degraded` state,
     /// distinct from `Unavailable` (nothing configured).
@@ -811,6 +828,9 @@ impl RelateStore {
             fail_next_commit: std::sync::atomic::AtomicBool::new(false),
             force_empty_citation_wikis: std::sync::atomic::AtomicBool::new(false),
             lexical_fail_at: std::sync::atomic::AtomicUsize::new(0),
+            export_window_move_attempts: std::sync::atomic::AtomicU32::new(0),
+            export_row_vanish_attempts: std::sync::atomic::AtomicU32::new(0),
+            export_page_attempts: std::sync::atomic::AtomicU32::new(0),
             status_degraded: std::sync::atomic::AtomicBool::new(false),
             status_unusable: std::sync::atomic::AtomicBool::new(false),
             status_incompatible: std::sync::atomic::AtomicBool::new(false),
@@ -852,6 +872,9 @@ impl RelateStore {
             fail_next_commit: std::sync::atomic::AtomicBool::new(false),
             force_empty_citation_wikis: std::sync::atomic::AtomicBool::new(false),
             lexical_fail_at: std::sync::atomic::AtomicUsize::new(0),
+            export_window_move_attempts: std::sync::atomic::AtomicU32::new(0),
+            export_row_vanish_attempts: std::sync::atomic::AtomicU32::new(0),
+            export_page_attempts: std::sync::atomic::AtomicU32::new(0),
             status_degraded: std::sync::atomic::AtomicBool::new(false),
             status_unusable: std::sync::atomic::AtomicBool::new(false),
             status_incompatible: std::sync::atomic::AtomicBool::new(false),
@@ -4730,6 +4753,43 @@ impl RelateStore {
             .store(fail_at, std::sync::atomic::Ordering::Release);
     }
 
+    /// **`WIKI-EXPORT` E1b (H-3)** — the retry seam: the next `n` export
+    /// **attempts** (`n = 0` disables) have their **second** committed-head read
+    /// answered one higher than their first, so WX-3's "the store moved under
+    /// this page" outcome is reachable without racing a live writer. The bump is
+    /// a *reading*, not a commit: nothing is written and the next attempt reads
+    /// the real head again.
+    #[doc(hidden)]
+    pub fn force_export_window_move_for_test(&self, n: u32) {
+        self.export_window_move_attempts
+            .store(n, std::sync::atomic::Ordering::Release);
+    }
+
+    /// **`WIKI-EXPORT` E1b (H-1/H-3)** — the in-window-delete seam: the next `n`
+    /// export attempts (`n = 0` disables) find the **first document body of their
+    /// window absent**. That is the shape a served `DELETE /documents/:id` leaves
+    /// when it commits between the ordered id-list read and the body read: the
+    /// page must retry, never answer `502`.
+    #[doc(hidden)]
+    pub fn force_export_row_vanish_for_test(&self, n: u32) {
+        self.export_row_vanish_attempts
+            .store(n, std::sync::atomic::Ordering::Release);
+    }
+
+    /// **`WIKI-EXPORT` E1b (H-3)** — the attempts the last
+    /// [`Self::export_wiki_page`] call spent.
+    ///
+    /// This is a plain `#[doc(hidden)] pub` accessor rather than a `#[cfg(test)]`
+    /// one because the cells that read it are **integration** targets: cargo
+    /// builds the library **without** `--cfg test` for them, so a `cfg(test)`
+    /// item would be invisible exactly where the seam is used (the
+    /// `fail_next_commit_for_test` family's own shape).
+    #[doc(hidden)]
+    pub fn export_page_attempts_for_test(&self) -> u32 {
+        self.export_page_attempts
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
     fn next_change_req(&self, spec: ChangeSpec) -> ChangeReq {
         // U1c parity: the change cursor is a **journal-entry counter**, stepping
         // by exactly one per recorded change (the wire contract's `(floor, head]`
@@ -5851,19 +5911,39 @@ impl RelateStore {
         &self,
         document_ids: &[DocumentId],
     ) -> SpikeResult<HashMap<DocumentId, WikiId>> {
-        if document_ids.is_empty() {
-            return Ok(HashMap::new());
-        }
         // **M4 (B2)** — the one-shot degraded-projection seam. Its *only* caller
         // in production is the pre-commit response projection; an empty map
-        // projects every citation with `wiki_id: null`, never a refusal.
+        // projects every citation with `wiki_id: null`, never a refusal. The
+        // `_on` form below is deliberately seam-free: a page read is not a
+        // post-commit projection.
         if self
             .force_empty_citation_wikis
             .swap(false, std::sync::atomic::Ordering::AcqRel)
         {
             return Ok(HashMap::new());
         }
+        if document_ids.is_empty() {
+            // No connection for the common no-citations case (the `_on` form
+            // keeps the same guard for a caller that already holds one).
+            return Ok(HashMap::new());
+        }
         let mut c = self.engine.connection()?;
+        self.wiki_ids_for_documents_on(&mut c, document_ids)
+    }
+
+    /// [`Self::wiki_ids_for_documents`] **on the caller's connection** — the
+    /// `_on` form the read family already uses (`get_document_on`,
+    /// `attestations_at_on`, `export_watermark_on`). The export's page sandwich
+    /// must not open a second connection between its two token reads (WX-3), so
+    /// it uses this form.
+    pub fn wiki_ids_for_documents_on(
+        &self,
+        c: &mut relate::Connection,
+        document_ids: &[DocumentId],
+    ) -> SpikeResult<HashMap<DocumentId, WikiId>> {
+        if document_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
         let mut p = BTreeMap::new();
         p.insert(
             "docs".to_string(),
@@ -5876,7 +5956,7 @@ impl RelateStore {
             ),
         );
         let r = self.engine.write(
-            &mut c,
+            c,
             "MATCH (d:Doc) WHERE d.doc_id IN $docs \
              RETURN d.doc_id AS doc, d.wiki_id AS wiki",
             p,
@@ -11172,6 +11252,14 @@ impl RelateStore {
     /// a bounded retry ([`EXPORT_SNAPSHOT_ATTEMPTS`] attempts) and then the
     /// honest `retry: true` outcome — never a `503` (F-13/S-EX-11).
     ///
+    /// **An item that disappears inside the window is the same outcome
+    /// (E1b/H-1).** A served delete that commits between the ordered id-list
+    /// read and the item body read leaves a row the page may not serve; that is
+    /// *the window moving*, so the attempt is answered `retry` (the loop re-runs
+    /// against fresh lists and the honest `200 {retry:true, …}` stands after the
+    /// bound), **not** the FS-9 `502`. `502` stays reserved for a row that is
+    /// there and cannot be decoded.
+    ///
     /// No transaction wraps the page and none wraps a document (N-2(a)): a
     /// document write is a change-rowing **served** mutation, so it cannot land
     /// inside a window where `w1 == w2` — the sandwich, not a transaction, is
@@ -11187,8 +11275,12 @@ impl RelateStore {
         wiki_id: &WikiId,
         query: &ExportQuery,
     ) -> SpikeResult<ExportPage> {
+        self.export_page_attempts
+            .store(0, std::sync::atomic::Ordering::Release);
         let mut last = None;
         for _ in 0..EXPORT_SNAPSHOT_ATTEMPTS {
+            self.export_page_attempts
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             let page = self.export_wiki_page_once(wiki_id, query)?;
             if !page.retry {
                 return Ok(page);
@@ -11212,6 +11304,16 @@ impl RelateStore {
 
         // --- token (WX-3) ---------------------------------------------------
         let w1 = self.export_watermark_on(&mut c)?;
+        // E1b/H-3: the seam makes the store "move" for this attempt. It is a
+        // *reading* only — the next attempt reads the real head again.
+        let window_moves = self
+            .export_window_move_attempts
+            .try_update(
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+                |left| left.checked_sub(1),
+            )
+            .is_ok();
 
         // --- content --------------------------------------------------------
         let mut p = BTreeMap::new();
@@ -11274,14 +11376,26 @@ impl RelateStore {
         let end = start.saturating_add(query.limit as usize).min(total);
 
         let mut items: Vec<ExportItem> = Vec::with_capacity(end - start);
+        // E1b/H-1: a row that is **gone** between the ordered id list and the
+        // body read is the window moving (a served delete committed), not an
+        // unreadable row — the `torn` flag retries instead of answering 502.
+        let mut torn = false;
         let document_stop = end.min(documents_total);
         for id in &document_ids[start.min(documents_total)..document_stop] {
-            // One document at a time — never the wiki (INV-EX-4/G6). A `None`
-            // here would be a torn read the sandwich should have excluded, so it
-            // is the FS-9 class (an unreadable stored row), never a silent skip.
-            let document = self
-                .get_document_on(&mut c, &DocumentId(id.clone()))?
-                .ok_or(SpikeError::Store(StoreError::EngineError))?;
+            // One document at a time — never the wiki (INV-EX-4/G6).
+            //
+            // E1b/H-3: the seam stands where a served delete would — the row is
+            // gone by the time the body is read, so the `None` arm below is the
+            // one under test.
+            let document = if self.take_export_row_vanish_for_test() {
+                None
+            } else {
+                self.get_document_on(&mut c, &DocumentId(id.clone()))?
+            };
+            let Some(document) = document else {
+                torn = true;
+                break;
+            };
             let value = serde_json::to_value(&document)
                 .map_err(|_| SpikeError::Store(StoreError::EngineError))?;
             items.push(ExportItem::Document { document: value });
@@ -11289,7 +11403,7 @@ impl RelateStore {
 
         let fact_start = start.saturating_sub(documents_total).min(facts_total);
         let fact_stop = end.saturating_sub(documents_total).min(facts_total);
-        if fact_start < fact_stop {
+        if !torn && fact_start < fact_stop {
             let mut window: Vec<Fact> = Vec::with_capacity(fact_stop - fact_start);
             for key in &fact_keys[fact_start..fact_stop] {
                 let mut fk = BTreeMap::new();
@@ -11303,34 +11417,50 @@ impl RelateStore {
                             f.auth_source AS src, f.auth_authority AS auth",
                     fk,
                 )?;
-                let row = r
-                    .rows
-                    .first()
-                    .ok_or(SpikeError::Store(StoreError::EngineError))?;
+                let Some(row) = r.rows.first() else {
+                    // The same E1b/H-1 rule as the document window: a fact row
+                    // that vanished inside the window is a moved window.
+                    torn = true;
+                    break;
+                };
                 window.push(fact_from_row(row));
             }
-            // The E1 projection's two batched inputs: the cited documents'
-            // wikis (one lookup) and the attestation records at the window's
-            // candidate coordinates (one lookup on this same connection).
-            let cited = self.wiki_ids_for_documents(&crate::facts::citation_documents(&window))?;
-            let mut coordinates: Vec<(DocumentId, NodeId)> = Vec::new();
-            for fact in &window {
-                coordinates.extend(crate::facts::attestation_candidates(fact));
-            }
-            let attestations = self.attestations_at_on(&mut c, &coordinates)?;
-            for fact in &window {
-                let view = crate::facts::project_fact_attested(
-                    wiki_id,
-                    &cited,
-                    fact,
-                    crate::facts::attestation_of(wiki_id, fact, &attestations),
-                );
-                items.push(ExportItem::Fact { fact: view });
+            if !torn {
+                // The E1 projection's two batched inputs: the cited documents'
+                // wikis (one lookup) and the attestation records at the window's
+                // candidate coordinates (one lookup on this same connection).
+                // **E1b/M-1:** both run on the page's own connection — the
+                // sandwich may not open a second one between its two reads.
+                let cited = self.wiki_ids_for_documents_on(
+                    &mut c,
+                    &crate::facts::citation_documents(&window),
+                )?;
+                let mut coordinates: Vec<(DocumentId, NodeId)> = Vec::new();
+                for fact in &window {
+                    coordinates.extend(crate::facts::attestation_candidates(fact));
+                }
+                let attestations = self.attestations_at_on(&mut c, &coordinates)?;
+                for fact in &window {
+                    let view = crate::facts::project_fact_attested(
+                        wiki_id,
+                        &cited,
+                        fact,
+                        crate::facts::attestation_of(wiki_id, fact, &attestations),
+                    );
+                    items.push(ExportItem::Fact { fact: view });
+                }
             }
         }
 
         // --- token again (WX-3) ---------------------------------------------
         let w2 = self.export_watermark_on(&mut c)?;
+        // E1b/H-3: the seam's bump lands on the second reading, exactly where a
+        // commit inside the window would.
+        let w2 = if window_moves {
+            w2.saturating_add(1)
+        } else {
+            w2
+        };
 
         // The summary is store-scoped metadata, explicitly OUTSIDE `W`'s claim
         // (INV-EX-9): it is read without revalidating and never part of the
@@ -11341,18 +11471,19 @@ impl RelateStore {
             facts: facts_total as u64,
         };
 
-        let cursor = if w1 == w2 && end < total {
+        let retry = w1 != w2 || torn;
+        let cursor = if !retry && end < total {
             Some(format!("{w1}:{end}"))
         } else {
             None
         };
-        let (watermark, complete, retry) = if w1 == w2 {
-            (w1.to_string(), end >= total, false)
+        let (watermark, complete) = if retry {
+            // The store moved under this page (or a row in it vanished): nothing
+            // is served, the request's own cursor comes back, and the consumer
+            // must not treat it as progress (WX-7/S-EX-11).
+            (w2.to_string(), false)
         } else {
-            // The store moved under this page: nothing is served, the request's
-            // own cursor comes back, and the consumer must not treat it as
-            // progress (WX-7/S-EX-11).
-            (w2.to_string(), false, true)
+            (w1.to_string(), end >= total)
         };
         Ok(ExportPage {
             format: EXPORT_FORMAT,
@@ -11375,6 +11506,18 @@ impl RelateStore {
             ontology,
             items: if retry { Vec::new() } else { items },
         })
+    }
+
+    /// One attempt of [`Self::export_row_vanish_for_test`]'s seam: `true` when
+    /// this attempt must treat the window as moved.
+    fn take_export_row_vanish_for_test(&self) -> bool {
+        self.export_row_vanish_attempts
+            .try_update(
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+                |left| left.checked_sub(1),
+            )
+            .is_ok()
     }
 
     /// Record one change event carrying the landed frame's metadata (`wikiId`,

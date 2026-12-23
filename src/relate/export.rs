@@ -46,10 +46,15 @@ use crate::{StoreError, Wiki};
 pub const EXPORT_FORMAT: &str = "provident-graph/1";
 pub const EXPORT_FORMAT_VERSION: u64 = 1;
 
-/// WX-7 — the page's window: `limit` **1..=100, default 50** (the record
-/// family's own practice, `parse_should_list_window`).
-pub const EXPORT_LIMIT_DEFAULT: u64 = 50;
-pub const EXPORT_LIMIT_MAX: u64 = 100;
+/// WX-7 — the page's window: `limit` **1..=100, default 50**.
+///
+/// **E1b/L-6 — the bound has one source.** These are the record family's own
+/// window (`should::SHOULD_LIST_LIMIT_{DEFAULT,MAX}`, the settings/rules/waivers
+/// lists' bound), re-exported under the export's names rather than re-spelled:
+/// a second literal `50`/`100` is exactly how a later change to the family's
+/// window would leave one route serving a bound the contract no longer states.
+pub const EXPORT_LIMIT_DEFAULT: u64 = crate::relate::should::SHOULD_LIST_LIMIT_DEFAULT;
+pub const EXPORT_LIMIT_MAX: u64 = crate::relate::should::SHOULD_LIST_LIMIT_MAX;
 
 /// WX-3 — the number of sandwich attempts before the `retry: true` outcome. A
 /// commit landing inside the window is normal traffic; a store that never lets
@@ -133,12 +138,22 @@ pub struct ExportPage {
     /// WX-3's committed change head, a **decimal string** (WX-4).
     pub watermark: String,
     pub limit: u64,
-    /// The **resume** cursor for the next page; `null` when this page is
+    /// The **resume** cursor for the next page, `"<watermark>:<ordinal>"` in
+    /// **canonical decimal** terms (an echoed request cursor is normalised:
+    /// `cursor=007:012` comes back as `"7:12"`); `null` when this page is
     /// complete (WX-7).
+    ///
+    /// **`null` is not by itself a completion claim.** A **first-page retry**
+    /// carries `cursor: null` with `complete: false`: the request had no cursor
+    /// to echo, so there is nothing to hand back. On a retry page the only
+    /// members that mean anything are `watermark`, `retry` and `complete` —
+    /// `wiki`, `counts` and `ontology` are advisory reads of the attempt, never
+    /// a claim about a served page (and `items` is always empty there).
     pub cursor: Option<String>,
     pub complete: bool,
     /// `true` **only** for the "the store moved under this page" outcome
-    /// (WX-3/WX-7): `items: []`, `complete: false`, the request's own cursor.
+    /// (WX-3/WX-7): `items: []`, `complete: false`, and the request's own
+    /// cursor (normalised) echoed; a first-page retry echoes `null`.
     pub retry: bool,
     pub counts: ExportCounts,
     pub ontology: ExportOntology,

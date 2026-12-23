@@ -861,8 +861,8 @@ fn p_im_3_count_census_reconciled() {
          row)"
     );
 
-    // Derived from the table (never re-spelled): 37 distinct paths, 7 of them
-    // carrying two verbs, and 38 `.route(` registrations in the live router
+    // Derived from the table (never re-spelled): 38 distinct paths, 7 of them
+    // carrying two verbs, and 39 `.route(` registrations in the live router
     // (the two `/ontology/instances` rows are registered separately).
     let mut distinct_paths: Vec<&str> = Vec::new();
     let mut two_verb_paths: Vec<&str> = Vec::new();

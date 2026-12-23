@@ -12,7 +12,9 @@
 //! spawned-server suites; **no assertion is copied from any suite**. Fixtures are declared through
 //! the landed routes only.
 //!
-//! **Cells: 28.** Each name carries the clause id(s) it derives from.
+//! **Cells: 37** (28 red-stage wire cells + 9 E1b cells: the seam/retry cells, the in-window
+//! delete, the revalidation pair and the paging/query cells). Each name carries the clause id(s)
+//! it derives from.
 //!
 //! **Hermetic.** In-memory boot store only (`GNOSIS_SERVER_STORE_PATH` removed from the child's
 //! environment), loopback only, no ambient provider, every spawned child reaped by `Drop`.
@@ -32,14 +34,17 @@
 //!   moves `version`/`counts` and leaves `watermark` **exactly** where it was — N-1/T-EX-16). The
 //!   cell asserts `version` strictly increases and `counts.node_types` moves by exactly **1**
 //!   (WX-5/v: custom entries only, and the fixture declares exactly one node type).
-//! * **`retry: true` cannot be forced in-process** (there is no fault seam on this route, and
-//!   `T-EX-7`'s seam is the Implementer's). The cell asserts the **consumer-visible** half: a
-//!   normal export never reports `retry: true`, never answers `503`, and never carries
-//!   `engine_unavailable`. WX-7's retry shape is recorded in the cell's comment, not asserted.
+//! * **`retry: true` is forced through the Implementer's seam** (E1b/H-3): `wx3_*` cells call
+//!   `force_export_window_move_for_test` / `force_export_row_vanish_for_test` on an in-process
+//!   store and assert the honest retry page, the second reading as `watermark`, the echoed cursor
+//!   and the spent attempt bound. The original red-stage cells still assert the consumer-visible
+//!   half: a normal export never reports `retry: true`, never answers `503`, and never carries
+//!   `engine_unavailable`.
 //! * **The pre-unit route table** (`PRE_UNIT_ROWS`, 44 rows) is the census **§5.2 names as the
 //!   assertion site** (`src/server.rs::route_bijection` at the settings base), embedded so that
 //!   WX-1's "rows 1–44 keep their positions and bytes" has an operand instead of a prose claim.
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
 use std::process::{Child, Command, Stdio};
@@ -47,6 +52,10 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use serde_json::{json, Value};
+
+use gnosis::ontology::{OntologyEntity, OntologyIdentity};
+use gnosis::relate::{ExportItem, ExportPage, ExportQuery, RelateStore};
+use gnosis::{DocumentId, Edge, EdgeKind, Graph, Node, NodeId, NodeKind, WikiId};
 
 // ---------------------------------------------------------------------------------------------
 // Constants pinned by the contract
@@ -499,6 +508,22 @@ impl Server {
             "fixture declareOntologyType {name} refused: {}",
             r.body
         );
+    }
+
+    /// `DELETE /documents/:id` (`deleteDocument`) — a change-rowing served
+    /// mutation, the one a live export must survive.
+    async fn delete_document(&self, doc: &str) -> Resp {
+        let body = envelope(
+            "deleteDocument",
+            json!({ "caller": "user:alice", "documentId": doc }),
+        );
+        self.send(
+            reqwest::Method::DELETE,
+            &format!("/documents/{doc}"),
+            Some(serde_json::to_string(&body).expect("a JSON body")),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("DELETE /documents/{doc} failed: {e}"))
     }
 
     // -- the export surface (WX-1) ------------------------------------------------------------
@@ -1133,21 +1158,52 @@ fn wx1_distinct_paths_and_registrations_grow_by_exactly_one() {
 /// **WX-1 / §5.1 / T-EX-1.** The live `router()` carries **one** `.route(` for the export path:
 /// the registration count is the census's 39, and the bin names the path at all. (The exact call
 /// spelling is the Implementer's; the count and the path are the contract's.)
+///
+/// **E1b/L-2** — the count is taken over the `fn router` region **only** (brace-matched, the
+/// `ontology_live.rs` / `blind_auth_transport_greens.rs` idiom). Counting `.route(` over the whole
+/// file would also count a handler-local string, a doc example or a second router added for a test,
+/// and the export half would stop being falsifiable.
 #[test]
 fn wx1_the_live_router_registers_the_export_path_once() {
     let bin = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/bin/gnosis_server.rs"),
     )
     .expect("the bin source is readable");
+    let region = router_region(&bin);
     assert_eq!(
-        bin.matches(".route(").count(),
+        region.matches(".route(").count(),
         LIVE_REGISTRATIONS,
         "WX-1/§5.1: `fn router` carries 39 `.route(` registrations (`38 + 1`)"
     );
-    assert!(
-        bin.contains("/wikis/:id/export"),
-        "WX-1: the live router registers the export path"
+    assert_eq!(
+        region.matches("\"/wikis/:id/export\"").count(),
+        1,
+        "WX-1: the export path is registered EXACTLY once, inside `fn router`; region: {region}"
     );
+    assert!(
+        !bin[..bin.find("fn router(").expect("`fn router` exists")]
+            .contains("\"/wikis/:id/export\""),
+        "WX-1: nothing above `fn router` claims to register the path"
+    );
+}
+
+/// The `fn router` region of the bin, brace-matched. `E1b/L-2` — the census anchor.
+fn router_region(bin: &str) -> &str {
+    let start = bin.find("fn router(").expect("the bin has `fn router`");
+    let mut depth = 0i32;
+    let mut seen_open = false;
+    for (offset, ch) in bin[start..].char_indices() {
+        if ch == '{' {
+            depth += 1;
+            seen_open = true;
+        } else if ch == '}' {
+            depth -= 1;
+            if seen_open && depth == 0 {
+                return &bin[start..start + offset + 1];
+            }
+        }
+    }
+    panic!("`fn router`'s body is not brace-balanced");
 }
 
 /// **WX-1 / WX-10 / T-EX-1 / T-EX-14.** GET-only in one direction, plain JSON in the other: a
@@ -1544,9 +1600,11 @@ async fn wx6_the_registry_body_instances_rules_and_last_seq_are_absent() {
     );
 }
 
-/// **WX-5 / WX-11(e) / T-EX-18.** The item stream is **open by `kind`**: the response carries only
-/// the two known kinds (the server produces no other), and the consumer-side decoder skips an item
-/// whose `kind` it does not recognise instead of refusing the page or failing the artifact.
+/// **WX-5 / WX-11(e) / T-EX-18 — a CONSUMER-SIDE cell (E1b/L-3).** It exercises **this target's own
+/// decoder**, not the producer: what it pins is the consumer rule the producer's open `kind`
+/// vocabulary enables. The item stream is **open by `kind`** — the server produces only the two
+/// known kinds, and a consumer skips an item whose `kind` it does not recognise instead of refusing
+/// the page or failing the artifact.
 #[test]
 fn wx5_wx11_the_item_stream_carries_only_known_kinds_and_a_consumer_skips_unknown_ones() {
     // (ii) A decoder that knows only `document`/`fact` yields both and ignores the third.
@@ -2451,5 +2509,581 @@ async fn wx6_the_export_of_one_wiki_carries_no_sibling_wiki_content() {
     assert!(
         !canonical(&page_a).contains("b-home"),
         "INV-EX-6: the other wiki's content is NOT inlined; got {page_a}"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// E1b — the in-process cells: the retry branch, the in-window delete, and the
+// revalidation half. These read the store directly (the `fail_next_commit_for_test`
+// seam idiom) because the seam and the registry state are lib-level, not wire.
+// ---------------------------------------------------------------------------------------------
+
+/// A typed graph carrying `names` as content nodes plus the store's own
+/// doc-head/doc-end pair (the fixture shape the CRUD family accepts).
+fn seam_graph(doc: &DocumentId, names: &[&str]) -> Graph {
+    let nodes: Vec<Node> = names
+        .iter()
+        .map(|name| Node {
+            document_id: doc.clone(),
+            node_id: NodeId((*name).to_string()),
+            kind: NodeKind::Content,
+            value: Some(format!("content of {name}")),
+            fact_key: None,
+            target: None,
+        })
+        .collect();
+    let mut edges = Vec::new();
+    if let Some(first) = nodes.first() {
+        edges.push(Edge {
+            source: (doc.clone(), NodeId("ROOT".to_string())),
+            target: (doc.clone(), first.node_id.clone()),
+            kind: EdgeKind::DocHead,
+            state: None,
+            cross_wiki: false,
+            relation_type: None,
+        });
+        edges.push(Edge {
+            source: (doc.clone(), first.node_id.clone()),
+            target: (doc.clone(), NodeId("END".to_string())),
+            kind: EdgeKind::DocEnd,
+            state: None,
+            cross_wiki: false,
+            relation_type: None,
+        });
+    }
+    Graph { nodes, edges }
+}
+
+/// An in-process store, its wiki and `documents` plain documents (no graph, no
+/// change rows — the export does not need either).
+fn seam_world(documents: usize) -> (RelateStore, WikiId, Vec<DocumentId>) {
+    let store = RelateStore::open_memory(4).expect("the in-memory adapter opens");
+    let wiki = store
+        .create_wiki("export-seam")
+        .expect("create wiki")
+        .wiki_id;
+    let mut docs = Vec::new();
+    for i in 0..documents {
+        let doc = store
+            .create_document(&wiki, &format!("doc {i}"), &[], None)
+            .expect("create document")
+            .document_id;
+        docs.push(doc);
+    }
+    (store, wiki, docs)
+}
+
+/// One `ExportQuery`; `cursor` is parsed by the route's own parser (so the cell
+/// cannot invent an encoding the wire would refuse).
+fn seam_query(limit: u64, cursor: Option<&str>) -> ExportQuery {
+    ExportQuery {
+        limit,
+        cursor: cursor.map(|raw| {
+            gnosis::relate::parse_export_cursor(raw).expect("the cell's cursor is well formed")
+        }),
+    }
+}
+
+/// The item identities of a store-level page, in delivery order.
+fn seam_identities(page: &ExportPage) -> Vec<String> {
+    page.items
+        .iter()
+        .map(|item| match item {
+            ExportItem::Document { document } => format!(
+                "document:{}",
+                document
+                    .get("document_id")
+                    .and_then(Value::as_str)
+                    .expect("a document item carries `document_id`")
+            ),
+            ExportItem::Fact { fact } => format!("fact:{}", fact.fact_key),
+        })
+        .collect()
+}
+
+/// **WX-3 / WX-7 / T-EX-7 / S-EX-11 (E1b/H-3).** The retry branch **executes**:
+/// with the seam moving the window on every attempt, the bound is spent and the
+/// answer is the honest `retry` page — `items: []`, `complete: false`, the
+/// **second** reading as `watermark`, the request's own cursor echoed (in
+/// canonical decimal) — and exactly `EXPORT_SNAPSHOT_ATTEMPTS` attempts ran.
+#[test]
+fn wx3_a_window_that_never_closes_answers_retry_true_and_spends_the_bound() {
+    let (store, wiki, _docs) = seam_world(3);
+    let settled = store
+        .export_wiki_page(&wiki, &seam_query(2, None))
+        .expect("a still store serves the page");
+    assert_eq!(
+        store.export_page_attempts_for_test(),
+        1,
+        "WX-3: a page whose two readings agree costs exactly one attempt"
+    );
+    let head = settled.watermark.clone();
+
+    store.force_export_window_move_for_test(gnosis::relate::EXPORT_SNAPSHOT_ATTEMPTS);
+    let page = store
+        .export_wiki_page(&wiki, &seam_query(2, Some(&format!("00{head}:002"))))
+        .expect("WX-3/S-EX-11: the retry outcome is a 200-shaped page, never a 502/503");
+
+    assert_eq!(
+        store.export_page_attempts_for_test(),
+        gnosis::relate::EXPORT_SNAPSHOT_ATTEMPTS,
+        "WX-3: the bounded loop is the ONLY exit — exactly {} attempts ran",
+        gnosis::relate::EXPORT_SNAPSHOT_ATTEMPTS
+    );
+    assert!(
+        page.retry,
+        "WX-7/S-EX-11: the window never closed, so the page says `retry: true`"
+    );
+    assert!(
+        page.items.is_empty(),
+        "WX-7: a retry page serves NOTHING (nothing was read under one token)"
+    );
+    assert!(
+        !page.complete,
+        "WX-7: a retry is never read as progress — `complete` stays false"
+    );
+    assert_eq!(
+        page.watermark,
+        (head.parse::<u64>().expect("a decimal head") + 1).to_string(),
+        "WX-3: `watermark` is the SECOND reading (the seam's bump), not the first"
+    );
+    assert_eq!(
+        page.cursor,
+        Some(format!("{head}:2")),
+        "WX-7/L-5: the request's own cursor comes back ECHO-NORMALISED (`00{head}:002` \
+         ⇒ `{head}:2`), and it is not progress"
+    );
+}
+
+/// **WX-3 / T-EX-7 (E1b/H-3).** One moved window is absorbed: the retry loop
+/// re-runs against fresh state and the SECOND attempt serves the page — the
+/// branch is a retry, not a one-shot refusal.
+#[test]
+fn wx3_one_moved_window_is_absorbed_and_the_next_attempt_serves_the_page() {
+    let (store, wiki, docs) = seam_world(3);
+    store.force_export_window_move_for_test(1);
+    let page = store
+        .export_wiki_page(&wiki, &seam_query(2, None))
+        .expect("the retry recovers");
+    assert_eq!(
+        store.export_page_attempts_for_test(),
+        2,
+        "WX-3: the first attempt retried and the second closed the window"
+    );
+    assert!(
+        !page.retry,
+        "WX-3: the recovered page is a served page, not a retry"
+    );
+    assert_eq!(
+        seam_identities(&page),
+        vec![
+            format!("document:{}", docs[0].0),
+            format!("document:{}", docs[1].0)
+        ],
+        "WX-7/WX-8: the recovered page carries the window's items in order"
+    );
+    assert_eq!(
+        page.watermark, "0",
+        "WX-3: the served page reports the (unmoved) committed head"
+    );
+}
+
+/// **WX-3 / WX-7 (E1b/H-1).** A row that **vanishes inside the window** — a
+/// served delete committing between the ordered id-list read and the item body
+/// read — is *the window moving*, so the page retries and the answer is never
+/// `502 engine_error`. One vanish is absorbed; a vanish on every attempt spends
+/// the bound and answers `retry: true`.
+#[test]
+fn wx3_a_row_deleted_inside_the_window_retries_and_never_answers_502() {
+    let (store, wiki, docs) = seam_world(3);
+
+    // One attempt loses its first item: the retry serves the whole wiki.
+    store.force_export_row_vanish_for_test(1);
+    let page = store
+        .export_wiki_page(&wiki, &seam_query(3, None))
+        .expect("H-1: a vanished row is a moved window — never the FS-9 502");
+    assert_eq!(
+        store.export_page_attempts_for_test(),
+        2,
+        "H-1: the vanishing attempt retried"
+    );
+    assert!(!page.retry, "H-1: the retry served the page");
+    assert_eq!(
+        seam_identities(&page),
+        docs.iter()
+            .map(|doc| format!("document:{}", doc.0))
+            .collect::<Vec<_>>(),
+        "H-1: the served page carries EVERY document — a vanished row is re-read, \
+         not silently skipped"
+    );
+
+    // The row is gone on every attempt: the bound is spent, the answer is the
+    // honest retry page (still never a 502).
+    store.force_export_row_vanish_for_test(gnosis::relate::EXPORT_SNAPSHOT_ATTEMPTS);
+    let page = store
+        .export_wiki_page(&wiki, &seam_query(3, None))
+        .expect("H-1: exhaustion is a retry page, never a 502");
+    assert_eq!(
+        store.export_page_attempts_for_test(),
+        gnosis::relate::EXPORT_SNAPSHOT_ATTEMPTS
+    );
+    assert!(
+        page.retry && page.items.is_empty() && !page.complete,
+        "H-1/WX-7: the exhaustion shape is `retry: true, items: [], complete: false`; \
+         got retry={} items={} complete={}",
+        page.retry,
+        page.items.len(),
+        page.complete
+    );
+}
+
+/// **WX-2 / INV-EX-1 / INV-EX-9 / T-EX-9(ii).** An export does **not** revalidate
+/// the registry: it must not clear a pending revalidation. A store whose finding
+/// changed (an annotation orphaned by a hand-edit) and whose dirty flag is set
+/// **after** that change still reports the **post-dirty** state on the next
+/// `GET /ontology` — an export that cleared the flag without rescanning would
+/// serve a stale `valid: true`.
+#[test]
+fn wx2_an_export_leaves_a_pending_revalidation_to_the_next_validity_read() {
+    let store = RelateStore::open_memory(4).expect("the in-memory adapter opens");
+    let wiki = store.create_wiki("export-dirty").expect("wiki").wiki_id;
+    let annotated = store
+        .create_document(&wiki, "annotated", &[], None)
+        .expect("document")
+        .document_id;
+    let other = store
+        .create_document(&wiki, "other", &[], None)
+        .expect("document")
+        .document_id;
+    store
+        .update_document_meta(
+            &annotated,
+            &seam_graph(&annotated, &["n1"]),
+            &[],
+            0,
+            None,
+            None,
+        )
+        .expect("the annotated document lands");
+    store
+        .update_document_meta(&other, &seam_graph(&other, &["n1"]), &[], 0, None, None)
+        .expect("the second document lands");
+    store
+        .declare_ontology_type(OntologyEntity::Node, "Person")
+        .expect("the type lands");
+    store
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &OntologyIdentity::Node {
+                document_id: annotated.0.clone(),
+                node_id: "n1".to_string(),
+            },
+            &BTreeMap::new(),
+        )
+        .expect("the annotation lands");
+    assert!(
+        store.ontology_registry().valid,
+        "precondition: the registry is valid before the hand-edit"
+    );
+
+    // A hand-edited store loses the annotated node; the annotation is orphaned.
+    {
+        let mut c = store.engine().connection().expect("a connection");
+        c.query(&format!(
+            "MATCH (n:N {{doc_id: '{}', node_id: 'n1'}}) DELETE n",
+            annotated.0
+        ))
+        .expect("the hand-edit removes the node");
+    }
+    // A committed data mutation marks the registry dirty **after** the change,
+    // so the finding is pending (not yet scanned) when the export runs.
+    store
+        .update_document_meta(
+            &other,
+            &seam_graph(&other, &["n1", "n2"]),
+            &[],
+            1,
+            None,
+            None,
+        )
+        .expect("the rewrite marks the registry dirty");
+
+    let page = store
+        .export_wiki_page(&wiki, &seam_query(10, None))
+        .expect("the export serves the wiki");
+    assert!(
+        !page.retry,
+        "precondition: the export itself is a served page; got {page:?}"
+    );
+
+    // The validity read must report the POST-dirty finding: an export that
+    // cleared the flag (`swap(false)` without a scan) leaves `valid: true`.
+    let registry = store.ontology_registry();
+    assert!(
+        !registry.valid,
+        "T-EX-9(ii)/INV-EX-1: the export must not clear a pending revalidation — \
+         the next validity read reports the orphan; errors={:?}",
+        registry.errors
+    );
+    assert!(
+        registry
+            .errors
+            .iter()
+            .any(|error| error.contains("orphaned")),
+        "T-EX-9(ii): the finding is the orphaned annotation; errors={:?}",
+        registry.errors
+    );
+}
+
+/// **WX-2 / INV-EX-1 / INV-EX-9 / T-EX-9(iii).** The source census: neither the
+/// export module nor the `export_wiki_page*` region names a revalidating read
+/// (`revalidate`, `ontology_registry`, `ontology_status`). The export's only
+/// registry access is the non-revalidating `ontology_summary`.
+#[test]
+fn wx2_the_export_region_never_names_a_revalidating_registry_read() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let export_module = std::fs::read_to_string(root.join("src/relate/export.rs"))
+        .expect("the export module is readable");
+    let store_source = std::fs::read_to_string(root.join("src/relate/store.rs"))
+        .expect("the store source is readable");
+    let start = store_source
+        .find("fn export_watermark_on")
+        .expect("the export region starts at `export_watermark_on`");
+    let end = store_source
+        .find("fn record_change(")
+        .expect("the export region ends before `record_change`");
+    assert!(start < end, "the export region is a forward span");
+    let region = &store_source[start..end];
+    assert!(
+        region.len() > 1_000,
+        "the region is the export's own code, not an accidental match"
+    );
+    for forbidden in ["revalidate", "ontology_registry", "ontology_status"] {
+        assert!(
+            !region.contains(forbidden),
+            "T-EX-9(iii)/INV-EX-9: `{forbidden}` must not appear in the export region — \
+             a revalidating read would clear the dirty flag for a question the export \
+             was not asked"
+        );
+        assert!(
+            !export_module.contains(forbidden),
+            "T-EX-9(iii): `{forbidden}` must not appear in `src/relate/export.rs`"
+        );
+    }
+    assert!(
+        region.contains("ontology_summary()"),
+        "INV-EX-9: the export reads the non-revalidating summary"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// E1b — the paging cells a live writer makes real: a delete and an insert
+// between two pages, and the two query refusals the route owns.
+// ---------------------------------------------------------------------------------------------
+
+/// **WX-7 / INV-EX-5 / T-EX-5 (E1b/M-7).** A served **delete** between two pages
+/// moves the watermark; resuming with the stale cursor therefore restarts at
+/// ordinal **0** on the fresh watermark — the page re-serves from the first
+/// surviving item, skipping nothing and duplicating nothing.
+#[tokio::test]
+async fn wx7_a_delete_between_pages_moves_the_watermark_and_restarts_at_ordinal_zero() {
+    let w = world("export-between-delete", 4, 0).await;
+    let s = &w.srv;
+    let first = s.page(&w.wiki, "limit=2").await;
+    assert_eq!(
+        identities(&items_of(&first)),
+        vec![
+            format!("document:{}", w.documents[0]),
+            format!("document:{}", w.documents[1])
+        ],
+        "precondition: the first page is ordinals 0–1"
+    );
+    let (stale_watermark, ordinal) = cursor_terms(&first);
+    assert_eq!(ordinal, 2, "WX-4: the cursor names the ordinal delivered");
+
+    let deleted = w.documents[0].clone();
+    let r = s.delete_document(&deleted).await;
+    assert_eq!(
+        r.status, 200,
+        "fixture: deleteDocument refuses nothing; body: {}",
+        r.body
+    );
+
+    let resumed = s
+        .page(
+            &w.wiki,
+            &format!("limit=2&cursor={stale_watermark}:{ordinal}"),
+        )
+        .await;
+    let (fresh_watermark, fresh_ordinal) = cursor_terms(&resumed);
+    assert_ne!(
+        fresh_watermark, stale_watermark,
+        "WX-7: a served delete moves the committed head — the stale cursor cannot be resumed"
+    );
+    assert_eq!(
+        fresh_ordinal, 2,
+        "WX-7: the restarted page is ordinal 0's page of TWO items, so its own cursor is 2"
+    );
+    assert_eq!(
+        identities(&items_of(&resumed)),
+        vec![
+            format!("document:{}", w.documents[1]),
+            format!("document:{}", w.documents[2])
+        ],
+        "WX-7/INV-EX-5: the restart serves from ordinal 0 — no skip (the OLD ordinal-2 \
+         item is served) and no duplicate (the deleted item is gone, not re-served)"
+    );
+    assert!(
+        !canonical(&resumed).contains(&deleted),
+        "WX-7: the restarted page does not re-serve the deleted document; got {resumed}"
+    );
+}
+
+/// **WX-7 / WX-8 / INV-EX-5 / T-EX-5 (E1b/M-7).** An **insert before the
+/// cursor's ordinal** shifts the item stream under a stale cursor. The watermark
+/// moves with it, so the resume restarts at ordinal 0 and the inserted item is
+/// served — never skipped by an ordinal that would have pointed past it.
+///
+/// The store's item order is `document_id` **string** order, so the tenth
+/// document created (`doc-10`) sorts between `doc-1` and `doc-2`: an insert
+/// strictly before ordinal 2, produced by served routes only.
+#[tokio::test]
+async fn wx7_an_insert_before_the_ordinal_moves_the_watermark_and_restarts_at_zero() {
+    let w = world("export-between-insert", 9, 0).await;
+    let s = &w.srv;
+    let first = s.page(&w.wiki, "limit=2").await;
+    assert_eq!(
+        identities(&items_of(&first)),
+        vec![
+            format!("document:{}", w.documents[0]),
+            format!("document:{}", w.documents[1])
+        ],
+        "precondition: the first page is ordinals 0–1"
+    );
+    let (stale_watermark, ordinal) = cursor_terms(&first);
+
+    let inserted = s
+        .create_document(&w.wiki, "inserted before the ordinal")
+        .await;
+    assert!(
+        w.documents[0] < inserted && inserted < w.documents[1],
+        "precondition (WX-8's string order): {inserted:?} must sort between {:?} and {:?}",
+        w.documents[0],
+        w.documents[1]
+    );
+
+    let resumed = s
+        .page(
+            &w.wiki,
+            &format!("limit=2&cursor={stale_watermark}:{ordinal}"),
+        )
+        .await;
+    let (fresh_watermark, fresh_ordinal) = cursor_terms(&resumed);
+    assert_ne!(
+        fresh_watermark, stale_watermark,
+        "WX-7: the insert moved the committed head"
+    );
+    assert_eq!(
+        fresh_ordinal, 2,
+        "WX-7: the restarted page is ordinal 0's page"
+    );
+    assert_eq!(
+        identities(&items_of(&resumed)),
+        vec![
+            format!("document:{}", w.documents[0]),
+            format!("document:{inserted}")
+        ],
+        "WX-7/INV-EX-5: the restart serves ordinal 0 again, so the item the insert \
+         pushed INTO the window is served (no skip); the item already delivered is \
+         re-served on the restart, which is why `retry`/restart must never be appended"
+    );
+}
+
+/// **WX-7 / WX-13 / T-EX-9 (E1b/L-4 + M-5).** The two query refusals the route
+/// owns at the **transport** edge: an **empty** `cursor=` is the malformed-cursor
+/// `400 validation_error` (never a silent restart), and a query string the
+/// transport cannot percent-decode (`cursor=%zz`) is the **same** top-level
+/// refusal — JSON with a `code`, never an unclaimed plain-text body.
+#[tokio::test]
+async fn wx13_an_empty_or_undecodable_query_is_400_validation_error_with_a_code() {
+    let w = world("export-query-refusals", 1, 0).await;
+    let s = &w.srv;
+
+    let empty = s.export(&w.wiki, "cursor=").await;
+    assert_eq!(
+        empty.status, 400,
+        "WX-13: an empty cursor is a malformed cursor, not an absent one; body: {}",
+        empty.body
+    );
+    validation_error_naming(&empty, &["cursor"]);
+
+    let undecodable = s.export(&w.wiki, "cursor=%zz").await;
+    assert_eq!(
+        undecodable.status, 400,
+        "WX-7 clause 9/M-5: a non-percent-decodable query is refused by the ROUTE with \
+         the family's top-level refusal; body: {}",
+        undecodable.body
+    );
+    assert!(
+        undecodable.content_type.contains("application/json"),
+        "M-5: the refusal is the family's JSON, never the transport's plain-text body; \
+         content_type: {:?}",
+        undecodable.content_type
+    );
+    validation_error(&undecodable);
+}
+
+/// **WX-5(iii)/(iv) / INV-EX-5 / E1-parity (E1b/L-4).** The export's **fact set**
+/// and `counts.facts` are the E1 fact read's own: `GET /wikis/:id/facts` lists the
+/// same `fact_key`s (same order), and this page's `counts.facts` is that read's
+/// `total`. The orphan-fact join the export query performs is defence-in-depth
+/// (it can only drop a fact whose home document is gone); on a store built
+/// through the served routes the two surfaces cannot disagree.
+#[tokio::test]
+async fn wx4_the_exported_facts_and_counts_agree_with_the_e1_fact_read() {
+    let w = world("export-e1-parity", 2, 4).await;
+    let s = &w.srv;
+    let page = s.page(&w.wiki, "limit=100").await;
+    let exported: Vec<String> = items_of(&page)
+        .iter()
+        .filter(|item| item["kind"].as_str() == Some("fact"))
+        .map(|item| {
+            fact_of(item)["fact_key"]
+                .as_str()
+                .expect("a fact carries `fact_key`")
+                .to_string()
+        })
+        .collect();
+
+    let read = s.get(&format!("/wikis/{}/facts?limit=100", w.wiki)).await;
+    let body = expect_200(&read, "GET /wikis/:id/facts");
+    let listed: Vec<String> = body["items"]
+        .as_array()
+        .unwrap_or_else(|| panic!("the E1 read serves `items`; got {body}"))
+        .iter()
+        .map(|item| {
+            item["fact_key"]
+                .as_str()
+                .expect("a FactView carries `fact_key`")
+                .to_string()
+        })
+        .collect();
+
+    assert_eq!(
+        exported, listed,
+        "E1-parity: the export's fact items are the E1 read's own set, in `fact_key` order"
+    );
+    assert_eq!(
+        counts_of(&page).1,
+        body["total"].as_u64().unwrap_or(u64::MAX),
+        "WX-5(iv): `counts.facts` is the wiki's fact total, the same figure E1 reports; \
+         got {body}"
+    );
+    let mut expected = w.facts.clone();
+    expected.sort();
+    assert_eq!(
+        exported, expected,
+        "the fixture's facts are exactly the exported set (`fact_key` ascending)"
     );
 }

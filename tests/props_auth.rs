@@ -345,10 +345,10 @@ const B_AUTH_TP10: u32 = 55;
 /// `ONTOLOGY-SHOULD-HAVE` units 1 and 2 (six record rows, then the incomplete
 /// view), and with `WIKI-COMPILATION-SETTINGS` (2026-12-22: three settings rows,
 /// so `P-IM-44` `89 ⇒ 95` and `P-IM-48` `84 ⇒ 90`), so the **in-force** totals
-/// are **`279` / `400`**, re-derived from the literals below rather than
-/// carried forward:
-/// `95 + 35 + 8 + 12 + 90 + 26 + 13 = 279` against
-/// `95 + 40 + 31 + 49 + 90 + 40 + 55 = 400`.
+/// are **`283` / `400`**, re-derived from the literals below rather than
+/// carried forward (the export unit's one row moved both matrix terms `+2`):
+/// `97 + 35 + 8 + 12 + 92 + 26 + 13 = 283` against
+/// `97 + 40 + 31 + 45 + 92 + 40 + 55 = 400`.
 const AUTH_EXECUTED_IM44: u32 = 97;
 const AUTH_EXECUTED_IM45: u32 = 35;
 const AUTH_EXECUTED_IM46: u32 = 8;
@@ -484,8 +484,9 @@ const TOKEN_BYTES: usize = 32;
 /// (`ONTOLOGY-SURFACE`, 2026-12-11)** appended `GET /ontology`; **O2** appended
 /// `POST /ontology/types`; the pre-unit `23 / 22` reading is the dated record.
 const TOTAL_ROWS: usize = 45;
-// `WIKI-COMPILATION-SETTINGS` (2026-12-22) appends three rows (42–44);
-// `/engine/status` stays the one exempt row (44 − 1 = 43).
+// `WIKI-COMPILATION-SETTINGS` (2026-12-22) appends three rows (42–44) and
+// `WIKI-EXPORT` (2026-12-23) row 45; `/engine/status` stays the one exempt row
+// (45 − 1 = 44).
 const NON_EXEMPT_ROWS: usize = 44;
 
 /// §2.1/§15 — the live `router()`'s `.route(` call count; **O1** appended the
@@ -493,13 +494,13 @@ const NON_EXEMPT_ROWS: usize = 44;
 /// /ontology/types`).
 const ROUTER_ROUTE_CALLS: usize = 39;
 
-/// §2.2 — the **path-set** property of the 44-row table (`A-2`): the table's
+/// §2.2 — the **path-set** property of the 45-row table (`A-2`): the table's
 /// tuple is `("VERB /path", "handler")`, so the PATH must be bound out of the
-/// verb-path cell. **37 distinct paths** over the 44 rows, because seven paths
-/// carry two verbs each.
+/// verb-path cell. **38 distinct paths** over the 45 rows, because seven paths
+/// carry two verbs each (the export is GET-only and adds one path).
 const DISTINCT_PATHS: usize = 38;
 
-/// The **seven** two-verb paths — the whole of the `44 − 37 = 7` difference.
+/// The **seven** two-verb paths — the whole of the `45 − 38 = 7` difference.
 const TWO_VERB_PATHS: [&str; 7] = [
     "/documents",
     "/documents/:id",

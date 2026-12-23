@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use axum::{
     body::{Body, Bytes},
-    extract::{Path, Query, State},
+    extract::{rejection::QueryRejection, Path, Query, State},
     http::{header, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -2291,11 +2291,29 @@ async fn retire_wiki_setting_handler(
 // ---------------------------------------------------------------------------
 
 /// `GET /wikis/:id/export` — one page of the per-wiki graph export (row 45).
+///
+/// **E1b/M-5 — the query is extracted fallibly.** `Query<HashMap<…>>` alone
+/// answers a non-percent-decodable query (`?cursor=%zz`) with axum's own
+/// **plain-text** rejection, which carries no `code` and is therefore outside
+/// this route's closed outcome set (§14.14 clause 9). The `Result` extractor
+/// keeps the rejection inside the handler, so it is rendered as the top-level
+/// `400 validation_error` every other query refusal on this route uses.
 async fn export_wiki_handler(
     State(store): State<AppState>,
     Path(wiki): Path<String>,
-    Query(params): Query<HashMap<String, String>>,
+    params: Result<Query<HashMap<String, String>>, QueryRejection>,
 ) -> Response {
+    let Query(params) = match params {
+        Ok(query) => query,
+        // A malformed percent-encoding is a **request-shape** refusal, refused
+        // here with the family's own top-level `{code, message}` — never the
+        // transport's unclaimed plain-text body.
+        Err(_) => {
+            return transport_error_response(&StoreError::ValidationError(
+                "the query string must be percent-decodable".to_string(),
+            ))
+        }
+    };
     let query = match gnosis::relate::parse_export_query(&params) {
         Ok(query) => query,
         // WX-10/E2-2's family rule: a plain-JSON read answers its query-param

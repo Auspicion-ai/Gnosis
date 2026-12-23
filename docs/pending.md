@@ -7,6 +7,18 @@ must respect; (b) DEFERRED — lower-value gaps parked until a use case surfaces
 
 ## `WIKI-EXPORT` — **APPROVED AT GATE 1 — IMPLEMENTATION PENDING AUTHORISATION; import owed as the next unit for backup** (closed 2026-12-22)
 
+> **►► LANDED 2026-12-23 (`849d4e7`), then E1b-FIXED the same day.** The heading's
+> *"IMPLEMENTATION PENDING AUTHORISATION"* is the gate-1 status word, kept verbatim as the
+> dated record; **the in-force state is: landed.** The route, the store read, the wire shapes
+> and the target are on `feat/wiki-export-unit` — `GET /wikis/:id/export` is **row 45**, the
+> consumer-facing half is `docs/specs/engine-wire-contract.md` **§14.14**, and
+> `tests/wiki_export.rs` carries **37** cells (28 red-stage wire cells + 9 E1b cells). The
+> census below (`45 / 38 / 39 / 44`) is the landed one; the **only** figure the E1b fix pass
+> moved is the request-encoding partition's **term count** — the export is its own
+> `CLASS_EXPORT_READ = 1`, so the partition is **fourteen terms summing 44** (the review's
+> M-4 ruling; `wiki-export-review.md` §5.2/§5.3's dated errata). **Import remains owed as the
+> next unit for backup** (D-EX-7) — unchanged by the fix pass.
+
 A **per-wiki export of the graph** is **approved at gate 1** at
 `docs/specs/wiki-export-review.md` (**REVISION 4**): `GET /wikis/:id/export` as
 **row 45** (GET-only, plain JSON, one path, one registration, **no method family**, no

@@ -277,12 +277,17 @@ const CLASS_BATCH: usize = 1;
 /// (2026-12-22)** adds the settings list to the same class (`3 ⇒ 4`) and its two
 /// envelope writes to the thirteenth (`4 ⇒ 6`). **The IDENTITY becomes:** `11 +
 /// 4 + 1 + 2 + 2 + 1 + 2 + 4 + 2 + 3 + 1 + 4 + 6 = 43 == NON_EXEMPT_ROWS`.
-/// **`WIKI-EXPORT` (2026-12-23)** adds the per-wiki export — a plain-JSON,
-/// item-bounded GET with a resume cursor — so it joins this class (`4 ⇒ 5`) and
-/// **the IDENTITY becomes:** `11 + 4 + 1 + 2 + 2 + 1 + 2 + 4 + 2 + 3 + 1 + 5 + 6
-/// = 44 == NON_EXEMPT_ROWS`.
-const CLASS_SHOULD_READ: usize = 5;
+const CLASS_SHOULD_READ: usize = 4;
 const CLASS_SHOULD_WRITE: usize = 6;
+/// **`WIKI-EXPORT` (2026-12-23):** the per-wiki export is the **fourteenth**
+/// class — `CLASS_EXPORT_READ = 1`. A plain-JSON, item-bounded GET with a
+/// **resume cursor** and a **closed outcome set that includes the non-error
+/// `200 retry:true` outcome** is not a `should`-have record read, and the landed
+/// E1b join into `CLASS_SHOULD_READ` (`4 ⇒ 5`) was the mis-naming the review's
+/// M-4 rejected (this class is the ruling: `wiki-export-review.md` §5.2's dated
+/// errata). **The IDENTITY is:** `11 + 4 + 1 + 2 + 2 + 1 + 2 + 4 + 2 + 3 + 1 +
+/// 4 + 6 + 1 = 44 == NON_EXEMPT_ROWS` — **fourteen terms**.
+const CLASS_EXPORT_READ: usize = 1;
 
 /// §3.3/§7.3 — the hand-over frame's fixed prefix. The token is the **only**
 /// variable part.
@@ -1133,12 +1138,13 @@ async fn layer_covers_every_non_exempt_row_and_the_boot_order_is_five_moves() {
     assert_eq!(
         rows.len(),
         NON_EXEMPT_ROWS,
-        "§2.5: the partition is 11 + 4 + 1 + 2 + 2 + 1 + 2 + 4 + 2 + 1 = 30 non-exempt rows over the 31-row table"
+        "§2.5: the partition is 11 + 4 + 1 + 2 + 2 + 1 + 2 + 4 + 2 + 3 + 1 + 4 + 6 + 1 = 44 \
+         non-exempt rows over the 45-row table"
     );
     assert_eq!(
         route_bijection().len(),
         TOTAL_ROWS,
-        "§2.2/§15: `route_bijection()` keeps 31 rows — the layer is not a route"
+        "§2.2/§15: `route_bijection()` keeps 45 rows — the layer is not a route"
     );
     let wrapped = must_ok(
         wrap_with_transport_auth(test_router(), token),
@@ -1234,11 +1240,13 @@ async fn layer_covers_every_non_exempt_row_and_the_boot_order_is_five_moves() {
             + CLASS_FACT_WRITE
             + CLASS_BATCH
             + CLASS_SHOULD_READ
-            + CLASS_SHOULD_WRITE,
+            + CLASS_SHOULD_WRITE
+            + CLASS_EXPORT_READ,
         NON_EXEMPT_ROWS,
         "§2.5 (N5(a)) (`U5-INDEX-AVAILABILITY` / O1 / O2 / O3 / O4 / ER-01 / ER-01W / ER-02 / \
-         C3): the eleven request-encoding classes must sum to the non-exempt row count — \
-         `11 + 4 + 1 + 2 + 2 + 1 + 2 + 4 + 2 + 3 + 1 + 5 + 6 = 44` once every unit's rows land"
+         C3 / WIKI-COMPILATION-SETTINGS / WIKI-EXPORT): the fourteen request-encoding classes \
+         must sum to the non-exempt row count — \
+         `11 + 4 + 1 + 2 + 2 + 1 + 2 + 4 + 2 + 3 + 1 + 4 + 6 + 1 = 44` once every unit's rows land"
     );
 
     // ---- the near-miss spelling corpus (6 cases) --------------------------
