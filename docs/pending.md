@@ -10,54 +10,66 @@ must respect; (b) DEFERRED — lower-value gaps parked until a use case surfaces
 > **What this row is.** A **proposal** for the per-wiki **import/restore** that
 > `D-EX-7` made the required follow-up to the export: *"a backup whose artifact cannot
 > be restored is only half a backup."* The contract is
-> `docs/specs/wiki-import-review.md` (**revision 1**); **gate 1 is OPEN** and **eight
-> decisions are the user's** (D-WI-1…D-WI-8, §8.1 there). **Nothing is in force and
+> `docs/specs/wiki-import-review.md` (**revision 2**); **gate 1 is OPEN** and **nine
+> decisions are the user's** (D-WI-1…D-WI-9, §8.1 there), **one of them — D-WI-9, the
+> request body's byte bound — deliberately left undecided**. **Nothing is in force and
 > nothing is implemented** — no route, no handler, no store accessor, no test, no
 > `engine-wire-contract.md` `§14.15`.
->
 > **The proposed surface.** `POST /wikis/:id/import` as **row 46** (POST-only; the
 > export's row 45 stays; one new path, one registration, one non-exempt AUTH row; the
 > **batch's frame** — `schemaVersion` + `idFormat` + a bespoke `payload` — **no method
-> token, no method family, no `ENGINE_ENDPOINTS` row**), taking the artifact the export
-> serves (`format`, `format_version`, `wiki`, `watermark`, **required `counts`**,
-> optional `ontology`, `items[]`, `dryRun?`) and reconstructing **one whole wiki in one
-> transaction, under the artifact's own ids, into a store that does not already hold
-> it**. Every outcome maps to an **existing** §11 row (400 `validation_error` /
-> `invalid_envelope`, 409 `conflict`, 502 `engine_error`, 503
-> `persistence_unavailable`) plus the transport `401`; **the §11 table stays 24,
-> `StoreError` stays 24, and the import adds no `/changes` kind** (it writes one
+> token, no method family, no `ENGINE_ENDPOINTS` row**). **The `payload` is the
+> artifact the export serves, verbatim** — `format`, `format_version`, `wiki_id`,
+> `wiki`, `watermark`, **required `counts`**, optional `ontology`, `items` — **plus
+> exactly three members the export does not carry** (`caller`, `authorship`,
+> `dryRun?`); the paging members (`limit`, `cursor`, `complete`, `retry`) are accepted
+> and **ignored**. It reconstructs **one whole wiki in one transaction, under the
+> artifact's own ids, into a store that does not already hold the wiki or any id it
+> names**. Every outcome maps to an **existing** §11 row (400 `validation_error`, 409
+> `conflict`, 502 `engine_error`, 503 `persistence_unavailable`) or to the frame's own
+> decode code (400 `invalid_envelope`) or to the transport `401` — **four §11 rows +
+> one decode code + the transport**, so **the §11 table stays 24, `StoreError` stays
+> 24, and the import adds no `/changes` kind** (it writes a `create_wiki` row plus one
 > `create_document`/`create_fact` row per imported record, so the closed set stays
-> **21**). Census owed **by the unit, at the export unit's base and unmoved here**:
-> **46 / 39 / 40 / 45** (from `45 / 38 / 39 / 44`), executed `283 ⇒ 287`, caps
+> **21** and `rows = 1 + documents + facts`). **ONE THING IS DELIBERATELY OPEN:** the
+> request body's byte bound (**D-WI-9**) — the handlers buffer `body: String`, axum's
+> default limit is **2 MiB**, an over-limit request is a **plain-text 413 outside the
+> outcome set**, and a 500-document artifact is over it; the options are a route-scoped
+> limit with a `payload_too_large` transport refusal (proposed 64 MiB, recommended), a
+> documented 2 MiB limit (breaks the primary consumer), or a staged upload (a second
+> source of truth). Census owed **by the unit, at the export unit's base and unmoved
+> here**: **46 / 39 / 40 / 45** (from `45 / 38 / 39 / 44`), executed `283 ⇒ 287`, caps
 > re-budgeted to stay `400` (`P-IM-47` `45 ⇒ 41`).
->
 > **What it restores, and what it cannot.** It restores **state**: documents with their
-> graphs, ids, titles, tags, authors, states and `created_at`/`updated_at`; facts with
-> their keys, values, citation lists and `authorship`; the wiki record. It does **not**
-> restore **history**: a restored document sits at **`revision 0`** (the artifact's
-> revision is echoed as `source.revision_max`), a restored fact's **`last_seq` is
-> regenerated** from its own row, edge **`state` and embeddings are re-derived** (the
-> vector leg is empty until a re-embed pass), **annotations/instances and the registry
-> do not travel at all**, an imported fiat **attestation is an inert record** (its
-> `attests_*` binding is not written, so the fact reads without an `attestation`
-> block), and **the wiki's compilation settings, rules and waivers are not in the
-> artifact** — the consumer re-applies them after a restore.
->
+> graphs (in order), ids, titles, tags, authors, states and `created_at`/`updated_at`;
+> facts with their keys, values, citation lists (in order), homes, `updated_at` and
+> `authorship`; the wiki record. It does **not** restore **history**: a restored
+> document sits at **`revision 0`** (the artifact's revision is echoed as
+> `source.revision_max`), a restored fact's **`last_seq` is regenerated** from its own
+> row, **edge `state` and embeddings are re-derived** (the states once, over the
+> completed wiki; the vector leg empty until a re-embed pass), **annotations/instances
+> and the registry do not travel at all**, an imported fiat **attestation is an inert
+> record** (its `attests_*` binding is not written, so the fact reads without an
+> `attestation` block — **and the `should have` completeness signal can read stronger
+> than the source's, a loss that cannot be repaired**), and **the wiki's compilation
+> settings, rules and waivers are not in the artifact** — the consumer re-applies them
+> after a restore.
 > **The recovery consequence, stated so nobody plans around the wrong path.** Import
 > is **not** a replacement for the durable checkpoint: `open` = recover-or-refuse
 > remains the **only** restore that brings back **everything**, including history, and
 > it is the **first** step of the written recovery procedure (§10.2). Import is the
-> path when the checkpoint is gone, and it has an **order** — wikis with no cross-wiki
-> citations first, because a `cross_wiki: true` citation must resolve on the target or
-> the import refuses with a 400 naming the missing wiki.
->
+> path when the checkpoint is gone, and it has **two preconditions and an order** — the
+> target store must not already hold the wiki **or any document id the artifact names**
+> (`Doc.doc_id` is globally unique, so two aged stores both mint `doc-0`), and wikis
+> with no cross-wiki citations are restored first, because a `cross_wiki: true`
+> citation must resolve **in the wiki it names** or the import refuses with a 400
+> naming both.
 > **The export's wording is unchanged by this row.** `WX-12`/`N-EX-1`/§2.3/D-EX-7's
 > *"portable copy, not a restorable backup"* and *"whole-store restore from the durable
 > checkpoint remains the only restore path"* **stay in force** and stay true until
 > this contract is **ruled** *and* an import unit **lands green**.
->
 > **Status:** **PROPOSED — GATE 1 OPEN. NOT APPROVED. NOT AUTHORISED. NOT
-> IMPLEMENTED.** **Revisit trigger:** the user's rulings on D-WI-1…D-WI-8; then the
+> IMPLEMENTED.** **Revisit trigger:** the user's rulings on D-WI-1…D-WI-9; then the
 > import unit's own go-ahead.
 
 ## `WIKI-EXPORT` — **APPROVED AT GATE 1 — IMPLEMENTATION PENDING AUTHORISATION; import owed as the next unit for backup** (closed 2026-12-22)
