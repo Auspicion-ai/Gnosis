@@ -125,6 +125,14 @@ const SHOULD_ROWS: [&str; 6] = [
 ];
 /// `ONTOLOGY-SHOULD-HAVE` unit 2 — the derived view read, appended as row 41.
 const SHOULD_VIEW_ROWS: [&str; 1] = ["GET /wikis/:id/incomplete"];
+/// `WIKI-COMPILATION-SETTINGS` (2026-12-22) — the opaque settings record,
+/// appended as rows 42–44. A **blind** set's re-scope: the rows are the landed
+/// table's own spelling (`src/server.rs`), not a redesign.
+const SETTINGS_ROWS: [&str; 3] = [
+    "POST /wikis/:id/settings",
+    "GET /wikis/:id/settings",
+    "POST /wikis/:id/settings/:setting_key/retire",
+];
 
 fn a(source: AuthorshipSource, authority: Authority) -> Authorship {
     Authorship { source, authority }
@@ -247,10 +255,10 @@ fn a2g01_route_bijection_carries_the_21_pinned_rows_with_the_four_appended() {
     let table = route_bijection();
     assert_eq!(
         table.len(),
-        41,
-        "§2.3 / O4 / ER-01 E1 / ER-01W W1 / ER-02 W3/W4 / C3 / SHOULD-HAVE U1+U2: \
-         route_bijection() carries 17 + 4 + 1 + 1 + 1 + 1 + 1 + 2 + 2 + 1 + 2 + 1 + 6 + 1 = 41 \
-         rows (the pre-unit 27 is the dated record)"
+        44,
+        "§2.3 / O4 / ER-01 E1 / ER-01W W1 / ER-02 W3/W4 / C3 / SHOULD-HAVE U1+U2 / \
+         WIKI-COMPILATION-SETTINGS: route_bijection() carries 17 + 4 + 1 + 1 + 1 + 1 + 1 + 2 + \
+         2 + 1 + 2 + 1 + 6 + 1 + 3 = 44 rows (the pre-unit 27 is the dated record)"
     );
 
     let rows: Vec<&str> = table.iter().map(|(p, _)| *p).collect();
@@ -285,9 +293,9 @@ fn a2g01_route_bijection_carries_the_21_pinned_rows_with_the_four_appended() {
     sorted_rows.dedup();
     assert_eq!(
         sorted_rows.len(),
-        41,
-        "§13.1 P-IM-38 / O4 / ER-01 E1 / ER-01W W1 / ER-02 / C3: the table's rows stay pairwise \
-         distinct"
+        44,
+        "§13.1 P-IM-38 / O4 / ER-01 E1 / ER-01W W1 / ER-02 / C3 / WIKI-COMPILATION-SETTINGS: the \
+         table's rows stay pairwise distinct"
     );
 
     let mut sorted_handlers = handlers.clone();
@@ -295,7 +303,7 @@ fn a2g01_route_bijection_carries_the_21_pinned_rows_with_the_four_appended() {
     sorted_handlers.dedup();
     assert_eq!(
         sorted_handlers.len(),
-        41,
+        44,
         "§2.2 note 2: every handler is reachable by exactly one path — the handler bijection \
          (§2.2's four rows may not share one generic handler)"
     );
@@ -327,12 +335,14 @@ fn a2g02_route_surface_is_closed_at_the_pinned_paths() {
     expected.extend(BATCH_ROWS.iter().map(|p| (*p).to_string()));
     expected.extend(SHOULD_ROWS.iter().map(|p| (*p).to_string()));
     expected.extend(SHOULD_VIEW_ROWS.iter().map(|p| (*p).to_string()));
+    expected.extend(SETTINGS_ROWS.iter().map(|p| (*p).to_string()));
     expected.sort();
     assert_eq!(
         expected.len(),
-        41,
-        "§2.3 / O4 / ER-01 E1 / ER-01W W1 / ER-02 / C3 / SHOULD-HAVE U1+U2: \
-         11 + 3 + 3 + 4 + 1 + 1 + 1 + 1 + 1 + 2 + 2 + 1 + 2 + 1 + 6 + 1 = 41 pinned paths"
+        44,
+        "§2.3 / O4 / ER-01 E1 / ER-01W W1 / ER-02 / C3 / SHOULD-HAVE U1+U2 / \
+         WIKI-COMPILATION-SETTINGS: \
+         11 + 3 + 3 + 4 + 1 + 1 + 1 + 1 + 1 + 2 + 2 + 1 + 2 + 1 + 6 + 1 + 3 = 44 pinned paths"
     );
 
     let mut actual: Vec<String> = route_rows().iter().map(|p| (*p).to_string()).collect();
@@ -340,9 +350,10 @@ fn a2g02_route_surface_is_closed_at_the_pinned_paths() {
 
     assert_eq!(
         actual, expected,
-        "§13.1 P-IM-43: the table's path set equals the pinned 41-path set exactly — no extra, \
+        "§13.1 P-IM-43: the table's path set equals the pinned 44-path set exactly — no extra, \
          no missing (a read route or an excluded-override route would be an extra path; \
-         ER-01W W1's createFact row, ER-02's two lifecycle rows and C3's batch row are pinned)"
+         ER-01W W1's createFact row, ER-02's two lifecycle rows, C3's batch row and the two \
+         WIKI-COMPILATION-SETTINGS paths are pinned)"
     );
 
     // §13.1 P-IM-43's named negatives: no pagination/snapshot/revision surface rides a row.

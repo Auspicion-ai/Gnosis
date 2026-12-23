@@ -294,5 +294,19 @@ pub fn route_bijection() -> &'static [(&'static str, &'static str)] {
         // stays **11**, the §11 code table **24**, `StoreError` **24**,
         // `BATCH_METHODS` **8** and the `/changes` kind set **21**.
         ("GET /wikis/:id/incomplete", "list_incomplete_handler"),
+        // **`WIKI-COMPILATION-SETTINGS` (2026-12-22)** — the opaque per-wiki
+        // settings record (`docs/specs/wiki-compilation-settings-review.md` §5;
+        // rows **42–44**, appended after row 41 so rows 1–41 keep their positions
+        // and bytes). The two-verb `/settings` path is registered with ONE
+        // `.route(` chaining `.post().get()`, so the live router carries **38**
+        // registrations over **44** rows and **37** distinct paths. The settings
+        // family adds no §11 code, no `StoreError` variant, no `/changes` kind
+        // and no `ENGINE_ENDPOINTS` row.
+        ("POST /wikis/:id/settings", "declare_wiki_setting_handler"),
+        ("GET /wikis/:id/settings", "list_wiki_settings_handler"),
+        (
+            "POST /wikis/:id/settings/:setting_key/retire",
+            "retire_wiki_setting_handler",
+        ),
     ]
 }

@@ -253,7 +253,8 @@ const IN_FORCE_ROWS: usize = LANDED_ROWS
     + FACT_LIFECYCLE_ROW_GROWTH
     + BATCH_ROW_GROWTH
     + SHOULD_ROW_GROWTH
-    + SHOULD_VIEW_ROW_GROWTH; // 41
+    + SHOULD_VIEW_ROW_GROWTH
+    + SETTINGS_ROW_GROWTH; // 44
 
 /// The unit's appended row, in the table's own `(verb + path, handler)` spelling.
 const MAINTENANCE_ROWS: [(&str, &str); 1] =
@@ -334,6 +335,22 @@ const SHOULD_ROW_GROWTH: usize = 6;
 const SHOULD_VIEW_ROWS: [(&str, &str); 1] =
     [("GET /wikis/:id/incomplete", "list_incomplete_handler")];
 const SHOULD_VIEW_ROW_GROWTH: usize = 1;
+
+/// **`WIKI-COMPILATION-SETTINGS` (2026-12-22).** The opaque per-wiki settings
+/// record (`docs/specs/wiki-compilation-settings-review.md` §5) appends three
+/// rows — 42–44: the declare, the list and the retire — after row 41, so the
+/// in-force count moves `41 ⇒ 44`. Two paths carry them (the two-verb
+/// `/wikis/:id/settings` path chains `.post().get()`), so the path roster grows
+/// by two. `ENGINE_ENDPOINTS` stays 11 and the §11 code table stays 24.
+const SETTINGS_ROWS: [(&str, &str); 3] = [
+    ("POST /wikis/:id/settings", "declare_wiki_setting_handler"),
+    ("GET /wikis/:id/settings", "list_wiki_settings_handler"),
+    (
+        "POST /wikis/:id/settings/:setting_key/retire",
+        "retire_wiki_setting_handler",
+    ),
+];
+const SETTINGS_ROW_GROWTH: usize = 3;
 
 /// §2.3 / §3.1: `ENGINE_ENDPOINTS` stays **11** (A2 adds no `CrudMethod`).
 const ENGINE_ENDPOINT_ROWS: usize = 11;
@@ -991,6 +1008,9 @@ fn route_surface_is_closed_at_the_21_pinned_rows() {
     pinned.extend(SHOULD_ROWS.iter().map(|(vp, _)| *vp));
     // **`ONTOLOGY-SHOULD-HAVE` unit 2:** the view read appends at row 41.
     pinned.extend(SHOULD_VIEW_ROWS.iter().map(|(vp, _)| *vp));
+    // **`WIKI-COMPILATION-SETTINGS` (2026-12-22):** the three settings rows append
+    // as rows 42–44.
+    pinned.extend(SETTINGS_ROWS.iter().map(|(vp, _)| *vp));
     assert_eq!(
         pinned.len(),
         IN_FORCE_ROWS,
