@@ -5,6 +5,61 @@ constraints owned by the Auspicion Suite top-level architecture repo that Gnosis
 must respect; (b) DEFERRED — lower-value gaps parked until a use case surfaces;
 (c) SPECULATIVE — future features with their revisit conditions.
 
+## `WIKI-IMPORT` — **PROPOSED AT GATE 1 — NOT APPROVED, NOT AUTHORISED, NOT IMPLEMENTED** (2026-12-23)
+
+> **What this row is.** A **proposal** for the per-wiki **import/restore** that
+> `D-EX-7` made the required follow-up to the export: *"a backup whose artifact cannot
+> be restored is only half a backup."* The contract is
+> `docs/specs/wiki-import-review.md` (**revision 1**); **gate 1 is OPEN** and **eight
+> decisions are the user's** (D-WI-1…D-WI-8, §8.1 there). **Nothing is in force and
+> nothing is implemented** — no route, no handler, no store accessor, no test, no
+> `engine-wire-contract.md` `§14.15`.
+>
+> **The proposed surface.** `POST /wikis/:id/import` as **row 46** (POST-only; the
+> export's row 45 stays; one new path, one registration, one non-exempt AUTH row; the
+> **batch's frame** — `schemaVersion` + `idFormat` + a bespoke `payload` — **no method
+> token, no method family, no `ENGINE_ENDPOINTS` row**), taking the artifact the export
+> serves (`format`, `format_version`, `wiki`, `watermark`, **required `counts`**,
+> optional `ontology`, `items[]`, `dryRun?`) and reconstructing **one whole wiki in one
+> transaction, under the artifact's own ids, into a store that does not already hold
+> it**. Every outcome maps to an **existing** §11 row (400 `validation_error` /
+> `invalid_envelope`, 409 `conflict`, 502 `engine_error`, 503
+> `persistence_unavailable`) plus the transport `401`; **the §11 table stays 24,
+> `StoreError` stays 24, and the import adds no `/changes` kind** (it writes one
+> `create_document`/`create_fact` row per imported record, so the closed set stays
+> **21**). Census owed **by the unit, at the export unit's base and unmoved here**:
+> **46 / 39 / 40 / 45** (from `45 / 38 / 39 / 44`), executed `283 ⇒ 287`, caps
+> re-budgeted to stay `400` (`P-IM-47` `45 ⇒ 41`).
+>
+> **What it restores, and what it cannot.** It restores **state**: documents with their
+> graphs, ids, titles, tags, authors, states and `created_at`/`updated_at`; facts with
+> their keys, values, citation lists and `authorship`; the wiki record. It does **not**
+> restore **history**: a restored document sits at **`revision 0`** (the artifact's
+> revision is echoed as `source.revision_max`), a restored fact's **`last_seq` is
+> regenerated** from its own row, edge **`state` and embeddings are re-derived** (the
+> vector leg is empty until a re-embed pass), **annotations/instances and the registry
+> do not travel at all**, an imported fiat **attestation is an inert record** (its
+> `attests_*` binding is not written, so the fact reads without an `attestation`
+> block), and **the wiki's compilation settings, rules and waivers are not in the
+> artifact** — the consumer re-applies them after a restore.
+>
+> **The recovery consequence, stated so nobody plans around the wrong path.** Import
+> is **not** a replacement for the durable checkpoint: `open` = recover-or-refuse
+> remains the **only** restore that brings back **everything**, including history, and
+> it is the **first** step of the written recovery procedure (§10.2). Import is the
+> path when the checkpoint is gone, and it has an **order** — wikis with no cross-wiki
+> citations first, because a `cross_wiki: true` citation must resolve on the target or
+> the import refuses with a 400 naming the missing wiki.
+>
+> **The export's wording is unchanged by this row.** `WX-12`/`N-EX-1`/§2.3/D-EX-7's
+> *"portable copy, not a restorable backup"* and *"whole-store restore from the durable
+> checkpoint remains the only restore path"* **stay in force** and stay true until
+> this contract is **ruled** *and* an import unit **lands green**.
+>
+> **Status:** **PROPOSED — GATE 1 OPEN. NOT APPROVED. NOT AUTHORISED. NOT
+> IMPLEMENTED.** **Revisit trigger:** the user's rulings on D-WI-1…D-WI-8; then the
+> import unit's own go-ahead.
+
 ## `WIKI-EXPORT` — **APPROVED AT GATE 1 — IMPLEMENTATION PENDING AUTHORISATION; import owed as the next unit for backup** (closed 2026-12-22)
 
 A **per-wiki export of the graph** is **approved at gate 1** at
