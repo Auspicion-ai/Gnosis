@@ -23,6 +23,7 @@ use std::sync::Mutex;
 
 use relate::{Database, Value};
 
+pub mod export;
 pub mod incomplete;
 mod lexical;
 mod port;
@@ -31,6 +32,11 @@ pub mod should;
 mod store;
 mod wire;
 
+pub use export::{
+    parse_export_cursor, parse_export_query, ExportCounts, ExportCursor, ExportItem,
+    ExportOntology, ExportOntologyCounts, ExportPage, ExportQuery, EXPORT_FORMAT,
+    EXPORT_FORMAT_VERSION, EXPORT_LIMIT_DEFAULT, EXPORT_LIMIT_MAX, EXPORT_SNAPSHOT_ATTEMPTS,
+};
 pub use incomplete::{
     Candidate, CandidateKey, Components, EvaluationItem, IncompletePage, IncompleteQuery,
     SubjectKindCounts, SubjectKindFilter, Violation, INCOMPLETE_LIMIT_DEFAULT,

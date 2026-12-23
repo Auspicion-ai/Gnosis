@@ -55,6 +55,11 @@ use crate::relate::should::{
 };
 use crate::relate::{rrf, RelateEngine, SpikeError, SpikeResult};
 
+use crate::relate::export::{
+    ExportCounts, ExportItem, ExportOntology, ExportOntologyCounts, ExportPage, ExportQuery,
+    EXPORT_FORMAT, EXPORT_FORMAT_VERSION, EXPORT_SNAPSHOT_ATTEMPTS,
+};
+
 /// The serde JSON value the store's record columns carry (`params`,
 /// `properties`).
 use serde_json::Value as JsonValue;
@@ -1443,6 +1448,48 @@ impl RelateStore {
             version: body.version,
             valid: body.valid,
             counts: body.counts,
+        }
+    }
+
+    /// **`WIKI-EXPORT` WX-5(v)/D-EX-5/INV-EX-9** — the export's **non-revalidating**
+    /// registry summary: `version`, the record format and the four **custom**
+    /// counts, and nothing else.
+    ///
+    /// It is deliberately **not** [`Self::ontology_registry`] (nor
+    /// [`Self::ontology_status`]): both call `revalidate_ontology_if_dirty`,
+    /// which `swap(false)`s the dirty flag, runs the graph-scan validation and
+    /// overwrites `valid`/`errors` — a side effect an export may not cause
+    /// (WX-2/F-5). This accessor reads the same in-memory caches and the same
+    /// version/format atomics, scans nothing and answers no validity question,
+    /// so it can neither clear a pending revalidation nor disclose the registry
+    /// body (no names, no built-ins, no version log).
+    pub fn ontology_summary(&self) -> ExportOntology {
+        let types = match self.ontology_types.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        let properties = match self.ontology_properties.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        let constraints = match self.ontology_constraints.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        let counts = crate::ontology::OntologyCounts::custom(&types, &properties, &constraints);
+        ExportOntology {
+            version: self
+                .ontology_version
+                .load(std::sync::atomic::Ordering::Acquire),
+            registry_schema_version: self
+                .ontology_schema_version
+                .load(std::sync::atomic::Ordering::Acquire),
+            counts: ExportOntologyCounts {
+                node_types: counts.node_types,
+                relationship_types: counts.relationship_types,
+                properties: counts.properties,
+                constraints: counts.constraints,
+            },
         }
     }
 
@@ -11069,6 +11116,265 @@ impl RelateStore {
             .map(|(_, edge)| edge)
             .collect();
         Ok((items, total))
+    }
+
+    // ------------------------------------------------------------------
+    // `WIKI-EXPORT` — the per-wiki graph export (`GET /wikis/:id/export`,
+    // `route_bijection()` row 45; `docs/specs/wiki-export-review.md`)
+    // ------------------------------------------------------------------
+
+    /// **WX-3 — the committed change head, read on the caller's connection.**
+    ///
+    /// `max(Meta{name:'head'}.seq, max(:Change.seq))` — the same pair (and the
+    /// same `max`) [`Self::restore_change_meta`] restores from at open, so a
+    /// **trimmed** `:Change` row can never rewind it. `write_change_on` writes
+    /// the row **and** the head inside the writer's transaction, so a commit on
+    /// the served surface that changes a byte the watermark claims cannot land
+    /// without moving this value.
+    ///
+    /// **`commit_epoch()`/`last_token()` is deliberately NOT used** (F-1): that
+    /// is an `AtomicU64` written by `record_bookmark` **after** the commit and
+    /// seeded from the change head at open, so it can overstate a page and is
+    /// not monotone across a restart.
+    ///
+    /// **A read failure is propagated, not swallowed:** a fenced handle or a
+    /// storage error must reach the caller as the §11 `persistence_unavailable`
+    /// (503), never as a silent `0` that would let a page claim a state it did
+    /// not read (a `0 == 0` sandwich would then "agree" with no content read).
+    fn export_watermark_on(&self, c: &mut relate::Connection) -> SpikeResult<u64> {
+        let mut head: u64 = 0;
+        let r = self.engine.write(
+            c,
+            "MATCH (m:Meta {name: 'head'}) RETURN m.seq AS seq",
+            BTreeMap::new(),
+        )?;
+        if let Some(seq) = r.rows.first().and_then(|row| as_i64(&row[0])) {
+            head = head.max(seq.max(0) as u64);
+        }
+        let r = self.engine.write(
+            c,
+            "MATCH (h:Change) RETURN coalesce(max(h.seq), 0) AS seq",
+            BTreeMap::new(),
+        )?;
+        if let Some(seq) = r.rows.first().and_then(|row| as_i64(&row[0])) {
+            head = head.max(seq.max(0) as u64);
+        }
+        Ok(head)
+    }
+
+    /// **WX-3/WX-7 — one page of the per-wiki export.**
+    ///
+    /// The page is built in the order **token → content → token** on **one**
+    /// connection: `w1 = ` the committed head, then the page's content (the wiki
+    /// record, the two ordered id lists that fix the item stream, and the window
+    /// of items — one document read at a time), then `w2`. The token is reported
+    /// **only when `w1 == w2`**: a commit that lands inside the window triggers
+    /// a bounded retry ([`EXPORT_SNAPSHOT_ATTEMPTS`] attempts) and then the
+    /// honest `retry: true` outcome — never a `503` (F-13/S-EX-11).
+    ///
+    /// No transaction wraps the page and none wraps a document (N-2(a)): a
+    /// document write is a change-rowing **served** mutation, so it cannot land
+    /// inside a window where `w1 == w2` — the sandwich, not a transaction, is
+    /// what excludes the tear. Nothing is written: no `:Change` row, no cursor
+    /// advance, no lock held past the call.
+    ///
+    /// The item stream is **documents** (`document_id` ascending, the store's
+    /// string order) then **facts** (`fact_key` ascending), in **one** ordinal
+    /// space: a cursor at ordinal *n* resumes at item *n* of the concatenation
+    /// (WX-4/WX-7/WX-8).
+    pub fn export_wiki_page(
+        &self,
+        wiki_id: &WikiId,
+        query: &ExportQuery,
+    ) -> SpikeResult<ExportPage> {
+        let mut last = None;
+        for _ in 0..EXPORT_SNAPSHOT_ATTEMPTS {
+            let page = self.export_wiki_page_once(wiki_id, query)?;
+            if !page.retry {
+                return Ok(page);
+            }
+            last = Some(page);
+        }
+        // The window never closed: nothing was served, so nothing is claimed.
+        // The same cursor comes back and the consumer must not read it as
+        // progress (WX-7). `EXPORT_SNAPSHOT_ATTEMPTS` is at least one, so a
+        // retry page is always in hand here.
+        last.ok_or(SpikeError::Store(StoreError::EngineError))
+    }
+
+    fn export_wiki_page_once(
+        &self,
+        wiki_id: &WikiId,
+        query: &ExportQuery,
+    ) -> SpikeResult<ExportPage> {
+        let mut c = self.engine.connection()?;
+        self.require_wiki_on(&mut c, wiki_id)?;
+
+        // --- token (WX-3) ---------------------------------------------------
+        let w1 = self.export_watermark_on(&mut c)?;
+
+        // --- content --------------------------------------------------------
+        let mut p = BTreeMap::new();
+        p.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
+        let wiki_row = self.engine.write(
+            &mut c,
+            "MATCH (w:Wiki {wiki_id: $wiki}) RETURN w.wiki_id AS id, w.name AS name",
+            p.clone(),
+        )?;
+        let Some(row) = wiki_row.rows.first() else {
+            return Err(SpikeError::Store(StoreError::WikiNotFound));
+        };
+        let wiki = Wiki {
+            wiki_id: WikiId(as_str(&row[0]).unwrap_or_default()),
+            name: as_str(&row[1]).unwrap_or_default(),
+        };
+
+        // The two ordered id lists fix the item stream's ordinals. Only ids are
+        // materialised here; a document's bytes are read one at a time below.
+        let documents = self.engine.write(
+            &mut c,
+            "MATCH (d:Doc {wiki_id: $wiki}) RETURN d.doc_id AS id ORDER BY id",
+            p.clone(),
+        )?;
+        let mut document_ids: Vec<String> = documents
+            .rows
+            .iter()
+            .filter_map(|row| as_str(&row[0]))
+            .collect();
+        document_ids.sort_unstable();
+        // The same home-document join the E1 fact read uses, so the export's
+        // fact set and `counts.facts` agree with `GET /wikis/:id/facts`.
+        let facts = self.engine.write(
+            &mut c,
+            "MATCH (f:Fact {wiki_id: $wiki}) MATCH (d:Doc {doc_id: f.document_id}) \
+             RETURN f.fact_key AS key ORDER BY key",
+            p,
+        )?;
+        let mut fact_keys: Vec<String> = facts
+            .rows
+            .iter()
+            .filter_map(|row| as_str(&row[0]))
+            .collect();
+        fact_keys.sort_unstable();
+
+        let documents_total = document_ids.len();
+        let facts_total = fact_keys.len();
+        let total = documents_total + facts_total;
+
+        // WX-7: a cursor whose watermark differs from the freshly-read one
+        // restarts at ordinal 0; an ordinal at/past the end is an empty,
+        // complete page (never a 404/416).
+        let start = match query.cursor {
+            Some(cursor) if cursor.watermark == w1 => {
+                usize::try_from(cursor.ordinal).unwrap_or(usize::MAX)
+            }
+            _ => 0,
+        }
+        .min(total);
+        let end = start.saturating_add(query.limit as usize).min(total);
+
+        let mut items: Vec<ExportItem> = Vec::with_capacity(end - start);
+        let document_stop = end.min(documents_total);
+        for id in &document_ids[start.min(documents_total)..document_stop] {
+            // One document at a time — never the wiki (INV-EX-4/G6). A `None`
+            // here would be a torn read the sandwich should have excluded, so it
+            // is the FS-9 class (an unreadable stored row), never a silent skip.
+            let document = self
+                .get_document_on(&mut c, &DocumentId(id.clone()))?
+                .ok_or(SpikeError::Store(StoreError::EngineError))?;
+            let value = serde_json::to_value(&document)
+                .map_err(|_| SpikeError::Store(StoreError::EngineError))?;
+            items.push(ExportItem::Document { document: value });
+        }
+
+        let fact_start = start.saturating_sub(documents_total).min(facts_total);
+        let fact_stop = end.saturating_sub(documents_total).min(facts_total);
+        if fact_start < fact_stop {
+            let mut window: Vec<Fact> = Vec::with_capacity(fact_stop - fact_start);
+            for key in &fact_keys[fact_start..fact_stop] {
+                let mut fk = BTreeMap::new();
+                fk.insert("wiki".to_string(), Value::String(wiki_id.0.as_str().into()));
+                fk.insert("key".to_string(), Value::String(key.as_str().into()));
+                let r = self.engine.write(
+                    &mut c,
+                    "MATCH (f:Fact {wiki_id: $wiki, fact_key: $key}) \
+                     RETURN f.fact_key AS key, f.value AS value, f.document_id AS doc, \
+                            f.node_id AS node, f.updated_at AS updated, f.citations AS cites, \
+                            f.auth_source AS src, f.auth_authority AS auth",
+                    fk,
+                )?;
+                let row = r
+                    .rows
+                    .first()
+                    .ok_or(SpikeError::Store(StoreError::EngineError))?;
+                window.push(fact_from_row(row));
+            }
+            // The E1 projection's two batched inputs: the cited documents'
+            // wikis (one lookup) and the attestation records at the window's
+            // candidate coordinates (one lookup on this same connection).
+            let cited = self.wiki_ids_for_documents(&crate::facts::citation_documents(&window))?;
+            let mut coordinates: Vec<(DocumentId, NodeId)> = Vec::new();
+            for fact in &window {
+                coordinates.extend(crate::facts::attestation_candidates(fact));
+            }
+            let attestations = self.attestations_at_on(&mut c, &coordinates)?;
+            for fact in &window {
+                let view = crate::facts::project_fact_attested(
+                    wiki_id,
+                    &cited,
+                    fact,
+                    crate::facts::attestation_of(wiki_id, fact, &attestations),
+                );
+                items.push(ExportItem::Fact { fact: view });
+            }
+        }
+
+        // --- token again (WX-3) ---------------------------------------------
+        let w2 = self.export_watermark_on(&mut c)?;
+
+        // The summary is store-scoped metadata, explicitly OUTSIDE `W`'s claim
+        // (INV-EX-9): it is read without revalidating and never part of the
+        // page's state assertion.
+        let ontology = self.ontology_summary();
+        let counts = ExportCounts {
+            documents: documents_total as u64,
+            facts: facts_total as u64,
+        };
+
+        let cursor = if w1 == w2 && end < total {
+            Some(format!("{w1}:{end}"))
+        } else {
+            None
+        };
+        let (watermark, complete, retry) = if w1 == w2 {
+            (w1.to_string(), end >= total, false)
+        } else {
+            // The store moved under this page: nothing is served, the request's
+            // own cursor comes back, and the consumer must not treat it as
+            // progress (WX-7/S-EX-11).
+            (w2.to_string(), false, true)
+        };
+        Ok(ExportPage {
+            format: EXPORT_FORMAT,
+            format_version: EXPORT_FORMAT_VERSION,
+            wiki_id: wiki_id.0.clone(),
+            wiki,
+            watermark,
+            limit: query.limit,
+            cursor: if retry {
+                query
+                    .cursor
+                    .as_ref()
+                    .map(|cursor| format!("{}:{}", cursor.watermark, cursor.ordinal))
+            } else {
+                cursor
+            },
+            complete,
+            retry,
+            counts,
+            ontology,
+            items: if retry { Vec::new() } else { items },
+        })
     }
 
     /// Record one change event carrying the landed frame's metadata (`wikiId`,

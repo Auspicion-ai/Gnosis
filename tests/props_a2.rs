@@ -324,10 +324,11 @@ const BATCH_ROW: &str = "POST /batch";
 
 /// §2.3's arithmetic.
 const LANDED_ROWS: usize = 17;
-/// **`ONTOLOGY-SHOULD-HAVE` unit 1** appended the six record rows (35–40) and
-/// **unit 2** the derived view row (41); **`WIKI-COMPILATION-SETTINGS`
-/// (2026-12-22)** appends its three (42–44): the table now carries **44**.
-const IN_FORCE_ROWS: usize = 44;
+/// **`ONTOLOGY-SHOULD-HAVE` unit 1** appended the six record rows (35–40),
+/// **unit 2** the derived view row (41) and **`WIKI-COMPILATION-SETTINGS`
+/// (2026-12-22)** its three (42–44); **`WIKI-EXPORT` (2026-12-23)** appends the
+/// per-wiki export as row **45**: the table now carries **45**.
+const IN_FORCE_ROWS: usize = 45;
 const ENGINE_ENDPOINT_ROWS: usize = 11;
 
 /// §3.3's token sets, in the §3.2 table's order.
@@ -2982,10 +2983,14 @@ fn p_im_43_route_surface_closed() {
     pinned.push("POST /wikis/:id/settings");
     pinned.push("GET /wikis/:id/settings");
     pinned.push("POST /wikis/:id/settings/:setting_key/retire");
+    // **`WIKI-EXPORT` (2026-12-23):** the per-wiki export is the appended 45th
+    // row (GET-only, so it adds a path and no two-verb path), and the closure
+    // stays exact.
+    pinned.push("GET /wikis/:id/export");
     if pinned.len() != IN_FORCE_ROWS {
         push_cex!(
             cexes,
-            "§2.3: the pinned set is 44 paths, not {}",
+            "§2.3: the pinned set is 45 paths, not {}",
             pinned.len()
         );
     }
@@ -3414,7 +3419,7 @@ fn p_tp_9_count_census_and_reservation_probe() {
     // **`U5-INDEX-AVAILABILITY` RED STAGE (2026-09-27 — coupled edit (iii)):** the two
     // runtime-built needles move with the in-force literals (`22` / `17 + 5`), and so
     // does the in-force expectation prose below. `expected_class1` is NOT lowered.
-    let row_count = needle(&["4", "4"]); // 44 — the in-force `route_bijection()` row count
+    let row_count = needle(&["4", "5"]); // 45 — the in-force `route_bijection()` row count
     let arithmetic = needle(&["1", "7", " + ", "1", "7"]); // 17 + 17
     let endpoints = needle(&["1", "1"]); // 11 — the `ENGINE_ENDPOINTS` count
 

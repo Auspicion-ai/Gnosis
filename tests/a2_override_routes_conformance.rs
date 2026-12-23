@@ -254,7 +254,8 @@ const IN_FORCE_ROWS: usize = LANDED_ROWS
     + BATCH_ROW_GROWTH
     + SHOULD_ROW_GROWTH
     + SHOULD_VIEW_ROW_GROWTH
-    + SETTINGS_ROW_GROWTH; // 44
+    + SETTINGS_ROW_GROWTH
+    + EXPORT_ROW_GROWTH; // 45
 
 /// The unit's appended row, in the table's own `(verb + path, handler)` spelling.
 const MAINTENANCE_ROWS: [(&str, &str); 1] =
@@ -351,6 +352,15 @@ const SETTINGS_ROWS: [(&str, &str); 3] = [
     ),
 ];
 const SETTINGS_ROW_GROWTH: usize = 3;
+/// **`WIKI-EXPORT` (2026-12-23):** the per-wiki export's appended row, in the
+/// table's own `(verb + path, handler)` spelling.
+const EXPORT_ROWS: [(&str, &str); 1] = [("GET /wikis/:id/export", "export_wiki_handler")];
+/// **`WIKI-EXPORT` (2026-12-23).** The per-wiki graph export appends one GET row —
+/// `GET /wikis/:id/export`, handler `export_wiki_handler` — after the settings
+/// rows (row 45), so the in-force count moves `44 ⇒ 45` and the path roster grows
+/// with it. It is GET-only, so it is **not** an eighth two-verb path
+/// (`TWO_VERB_PATHS` stays `[&str; 7]`), and it adds no `ENGINE_ENDPOINTS` row.
+const EXPORT_ROW_GROWTH: usize = 1;
 
 /// §2.3 / §3.1: `ENGINE_ENDPOINTS` stays **11** (A2 adds no `CrudMethod`).
 const ENGINE_ENDPOINT_ROWS: usize = 11;
@@ -942,7 +952,7 @@ fn wrong_verb_expectation_is_the_three_way_split() {
         "§13.1 P-IM-38(c): the retrieval trio + the 3 U4 rows + the unit's one \
          POST-only maintenance row + the ontology rows + ER-01 E1's two fact rows \
          + ER-01W W1's one create row + ER-02's two lifecycle rows + C3's batch row \
-         (40 − 4 − 11 = 25) answer 405"
+         (45 − 4 − 11 = 30) answer 405"
     );
     assert_eq!(
         override_rows + crud_rows + other_rows,
@@ -1011,6 +1021,9 @@ fn route_surface_is_closed_at_the_21_pinned_rows() {
     // **`WIKI-COMPILATION-SETTINGS` (2026-12-22):** the three settings rows append
     // as rows 42–44.
     pinned.extend(SETTINGS_ROWS.iter().map(|(vp, _)| *vp));
+    // **`WIKI-EXPORT` (2026-12-23):** the per-wiki export appends as row 45 (one
+    // GET-only path, no eighth two-verb path).
+    pinned.extend(EXPORT_ROWS.iter().map(|(vp, _)| *vp));
     assert_eq!(
         pinned.len(),
         IN_FORCE_ROWS,
@@ -1022,7 +1035,7 @@ fn route_surface_is_closed_at_the_21_pinned_rows() {
     actual_sorted.sort_unstable();
     assert_eq!(
         actual_sorted, pinned_sorted,
-        "§13.1 P-IM-43: the table's path set equals the pinned 40-path set exactly \
+        "§13.1 P-IM-43: the table's path set equals the pinned 45-path set exactly \
          (no extra, no missing)"
     );
 

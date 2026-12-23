@@ -41,23 +41,24 @@
 //!
 //! | Row | kind | `tag` | Cap | Declared attempts | `strat:` id |
 //! | --- | --- | --- | --- | --- | --- |
-//! | `P-IM-44` | IM | `AUTHIM44` | 95 | 95 | `strat:auth-layer-coverage` |
+//! | `P-IM-44` | IM | `AUTHIM44` | 97 | 97 | `strat:auth-layer-coverage` |
 //! | `P-IM-45` | IM | `AUTHIM45` | 40 | 35 | `strat:auth-no-oracle` |
 //! | `P-IM-46` | IM | `AUTHIM46` | 31 | 8 | `strat:auth-constant-time` |
-//! | `P-IM-47` | IM | `AUTHIM47` | 49 | 12 | `strat:auth-secret-lifecycle` |
-//! | `P-IM-48` | IM | `AUTHIM48` | 90 | 90 | `strat:auth-hermetic-seam` |
+//! | `P-IM-47` | IM | `AUTHIM47` | 45 | 12 | `strat:auth-secret-lifecycle` |
+//! | `P-IM-48` | IM | `AUTHIM48` | 92 | 92 | `strat:auth-hermetic-seam` |
 //! | `P-SM-12` | SM | `AUTHSM12` | 40 | 26 | `strat:auth-exempt-no-content` |
 //! | `P-TP-10` | TP | `AUTHPTP10` | 55 | 13 | `strat:auth-code-disjoint` |
 //!
-//! **`Σ caps = 95 + 40 + 31 + 49 + 90 + 40 + 55 = 400 ≤ 400`** ✔ and **every cap
-//! `≤ 100`** ✔ (max **95**) — §13.2's own arithmetic, reproduced from its own
+//! **`Σ caps = 97 + 40 + 31 + 45 + 92 + 40 + 55 = 400 ≤ 400`** ✔ and **every cap
+//! `≤ 100`** ✔ (max **97**) — §13.2's own arithmetic, reproduced from its own
 //! terms. **`Σ executed =
-//! 95 + 35 + 8 + 12 + 90 + 26 + 13 = 279 ≤ 400`** (`95 + 35 = 130; + 8 = 138; + 12 =
-//! 150; + 90 = 240; + 26 = 266; + 13 = 279`), and **every term `≤` its own cap** ✔
-//! — **`WIKI-COMPILATION-SETTINGS` (2026-12-22, the in-force reading, re-derived
-//! from the literals at `:335` and `:290`):** the three settings rows add `+6` to
-//! each matrix row and `P-IM-47` carries the offset, so the vector above is what
-//! this file's constants assert. **The `U5-INDEX-AVAILABILITY` §8.3 N1/N2/N5
+//! 97 + 35 + 8 + 12 + 92 + 26 + 13 = 283 ≤ 400`** (`97 + 35 = 132; + 8 = 140; + 12 =
+//! 152; + 92 = 244; + 26 = 270; + 13 = 283`), and **every term `≤` its own cap** ✔
+//! — **`WIKI-EXPORT` (2026-12-23, the in-force reading, re-derived from the
+//! literals below):** the one export row adds `+2` to each matrix row (`97`, `92`)
+//! and `P-IM-47` carries the offset (`49 ⇒ 45`), holding `Σ caps` on `400`.
+//! **`WIKI-COMPILATION-SETTINGS` (2026-12-22)** was the same shape (`+6` each,
+//! offset `61 ⇒ 49`), and the vector above is what this file's constants assert. **The `U5-INDEX-AVAILABILITY` §8.3 N1/N2/N5
 //! (2026-09-27) reading is kept as the dated record:** the two matrix rows each
 //! gain **two** cases (`P-IM-44` `49 ⇒ 51`, `P-IM-48` `44 ⇒ 46`), because their
 //! matrices walk every non-exempt row and the unit's `POST /engine/maintenance` row
@@ -83,17 +84,17 @@
 //! 164 + 23 = 187`, **superseded first by the `+2` on each of the two matrix rows
 //! (`U5-INDEX-AVAILABILITY`, 2026-09-27: `164 + 27 = 191`) and then by every later
 //! non-exempt row, the three `WIKI-COMPILATION-SETTINGS` rows (`+6` each, 2026-12-22)
-//! included.** The **in-force** Σ is therefore the runtime-measured **`279`** the
+//! included.** The **in-force** Σ is therefore the runtime-measured **`283`** the
 //! constants at `:335` assert; `187` and `191` are the dated readings this table
 //! keeps, and no later pass re-derives the sum by hand:
 //!
 //! | row | in-force terms | this pass's added terms | executed |
 //! | --- | --- | --- | --- |
-//! | `P-IM-44` | 43 | + 6 near-miss spelling cases (the boundary corpus of the row's ∀-coverage claim) + **2** (the `U5-INDEX-AVAILABILITY` maintenance row's two matrix cases) and the later units' `+2`/`+6` each — see `:335` | **95** |
+//! | `P-IM-44` | 43 | + 6 near-miss spelling cases (the boundary corpus of the row's ∀-coverage claim) + **2** (the `U5-INDEX-AVAILABILITY` maintenance row's two matrix cases) and the later units' `+2`/`+6` each — see `:335` | **97** |
 //! | `P-IM-45` | 23 | + 12 generated wrong-token draws (lengths `0..=128`) | **35** |
 //! | `P-IM-46` | 8 | — (a structural probe; no corpus is owed) | **8** |
 //! | `P-IM-47` | 11 | + 1 generated frame-injectivity corpus (`C(8,2) = 28` sub-checks) | **12** |
-//! | `P-IM-48` | 43 | + 1 generated length corpus (`0..=64` minus `32`, 64 sub-checks) + **2** (the same row's two seam-matrix cases, OFF and ON) and the later units' `+2`/`+6` each — see `:335` | **90** |
+//! | `P-IM-48` | 43 | + 1 generated length corpus (`0..=64` minus `32`, 64 sub-checks) + **2** (the same row's two seam-matrix cases, OFF and ON) and the later units' `+2`/`+6` each — see `:335` | **92** |
 //! | `P-SM-12` | 24 | + 1 token-byte/prefix needle (A-5) + 1 generated content corpus | **26** |
 //! | `P-TP-10` | 12 | + 1 one-site instrument self-test (the A-1 positive control) | **13** |
 //!
@@ -149,7 +150,7 @@
 //! `[51, 40, 45, 75, 46, 40, 55]` / `352` and the pair it moved from
 //! (`[50, 40, 45, 75, 45, 40, 55]` / `350`) are the dated record**),
 //! every cap `≤ 100`, every **executed** count `> 0` and `≤` its own
-//! row's cap, and the **executed `Σ`** against a pinned literal (**`279`**); the
+//! row's cap, and the **executed `Σ`** against a pinned literal (**`283`**); the
 //! `U5-INDEX-AVAILABILITY` **`191`** it moved from is the dated record (that unit's
 //! `187` of §13.5 item 2 plus the two matrix rows' `+2` each).
 //! It also pins the seven `tag`s and the seven pairwise-distinct `strat:` ids.
@@ -304,12 +305,16 @@ const AUTHPTP10: u64 = 0x4155_5448_5054_5031; // "AUTHPTP1" + '0' = "AUTHPTP10" 
 /// non-exempt rows (the settings declare/list/retire) add `+6` to `P-IM-44`
 /// (`89 ⇒ 95`) and `+6` to `P-IM-48` (`84 ⇒ 90`); `P-IM-47`'s cap is the named
 /// **offset** (`61 ⇒ 49`, its executed count 12) so `Σ caps` lands on **400**,
-/// not over it (the `N-1.2` re-budget rule).
-const B_AUTH_IM44: u32 = 95;
+/// not over it (the `N-1.2` re-budget rule). **`WIKI-EXPORT` (2026-12-23):** the
+/// one export row adds `+2` to each matrix row (`95 ⇒ 97`, `90 ⇒ 92`) and the
+/// same offset rule moves `P-IM-47` again (`49 ⇒ 45`), keeping `Σ caps = 400`
+/// (`97 + 40 + 31 + 45 + 92 + 40 + 55`). **In force:**
+/// `[97, 40, 31, 45, 92, 40, 55]`.
+const B_AUTH_IM44: u32 = 97;
 const B_AUTH_IM45: u32 = 40;
 const B_AUTH_IM46: u32 = 31;
-const B_AUTH_IM47: u32 = 49;
-const B_AUTH_IM48: u32 = 90;
+const B_AUTH_IM47: u32 = 45;
+const B_AUTH_IM48: u32 = 92;
 const B_AUTH_SM12: u32 = 40;
 const B_AUTH_TP10: u32 = 55;
 
@@ -344,11 +349,11 @@ const B_AUTH_TP10: u32 = 55;
 /// carried forward:
 /// `95 + 35 + 8 + 12 + 90 + 26 + 13 = 279` against
 /// `95 + 40 + 31 + 49 + 90 + 40 + 55 = 400`.
-const AUTH_EXECUTED_IM44: u32 = 95;
+const AUTH_EXECUTED_IM44: u32 = 97;
 const AUTH_EXECUTED_IM45: u32 = 35;
 const AUTH_EXECUTED_IM46: u32 = 8;
 const AUTH_EXECUTED_IM47: u32 = 12;
-const AUTH_EXECUTED_IM48: u32 = 90;
+const AUTH_EXECUTED_IM48: u32 = 92;
 const AUTH_EXECUTED_SM12: u32 = 26;
 const AUTH_EXECUTED_TP10: u32 = 13;
 
@@ -366,8 +371,9 @@ const AUTH_EXECUTED_TP10: u32 = 13;
 /// and `P-IM-48` to `82` (the `263` reading), and `ONTOLOGY-SHOULD-HAVE` units 1
 /// and 2 moved them to `89`/`84` — which was the `267` reading. **`WIKI-COMPILATION-SETTINGS`
 /// (2026-12-22)** moved the two matrix rows to `95`/`90`, so the in-force total is
-/// **`279`** and the reading above is the dated record.
-const AUTH_EXECUTED_TOTAL: u32 = 279;
+/// **`283`** (`WIKI-EXPORT` moved it again by the one appended row's `+2+2`) and
+/// the `279` reading is the dated record.
+const AUTH_EXECUTED_TOTAL: u32 = 283;
 
 /// The layer's cap total (§13.2's own arithmetic), re-derived from the seven cap
 /// constants above — the in-force vector is
@@ -477,21 +483,21 @@ const TOKEN_BYTES: usize = 32;
 /// §4.2 — total rows / non-exempt rows (`24 − 1 = 23`). **O1
 /// (`ONTOLOGY-SURFACE`, 2026-12-11)** appended `GET /ontology`; **O2** appended
 /// `POST /ontology/types`; the pre-unit `23 / 22` reading is the dated record.
-const TOTAL_ROWS: usize = 44;
+const TOTAL_ROWS: usize = 45;
 // `WIKI-COMPILATION-SETTINGS` (2026-12-22) appends three rows (42–44);
 // `/engine/status` stays the one exempt row (44 − 1 = 43).
-const NON_EXEMPT_ROWS: usize = 43;
+const NON_EXEMPT_ROWS: usize = 44;
 
 /// §2.1/§15 — the live `router()`'s `.route(` call count; **O1** appended the
 /// 20th registration (`GET /ontology`) and **O2** the 21st (`POST
 /// /ontology/types`).
-const ROUTER_ROUTE_CALLS: usize = 38;
+const ROUTER_ROUTE_CALLS: usize = 39;
 
 /// §2.2 — the **path-set** property of the 44-row table (`A-2`): the table's
 /// tuple is `("VERB /path", "handler")`, so the PATH must be bound out of the
 /// verb-path cell. **37 distinct paths** over the 44 rows, because seven paths
 /// carry two verbs each.
-const DISTINCT_PATHS: usize = 37;
+const DISTINCT_PATHS: usize = 38;
 
 /// The **seven** two-verb paths — the whole of the `44 − 37 = 7` difference.
 const TWO_VERB_PATHS: [&str; 7] = [
@@ -1219,11 +1225,11 @@ async fn p_im_44_layer_covers_every_row() {
             );
         }
     }
-    if cases != 86 {
+    if cases != 88 {
         push_cex!(
             cexes,
-            "§13.1 note 2: P-IM-44's matrix must be 86 cases (43 non-exempt rows × 2), \
-             measured {cases}"
+            "§13.1 note 2: P-IM-44's matrix must be 88 cases (44 non-exempt rows × 2, \
+             WIKI-EXPORT's one row included), measured {cases}"
         );
     }
 
@@ -3705,13 +3711,13 @@ async fn p_tp_10_auth_transport_code_disjoint() {
 /// The **9th** budget-discipline witness (§13.5 — owed by this unit, landed here).
 ///
 /// It asserts: **`caps.len() == 7`**; the **exact cap vector**
-/// `[95, 40, 31, 49, 90, 40, 55]` element-wise (so a later edit cannot move one cap
+/// `[97, 40, 31, 45, 92, 40, 55]` element-wise (so a later edit cannot move one cap
 /// without moving the arithmetic); **`Σ caps == 400`** as a **literal**; every cap
 /// `≤ 100`; every **executed** count `> 0` and `≤` its own row's cap; and the
-/// **executed `Σ`** against a pinned literal (`279`). **The in-force reading is
-/// `WIKI-COMPILATION-SETTINGS`' (2026-12-22), re-derived from the literals this
-/// file asserts** — `95 + 35 + 8 + 12 + 90 + 26 + 13 = 279` against
-/// `95 + 40 + 31 + 49 + 90 + 40 + 55 = 400`. **The `191` / `352` reading is the
+/// **executed `Σ`** against a pinned literal (`283`). **The in-force reading is
+/// `WIKI-EXPORT`'s (2026-12-23), re-derived from the literals this file asserts** —
+/// `97 + 35 + 8 + 12 + 92 + 26 + 13 = 283` against
+/// `97 + 40 + 31 + 45 + 92 + 40 + 55 = 400`. **The `191` / `352` reading is the
 /// dated record:** §13.1 note 2's **in-force** spec-side Σ `164` (A-17:
 /// `43 + 23 + 8 + 11 + 43 + 24 + 12`) plus the `23`
 /// generated cases this pass owed, term by term, as the header's table prints them:
@@ -3831,9 +3837,12 @@ fn auth_layer_budget_discipline() {
     // **`WIKI-COMPILATION-SETTINGS` (2026-12-22):** three more non-exempt rows
     // (declare/list/retire), so the two matrix rows move `+6` each (`89 ⇒ 95`,
     // `84 ⇒ 90`) and the layer's offset row is `P-IM-47` (`61 ⇒ 49`), keeping
-    // `Σ caps = 400`. **In force:** `[95, 40, 31, 49, 90, 40, 55]`, which is the
-    // literal below; the unit-1 and unit-2 vectors are the dated record.
-    let pinned_caps: [u32; 7] = [95, 40, 31, 49, 90, 40, 55];
+    // `Σ caps = 400`. **`WIKI-EXPORT` (2026-12-23):** one more non-exempt row (the
+    // per-wiki export), so the two matrix rows move `+2` each (`95 ⇒ 97`, `90 ⇒ 92`)
+    // and the offset row `P-IM-47` moves `49 ⇒ 45`, keeping `Σ caps = 400`.
+    // **In force:** `[97, 40, 31, 45, 92, 40, 55]`, which is the literal below; the
+    // unit-1 and unit-2 vectors are the dated record.
+    let pinned_caps: [u32; 7] = [97, 40, 31, 45, 92, 40, 55];
     for (i, (id, _tag, cap, _executed, _strat)) in rows.iter().enumerate() {
         if *cap != pinned_caps[i] {
             push_cex!(
@@ -3865,7 +3874,7 @@ fn auth_layer_budget_discipline() {
         push_cex!(
             cexes,
             "§13.2: the AUTH layer's cap sum {cap_total} drifted from the pinned 400 \
-             (95/40/31/49/90/40/55)"
+             (97/40/31/45/92/40/55)"
         );
     }
     if cap_total > 400 {

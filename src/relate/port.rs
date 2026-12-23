@@ -878,6 +878,20 @@ impl PortStore {
             .map_err(store_error)
     }
 
+    /// **`WIKI-EXPORT`** — one page of the per-wiki graph export
+    /// (`GET /wikis/:id/export`, row 45). A read: nothing moves, no lock is held
+    /// past the call, and the page's token is WX-3's committed change head read
+    /// on the page's own connection (`src/relate/store.rs::export_wiki_page`).
+    pub fn export_wiki_page(
+        &self,
+        wiki_id: &WikiId,
+        query: &crate::relate::ExportQuery,
+    ) -> Result<crate::relate::ExportPage, StoreError> {
+        self.inner
+            .export_wiki_page(wiki_id, query)
+            .map_err(store_error)
+    }
+
     /// `POST /engine/maintenance`'s whole effect: rebuild the tantivy lexical
     /// sidecar from the graph. Nothing else moves (D-3).
     pub fn rebuild_lexical_index(&self) -> Result<(), StoreError> {
