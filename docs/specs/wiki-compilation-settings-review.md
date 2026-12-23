@@ -4,26 +4,75 @@
 branch.** This is the Auspicion Suite's *proposal-review gate* artifact
 (`AGENTS.md` §Process gates 1–2): it records a refusal in terms, proposes one
 additive record family behind that refusal, and specifies the **process** by
-which a consumer adds a wiki-specific compilation setting. It is the `D-xx`
+which a consumer adds a wiki-specific compilation setting. It is the gate-1
 input for the user's ruling; nothing here is in force until it is.)*
+
+## REVISION 2 — the independent review's findings, applied
+
+**What this revision is.** Revision 1 (`394acca`) went to an independent
+read-only review and came back **READY-WITH-CONDITIONS** with **0 Blocker /
+3 High / 9 Medium / 8 Low**. Every finding is applied below. The two High
+findings H-1/H-2 were *underivability* defects (a TestWriter could not have
+built the red set from the clauses); H-3 was a *false dichotomy* in a decision
+offered to the user. The decision list is restructured as the review
+recommended: **two items are settled by this spec and removed from the user's
+list**, and the remainder is renumbered to **five** (§10).
+
+**No clause id was removed or renumbered.** Three are **NEW**: **WCS-9**
+(the canonical serialisation, the hash preimage and the golden vector — H-1),
+**W-8** (the retire route — H-2), **INV-10** (the replace's atomicity — H-3).
+Every other clause keeps its id and is amended in place, with the amendment
+named.
+
+| # | sev | finding (as filed) | where it is closed | what changed |
+| --- | --- | --- | --- | --- |
+| **H-1** | High | "canonical serialisation" and the `contentHash` preimage are undefined, so the byte cap is not consumer-computable and the only change-detection signal is unpinned | **WCS-9 (NEW)**, WCS-7, §4.7, §6 (the cap is computed over the canonical form), §11 T-19, PW-6 | names the canonicaliser (`relate::should::canonical_json`, `src/relate/should.rs:809`) and pins: sorted keys, no insignificant whitespace, `serde_json` string escaping (state the `\uXXXX` / solidus / non-BMP rule), numbers by kind, the **exact preimage** `{schemaId}\u{1e}{schemaVersion}\u{1e}{canonical(settings)}` (the sibling family's `\u{1f}`/`\u{1e}` shape, `src/relate/should.rs:844-851`), **FNV-1a 64** rendered as **16 lower-case hex**, **one golden vector** (authored object → canonical bytes → hash), and a **stability clause**: changing the canonicaliser or the preimage is a **record-format change** needing a version decision |
+| **H-2** | High | `W-2` pins only the declare, so one of the three routes (retire) is underivable | **W-8 (NEW)**, W-2, W-3, §6 | `payload.method = "retireWikiSetting"`, `args = {caller, wikiId, authorship}`, the key **only** in the path and authoritative there, `:id` decorative, `args.wikiId` authoritative for the wiki, path/args mismatch **not** a refusal (§14.11 clause 7), and **`args.settingKey` is refused** (`400 validation_error`, not ignored — an ignored member would let a caller believe it addressed a key); the family divergence (rule retire = key in path; waiver retire = identity in args) is stated and justified |
+| **H-3** | High | the edit-path decision (revision 1's D-5) was a false dichotomy: with a 409 on a changed live declare, retire-then-declare is a two-round-trip edit with an **observable window** in which the wiki has no live setting (the drift §1.4 exists to prevent), and a failed second step strands it | **WCS-5**, W-4, **INV-10 (NEW)**, §9.1 risk 7, §10 **D-4(C)**, §8 P5, §11 T-18, PW-5 | **option C — atomic replace** — is added and recommended: a declare over a live key with changed content writes the tombstone **and** the new live row in **one transaction**, returns the new view and one token; history stays append-only, so the old reason for rejecting an in-place row does not apply. The window is stated for A/B, P5 requires "retire only after the replacement declare validates" if the user picks A/B, and every "per bump" reads **per edit** |
+| **M-1** | Medium | `{"a":1,"a":2}` is silently pruned by the parse, so WCS-7's "never prunes" and WCS-3's "closed" are false | WCS-3 row **9**, WCS-4, §11 T-17 | **a duplicate member name is `400 validation_error`** — a structural check (the JSON text is scanned for repeated names at each object level before the object is stored); the closed sentence now says *every* refusal is listed, and pruning can no longer happen silently |
+| **M-2** | Medium | §6 under-counted the derived literals (~20 assertions over 12 files, not "~12") | §6 and the new **§6.1** | the enumerated list: `TOTAL_ROWS` 41→44, `DISTINCT_PATHS` 35→37, `ROUTER_ROUTE_CALLS` 36→38, `NON_EXEMPT_ROWS` 40→43, `TWO_VERB_PATHS` `[&str; 6]→[&str; 7]` (two files), `IN_FORCE_ROWS`' composition, `P-IM-44` cases **80→86** / executed **89→95**, `P-IM-48` cases **84→90**, `AUTH_EXECUTED_TOTAL` **267→273**, the partition identity gaining **two write + one read** term, and the source-text probe that needs no edit |
+| **M-3** | Medium | the closed node/edge census is wrong in R-1, §3.4 and the HANDOFF notice | R-1, §3.4, §3.3, Appendix B, and `docs/HANDOFF.md` | corrected to **four node kinds** (`content`/`fact`/`reference`/`community`) and **nine edge kinds** (the seven structural + `relation` + `member`), per `gnosis.md` §4.2.1–§4.2.3/§4.2.7.2/§4.2.8.3; **the "no `line` kind" argument stands** — it never depended on the census being short |
+| **M-4** | Medium | `WIKI-COMPILATION-REFUSED` is marked ACTIVE but describes a `§14.12` note that does not exist; no tracker rows | `docs/decisions.md` (the row's status word), §12, **§6.2**; `docs/next-steps.md` CURRENT WORK; `docs/pending.md` | the row now reads *recorded here; **owes** the §14.12 note at approval*, and the two tracker rows exist (`next-steps` CURRENT WORK: gate 1 open, decisions awaited; `pending.md`: the settings-surface row) |
+| **M-5** | Medium | tombstone accumulation is unbounded and uncompactable, and "readable forever" is unqualified | §9.1 risk 8, §10 D-2, §12; **`docs/defects.md` `WCS-P4`** | the growth is stated, qualified ("readable for as long as the rows are retained") and **filed as `WCS-P4`** with its trigger (*the first wiki whose `counts.retired` exceeds 1000*) rather than inventing a retention number here |
+| **M-6** | Medium | P6/§9.1 promise the 409 message names the stored `schemaId`, but the family's `message` is unpinned and must not be parsed | P6, §9.1 risk 4, §11 T-9 | the promise is **deleted**; the mitigation is *read `GET /wikis/:id/settings` and inspect `schemaId`*, and the clause states that **no consumer may parse a `message`** |
+| **M-7** | Medium | T-12(ii) ("delete the module and the crate still compiles") is impossible — the routes and the bijection reference it | §11 T-12(ii) | restated as a **source census excluding the module, its routes and its registry rows**, over the readers of the settings row, plus the behavioural halves in T-12(i)/(iii) and T-13 |
+| **M-8** | Medium | P3's artefact is mis-specified: this repo's decisions are **named kebab rows**, not `D-nn` (which here means a proposal option) | §8 P3, §10 preamble | pinned as **`WIKI-SETTING-<KEY>`**, owner = the **engine supervisor on the consumer's FR**, carrying the consumer spec pointer and the accepted `schemaId`/`schemaVersion`, with the row stating that **Gnosis vouches for none of the semantics** |
+| **M-9** | Medium | a **present but unknown** `schemaVersion` could be treated as absent | P1 item 5, P5, P6, §9.1 risk 9 | an unrecognised record is a **loud named failure**, never a silent default — in every consumer rule that reads a setting |
+| **L-1** | Low | `invalid_envelope` on `authorship`/`caller` is a **bare top-level** body with no envelope | WCS-3 row 7, W-3, §11 T-15 | says so: `decode_error_response`'s `{code, message}`, no envelope, exactly as §7.1 pins it |
+| **L-2** | Low | W-6's "no read surface changes" is false for its own list | W-6 | restated: **no surface but the settings list** changes, and that one changes only because the row was written |
+| **L-3** | Low | W-3's code list is incomplete | W-3 | adds `invalid_json`, `unsupported_schema_version`, `unknown_id_format` — the three transport codes the declared body can produce |
+| **L-4** | Low | WCS-3's closed sentence must admit the transport codec's own depth limit | WCS-3 (the note after the table), WCS-9 item 1 | the closed list is closed **over the engine's own checks**; the JSON codec's recursion limit is named as a transport decode refusal, not an engine check |
+| **L-5** | Low | T-14 must assert newest-first-by-`createdAt` **within a key**, and there is no cell for the path/args mismatch | §11 T-14, T-20 | both added |
+| **L-6** | Low | the "settings *document*" escape hatch is a second source of truth for the same policy | §9.1 risk 3, §9.2 **A-7** | the parenthetical is **replaced**: a settings document is refused as a second source of truth for one policy; the record is **the** canonical engine-side policy |
+| **L-7** | Low | `GET /documents/:id` decodes the id from `args`, so it is a GET with an F2 body that some proxies drop | R-3, §3.3 step 1 | warned explicitly, with the `§14.2` row-2 citation and the consequence (a proxy that strips a GET body turns the read into `400 invalid_json`) |
+| **L-8** | Low | §6's AUTH wording | §6, §6.1 | *two new class constants of two existing encodings*, and the **15-term** sum carrying the 40 → 43 |
+| **RV-1** | (instruction) | the decision list must be restructured: the round-trip form (revision 1's D-3) and the `settingKey` half of revision 1's D-1 are settled by the spec, not offered | §10, WCS-2, WCS-9 | settled with their reasons and their consequences kept; the user's list is now **five** numbered decisions |
+| **RV-2** | (instruction) | extend INV-2 with the content-risk residual | **INV-2** | the engine states **nothing** about what a settings object may contain — a rule language, a template or a code fragment is stored literally, and that risk is the consumer's, stated plainly beside INV-7's precedent |
+
+**Clause count after this revision: 33** — 6 refusal (R-1…R-6), **9** record
+(WCS-1…WCS-8 + **WCS-9 NEW**), **8** wire (W-1…W-7 + **W-8 NEW**), **10**
+invariants (INV-1…INV-9 + **INV-10 NEW**), plus the 7-step process (P1…P7), **20**
+red-first cells (T-1…T-20), **6** property rows (PW-1…PW-6) and **5** decisions
+for the user (D-1…D-5).
 
 ## 0. Status block
 
 | field | value |
 | --- | --- |
-| document | gate-1 proposal review — *wiki-specific custom compilation settings for docs* |
+| document | gate-1 proposal review — *wiki-specific custom compilation settings for docs* (**REVISION 2**) |
 | branch | `spec/wiki-compilation-settings`, off `main` @ `20ffcd6` (local, **not pushed**) |
 | date | 2026-12-22 |
+| revision | **2** — the independent review's **0 Blocker / 3 High / 9 Medium / 8 Low** all applied; verdict carried **READY-WITH-CONDITIONS** ⇒ conditions closed (the table above). Revision 1 was `394acca`. |
 | shape | docs-only; the justified zero-row `PBT-GATE-MANDATORY` exemption (`engine-wire-contract.md` §14.1's precedent). No red set is owed by **this** branch; the engine unit this review would authorize owes its own (§11). |
 | trigger (a) | inbound **`FR-GNOSIS-01`** — Emerald asks Gnosis to compile a stored `emerald-code-graph/1` document graph to text |
 | trigger (b) | the user's ruling on that ask: **Option 0 — *"Take 0 for now"*** — the engine adds **no** document→bytes compiler |
 | trigger (c) | the user's follow-on ask: *"a process for adding wiki-specific custom compilation settings for docs"* |
 | proposed verdict | **PROCEED — with the refusal recorded first** (§3), one additive opaque record family (§4–§5), and a seven-step process (§8) |
-| what this branch lands | this file; two `docs/decisions.md` rows (§Appendix A, one of them marked *pending the user's gate-1 approval*); one `docs/HANDOFF.md` consumer notice (§Appendix B) |
-| what this branch does **not** land | any route, any wire code, any `StoreError` variant, any `/changes` kind, any `src/` byte, any test |
-| census **in this branch** | **nothing moves** (§6 states the figures an approved engine unit *would* move, so the next unit cannot re-derive them by accident) |
-| census **on approval** | rows 41 → **44**, distinct paths 35 → **37**, live `router()` 36 → **38**, non-exempt AUTH 40 → **43**; `ENGINE_ENDPOINTS` 11, §11 codes 24, `StoreError` 24, `/changes` kinds 21, `BATCH_METHODS` 8, `INIT_CONSTRAINTS` 7, `registrySchemaVersion` 3 **unmoved** |
-| gate state | **GATE 1 OPEN.** Awaiting the user's rulings on **D-1 … D-6** (§10). No code is authorized; the spec gate is not open; no TDD stage has started. |
+| what this branch lands | this file; two `docs/decisions.md` rows (§Appendix A, one of them marked *pending the user's gate-1 approval*); one `docs/HANDOFF.md` consumer notice (§Appendix B); **one defect row (`docs/defects.md` `WCS-P4`)** and **two tracker rows** (`next-steps.md` CURRENT WORK, `pending.md`) — M-4/M-5 |
+| what this branch does **not** land | any route, any wire code, any `StoreError` variant, any `/changes` kind, any `src/` byte, any test, any §14.12 note (it is **owed** at approval — M-4) |
+| census **in this branch** | **nothing moves** (§6 states the figures an approved engine unit *would* move, and §6.1 enumerates **every derived literal**, so the next unit re-derives rather than guesses) |
+| census **on approval** | rows 41 → **44**, distinct paths 35 → **37**, live `router()` 36 → **38**, non-exempt AUTH 40 → **43**; `ENGINE_ENDPOINTS` 11, §11 codes 24, `StoreError` 24, `/changes` kinds 21, `BATCH_METHODS` 8, `INIT_CONSTRAINTS` 7, `registrySchemaVersion` 3 **unmoved**; plus the register literals of §6.1 |
+| gate state | **GATE 1 OPEN.** Awaiting the user's rulings on **D-1 … D-5** (§10 — five, not six: two are settled by this spec). No code is authorized; the spec gate is not open; no TDD stage has started. |
 | authority | `docs/specs/gnosis.md` §4.1.1/§4.1.3, §4.2.1–§4.2.5, §4.2.7.2, §4.2.8, §4.9.2, §5.5; `docs/specs/engine-wire-contract.md` §14.1, §14.2 row 2, §14.11, §14.11.1, §4.6/§4.7, §11; `docs/decisions.md` `GNOSIS-OWNS-ITS-CONTRACT`, `ONTOLOGY-SHOULD-HAVE-U2-LANDED`; `docs/specs/ontology-surface-spec.md` §3.4 |
 
 **One-sentence summary.** The engine refuses to compile anything, and buys its
@@ -98,7 +147,7 @@ executes them.**
   duty is the consumer's (§3, R-1…R-6).
 - **G2 — one opaque record family.** A wiki-scoped `(wikiId, settingKey)`
   record holding `{schemaId, schemaVersion, settings}` whose `settings` member
-  the engine stores and returns and **never interprets** (§4, WCS-1…WCS-8).
+  the engine stores and returns and **never interprets** (§4, WCS-1…WCS-9).
 - **G3 — a process.** A numbered, auditable procedure by which a consumer adds
   a setting, and — crucially — the statement that **a new setting implies no
   engine change at all**; only a change to the *surface* does (§8, P1…P7).
@@ -126,9 +175,9 @@ safe, and the record is what makes the refusal complete.)*
 
 | # | clause | what it pins | cites |
 | --- | --- | --- | --- |
-| **R-1** | **THE REFUSAL** | **The engine does not compile a stored document graph to text — for any consumer schema, at any version, under any route, method or configuration name.** There is no compile route, no compile method, no renderer, no template evaluation and no "preview". A compile output is not a graph structure: it cannot be derived from the store without the consumer's schema, so under §4.2.7.2 it can be neither an authoritative structure nor a **rebuildable derived index** over one — the engine could never establish that the artifact it produced is correct. **Any future proposal that makes the engine understand a compilation setting re-opens this clause** (§7.3), and the correct vehicle for it is a new gate-1 review, not a patch to this record. | `gnosis.md` §4.2.7.2 (single source of truth; derived indexes are rebuildable), §4.2.1–§4.2.3 (the closed node/edge kinds), §5.5 (the Emerald edge is graph editing, not rendering); `decisions.md` `GNOSIS-OWNS-ITS-CONTRACT` |
+| **R-1** | **THE REFUSAL** | **The engine does not compile a stored document graph to text — for any consumer schema, at any version, under any route, method or configuration name.** There is no compile route, no compile method, no renderer, no template evaluation and no "preview". The engine's graph model is **closed at four node kinds** (`content`, `fact`, `reference`, `community` — `gnosis.md` §4.2.1, §4.2.8.3) and **nine edge kinds** (the seven structural `link`/`embed`/`crosslink`/`doc-head`/`next-section`/`doc-end`/`doc-child`, plus the semantic `relation` (§4.2.7.2) and the `member` edge a community is declared with (§4.2.8.3)) — and **none of them is a `line` kind**, so "line nodes" are not an engine concept and a compiler would have to invent one, i.e. change the contract for one consumer's document schema. A compile output is also not a graph structure: it cannot be derived from the store without the consumer's schema, so under §4.2.7.2 it can be neither an authoritative structure nor a **rebuildable derived index** over one — the engine could never establish that the artifact it produced is correct. **Any future proposal that makes the engine understand a compilation setting re-opens this clause** (§9.1 risk 1), and the correct vehicle for it is a new gate-1 review, not a patch to this record. | `gnosis.md` §4.2.7.2 (single source of truth; derived indexes are rebuildable), §4.2.1–§4.2.3 (the node/edge kinds), §4.2.7.2 (the `relation` edge), §4.2.8.3 (the `member` edge), §5.5 (the Emerald edge is graph editing, not rendering); `decisions.md` `GNOSIS-OWNS-ITS-CONTRACT` |
 | **R-2** | **`FR-GNOSIS-01` IS DECLINED WITH REASON** | The FR is **declined**, and the reason is recorded — not as policy taste, but as three properties of this backend: **(a) schema-agnostic.** The engine's model is the node/edge/property contract (§4.2.1–§4.2.3). It has **no `line` kind**, so "line nodes" are not an engine concept; a compiler would have to invent one, i.e. change the contract for one consumer's document schema. **(b) Version coupling.** A consumer-schema compiler makes **every revision of that schema a Gnosis unit** — the engine's release cadence becomes a function of another repo's schema history, which is the opposite of a schema-agnostic backend. **(c) The oracle is elsewhere.** Correctness of the emitted text is defined by the consumer's schema, which this repo cannot test against; the engine would ship an artifact whose conformance it cannot judge. The user's ruling: **Option 0 — *"Take 0 for now"***. | §4.2.1–§4.2.3; §4.2.7.2; the FR and its two reviews (engine-side **20** findings, consumer-side **16**; both recommended refusal — consumer-side artifacts are cross-repo and **unverifiable from this role**) |
-| **R-3** | **THE CONSUMER'S COMPILE DUTY, DOCUMENTED** | The compile duty is the **consumer's**, and the engine's obligation is **information sufficiency**, not byte fidelity. The sufficient read is **`getDocument`** — `GET /documents/:id` (`engine-wire-contract.md` §14.2 row 2; the `documentId` is read from the envelope body, `p1a-document-crud-wire.md` §4.2) returning the store's `Document` body, whose `graph` carries the document's **nodes and edges** (`gnosis.md` §4.1.1). Cross-document assembly additionally reads the adjacency primitives `edgesForDocument`/`edgesFrom`/`edgesTo`/`edgesByKind`/`docHeadForDocument` (§4.2.5), the fact reads, and the wiki's document list. **Nothing a reader needs is missing from that set; what is missing is the policy — which is what §4 supplies.** | §4.1.1, §4.1.3 (`getDocument → Document`), §4.2.5; `engine-wire-contract.md` §14.2 row 2, §14.8/§14.9 (the fact reads/writes), `p1a-document-crud-wire.md` §4.2 |
+| **R-3** | **THE CONSUMER'S COMPILE DUTY, DOCUMENTED** | The compile duty is the **consumer's**, and the engine's obligation is **information sufficiency**, not byte fidelity. The sufficient read is **`getDocument`** — `GET /documents/:id` (`engine-wire-contract.md` §14.2 row 2; the `documentId` is read from the envelope body, `p1a-document-crud-wire.md` §4.2) returning the store's `Document` body, whose `graph` carries the document's **nodes and edges** (`gnosis.md` §4.1.1). Cross-document assembly additionally reads the adjacency primitives `edgesForDocument`/`edgesFrom`/`edgesTo`/`edgesByKind`/`docHeadForDocument` (§4.2.5), the fact reads, and the wiki's document list. **Nothing a reader needs is missing from that set; what is missing is the policy — which is what §4 supplies.** **One operational warning, so the consumer is not surprised (L-7):** `getDocument` is a **GET whose identifier lives in the F2 body**, not in the path (§14.2 row 2 — the CRUD family reads no `:id` segment), so a proxy, a fetch wrapper or an HTTP client that strips a GET body turns this read into `400 invalid_json` before the engine sees an id. Send the body; if a hop refuses to, the fallbacks are `GET /documents` (also body-carried) or the adjacency routes, never a path-only GET. | §4.1.1, §4.1.3 (`getDocument → Document`), §4.2.5; `engine-wire-contract.md` §14.2 row 2 (and rows 1–11's *"a body is required on every path"* posture), §14.8/§14.9 (the fact reads/writes), `p1a-document-crud-wire.md` §4.2 |
 | **R-4** | **THE REFUSAL IS RECORDED AS AN ADDITIVE APPENDIX** | The refusal lands in `engine-wire-contract.md` as an **additive §14.12 refusal note** — the §14.1 `REFUSED` precedent: a blockquote stating the refusal in terms, the consumer's duty and its name, with **no route, no §11 code, no `StoreError` variant, no `/changes` kind, no `ENGINE_ENDPOINTS` row, no golden and no clause of §14.1–§14.11 moved.** The text to land is drafted verbatim at §3.4 so the landing pass has nothing to invent. | §14.1 (the `GRQ-8` refusal precedent); §14.7's *"additive only"* preamble convention |
 | **R-5** | **THE SETTINGS RECORD IS NOT A PARTIAL COMPILER** | The record in §4 is **not** a compile surface and must not be read as one. It holds consumer-authored bytes; the engine **never reads it during any document operation** (§7 INV-4), never derives anything from it, never reports it as part of a document, and never consults it to decide whether a document is valid, complete, publishable or fresh. A consumer reads its own setting and compiles **in its own process**. If a later proposal wants the engine to *act* on a setting, R-1 is the clause it must re-open. | §4.2.7.2, §4.2.8.4 (a manual declaration is authoritative and is never overwritten by an automatic computation — the record is the *declaration* half and there is no automatic half); §9.2 |
 | **R-6** | **WHAT IS NOT REFUSED (the boundary of the refusal)** | The refusal is about **emitting text from a schema the engine does not own**. It refuses nothing else: the structural reads stay (documents, adjacency, facts, triples, the `should`-have view); §4.2.8's manual-override principle stands unchanged; and a consumer remains free to store **any** policy it likes in §4's record. The line is exact: **the engine may hold the policy; it may not hold the meaning.** | §4.2.5, §4.2.7.3, §4.9.2; §4.2.8.4 |
@@ -139,6 +188,8 @@ For the record's benefit, since R-3 is a consumer obligation:
 
 1. `GET /documents/:id` per document (the `Document` body: `graph.nodes`,
    `graph.edges`, `revision`, `state`, metadata) — the document's own body.
+   **This is a GET carrying an F2 body** (`documentId` in `payload.args`); see
+   R-3's warning before wiring it through a proxy.
 2. `edgesForDocument(documentId)` / `docHeadForDocument(documentId)` when the
    assembly is traversal-shaped rather than array-shaped (§4.2.5).
 3. The fact reads when a `reference` node's value must be resolved
@@ -166,10 +217,13 @@ census row moves.)*
 > > **REFUSED: the engine does NOT compile a stored document graph to text for
 > > any consumer schema, at any version, under any route or method name.** The
 > > engine's model is the node/edge/property contract (`docs/specs/gnosis.md`
-> > §4.2.1–§4.2.3): node kinds are `content`/`fact`/`reference` and edge kinds
-> > are `link`/`embed`/`crosslink`/`doc-head`/`next-section`/`doc-end`/`doc-child`
-> > — **there is no `line` kind**, so "line nodes" are not an engine concept and
-> > a compiler would have to invent one. A compile output is not a graph
+> > §4.2.1–§4.2.3): **four** node kinds (`content`/`fact`/`reference`/`community`)
+> > and **nine** edge kinds (the seven structural
+> > `link`/`embed`/`crosslink`/`doc-head`/`next-section`/`doc-end`/`doc-child`
+> > plus the semantic `relation`, §4.2.7.2, and the `member` edge a community is
+> > declared with, §4.2.8.3) — and **none of them is a `line` kind**, so "line
+> > nodes" are not an engine concept and a compiler would have to invent one. A
+> > compile output is not a graph
 > > structure and cannot be a **rebuildable derived index** over one
 > > (§4.2.7.2): its correctness is defined by the consumer's schema, so the
 > > engine could never establish that what it emitted is right, and **every
@@ -223,17 +277,22 @@ authorization at the transport — `gnosis.md` §4.9.2 and
 the sibling family's `RuleView` carries them and a record family that differed
 here would be gratuitously non-uniform (§14.11 clause 2).*
 
-**WCS-2 — THE GRAMMARS.**
+**WCS-2 — THE GRAMMARS.** Two of the three are **settled by this spec** (RV-1);
+the third is a user decision because it is a naming policy, not a derivable fact.
 
-| field | grammar | rationale |
-| --- | --- | --- |
-| `settingKey` | **`^[a-z][a-z0-9_-]{0,63}$`** — byte-identical to §14.11's `ruleKey` grammar (E1-1) | the precedent, deliberately reused: lower-case, ASCII, hyphen and underscore legal, **no dot**, 1–64 bytes. Reusing it means one record-key grammar in the engine, not two. **A dotted namespace is not a key**: `emerald.compile.target` is refused — the namespace belongs in `schemaId`, which is where a consumer's identity already lives |
-| `schemaId` | **`^[a-z][a-z0-9._-]{0,63}$`** — dots **legal**, **slash refused** | dots are legal because a consumer schema id is a reverse-domain-shaped identifier (`ai.emerald.codegraph`, `astrographer.doc`); **the slash is refused** because consumer schema ids in the wild carry their version as a slash segment (`emerald-code-graph/1`) — this record **decomposes** that into `schemaId: "emerald-code-graph"` + `schemaVersion: 1` rather than storing a versioned string in the id, so (a) the version is a comparable integer, (b) the identity cannot drift by a caller spelling `1` in the name, and (c) a bump is a version change, not a new schema |
-| `schemaVersion` | integer, **≥ 1**, and ≤ 2^31−1 | a **representability** bound, not a meaning: ≥ 1 because a schema version is 1-based, and an i32 ceiling because every store column and every consumer language can carry it. The engine never compares it to a registry, never orders two of them, and never infers "newer" |
-| `wikiId` | the store's wiki id (as everywhere) | an unknown wiki is `404 wiki_not_found` (§5 W-3) |
+| field | grammar | status | rationale |
+| --- | --- | --- | --- |
+| `settingKey` | **`^[a-z][a-z0-9_-]{0,63}$`** — byte-identical to §14.11's `ruleKey` grammar (E1-1) | **SETTLED** (not offered — RV-1) | the precedent, reused **because** it is the same record-key shape: lower-case, ASCII, hyphen and underscore legal, **no dot**, 1–64 bytes. Two record-key grammars in one engine would be gratuitous, and the §14.11 grammar is already specified, tested and documented. **Consequence, kept in the doc:** a dotted namespace is *not* a key — `emerald.compile.target` is refused, and the namespace belongs in `schemaId`, which is where a consumer's identity already lives |
+| `schemaId` | **`^[a-z][a-z0-9._-]{0,63}$`** — dots **legal**, **slash refused** | **PROPOSED — D-1** | dots are legal because a consumer schema id is a reverse-domain-shaped identifier (`ai.emerald.codegraph`, `astrographer.doc`); **the slash is refused** because consumer schema ids in the wild carry their version as a slash segment (`emerald-code-graph/1`) — this record **decomposes** that into `schemaId: "emerald-code-graph"` + `schemaVersion: 1` rather than storing a versioned string in the id, so (a) the version is a comparable integer, (b) the identity cannot drift by a caller spelling `1` in the name, and (c) a bump is a version change, not a new schema. The user's call is dots-or-not; the slash refusal is what the decomposition requires |
+| `schemaVersion` | integer, **≥ 1**, and ≤ 2^31−1 | **SETTLED** | a **representability** bound, not a meaning: ≥ 1 because a schema version is 1-based, and an i32 ceiling because every store column and every consumer language can carry it. The engine never compares it to a registry, never orders two of them, and never infers "newer" (WCS-4 items 3–4) |
+| `wikiId` | the store's wiki id (as everywhere) | **SETTLED** | an unknown wiki is `404 wiki_not_found` (§5 W-3) |
 
-**WCS-3 — WHAT THE ENGINE VALIDATES (structural only; exhaustive).** This list
-is **closed**: if a check is not here, the engine does not perform it.
+**WCS-3 — WHAT THE ENGINE VALIDATES (structural only; closed over the engine's own checks).** This list
+is **closed**: if a check is not here, the engine does not perform it. It is
+closed **over the engine's checks only** — the JSON codec has a recursion limit
+of its own, so a `settings` value nested past it is refused by the
+**transport** as `400 invalid_json` before any engine check runs (see the note
+below, L-4).
 
 | # | check | refusal |
 | --- | --- | --- |
@@ -241,18 +300,21 @@ is **closed**: if a check is not here, the engine does not perform it.
 | 2 | `schemaId` matches its grammar (WCS-2) | `400 validation_error`, naming the field |
 | 3 | `schemaVersion` is a JSON integer in `[1, 2^31−1]` (a float, a string, `0`, a negative, or a value past the bound is refused) | `400 validation_error`, naming the field |
 | 4 | `settings` **is present** and **is a JSON object** — an array, a string, a number, a boolean, `null`, or an absent member is refused | `400 validation_error`; **`settings` is never defaulted to `{}`** (contrast §14.11 clause 4's `params`, where the family *does* admit `{}` for an omitted `params`; a setting has no such meaning, and defaulting one would be the engine inventing policy — §7 INV-6) |
-| 5 | the serialised `settings` object is **≤ 8192 bytes** (the proposed cap, D-2) | `400 validation_error` with a pinned message that names the measured size and the cap |
+| 5 | the **canonical serialisation** of `settings` (WCS-9) is **≤ 8192 bytes** (the proposed cap, D-2) | `400 validation_error` with a pinned message that names the measured size and the cap |
 | 6 | the wiki holds **≤ 16 live** settings (the proposed cap, D-2), checked on declare after the identity lookup | `400 validation_error` with the pinned message *"a wiki may hold at most 16 live settings; this wiki has 16 — retire one before declaring another"* (the §14.11 clause 5 message's shape) |
-| 7 | `authorship` is present and well-formed; `caller` is present (decode layer) | `400 invalid_envelope` (the A1/A2 family's rule; §14.3, §14.8 clause 1) |
+| 7 | `authorship` is present and well-formed; `caller` is present (decode layer) | **`400 invalid_envelope`** — and it is a **bare top-level** `{code, message}`, **no envelope**, rendered by `decode_error_response` (§7.1): the transport refuses before a payload exists (L-1). The A1/A2 family's rule; §14.3, §14.8 clause 1 |
 | 8 | the wiki exists | `404 wiki_not_found` |
+| **9** | **NEW — no object inside `settings` has a duplicate member name** (`{"a":1,"a":2}` at any level) | `400 validation_error`, naming the path to the duplicated name. **Why it is a check, not a footnote (M-1):** a JSON parse silently keeps the last value, so without this row the record *would* prune — and WCS-7's "never prunes" would be false. The check is **structural** (a repeated name in the JSON text is a well-formedness question, not a meaning one), it does not read any key's semantics, and it is the only reason WCS-7 can be stated as a guarantee |
 
-*Two consequences worth stating, because they are the only places a caller can
+*Three consequences worth stating, because they are the only places a caller can
 be surprised: (i) a `settings` value whose nesting exceeds the JSON codec's own
 recursion limit fails to **decode**, so it is the transport's
-`400 invalid_json` — a structural refusal, not a semantic one, and the engine
-proposes **no explicit depth cap** (the 8192-byte cap is the bound); (ii) the
-cap in row 5 is measured on the **serialised** form the engine stores, so a
-caller cannot be refused for whitespace it sent — see WCS-7.*
+`400 invalid_json` — the **codec's** bound, not an engine check, and the engine
+proposes **no explicit depth cap** of its own (L-4); (ii) the cap in row 5 is
+measured on the **canonical** form (WCS-9) — the very bytes the engine stores
+and hashes — so a caller can compute it locally and cannot be refused for
+whitespace or key order it sent; (iii) rows 1–3 and 6 refuse **before** any
+write, so a refused declare leaves the store byte-identical (§11 T-16).*
 
 **WCS-4 — WHAT THE ENGINE DOES NOT VALIDATE (exhaustive).** The engine does not:
 
@@ -277,17 +339,24 @@ caller cannot be refused for whitespace it sent — see WCS-7.*
 *This is the design line, stated as a closed enumeration so a later unit cannot
 widen it by accident: **the engine validates the envelope, never the payload's
 meaning.** Any proposal that adds a check to this list is a proposal to learn a
-consumer schema, and it must re-open R-1.*
+consumer schema, and it must re-open R-1. One check reaches inside `settings` —
+WCS-3 row 9's duplicate-member-name refusal — and it is a **well-formedness**
+check on the JSON text (a repeated name is not a value ambiguity the caller may
+"mean"), not a semantic one: it reads no key's meaning and refuses no key's
+presence, type or value.*
 
-**WCS-5 — THE LIFECYCLE.** Declaring is **idempotent by content** for a **live**
-row: same `(wikiId, settingKey)` + same `contentHash` ⇒ **`200 applied:false`**,
-no write, no token, the same view. **Changed content under a live key ⇒ `409
-conflict`** — reachable **from the wire** and therefore expressible here (see
-the note immediately below). Retire is a **tombstone**: it keeps `createdAt` and
-`authorship`, adds `retiredAt`/`retiredBy`, never deletes, and retiring twice is
-`200 applied:false`. **A retired key is re-declarable**: a declare when only
-retired rows exist **creates a new live row**, and the tombstones stay,
-newest-first by `createdAt`.
+**WCS-5 — THE LIFECYCLE AND THE EDIT PATH.** Declaring is **idempotent by
+content** for a **live** row: same `(wikiId, settingKey)` + same `contentHash` ⇒
+**`200 applied:false`**, no write, no token, the same view. **Changed content
+under a live key ⇒ `409 conflict`** by default — reachable **from the wire** and
+therefore expressible here (see the note immediately below) — **unless the
+replace path is chosen (H-3, D-4(C))**, in which case the same request writes
+the tombstone and the new live row **atomically in one transaction** (§5 W-4,
+§7 INV-10) and returns the new view with one token. Retire is a **tombstone**: it
+keeps `createdAt` and `authorship`, adds `retiredAt`/`retiredBy`, never deletes,
+and retiring twice is `200 applied:false`. **A retired key is re-declarable**: a
+declare when only retired rows exist **creates a new live row**, and the
+tombstones stay, newest-first by `createdAt`.
 
 > **The 409 IS expressible here — and that is a deliberate difference from the
 > ontology type family.** §14.11 clause 5's rule record gets its 409 from
@@ -301,29 +370,39 @@ newest-first by `createdAt`.
 > and must be tested from the wire**, exactly as in the rule/waiver family
 > (§14.11 clause 5) and unlike the type family. Pinning this now is what stops
 > a later implementer copying the type family's caveat into a record where it
-> is false.
+> is false. **(H-3 note:** the 409 is the default *because* the replace path is
+> a decision — if D-4(C) is taken, the 409 becomes the **unreachable** branch
+> for a changed declare and is asserted only through the test seed, exactly the
+> mirror image of the type family's caveat. Either way, **one** of the two
+> branches is wire-reachable and the clause says which.)
 >
 > **The lifecycle branch taken is the *waiver* branch, not the *rule* branch.**
 > §14.11 gives two: a retired **rule key is terminal** (a re-declare is `409`);
 > a **waiver identity** is re-declarable once its live row is retired, at most
-> one live row at a time. This record takes **the waiver branch**, because the
-> user's own P5 requires a `schemaVersion` bump to be a **retire + declare that
-> preserves history** — and a terminal key could never be bumped, which would
-> make the record unversionable. The cost, stated plainly: `settingKey` is
-> **not** a permanently-claimed name, `counts.retired` grows with every bump,
-> and the list is newest-first. The terminal alternative and the in-place
-> versioned row are priced at **D-5** (§10).
+> one live row at a time. This record takes **the waiver branch**, because a
+> `schemaVersion` bump — and any content edit — must be a write that **preserves
+> history**; a terminal key could never be bumped, which would make the record
+> unversionable. The cost, stated plainly: `settingKey` is **not** a
+> permanently-claimed name, `counts.retired` grows **per edit** (not per version
+> bump — H-3), and the list is newest-first. The terminal rule and the in-place
+> versioned row are priced at **D-4** (§10); the third option — **atomic
+> replace** — is the recommendation, and its cost is only that the same request
+> becomes two rows instead of one.
 
-**WCS-6 — THE CAPS.** **Proposed:** `settings` ≤ **8192 bytes** serialised;
-**16** live settings per wiki; `settingKey`/`schemaId` ≤ 64 bytes via their
-grammars. The implied per-wiki ceiling is `16 × 8192 = 128 KiB` of policy — a
-bound the engine enforces only through the two caps, never by a third. A retire
-**frees a live slot** (the cap counts live rows, not rows). Both numbers are the
-user's to set (**D-2**); the review's recommendation and the reasoning — a
-compilation policy is a few hundred bytes of keys and templates, so 8 KiB per
-setting is generous by an order of magnitude, and 16 keys covers a
-template + numbering + fences + front matter + link policy set with room to
-spare — are recorded so a later tightening is a decision, not a drift.
+**WCS-6 — THE CAPS.** **Proposed:** the **canonical** `settings` serialisation
+(WCS-9) ≤ **8192 bytes**; **16** live settings per wiki; `settingKey`/`schemaId`
+≤ 64 bytes via their grammars. The implied per-wiki ceiling is
+`16 × 8192 = 128 KiB` of policy — a bound the engine enforces only through the
+two caps, never by a third. A retire **frees a live slot** (the cap counts live
+rows, not rows). Both numbers are the user's to set (**D-2**); the review's
+recommendation and the reasoning — a compilation policy is a few hundred bytes of
+keys and templates, so 8 KiB per setting is generous by an order of magnitude,
+and 16 keys covers a template + numbering + fences + front matter + link policy
+set with room to spare — are recorded so a later tightening is a decision, not a
+drift. **Tombstones are not capped here:** the history grows per edit and is
+**not compacted** by any surface (§9.1 risk 8), and the growth is filed as
+`docs/defects.md` **`WCS-P4`** with its trigger rather than given an invented
+retention number in this pass (M-5).
 
 **WCS-7 — THE OPACITY GUARANTEE (the round trip).** Three obligations, and the
 exact boundary between them:
@@ -334,16 +413,26 @@ exact boundary between them:
    escapes, non-BMP, RTL), and every number as a number of the same kind
    (`1` stays an integer, `1.0` stays a fractional number). The engine never
    **rewrites, normalises, coerces, prunes, sorts-by-meaning or upgrades** it.
-2. **Key order aside.** The engine does **not** promise to return the caller's
-   own bytes: it stores and serves a **canonical serialisation** (keys sorted,
-   whitespace removed, escapes normalised as JSON permits). A caller must never
-   parse the response to recover *its* formatting, and must never depend on
-   member order. This is what "byte-faithful, key order aside" means here, and
-   the alternative (store the authored bytes verbatim) is priced at **D-3**.
+   Duplicate member names are refused at the door (WCS-3 row 9) precisely so
+   that "never prunes" is true rather than aspirational (M-1).
+2. **Key order aside — SETTLED, not offered (RV-1).** The engine does **not**
+   promise to return the caller's own bytes: it stores and serves the
+   **canonical serialisation pinned in WCS-9** (keys sorted, no insignificant
+   whitespace, `serde_json` escaping). A caller must never parse the response to
+   recover *its* formatting, and must never depend on member order. **Why this
+   is settled rather than a user decision:** the alternative (store the authored
+   bytes verbatim) makes idempotency order-sensitive — a re-sorted re-declare
+   would `409` instead of `applied:false` — makes the hash depend on the
+   caller's formatting, and requires the engine to hold a byte slice it must
+   also parse, i.e. two representations of one value. There is no configuration
+   under which the alternative is better, so offering it would be a false
+   choice; **the consequence is kept visible: a consumer cannot recover its own
+   bytes and must not try.**
 3. **Read-stable.** Any two reads of one unchanged row return **byte-identical**
    bodies. A consumer may therefore hash what it read and compare it with a
-   later read; combined with `contentHash` (§4.7) that is its change-detection
-   mechanism (§8 P7), because no feed row exists (§5 W-6).
+   later read; combined with `contentHash` (§4.7, WCS-9) — **the only
+   change-detection signal**, since no feed row exists (§5 W-6) — that is its
+   change-detection mechanism (§8 P7).
 
 **WCS-8 — THE AUDIT FIELDS.** `authorship` (`{source, authority}`, the A1
 record) is **required** on declare and on retire and is stored verbatim; the
@@ -351,21 +440,115 @@ engine records, it never arbitrates who may declare a setting — authorization 
 the transport's Bearer token (`engine-wire-contract.md` §14.5, §14.11 clause 7).
 `caller` is a decode-layer presence check only. `createdAt`/`retiredAt` are the
 lifecycle's timestamps and are never rewritten. `contentHash` is **derived**,
-never authored (WCS-7/§4.7).
+never authored (WCS-9/§4.7).
+
+**WCS-9 — NEW — THE CANONICAL SERIALISATION AND THE HASH PREIMAGE (H-1).**
+*Four normative clauses depended on "canonical serialisation" and none defined
+it: the byte cap was not consumer-computable, the `contentHash` preimage was
+unstated, and the hash is the only change-detection signal. This clause is the
+definition, and it names the **existing** canonicaliser rather than inventing a
+second one.*
+
+**1. The canonicaliser is the sibling family's, by name.**
+`relate::should::canonical_json` (`src/relate/should.rs:809`) — the function
+`rule_content_hash` and `waiver_content_hash` already hash through. It is
+reused, not reimplemented: one canonical form in the engine, exactly as there is
+one record-key grammar (WCS-2).
+
+**2. The canonical form, pinned.** For a JSON value:
+
+- **objects** — member names **sorted by byte order** (`&str` comparison, i.e.
+  UTF-8 byte order; the same sort `canonical_json` performs), each rendered as
+  `"<name>":<value>`, joined by `,` inside `{}`;
+- **arrays** — elements in **authored order**, joined by `,` inside `[]`;
+- **no insignificant whitespace** anywhere — no spaces after `:` or `,`, no
+  newlines, no indentation;
+- **strings** — `serde_json`'s escaping, exactly: `"` → `\"`, `\` → `\\`, the
+  five short forms `\n` `\t` `\r` `\b` `\f`, every other C0 control as
+  `\u00XX` (lower-case hex digits, four digits). **The solidus `/` is NOT
+  escaped.** **Non-ASCII is NOT escaped** — a non-BMP character (e.g. `🚀`)
+  is emitted as its **raw UTF-8 bytes**, never as a surrogate pair and never as
+  `\uXXXX`; the canonical form is therefore a **byte string in UTF-8**, and the
+  cap and the hash are measured over those bytes;
+- **numbers by kind** — an integer stays integral (`1`), a float is
+  `serde_json`'s shortest round-trip rendering (`0.5`, `1.0`); no coercion
+  between the kinds in either direction;
+- **`true`/`false`/`null`** — their JSON literals.
+
+**3. The `contentHash` preimage and function, pinned.**
+
+```
+preimage = schemaId + "\u{1e}" + decimal(schemaVersion) + "\u{1e}" + canonical(settings)
+contentHash = fnv1a(preimage.bytes())                 // FNV-1a, 64-bit
+            // offset basis 0xcbf29ce484222325, prime 0x00000100000001b3
+            // rendered as 16 LOWER-CASE hex digits, zero-padded
+```
+
+`\u{1e}` (RECORD SEPARATOR) between terms is the sibling family's separator
+(`src/relate/should.rs:844-851`, where `rule_content_hash` composes
+`{arm}\u{1e}{kind}\u{1e}{params}\u{1e}{severity}` and the arm's own composite
+uses `\u{1f}`, UNIT SEPARATOR). Settings needs no `\u{1f}` term, and the
+separator is **unambiguous by construction**: two of its three parts are
+grammar-constrained ASCII strings (WCS-2, whose grammars exclude every control
+character), and the third is the canonical JSON text, in which `serde_json`
+**escapes every C0 control** — U+001E included, as `\u001e` — so a raw `0x1E`
+byte can never appear inside a canonical string. `decimal(schemaVersion)` is
+ASCII decimal, no sign, no padding, no leading zero. `schemaId` is emitted as
+its literal bytes (its grammar is ASCII, so no escaping question arises). The
+hash function and its rendering are the family's `fnv1a`
+(`src/relate/should.rs:798`).
+
+**4. The golden vector (a TestWriter pins this byte-exactly).**
+
+```
+schemaId      = "emerald-code-graph"
+schemaVersion = 1
+settings (as authored, unsorted) =
+  {"template":"# {{title}}","path":"a/b","heading_start":2,"ratio":0.5,"sigil":"🚀"}
+
+canonical(settings) =
+  {"heading_start":2,"path":"a/b","ratio":0.5,"sigil":"🚀","template":"# {{title}}"}
+  (84 UTF-8 bytes — keys sorted: heading_start < path < ratio < sigil < template;
+   the solidus in "a/b" NOT escaped, the emoji as its raw 4-byte UTF-8 sequence,
+   0.5 as a float, 2 as an integer)
+
+preimage    = emerald-code-graph \x1e 1 \x1e {the 84 canonical bytes}
+contentHash = b0fcf23a292b85d9
+```
+
+A second, degenerate vector for the empty object: `schemaId =
+"emerald-code-graph"`, `schemaVersion = 1`, `settings = {}` ⇒
+`canonical = {}` (2 bytes) ⇒ `contentHash = d4fd71564a2ea637`. Both values are
+FNV-1a 64-bit over the stated bytes and are reproducible by any implementation;
+they exist so the TestWriter has something to be **red** against before the code
+exists, and so a consumer can validate its own local implementation.
+
+**5. Stability — this is a record-format change if it moves.** The canonical
+form, the preimage's term order and separators, and the hash function's
+parameters are **part of the stored format**, not an implementation detail: two
+of them are what `contentHash` *is*, and the third is what the byte cap measures.
+**Changing any of the three is a record-format change** — it requires its own
+version decision (the store's record-format version, `registrySchemaVersion` if
+it applies, and a migration story for rows hashed under the old rule), and it
+must re-open this clause. It is **not** a refactor.
 
 ### 4.7 `contentHash`, precisely
 
-`contentHash` is derived over the **canonical serialisation** of
+The preimage, the canonicaliser and the hash function are pinned in **WCS-9**;
+this subsection states only what the hash **means**. It is derived over
 `(schemaId, schemaVersion, settings)` — all three, because all three are the
 declaration. Consequences, each of which a test cell owns (§11):
 
-- a re-declare that changes **only** `settings` content is a 409 (live row);
+- a re-declare that changes **only** `settings` content is a 409 (live row) — or
+  an atomic replace, under D-4(C);
 - a re-declare that changes **only** `schemaVersion` is a 409 (live row) — a
-  bump is retire + declare (WCS-5, D-5), so it can never silently change what a
-  live row means;
+  bump is a replace (WCS-5, D-4), so it can never silently change what a live
+  row means;
 - a re-declare that changes **only** member order or whitespace is
   `applied:false` (the canonical form is what is hashed) — which is why WCS-7's
   "key order aside" and `contentHash` are the same rule seen twice;
+- a re-declare that changes **only a duplicate member name's order** is refused
+  outright (WCS-3 row 9) — the hash never sees an ambiguous object;
 - the hash is **not** part of the identity, so the value of the record is what
   makes a row unique, not the hash (contrast the ontology type family,
   `ontology-surface-spec.md` §3.4).
@@ -386,12 +569,13 @@ POST   /wikis/:id/settings/:setting_key/retire             (retire; F2 envelope)
 
 | # | clause | what the shell may rely on | cites |
 | --- | --- | --- | --- |
-| **W-2** | **THE DECLARE** | `payload.method = "declareWikiSetting"`; `payload.args = { caller, wikiId, settingKey, schemaId, schemaVersion, settings, authorship }`. An applied declare returns the F2 envelope with `resultVersion: 2`, a present decimal `commitToken`, and `result` = the `WikiSetting` view of §4.1. **`args.wikiId` is authoritative and the path `:id` is decorative** (the `POST /documents` precedent and §14.11 clause 7's rule), so a path/args mismatch is **not** a refusal — the record goes to the wiki the args name. | §14.11 clause 1/2/7; §14.8 clause 1 |
-| **W-3** | **THE REFUSALS AND THEIR PLACEMENT** | An **engine** refusal on the two write routes is `payload.error = {code, message}` inside the F2 envelope; a list-read refusal is **top-level** `{code, message}` (the landed paged-read convention); a **transport** refusal (malformed JSON/envelope, the two schema/id codes) is top-level; an unknown method is the closed `422 unknown_method`. Codes used, **all existing** (the §11 table stays **24**): `validation_error` (WCS-3 rows 1–6), `invalid_envelope` (row 7), `wiki_not_found` (**404**), `not_found` (retire of a key with no row at all), `conflict` (**409**), `persistence_unavailable` (**503**, nothing landed, safe to retry). **No new code and no new `StoreError` variant.** All three routes require the boot's Bearer token (only `GET /engine/status` is exempt); a `401` is the transport's closed outcome, not a §11 row. | §14.11 clauses 1/7; §11; §14.5 |
-| **W-4** | **THE LIFECYCLE ON THE WIRE** | identical live content ⇒ **`200 { …, payload: { method, result: <view>, applied: false } }`** — no commit, no token, the same view (§14.11 clause 5's no-op shape). Changed content under a **live** key ⇒ **`409 conflict`**, nothing written, and a read-back proves it. Retire is a tombstone; retiring twice ⇒ **`applied:false`**; a retire of a key with **no row at all** ⇒ **`404 not_found`**; a retire with only retired rows ⇒ **`applied:false`**. **A retired key is re-declarable** (WCS-5) ⇒ a declare after retirement **creates a new live row** — an applied declare, i.e. a committed write carrying a token, with the tombstones intact. | WCS-5; §14.11 clause 5 (shape), §4.9.2 (tombstone, not delete) |
-| **W-5** | **THE LIST, THE COUNTS AND `integrity`** | `GET /wikis/:id/settings` returns `settings` ordered **`settingKey` ascending** (one live row per key; retired rows only when `includeRetired` is on, and then within a key the retired rows are **newest-first by `createdAt`**), with `counts {live, retired, cap, total}` — mirroring the rule list — and `integrity.duplicateKeys` counting only rows that **violate** the invariant (a key with more than one **live** row); a retire→re-declare history is conforming and stays **0**. **`counts` describes the wiki, not the page and not `includeRetired`** (the E1-4 rule): `includeRetired` filters only the returned array. `limit` is **1..=100, default 50**; `offset` a non-negative integer, default 0; `offset + limit` past the end is a **200 with an empty array** and both objects present — never 404/416/400; `includeRetired` is exactly `true`/`false` (case-insensitive), anything else `400 validation_error` naming the parameter; an unparseable `limit`/`offset` is the same 400. | §14.11 clause 1/6; `ontology-should-have-review.md` E1-4 |
-| **W-6** | **NO `/changes` ROW, AND THE TOKEN CAVEAT** | **A settings write emits NO `/changes` row and advances no cursor**, and the closed `kind` set stays **21**. Justification: a setting is **declaration-bookmark state** (the model §14.11 clause 7 names for the record family, and §14.7 clause 5's rule for an ontology declaration) — it is not a document, node, edge or fact, nothing derived from it is stored, and no read surface of the engine changes because of it (§7 INV-4). A feed consumer would have nothing to invalidate. **The caveat, inherited not introduced:** the `commitToken` on these routes comes from the **relate commit bookmark**, while document/fact tokens come from the change counter — the two value spaces `docs/defects.md` **`SHOULD-P1`** already records; a consumer must not compare a settings token with a document token. The lock coupling (**`SHOULD-P2`**) and the "stored as a serialised JSON column, so no query can filter on it" consequence (**`SHOULD-P3`**, and the reason no route filters on a setting's contents) are inherited by reference; **this review files no new defect row.** | §4.9.2 (*"a rule write emits no `/changes` row and advances no cursor"*), §14.7 clause 5, §14.11 clause 7; `defects.md` `SHOULD-P1`/`P2`/`P3` |
-| **W-7** | **WHAT THE SHELL MUST NOT EXPECT (v1)** | no compile route, no render, no preview, no template evaluation (R-1); **no `schemaId` filter** on the list (a wiki holds ≤ 16 keys — one request is the whole page; a filter would be a second query surface for no gain); **no per-document** or per-corpus settings (N-5, §9.2); no setting read on any document route — a document body never carries a setting; no engine-side default, inheritance or fallback when a key is absent; **no meaning-based validation** of any kind (WCS-4); no settings-driven validation of a document; no `/changes` frame (W-6); and no `GET` of a single setting by key in v1 (the list is the read — adding a by-key read later is a route row, i.e. a surface change at P4, §8). | WCS-4, WCS-6; §7 INV-4/INV-6; §9.2 |
+| **W-2** | **THE DECLARE** | `payload.method = "declareWikiSetting"`; `payload.args = { caller, wikiId, settingKey, schemaId, schemaVersion, settings, authorship }`. An applied declare returns the F2 envelope with `resultVersion: 2`, a present decimal `commitToken`, and `result` = the `WikiSetting` view of §4.1. **`args.wikiId` is authoritative and the path `:id` is decorative** (the `POST /documents` precedent and §14.11 clause 7's rule), so a path/args mismatch is **not** a refusal — the record goes to the wiki the args name. **The retire route is `W-8`; this clause covers the declare only (H-2).** A missing `authorship` or `caller` is a **bare top-level** `400 invalid_envelope` — `decode_error_response`'s `{code, message}`, **no envelope**, because the transport refuses before a payload exists (§7.1, L-1). | §14.11 clause 1/2/7; §14.8 clause 1; §7.1 |
+| **W-3** | **THE REFUSALS AND THEIR PLACEMENT** | An **engine** refusal on the two write routes is `payload.error = {code, message}` inside the F2 envelope; a list-read refusal is **top-level** `{code, message}` (the landed paged-read convention); an unknown method is the closed `422 unknown_method`. **Transport** refusals are **always bare top-level** `{code, message}` with `Content-Type: application/json` and **no envelope**, rendered by the one `decode_error_response` (§7.1): `invalid_json`, `invalid_envelope`, **`unsupported_schema_version`**, **`unknown_id_format`**, and the `422 unknown_method` for a well-formed body naming no known method (L-1/L-3). Codes used, **all existing** (the §11 table stays **24**): `validation_error` (WCS-3 rows 1–6 and 9, plus the retire's `args.settingKey`), `invalid_envelope` (row 7 — bare, see above), `wiki_not_found` (**404**), `not_found` (retire of a key with no row at all), `conflict` (**409** — the changed-declare branch, unless D-4(C) is taken), `persistence_unavailable` (**503**, nothing landed, safe to retry). **No new code and no new `StoreError` variant.** All three routes require the boot's Bearer token (only `GET /engine/status` is exempt); a `401` is the transport's closed outcome, not a §11 row. **No consumer may parse a `message`** (M-6): the family's `message` is unpinned. | §14.11 clauses 1/7; §11; §14.5; §7.1 |
+| **W-4** | **THE LIFECYCLE ON THE WIRE** | identical live content ⇒ **`200 { …, payload: { method, result: <view>, applied: false } }`** — no commit, no token, the same view (§14.11 clause 5's no-op shape). Changed content under a **live** key ⇒ **`409 conflict`** with nothing written and a read-back proving it — **in the default retirement shape (D-4(A)/(B)); under D-4(C) the same request is an ATOMIC REPLACE instead: the tombstone and the new live row are written in one transaction, the response is the new view with one token, and the 409 is then reachable only through the test seed (H-3, §7 INV-10, §11 T-18)**. Retire is a tombstone; retiring twice ⇒ **`applied:false`**; a retire of a key with **no row at all** ⇒ **`404 not_found`**; a retire with only retired rows ⇒ **`applied:false`**. **A retired key is re-declarable** (WCS-5) ⇒ a declare after retirement **creates a new live row** — an applied declare, i.e. a committed write carrying a token, with the tombstones intact. **Every edit — replace, retire, re-declare — adds exactly one tombstone**, so `counts.retired` grows **per edit**. | WCS-5; §14.11 clause 5 (shape), §4.9.2 (tombstone, not delete) |
+| **W-5** | **THE LIST, THE COUNTS AND `integrity`** | `GET /wikis/:id/settings` returns `settings` ordered **`settingKey` ascending**, and **within a key the retired rows are newest-first by `createdAt`** (one live row per key; retired rows only when `includeRetired` is on), with `counts {live, retired, cap, total}` — mirroring the rule list — and `integrity.duplicateKeys` counting only rows that **violate** the invariant (a key with more than one **live** row); a retire→re-declare history is conforming and stays **0**. **`counts` describes the wiki, not the page and not `includeRetired`** (the E1-4 rule): `includeRetired` filters only the returned array. `limit` is **1..=100, default 50**; `offset` a non-negative integer, default 0; `offset + limit` past the end is a **200 with an empty array** and both objects present — never 404/416/400; `includeRetired` is exactly `true`/`false` (case-insensitive), anything else `400 validation_error` naming the parameter; an unparseable `limit`/`offset` is the same 400. | §14.11 clause 1/6; `ontology-should-have-review.md` E1-4 |
+| **W-6** | **NO `/changes` ROW, AND THE TOKEN CAVEAT** | **A settings write emits NO `/changes` row and advances no cursor**, and the closed `kind` set stays **21**. Justification: a setting is **declaration-bookmark state** (the model §14.11 clause 7 names for the record family, and §14.7 clause 5's rule for an ontology declaration) — it is not a document, node, edge or fact, nothing derived from it is stored, and **no engine read surface changes because of it — except the settings list read itself, which changes precisely because the row was written** (L-2: that is the only surface whose answer moves, and that is what "no feed row" costs). A feed consumer would have nothing to invalidate. **The caveat, inherited not introduced:** the `commitToken` on these routes comes from the **relate commit bookmark**, while document/fact tokens come from the change counter — the two value spaces `docs/defects.md` **`SHOULD-P1`** already records; a consumer must not compare a settings token with a document token, and **must not use it as a change-feed cursor**. The lock coupling (**`SHOULD-P2`**) and the "stored as a serialised JSON column, so no query can filter on it" consequence (**`SHOULD-P3`**, and the reason no route filters on a setting's contents) are inherited by reference; **this review files no new defect row for them** (it files `WCS-P4` for tombstone growth, M-5). | §4.9.2 (*"a rule write emits no `/changes` row and advances no cursor"*), §14.7 clause 5, §14.11 clause 7; `defects.md` `SHOULD-P1`/`P2`/`P3`, `WCS-P4` |
+| **W-7** | **WHAT THE SHELL MUST NOT EXPECT (v1)** | no compile route, no render, no preview, no template evaluation (R-1); **no `schemaId` filter** on the list (a wiki holds ≤ 16 keys — one request is the whole page; a filter would be a second query surface for no gain); **no per-document** or per-corpus settings (N-5, §9.2); no setting read on any document route — a document body never carries a setting; no engine-side default, inheritance or fallback when a key is absent; **no meaning-based validation** of any kind (WCS-4); no settings-driven validation of a document; no `/changes` frame (W-6); no by-key `GET` in v1 (the list is the read — a by-key read later is a route row, i.e. a surface change at P4, §8); and **no `schemaId` in a refusal message you may parse** (M-6). | WCS-4, WCS-6; §7 INV-4/INV-6; §9.2 |
+| **W-8** | **NEW — THE RETIRE ROUTE (H-2)** | `POST /wikis/:id/settings/:setting_key/retire`, `payload.method = "retireWikiSetting"`, `payload.args = { caller, wikiId, authorship }`. **The key is the path segment and the path segment is authoritative**: `args.settingKey` is **refused** (`400 validation_error`), not ignored — an ignored member would let a caller believe it had addressed a key it did not. **`args.wikiId` is authoritative for the wiki and the path `:id` is decorative** (§14.11 clause 7's rule), so a path/args mismatch is **not** a refusal: the tombstone lands in the wiki the args name. The response is the F2 envelope carrying the retired view with `resultVersion: 2` and a token on an applied retire, or `applied:false` with no token when there is nothing to retire (§14.11 clause 5's shape). `authorship` is required (WCS-8). **The family divergence, stated and justified:** the **rule** retire takes its key from the **path** (`/rules/:rule_key/retire`) and the **waiver** retire carries its identity in **args** (`/waivers/retire`), because a waiver identity is three terms and no path segment can express it. Settings has a **two-term** identity whose second term is a single grammar-constrained token, so it takes the **rule** shape: one segment, authoritative, and no redundant args copy that could disagree with it. | §14.11 clause 1 (the rule retire's path form) and clause 5 (the waiver retire's args form) and clause 7 (path vs args authority); WCS-8 |
 
 ---
 
@@ -410,14 +594,14 @@ figures of `ONTOLOGY-SHOULD-HAVE-U2-LANDED`, `decisions.md`, and
 | `route_bijection()` rows | **41** | **44** | three rows appended after row 41 |
 | distinct paths | **35** | **37** | two new paths (`/wikis/:id/settings` carries two verbs on one registration, §14.11's `.post().get()` idiom; `/wikis/:id/settings/:setting_key/retire` is one) |
 | live `router()` registrations | **36** | **38** | one `.route(` per new path — the pinned style |
-| non-exempt AUTH rows | **40** | **43** | all three are non-exempt (`/engine/status` stays the single exemption); the two write routes are envelope-encoded, the list is a plain-JSON read — **two further request-encoding classes of the existing kinds, no new class kind** |
+| non-exempt AUTH rows | **40** | **43** | all three are non-exempt (`/engine/status` stays the single exemption); the two write routes are envelope-encoded, the list is a plain-JSON read — **two new class constants of two existing encodings**, so the **15-term** sum carries `40 → 43` while no class kind is invented (L-8; §6.1) |
 | `ENGINE_ENDPOINTS` | **11** | **11** | unmoved — no CRUD path |
 | §11 wire codes | **24** | **24** | unmoved — every refusal is an existing code (W-3) |
 | `StoreError` variants | **24** | **24** | unmoved |
 | `/changes` `kind` set | **21** | **21** | unmoved — **no settings write emits a feed row** (W-6) |
 | `BATCH_METHODS` | **8** | **8** | unmoved — no batch method declares a setting (a batch op would be a separate surface decision) |
 | `INIT_CONSTRAINTS` | **7** | **7** | unmoved — the one-live-row invariant is enforced by the declaration lock, not an eighth native constraint (§14.11's precedent) |
-| `registrySchemaVersion` | **3** | **3** | unmoved — no record-format change |
+| `registrySchemaVersion` | **3** | **3** | unmoved — **no record-format change** (and WCS-9 says why a canonicaliser change *would* be one) |
 
 **Recommended: no `/changes` row and no new `kind`** (W-6). It is the §4.9.2 /
 §14.11 / §14.7 precedent, it is what keeps the closed 21-token set closed, and
@@ -426,6 +610,50 @@ is that a settings write is **not** observable from the feed — the consumer's
 change detection is a re-read and a `contentHash` comparison (P7), and the
 token caveat is `SHOULD-P1`'s, already recorded.
 
+### 6.1 The derived literals the unit actually moves (M-2, L-8)
+
+**This is the list the first draft under-counted.** The surface change is not
+"three docs figures": the route census is asserted **in code and in tests** in
+about **twenty** places across **twelve** files, and each one is a literal that
+goes red when the routes land. The figures below are re-derived from the tree
+(not from prose): `src/server.rs::route_bijection()`'s row count (`41` today,
+counted), the four `tests/auth_transport_conformance.rs` /
+`tests/props_auth.rs` count constants, and the register's own case/executed
+totals.
+
+| site / literal | now | after | where |
+| --- | --- | --- | --- |
+| `route_bijection()` rows (`TOTAL_ROWS`) | **41** | **44** | `src/server.rs:149` (the table); `tests/auth_transport_conformance.rs:183`, `tests/props_auth.rs:459` |
+| `DISTINCT_PATHS` | **35** | **37** | `tests/auth_transport_conformance.rs:206`, `tests/props_auth.rs:473` |
+| `ROUTER_ROUTE_CALLS` | **36** | **38** | `tests/auth_transport_conformance.rs:196`, `tests/props_auth.rs:467` (the bin's `.route(` count; `tests/props_gnosis_server.rs:947` **parses** it from source, so it needs no edit) |
+| `NON_EXEMPT_ROWS` | **40** | **43** | `tests/auth_transport_conformance.rs:186`, `tests/props_auth.rs` (the same constant) |
+| `TWO_VERB_PATHS: [&str; 6]` | **6** | **`[&str; 7]`** | `tests/auth_transport_conformance.rs:211`, `tests/props_auth.rs:476` — `/wikis/:id/settings` is the **seventh** two-verb path (the pinned `.post().get()` registration) |
+| `IN_FORCE_ROWS` (the composed in-force count) | composition | **+3** | `tests/a2_override_routes_conformance.rs:243` — `LANDED_ROWS + …_ROW_GROWTH` terms; the unit adds its own `ROW_GROWTH` term rather than editing the sum by hand |
+| the partition identity's term list | 13 terms **= 40** | **15 terms = 43** | `tests/auth_transport_conformance.rs`'s `CLASS_*` constants and the `11 + 4 + 1 + …` identity comments — **two** write-class term and **one** read-class term (L-8) |
+| `P-IM-44` cases | **80** | **86** | the `20 × 2` matrix becomes `23 × 2` (`+3` rows ⇒ `+6` cases); executed **89 → 95** |
+| `P-IM-48` cases | **84** | **90** | the seam/corpus row's case count; `+6` |
+| `AUTH_EXECUTED_TOTAL` | **267** | **273** | `tests/props_auth.rs:350` (`+6`, consistent with the two rows above) |
+| §14.11.1's AUTH class sum | `… = 40` | `… = 43` | the prose identity in `engine-wire-contract.md` §14.11.1 and this review's §6 row |
+| the docs' own census cells | 41/35/36/40 | 44/37/38/43 | `decisions.md`'s new ACTIVE row, `engine-wire-contract.md`'s new §14.12-adjacent appendix, `docs/HANDOFF.md`'s notice |
+
+**What does *not* move, and is therefore not on this list:** `ENGINE_ENDPOINTS`
+(11), §11's code table (24), `StoreError` (24), the `/changes` kind set (21),
+`BATCH_METHODS` (8), `INIT_CONSTRAINTS` (7), `registrySchemaVersion` (3) — and
+every register row whose scope is not the route table. **The TestWriter
+re-derives this table at red time** rather than trusting it: the point of
+enumerating it here is that a *missing* site is a defect the plan can see, not a
+surprise at green.
+
+### 6.2 Where this review's own rows live (M-4)
+
+This branch lands the review, two `docs/decisions.md` rows, the `HANDOFF`
+notice, **`docs/defects.md` `WCS-P4`** (tombstone growth — M-5) and **two
+tracker rows**: `docs/next-steps.md`'s CURRENT WORK (gate 1 open, D-1…D-5
+awaited) and `docs/pending.md` (the settings-surface proposal, with its trigger
+the user's ruling). **No `engine-wire-contract.md` §14.12 note lands here** —
+`WIKI-COMPILATION-REFUSED` records the ruling and **owes** the note at approval;
+the drafted text is §3.4.
+
 ---
 
 ## 7. Invariants
@@ -433,14 +661,15 @@ token caveat is `SHOULD-P1`'s, already recorded.
 | # | invariant | why / cites |
 | --- | --- | --- |
 | **INV-1** | **The engine is schema-agnostic.** No engine path knows, enumerates, validates or behaves differently for any `schemaId` or `schemaVersion`. The pair is an opaque (string, integer) tuple that the engine compares for equality and nothing else. | R-1/R-2; §4.2.1–§4.2.3; WCS-4 items 3–4 |
-| **INV-2** | **Settings are data, not code.** No setting is evaluated, interpreted, compiled, expanded, interpolated or treated as a template. There is no engine-side evaluator that could read one. | R-1; WCS-4 |
+| **INV-2** | **Settings are data, not code — and the engine says nothing about their content.** No setting is evaluated, interpreted, compiled, expanded, interpolated or treated as a template. There is no engine-side evaluator that could read one. **The content-risk residual (RV-2), stated plainly rather than mitigated:** the engine makes **no statement whatsoever** about what a `settings` object may contain — a rule language, a template syntax, a shell fragment, a SQL snippet or a chunk of code is stored **literally** and returned **unchanged**, and any risk that arises from *acting on* it is the **consumer's**, because acting is the consumer's step (R-1/R-5). This is the same posture as INV-7: an obligation the engine cannot discharge is **stated**, not hidden behind a validator it would have to invent. | R-1; WCS-4; the INV-7 precedent |
 | **INV-3** | **No execution and no host-FS read.** The engine never opens a file, resolves a path, fetches a URL, spawns a process or reads an environment variable because of a setting — not at declare, not at read, not at boot, not in any background pass. | D2 (local-first) does not license execution; R-1; WCS-4 item 8 |
 | **INV-4** | **A settings record never affects a document.** Declaring, re-declaring or retiring a setting changes **no** document's `revision`, `state`, `updatedAt`, validity or consistency state, emits **no** `/changes` row, moves **no** cursor and changes **no** `should`-have evaluation or watermark. The record is invisible to every document path. | W-6; §4.2.7.2; §14.11.1 clause 6 (a read writes nothing) |
 | **INV-5** | **Per-wiki isolation; no global fallback.** A settings read is scoped to exactly one wiki: no route serves a key across wikis, no declare in wiki A can be observed or refused because of wiki B (the 16-live cap is **per wiki**), there is no global record, no default wiki and no inheritance. A key declared in wiki A does not exist in wiki B. | WCS-1; §4.9.2 (*"no global should-have registry, no cross-wiki rule"*) |
 | **INV-6** | **No defaults, ever.** The engine has no default for any key, no default `settings` object, no `{}`-for-absent substitution, no fallback to another row and no synthesised value on any read. An absent record is an absent setting; the **consumer's** documented default applies, and it is the consumer's. | WCS-1, WCS-3 row 4, WCS-4 item 5; the contrast with §14.11 clause 4's `params: {}` is deliberate |
 | **INV-7** | **Secrets must not be stored.** A settings record is **not** a secret store: the record is served **in full, to any caller holding the boot's transport token**, and every consumer of that wiki can read every key. A password, token, credential, connection string, private key or capability material must not be put in `settings`; a setting names *how* to compile, never *what to authenticate with*. The engine does not redact a setting (redaction would require understanding it, i.e. re-opening R-1), so the obligation is the consumer's and is stated plainly rather than mitigated. | §14.5 (one Bearer token for the whole instance); WCS-4; §9.1 risk 2 |
-| **INV-8** | **Append-only history; no rewrite.** A retired row is never mutated or revived; a re-declare writes a **new** row and leaves the tombstones; and **a settings change never rewrites, re-derives or re-emits a stored document**. What a document looked like under an earlier policy is not reconstructible from the engine's side and is not claimed to be — the document is untouched, which is the strongest form of the guarantee. | WCS-5; §4.9.2 (tombstone, never delete); D-5(A) |
+| **INV-8** | **Append-only history; no rewrite.** A retired row is never mutated or revived; a re-declare writes a **new** row and leaves the tombstones; and **a settings change never rewrites, re-derives or re-emits a stored document**. What a document looked like under an earlier policy is not reconstructible from the engine's side and is not claimed to be — the document is untouched, which is the strongest form of the guarantee. | WCS-5; §4.9.2 (tombstone, never delete); D-4 (the edit-path ruling) |
 | **INV-9** | **No cross-record consistency.** The engine never relates a settings row to a document, a node, an ontology declaration, a `should` rule, a fact or another wiki's setting. There is no "this setting applies to these documents", no validation of a setting against a document's shape, and no cascade: deleting a document, retiring a rule or dropping a type touches no setting, and retiring a setting touches nothing else. | WCS-4 item 6; §4.2.7.2 (no second source of truth); §9.2 |
+| **INV-10** | **NEW — a replace is atomic, and no read ever sees the window (H-3).** Under **D-4(C)** (the recommended edit path) a declare over a live key with changed content commits the **tombstone and the new live row in one transaction**: either both rows are durable or neither is, and **no reader can observe the wiki with no live row for that key** — the read-isolation consequence of a single commit, not a timing claim. A failure in the replace (including a validation failure on the would-be replacement) leaves the **old live row exactly as it was**, so a consumer never falls back to its own default because an edit half-landed. Under D-4(A)/(B) this invariant does **not** hold, and §9.1 risk 7 states the window instead. | WCS-5; W-4; the durable commit's own atomicity (the store's "a failed commit moves nothing" discipline, `docs/specs/durable-store-spec.md` §8A.1) |
 
 ---
 
@@ -465,7 +694,14 @@ The consumer files an FR (or an addendum to one) that names, **all six**:
 4. **the default when absent** — the consumer's own default, stated in the FR,
    because **the engine has none** (INV-6);
 5. **the failure behaviour** — what the consumer does when the value is
-   missing, unparseable to *it*, or names a feature its version lacks;
+   missing, unparseable to *it*, **present under a `schemaVersion` it does not
+   recognise**, or names a feature its version lacks. **M-9, pinned:** an
+   unrecognised-but-present version is a **loud, named failure** — never treated
+   as absent, never silently defaulted, and never "best-effort" parsed. The
+   distinction is the whole point of storing a version: *absent* means "the
+   consumer's default applies"; *present and unknown* means "this wiki was
+   compiled under a policy I do not implement", and silently falling back would
+   be exactly the drift §1.4 exists to prevent;
 6. an explicit statement of what the consumer reads to get it
    (`GET /wikis/:id/settings`) and that **no engine change is implied**.
 
@@ -489,8 +725,29 @@ change-analysis) over the FR, with the artifact recorded as
 
 ### P3 — Decision
 
-A `D-xx` row in `docs/decisions.md` recording **acceptance or refusal**, the
-owner, and the reason. Three admissible outcomes, each complete:
+A **named, kebab-case `docs/decisions.md` row** recording **acceptance or
+refusal**, the owner, and the reason. **The artefact's spelling is pinned
+(M-8):** this repo's decisions are named rows (`A2-RESIDUAL-CLEANUP-LANDED`,
+`WIKI-COMPILATION-REFUSED`, …), **not `D-nn`** — in this document `D-nn` means *a
+proposal option offered to the user*, which is a different thing. A setting's
+row is therefore **`WIKI-SETTING-<KEY>`** with `<KEY>` upper-cased and
+hyphenated (`target` ⇒ `WIKI-SETTING-TARGET`).
+
+**The row must carry, at minimum:**
+
+- the **consumer spec pointer** (the FR and the consumer document that defines
+  the semantics);
+- the **accepted `schemaId` and `schemaVersion`**;
+- the consumer's **absent-default** and its **unknown-version failure
+  behaviour** (P1 items 4–5), quoted from the FR;
+- an explicit sentence that **Gnosis vouches for none of the semantics** — it
+  stores bytes — so a later reader cannot mistake the row for an engine
+  guarantee;
+- **owner** = the **engine supervisor, acting on the consumer's FR** (the engine
+  side of the pair; the consumer's own unit is P5 and its owner is the
+  consumer).
+
+Three admissible outcomes, each complete:
 
 - **accepted as a key** ⇒ P5 is the only work; the engine is unchanged;
 - **accepted with a surface change** ⇒ P4 then P5;
@@ -525,17 +782,28 @@ What a surface change costs, priced so nobody is surprised:
 The consumer lands, in its own repo: the semantics of the value; the parser and
 its failure behaviour; **the versioning**; **the migration**; and the vectors.
 
-- **Versioning** is `schemaVersion` + `contentHash` in the record, and the
-  consumer's reader must tolerate a version it does not know (its own failure
-  behaviour, P1 item 5).
-- **Migration on a bump is retire + declare**: the consumer retires the old row
-  and declares the new one under the same `settingKey` with the new
-  `schemaVersion` (WCS-5, D-5(A)). **History is preserved** — both rows are
-  readable with `includeRetired=true` — and the engine performs no migration
-  (WCS-4 item 7).
+- **Versioning** is `schemaVersion` + `contentHash` in the record. **M-9:** the
+  consumer's reader must treat a **present but unrecognised `schemaVersion`** as
+  a **loud, named failure** — never as an absent record, never as "use the
+  default", and never as "parse it anyway and hope". *Absent* and *present under
+  a version I do not implement* are two different states and must produce two
+  different outcomes.
+- **Migration on a bump is a replace** (WCS-5): under **D-4(C)** one declare
+  writes the tombstone and the new live row atomically (§7 INV-10); under
+  **D-4(A)/(B)** the consumer **retires only after the replacement declare has
+  validated** — declare first, retire second, so a failed declare cannot leave
+  the wiki settingless (§9.1 risk 7). Either way: **history is preserved** —
+  both rows are readable with `includeRetired=true` — and the engine performs no
+  migration (WCS-4 item 7).
 - **The vectors are the consumer's**, because they are the only place the
   setting's meaning is executable. The engine's tests can prove the bytes
-  round-trip; only the consumer can prove they mean what they say.
+  round-trip and hash to the pinned value (WCS-9); only the consumer can prove
+  they mean what they say.
+- **The canonical form is shared, not re-invented:** a consumer that wants to
+  compare policies locally implements WCS-9 exactly (sorted keys, no
+  insignificant whitespace, `serde_json` escaping, FNV-1a 64 / 16 lower-case
+  hex) and validates against the golden vector; the engine's byte cap is
+  measured on the same bytes.
 
 ### P6 — Coexistence
 
@@ -544,17 +812,24 @@ Three pinned rules:
 1. **A key belongs to exactly one schema at a time.** Because the identity is
    `(wikiId, settingKey)`, two consumers **cannot** both hold a live row for
    `target` in one wiki: the second declare is a **`409 conflict`** (changed
-   content under a live key), and the refusal names the key and the **stored**
-   `schemaId` so the caller knows what it collided with. Sharing a key is
+   content under a live key) — or, under D-4(C), it would be a **replace**, so a
+   *different* consumer's declare must first read and notice the collision.
+   **M-6, corrected:** the engine does **not** promise that the `409`'s
+   `message` names the stored `schemaId` — the family's `message` is unpinned
+   and **no consumer may parse it**. The way to find out who holds the key is to
+   **read `GET /wikis/:id/settings` and inspect `schemaId`**. Sharing a key is
    therefore **not** a supported mode; **ownership transfer** is retire +
    declare (and the retired row records who held it and when). **The alternative
-   — a composite `(wikiId, schemaId, settingKey)` identity — is priced at D-6**
+   — a composite `(wikiId, schemaId, settingKey)` identity — is priced at D-5**
    and is not what this review recommends, because it makes "which of the two
    `target`s did you mean?" a question every consumer must answer on every read.
-2. **No record ⇒ no setting.** A wiki with no row for a key has **no** setting
-   for that key; the consumer's documented default (P1 item 4) applies. The
-   engine never falls back, never inherits from another wiki, never consults a
-   global table and never synthesises a value (INV-5, INV-6).
+2. **No record ⇒ no setting; a record under an unknown version ⇒ a loud
+   failure.** A wiki with no row for a key has **no** setting for that key and
+   the consumer's documented default (P1 item 4) applies; the engine never falls
+   back, never inherits from another wiki, never consults a global table and
+   never synthesises a value (INV-5, INV-6). A row that **is** present but whose
+   `schemaVersion` the consumer does not implement is **not** "no setting" — the
+   consumer fails loudly, by name (M-9).
 3. **No arbitration between consumers.** The engine does not know that two
    consumers are different (there is one transport token). If two consumers
    *should* differ, they must use different keys — and the `schemaId` in each
@@ -567,8 +842,13 @@ Three pinned rules:
   answerable from the record alone.
 - **Content hash** is on the row, derived (§4.7), so a reader can tell two
   versions of one key apart without diffing the blob.
-- **Tombstone, not delete**: a retired row is readable forever with
-  `includeRetired=true`; nothing is recycled and nothing is rewritten (INV-8).
+- **Tombstone, not delete**: a retired row is readable with
+  `includeRetired=true` **for as long as the rows are retained** — nothing is
+  recycled and nothing is rewritten (INV-8) — **and the retention is qualified,
+  not promised forever (M-5):** the history grows **per edit** and is **not
+  compacted** by any surface in v1; the growth, its bound and its trigger are
+  filed as `docs/defects.md` **`WCS-P4`** (§9.1 risk 8), so "readable forever"
+  is not left as an unqualified promise about an unbounded table.
 - **Change detection without a feed row.** There is no `/changes` frame for a
   settings write (W-6), so a consumer detects a change by **re-reading**
   `GET /wikis/:id/settings` and comparing `contentHash` per key — **before each
@@ -582,11 +862,12 @@ Three pinned rules:
   family already pays (§4.9.2).
 
 **P1–P7 in one line each:** propose (six fields, no engine change implied) →
-review here (five checks) → decide (`D-xx`, owner) → the engine unit **only if
-the surface moves** (census, codes, tests) → the consumer unit (semantics,
-versioning, retire+declare migration, the vectors) → coexistence (a key belongs
-to one schema; absent means no setting; no fallback) → audit (authorship, hash,
-tombstone, re-read to detect change).
+review here (five checks) → decide (**a named `WIKI-SETTING-<KEY>` row**, owner,
+reason) → the engine unit **only if the surface moves** (census, codes, tests) →
+the consumer unit (semantics, versioning, the replace migration, the vectors) →
+coexistence (a key belongs to one schema; absent means no setting; an unknown
+version is a loud failure) → audit (authorship, hash, tombstone, re-read to
+detect change).
 
 ---
 
@@ -606,15 +887,21 @@ tombstone, re-read to detect change).
    so the failure mode is *visible* rather than latent. The engine cannot redact
    without understanding, so this is a consumer obligation — stated, not
    mitigated.
-3. **Blob growth / a store full of policy.** 16 × 8 KiB per wiki is the bound;
-   a consumer that wants more is asking for a different surface (a settings
-   *document*, which would be a document — and then the consumer compiles its
-   own policy out of a graph, which is allowed and needs no new surface).
+3. **Blob growth / a store full of policy.** 16 × 8 KiB per wiki is the bound,
+   and the **tombstones are the unbounded part** (risk 8). A consumer that wants
+   more than 8 KiB is asking for a different surface — and the answer is **not**
+   a "settings document" (**L-6, corrected**): a document carrying the same
+   policy would be a **second source of truth for one policy**, and the engine's
+   record would then be a decoy. **The record is *the* canonical engine-side
+   policy**; a consumer that wants its policy in a document must not also keep it
+   in the record, and §9.2 **A-7** refuses the document form as an alternative.
 4. **Key collisions between consumers** (P6). Real, and unavoidable under the
-   pinned identity: the second consumer gets a 409 naming the stored
-   `schemaId`. *Mitigation:* distinct keys, or D-6's composite identity — and
-   the 409 is loud, so the collision surfaces at declare time, not at compile
-   time.
+   pinned identity: the second consumer gets a 409 — **and the 409's `message`
+   will not tell it who holds the key** (M-6: the family's `message` is unpinned
+   and must not be parsed). *Mitigation:* distinct keys, or D-5's composite
+   identity; and **read `GET /wikis/:id/settings` to see the stored `schemaId`**
+   — a read, not a message parse. The collision still surfaces at declare time,
+   not at compile time.
 5. **No feed row ⇒ a stale cached policy.** A consumer that caches and does not
    re-read compiles under an old policy, silently. *Mitigation:* WCS-7's
    read-stability + P7's read-before-compile rule; the consumer's own tests own
@@ -623,6 +910,34 @@ tombstone, re-read to detect change).
    opposite: R-3 pins the information-sufficiency duty and §4 pins the policy
    record, so the engine's obligation is *complete inputs*, and only the byte
    emission is the consumer's.
+7. **The edit window (H-3) — the reason the edit path is a decision.** Under
+   **D-4(A)** (retire + declare) and **D-4(B)** (in-place versioned row) an edit
+   is not atomic: A is **two round-trips**, and between them the wiki has **no
+   live row for that key** — a window in which every consumer *correctly* falls
+   back to its own default, i.e. the per-machine drift §1.4 exists to prevent,
+   now inside one wiki; and a failed second step (an over-cap replacement, a
+   transport drop) **strands the wiki settingless silently**. B avoids the
+   window by mutating in place, at the price of the family's only in-place write
+   and of **destroying the earlier content** (contradicting INV-8). **D-4(C) —
+   atomic replace — is the recommendation**, because it removes the window
+   *and* keeps history append-only. Whatever is chosen, **P5 requires the
+   declare-before-retire order** under A/B, and **INV-10 holds only under C**.
+8. **Tombstone accumulation (M-5).** `counts.retired` grows **per edit** — every
+   replace, every ownership transfer, every bump — and **nothing compacts it**:
+   the rows are retained, the list read serves them when asked, and no surface
+   deletes one. At 1 000 edits of one key the wiki carries 1 000 tombstones for
+   it. **Filed as `docs/defects.md` `WCS-P4`** with its trigger (*the first wiki
+   whose `counts.retired` exceeds 1 000*) rather than bounded here, because a
+   retention number is a product decision this review should not invent; **the
+   honest statement now is "retained, not promised forever"**, and §8 P7 says
+   so.
+9. **An unknown `schemaVersion` silently defaulted (M-9).** The most likely
+   consumer bug: a reader that treats "I don't know version 3" as "no setting"
+   and compiles under its own default. *Mitigation:* P1 item 5 and P5 make it a
+   **loud named failure**, and P6 rule 2 states that a present-but-unknown record
+   is **not** an absent record. The engine cannot detect this (it does not know
+   versions — INV-1); only the consumer's tests can, which is why it is stated as
+   a consumer obligation with its own words rather than as a hope.
 
 ### 9.2 Alternatives, and why each is refused
 
@@ -634,79 +949,94 @@ tombstone, re-read to detect change).
 | **A-4 — store the settings inside a `should` rule's `params`** | Wrong family, and it changes the record's meaning: `params` is *evaluated* by the engine (§14.11 clause 4, unit 2's evaluation reads rules), so a setting stored there would be **observed by an engine pass** — the engine would have to know whether the params were well-formed for the rule's kind, which is exactly the semantic validation refused here. It would also tie a compile policy to the incomplete view's lifecycle. Refused. |
 | **A-5 — an engine-side compile route, gated per wiki** | R-1, in full: schema-agnostic backend, version coupling, the oracle in another repo, no `line` kind. Gating it per wiki changes who may ask, not who owns correctness. Refused (the user's Option 0). |
 | **A-6 — a "compile check" route that validates a document against a setting** | Still a semantic read of the setting and a semantic judgement about the document — two engine obligations the refusal exists to prevent, and a new §11 code. Refused. |
+| **A-7 — a "settings document"** (the policy stored as an ordinary document, read back and used *instead of* the record) | **A second source of truth for one policy (L-6).** Two homes for the same settings mean a reader must decide which is canonical, the record becomes a decoy, and an edit to one silently diverges from the other — the exact failure §4.2.7.2's single-source-of-truth principle exists to prevent. It is *allowed* for a consumer to keep its policy in a document **if it does not also use the record** (that is simply a consumer compiling its own corpus); what is refused is **both**, and what this spec pins is that **the record is *the* canonical engine-side policy** whenever it is used at all. |
 
 ---
 
 ## 10. Decisions for the user
 
-*Numbered, recommendation first, each with its cost. **D-1 … D-6 are the gate-1
-rulings; nothing in §4–§5 is in force until they are given.***
+*Recommendation first, each with its cost. **D-1 … D-5 are the gate-1 rulings;
+nothing in §4–§5 is in force until they are given.** There are **five**, not
+six: two items from the first draft are **settled by this spec** and are
+recorded below rather than offered — offering them would have been a false
+choice (RV-1).*
 
-**D-1 — the key and schema grammars.**
-*Recommend:* `settingKey` = **`^[a-z][a-z0-9_-]{0,63}$`**, byte-identical to
-§14.11's `ruleKey` (E1-1); `schemaId` = **`^[a-z][a-z0-9._-]{0,63}$`** — **dots
-legal, slash refused**, with the consumer's `/`-versioned id decomposed into
-`schemaId` + `schemaVersion`.
-*Cost:* one grammar to implement and one to document; both are 64-byte ASCII
-lower-case, so no unicode/case-folding question arises. *Rejected:* a dotted
-`settingKey` (it would duplicate `schemaId`'s job and make two namespacing
-dimensions); a slashed `schemaId` (it would store a version inside the identity
-and make the version uncomparable).
+### 10.1 Settled here, not offered to the user (RV-1)
 
-**D-2 — the caps.** *Recommend:* `settings` ≤ **8192 bytes** serialised; **16
-live settings per wiki** (implied ceiling 128 KiB); `schemaVersion` in
-`[1, 2^31−1]`.
-*Cost:* a consumer with a very large policy (a full style sheet) would need a
-larger cap or a different surface — and the honest answer there is a settings
-**document**, not a bigger blob. *Rejected:* no cap (an unbounded blob in a
-row store, and no bound on the list read); 1 KiB (too small for a template +
-numbering + fences set, and a cap that forces consumers to split a policy is a
-cap that invites key proliferation).
+| item | settled as | why it is not a decision | where it is pinned |
+| --- | --- | --- | --- |
+| the `settingKey` grammar | **`^[a-z][a-z0-9_-]{0,63}$`** — byte-identical to §14.11's `ruleKey` | the sibling record family's grammar already exists, is specified, tested and documented; a second record-key grammar in one engine would be gratuitous, and there is no reading under which a *different* key grammar is better | **WCS-2** (status: SETTLED) |
+| the round-trip form (canonical vs byte-echo) | **canonical serialisation, value-faithful, key order aside, read-stable** — the canonicaliser and the hash preimage are named and given a golden vector | the rejection of byte-echo is conclusive: it makes idempotency order-sensitive (a re-sorted re-declare `409`s instead of `applied:false`), makes the hash depend on the caller's formatting, and forces the engine to hold a byte slice it must also parse. **The consequence is kept in the doc:** a consumer cannot recover its own bytes and must not try | **WCS-9** (NEW), **WCS-7** item 2, §4.7 |
 
-**D-3 — byte-faithful round-trip vs canonical JSON re-serialisation.**
-*Recommend:* **canonical serialisation** (sorted keys, no insignificant
-whitespace, normalised escapes) with a **value-faithful** guarantee, **key order
-aside**, plus **read-stability** (WCS-7). `contentHash` is over the canonical
-form.
-*Cost:* a caller cannot recover its own bytes or its member order, and must not
-try. *Rejected:* storing the authored bytes verbatim — it makes idempotency
-order-sensitive (a re-sorted re-declare would `409` instead of `applied:false`),
-it makes the hash depend on the caller's formatting, and it would require the
-engine to hold a byte slice it also has to parse, i.e. two representations of
-one value.
+*Both were D-1's `settingKey` half and the old D-3 in revision 1. Nothing else
+was decided unilaterally: the five below are genuinely the user's, because each
+is a policy choice about the wire, the store's growth or a consumer's naming.*
 
-**D-4 — does a settings write emit a `/changes` row?** *Recommend:* **no** — no
+### 10.2 The five decisions
+
+**D-1 — the `schemaId` grammar (dots, or not).**
+*Recommend:* **`^[a-z][a-z0-9._-]{0,63}$`** — dots **legal**, **slash
+refused**, with the consumer's `/`-versioned id decomposed into `schemaId` +
+`schemaVersion` (`emerald-code-graph/1` ⇒ `emerald-code-graph` + `1`).
+*Cost:* a permissive id is a consumer's own spelling, so two consumers can pick
+look-alikes (`emerald.codegraph` vs `emerald.codegraph.v2`); the engine cannot
+help (it does not know what an id *is* — INV-1), so this is a governance cost,
+not a capability one. *Rejected:* refusing dots (a reverse-domain id is the
+natural consumer spelling and the record already has a separate version field);
+allowing the slash (it would store a version inside the identity and make
+`schemaVersion` uncomparable).
+
+**D-2 — the caps.** *Recommend:* the **canonical** `settings` serialisation ≤
+**8192 bytes**; **16 live settings per wiki** (implied ceiling 128 KiB);
+`schemaVersion` in `[1, 2^31−1]` (settled, WCS-2).
+*Cost:* a consumer with a very large policy (a full style sheet) needs a bigger
+cap — and the honest answer there is *not* a bigger blob and **not** a settings
+document (**A-7**): it is "split the policy, or do not use the record". The
+tombstone history is **not** capped (`WCS-P4`, M-5) — a retention number is a
+separate decision with its own trigger. *Rejected:* no cap (an unbounded blob in
+a row store, and no bound on the list read); 1 KiB (too small for a template +
+numbering + fences set, and a cap that forces consumers to split a policy invites
+key proliferation).
+
+**D-3 — does a settings write emit a `/changes` row?** *Recommend:* **no** — no
 feed row, no new `kind` (21 stays 21), no cursor advance (W-6).
 *Cost:* a consumer is not pushed a change; it re-reads and compares
-`contentHash` (P7). *Rejected:* a `settings_changed` kind — it would move the
-closed kind set to 22 and the feed's `kind` vocabulary is a reserved wire
-surface (§4.9.2, §14.7 clause 5, §14.11 clause 7 all keep it closed for
-declaration-family writes), for a record that no engine read surface observes.
+`contentHash` (P7), and a caching consumer can go stale (risk 5). *Rejected:* a
+`settings_changed` kind — it would move the closed kind set to 22, and the
+feed's `kind` vocabulary is a reserved wire surface (§4.9.2, §14.7 clause 5,
+§14.11 clause 7 all keep it closed for declaration-family writes), for a record
+that no engine read surface but its own list observes.
 
-**D-5 — is a `schemaVersion` bump retire+declare, or an in-place versioned row?**
-*Recommend:* **retire + declare**, i.e. the **waiver** lifecycle branch: at most
-one live row per `(wikiId, settingKey)`, a retired key **re-declarable**, both
-rows readable, history append-only.
-*Cost:* `settingKey` is not a permanently-claimed name (a retired-then-redeclare
-history accumulates, and `counts.retired` grows per bump), and this
-**deliberately does not adopt the rule family's "retired key is terminal"** —
-which is what makes the record versionable. *Rejected:* the terminal rule
-branch — a terminal key could never be bumped, so the user's own P5 migration
-would be impossible without inventing a new key per version; *also rejected:* an
-in-place versioned row — it is the family's only in-place mutation, it makes the
-409 branch conditional on "did the version increase?", and it **destroys the
-earlier content**, contradicting INV-8's append-only history.
+**D-4 — the edit path: three options, not two (H-3).**
 
-**D-6 — may two consumers share a `settingKey`?** *Recommend:* **no** — the
+| option | what a changed declare does | verdict |
+| --- | --- | --- |
+| **(A) retire + declare** | two round-trips; a **window** in which the wiki has **no live row** for that key (every consumer correctly falls back to its own default — the drift §1.4 exists to prevent), and a failed second step **strands the wiki settingless** | workable but the worst of the three |
+| **(B) in-place versioned row** | one request, no window — but it is the family's **only in-place write**, the 409 branch becomes conditional on "did the version increase?", and it **destroys the earlier content**, contradicting INV-8 | refused on the design line |
+| **(C) atomic replace — RECOMMENDED** | one request, one transaction: the **tombstone and the new live row are written together**, the response is the new view with one token, history stays **append-only** (so B's fatal objection does not apply), and **no reader can observe the window** (INV-10) | **recommended** |
+
+*Cost of C:* a changed declare becomes **two rows instead of one**, so
+`counts.retired` grows **per edit** (M-5's `WCS-P4` trigger is the same either
+way), and the 409 branch stops being wire-reachable for a changed declare — it
+then belongs to the **test seed**, exactly the mirror image of the ontology type
+family's caveat (WCS-5). *Cost of A/B, stated so it is not a surprise:* the
+window and the stranding are **real and silent**, and P5 must then require
+**declare-before-retire** on the consumer side. **If A or B is chosen, INV-10
+does not hold and §9.1 risk 7 applies in full.**
+
+**D-5 — may two consumers share a `settingKey`?** *Recommend:* **no** — the
 identity `(wikiId, settingKey)` is pinned, so a key belongs to exactly one
-`schemaId` at a time; a collision is a **`409 conflict`** naming the stored
-`schemaId`, and ownership transfer is retire + declare (P6).
+`schemaId` at a time; a collision is a **`409 conflict`** (or, under D-4(C), a
+replace that a second consumer must not issue blindly), and ownership transfer is
+retire + declare (P6).
 *Cost:* two consumers that both want a key called `target` must choose different
-keys; the collision is loud at declare time. *Rejected:* a composite
-`(wikiId, schemaId, settingKey)` identity — it permits sharing at the price of
-making every read a choice ("which `target`?"), of allowing N rows for one
-conceptual setting, and of a cap that then has to be per-`(wiki, schema)` to
-mean anything; and it contradicts the "one row per key" the brief pins.
+keys; the collision is loud at declare time, but **the engine will not tell you
+who holds the key** — you read the list and look at `schemaId` (M-6).
+*Rejected:* a composite `(wikiId, schemaId, settingKey)` identity — it permits
+sharing at the price of making every read a choice ("which `target`?"), of
+allowing N rows for one conceptual setting, and of a cap that then has to be
+per-`(wiki, schema)` to mean anything; and it contradicts the "one row per key"
+the brief pins.
 
 ---
 
@@ -727,17 +1057,21 @@ mean anything; and it contradicts the "one row per key" the brief pins.
 | **T-5** | `settings` is an object | array / string / number / boolean / `null` / **absent** ⇒ each `400 validation_error`, and **no** `{}` substitution (a read-back proves nothing was written) |
 | **T-6** | the byte cap | exactly 8192 bytes accepted; 8193 ⇒ `400` with the message naming the measured size; a value refused **without** a write |
 | **T-7** | the live cap | 16 live accepted; the 17th ⇒ `400` with the pinned message; retire one ⇒ the same declare now applies |
-| **T-8** | idempotency | the same content twice ⇒ the second is `200 applied:false`, **no** token, the same view; a whitespace-only or member-order-only re-declare is also `applied:false` (D-3) |
-| **T-9** | changed content under a live key | different `settings` ⇒ `409 conflict`, **nothing written** (read-back = the first content); different `schemaVersion` only ⇒ also `409`; **both from the wire** (the branch §14.11's type family cannot reach — §4.7) |
-| **T-10** | retirement | retire sets `retiredAt`/`retiredBy`, keeps `createdAt`/`authorship`; retire twice ⇒ `applied:false`; an unknown key ⇒ `404 not_found`; a declare after retirement ⇒ a **new live row**, tombstones intact and newest-first |
+| **T-8** | idempotency | the same content twice ⇒ the second is `200 applied:false`, **no** token, the same view; a whitespace-only or member-order-only re-declare is also `applied:false` (WCS-9's canonical form is what is hashed) |
+| **T-9** | changed content under a live key | **under D-4(A)/(B):** different `settings` ⇒ `409 conflict`, **nothing written** (read-back = the first content), and different `schemaVersion` only ⇒ also `409`; **both from the wire**. **Under D-4(C) that same request is the replace** (T-18) and the `409` is asserted only via the test seed — the cell pins **which** branch is wire-reachable, so it cannot silently pass on the wrong one |
+| **T-10** | retirement | retire sets `retiredAt`/`retiredBy`, keeps `createdAt`/`authorship`; retire twice ⇒ `applied:false`; an unknown key ⇒ `404 not_found`; a declare after retirement ⇒ a **new live row**, tombstones intact and **newest-first by `createdAt` within the key** |
 | **T-11** | wiki isolation | the same `settingKey` in two wikis with different content: each read serves its own; the 16-live cap is per wiki (A full, B still declares); no read on B shows A's row |
-| **T-12** | the engine never defaults, never interprets | (i) a wiki with no row ⇒ an **empty page**, no synthesised value, on every read surface; (ii) a **source census** proving no path outside the settings module reads the row (the falsifiable form of INV-1/INV-2/INV-3/INV-9: delete the module and the rest of the crate still compiles and passes); (iii) a `settings` object full of keys that look like other records' fields changes no other record's state |
-| **T-13** | a settings write moves nothing | snapshot a document's `revision`/`state`/`updatedAt`, the `/changes` feed length and the incomplete view's `watermark`; declare, re-declare, retire; every one is unchanged, and the feed yields **no frame** |
-| **T-14** | the list's paging and counts | `limit`/`offset` windows; past-the-end ⇒ 200 with `[]` and both objects; `includeRetired` affects only the array; `counts` describes the wiki (not the page); bad `includeRetired`/`limit` ⇒ 400 naming the parameter; `settingKey` ascending |
-| **T-15** | envelope and authorship | a missing/malformed `authorship` ⇒ `400 invalid_envelope`; a missing `caller` ⇒ the same; an unknown method ⇒ `422 unknown_method`; no Bearer token ⇒ `401` (all three routes) |
+| **T-12** | the engine never defaults, never interprets | (i) a wiki with no row ⇒ an **empty page**, no synthesised value, on every read surface; (ii) **a source census over the readers of the settings row, excluding the settings module itself and its own route/registry registrations** — the routes and the bijection necessarily reference it, so the falsifiable form is: **no path outside the settings module and its declared registrations reads, writes or names the settings row**, asserted on the comment-stripped text (the `P-TP-9`/`P-IM-44` source-text precedent); the "delete the module and the crate still compiles" form is **not** used — it is impossible (M-7); (iii) a `settings` object full of keys that look like other records' fields changes no other record's state; (iv) **T-13** carries the behavioural half |
+| **T-13** | a settings write moves nothing | snapshot a document's `revision`/`state`/`updatedAt`, the `/changes` feed length and the incomplete view's `watermark`; declare, re-declare, retire, **replace**; every one is unchanged, and the feed yields **no frame** |
+| **T-14** | the list's paging, counts and ordering | `limit`/`offset` windows; past-the-end ⇒ 200 with `[]` and both objects; `includeRetired` affects only the array; `counts` describes the wiki (not the page); bad `includeRetired`/`limit` ⇒ 400 naming the parameter; `settingKey` **ascending across keys**; **within one key, retired rows newest-first by `createdAt`** (L-5 — three tombstones with distinct, deliberately out-of-order clock readings, so a `createdAt DESC` clause cannot pass by insertion order) |
+| **T-15** | envelope, authorship and the bare body | a missing/malformed `authorship` ⇒ `400 invalid_envelope` **and the body is a bare top-level `{code, message}` with no envelope** (L-1, asserted byte-wise like the §7.1 goldens); a missing `caller` ⇒ the same; an unknown method ⇒ `422 unknown_method`; a malformed JSON body ⇒ `400 invalid_json`; a wrong `schemaVersion`/`idFormat` in the envelope ⇒ `400 unsupported_schema_version`/`unknown_id_format` (L-3); no Bearer token ⇒ `401` (all three routes) |
 | **T-16** | refusals leave no trace | every 400/404/409 above is followed by a read proving the store is byte-identical to before |
+| **T-17** | NEW — duplicate member names (M-1) | `{"a":1,"a":2}` at the top level ⇒ `400 validation_error`; the same **nested** (`{"o":{"a":1,"a":2}}`) ⇒ `400`, naming the path; the same object with the duplicate written as `{"a":1}` ⇒ accepted; and a read-back proves the refused one wrote nothing. **Without this cell, "never prunes" is untested** |
+| **T-18** | NEW — the replace is atomic and windowless (H-3, INV-10) | **under D-4(C):** a changed declare over a live key ⇒ `200` with **one** token, the wiki ends with exactly **one live row (the new one) and one new tombstone**, and history grows by one; a **failed** replace (over the byte cap) ⇒ the **old live row is unchanged and still live**, no tombstone added, no token; and a **concurrent reader** (a second handle reading while the replace commits) **never observes zero live rows for the key** — the falsifiable form of "no window". **Under D-4(A)/(B)** the cell instead asserts the *window exists* (a read between the two calls returns no live row), which is why P5 then mandates declare-before-retire |
+| **T-19** | NEW — the golden vector and the canonical form (H-1, WCS-9) | the pinned vector (§4 WCS-9): the authored object ⇒ the **exact canonical bytes** (`{"heading_start":2,"path":"a/b",…}`, 84 bytes, keys sorted, `a/b` unslashed, the emoji raw, `0.5` a float, `2` an integer) and `contentHash == b0fcf23a292b85d9`; the empty object ⇒ `d4fd71564a2ea637`; a **non-BMP** and an **RTL** string and a **solidus** (`a/b`) each round-trip without `\u` escaping and without a `\/`; and a re-declaration of the served value is `applied:false` (canonicalisation is a fixed point) |
+| **T-20** | NEW — the retire route's shape and authority (H-2, W-8) | `retireWikiSetting` with only `{caller, wikiId, authorship}` ⇒ `200` and the tombstone; the **key in the path** decides; **`args.settingKey` present ⇒ `400 validation_error`** (refused, not ignored); a **path/args wiki mismatch** ⇒ the tombstone lands in the **args** wiki, not the path wiki, and **no refusal** (§14.11 clause 7); an unknown path key with a valid args wiki ⇒ `404 not_found` in the **args** wiki |
 
-### 11.2 The property layer (four rows; the shape `PBT-GATE-MANDATORY` wants)
+### 11.2 The property layer (six rows; the shape `PBT-GATE-MANDATORY` wants)
 
 | row | property | why it is the right one |
 | --- | --- | --- |
@@ -745,14 +1079,17 @@ mean anything; and it contradicts the "one row per key" the brief pins.
 | **PW-2** | **no default, no synthesis** — for arbitrary `(wiki, key)` pairs with no row, **no** read surface yields a value, on any of the surfaces that could plausibly consult one | the falsifiable form of INV-6; it fails the day a fallback is introduced |
 | **PW-3** | **isolation** — for arbitrary interleavings of declares/retires across two wikis, no read ever observes the other wiki's row | INV-5 as a property rather than three examples |
 | **PW-4** | **settings writes move no document** — for arbitrary write sequences, no document's `revision`/validity changes and the feed gains no row | INV-4, which no single example can establish |
+| **PW-5** | **NEW — no settingless window** (H-3) | INV-10 cannot be established by one example: it needs arbitrary interleavings of a replace against reader snapshots. Dropped (and replaced by T-18's window assertion) if D-4(A)/(B) is chosen, with the register row saying so |
+| **PW-6** | **NEW — canonicalisation is a fixed point and value-preserving** (H-1) | the two halves that make the byte cap computable and the hash meaningful; a single golden vector cannot catch a subtlety in escaping or number kind across the generator's domain |
 
-*Determinism:* fixed ids/bytes for the wire goldens, a deterministic clock for
-`createdAt`/`retiredAt`, and the canonical serialisation as the fixture form —
-so a fidelity failure is a real failure, never fixture drift. **Caps:** each row
-gets its own ≤ 100 case budget and the register row states the sum; the total
-must stay ≤ 400 (the repo's standing arithmetic). **The consumer's vectors are
-not here** — they are P5's, and they are the only executable statement of what a
-setting *means*.
+*Determinism:* fixed ids/bytes for the wire goldens (WCS-9's vector is one),
+a deterministic clock for `createdAt`/`retiredAt` **including the deliberately
+out-of-order readings T-14 needs**, and the canonical serialisation as the
+fixture form — so a fidelity failure is a real failure, never fixture drift.
+**Caps:** each row gets its own ≤ 100 case budget and the register row states the
+sum; the total must stay ≤ 400 (the repo's standing arithmetic). **The
+consumer's vectors are not here** — they are P5's, and they are the only
+executable statement of what a setting *means*.
 
 ---
 
@@ -761,45 +1098,60 @@ setting *means*.
 - **Gate 1 (proposal review): OPEN.** This document is the validity ∥ critique
   → architecture-review → change-analysis artifact for the *settings surface*
   half; the *refusal* half is already ruled (`Option 0`) and is recorded here
-  and in `docs/decisions.md` (§Appendix A).
-- **Awaiting:** the user's rulings **D-1 … D-6**. No engine code is authorized.
-  The spec gate is **not** open.
+  and in `docs/decisions.md` (§Appendix A) — **with the `§14.12` note still
+  OWED** (M-4: the decision row says so, and §3.4 carries the text to land).
+- **Revision 2 state:** the independent review's **0 Blocker / 3 High / 9 Medium
+  / 8 Low** are all applied (see the table at the head of this document), and
+  the decision list is restructured to the **five** that are genuinely the
+  user's (two were settled here — §10.1). **READY-WITH-CONDITIONS ⇒ the
+  conditions are closed; the gate now waits on the rulings only.**
+- **Awaiting:** the user's rulings **D-1 … D-5** (§10.2). No engine code is
+  authorized. The spec gate is **not** open.
 - **If the user approves:** the next unit is **P4** (an engine unit whose scope
-  is three route rows, two paths, one record family and the four property rows
-  of §11.2) — and it must pass the full chain: spec gate (reviewer loop empty) →
-  TDD red → green → adversarial → blind-greens → live-scenario → proofreader →
-  post-greens doc review → trio → trackers.
-- **If the user refuses D-3/D-4/D-5 in a way that changes the record's shape:**
-  this review is remanded (a new gate-1 artifact), not patched in flight.
+  is three route rows, two paths, one record family, the canonicaliser
+  reuse/hash of WCS-9 and the **six** property rows of §11.2) — and it must pass
+  the full chain: spec gate (reviewer loop empty) → TDD red → green →
+  adversarial → blind-greens → live-scenario → proofreader → post-greens doc
+  review → trio → trackers. Its own census work is **§6.1's list**, re-derived
+  at red time.
+- **If the user refuses D-1/D-3/D-4/D-5 in a way that changes the record's
+  shape:** this review is remanded (a new gate-1 artifact), not patched in
+  flight.
 - **A new *setting* never reaches this gate.** It is P1 → P2 → P3 and it costs
   this repo zero code — that is the process the user asked for, and it is the
   reason the record is opaque.
 - **What this branch does not claim:** no census row, no wire code, no
-  `StoreError` variant, no `/changes` kind, no route, no golden, no test. The
-  three residuals it inherits (`SHOULD-P1`/`P2`/`P3`) stay as `docs/defects.md`
-  records and are cited, not re-filed.
+  `StoreError` variant, no `/changes` kind, no route, no golden, no test, and no
+  `§14.12` note. The three residuals it inherits (`SHOULD-P1`/`P2`/`P3`) stay as
+  `docs/defects.md` records and are cited, not re-filed; **the one row it files
+  is `WCS-P4`** (tombstone growth, M-5), whose trigger is the first wiki whose
+  `counts.retired` exceeds 1 000.
 
 ---
 
 ## Appendix A — the `docs/decisions.md` rows (landed in the same commit)
 
-Two rows are added at the head of the Gnosis-local decisions table: **(a)** the
-`FR-GNOSIS-01` refusal (ACTIVE — the user ruled Option 0), and **(b)** the
-settings surface (marked **pending the user's gate-1 approval**, i.e. not in
-force). The wording landed in `docs/decisions.md` is:
+Two rows are added at the head of the Gnosis-local decisions table. **Revision 2
+corrected row (a)'s status word (M-4):** it is **not** "ACTIVE because the
+`§14.12` note exists" — the note does **not** exist yet. The landed wording is:
 
-- **`WIKI-COMPILATION-REFUSED` (FR-GNOSIS-01, Option 0)** — the engine compiles
-  no document graph to text for any consumer schema, at any version, under any
-  route; the reasons (schema-agnostic backend, the `line`-kind absence, version
-  coupling, the oracle in another repo); the consumer's compile duty documented
-  via `getDocument` + the adjacency/fact reads; the additive `§14.12` refusal
-  note (no route, no code, no census move); and the boundary — what is not
-  refused.
+- **`WIKI-COMPILATION-REFUSED` (FR-GNOSIS-01, the user's Option 0)** — the ruling
+  is **in force** (the user ruled it), and the row reads: *recorded here; **owes**
+  the additive `engine-wire-contract.md` §14.12 refusal note at approval* (the
+  text is drafted in §3.4; no route, no code, no census move). It records the
+  engine compiles no document graph to text for any consumer schema at any
+  version; the reasons (schema-agnostic backend, **no `line` kind** among the
+  four node kinds / nine edge kinds — M-3, version coupling, the oracle in
+  another repo); the consumer's compile duty documented via `getDocument` (with
+  R-3's GET-with-body warning) plus the adjacency/fact reads; and the boundary —
+  what is **not** refused.
 - **`WIKI-COMPILATION-SETTINGS` (the opaque per-wiki settings record)** —
   **pending the user's gate-1 approval**; records the record shape, identity,
-  the structural-only validation, the opacity guarantee, the three routes and
-  the §6 census delta, the seven-step process, and the decision numbers it waits
-  on.
+  the structural-only validation (**nine closed checks**, including the
+  duplicate-member refusal), the opacity guarantee **with the canonicaliser and
+  the hash preimage pinned (WCS-9)**, the three routes (including the retire's
+  own shape, W-8), the §6/§6.1 census delta, the seven-step process, and **the
+  five decision numbers it waits on**.
 
 ## Appendix B — the `docs/HANDOFF.md` consumer notice (landed in the same commit)
 
@@ -808,6 +1160,10 @@ One paragraph, filed as a consumer notice after the `should`-have notices:
 now owes — on approval — an **opaque** per-wiki settings record
 (`POST`/`GET /wikis/:id/settings`,
 `POST /wikis/:id/settings/:setting_key/retire`) that it stores and returns
-byte-faithfully and **never interprets, validates for meaning, defaults or
-executes**; a single setting needs no engine change, and the seven-step process
-(P1–P7) is the route by which Emerald adds one.
+byte-faithfully (**canonical form, key order aside**) and **never interprets,
+validates for meaning, defaults or executes**; a single setting needs no engine
+change, and the seven-step process (P1–P7) is the route by which Emerald adds
+one. **Revision 2 corrected its node/edge census (M-3)** and added the two
+consumer hazards it must not learn the hard way: a **present-but-unknown
+`schemaVersion` is a loud failure, never a default** (M-9), and a collision's
+`schemaId` is found by **reading the list**, never by parsing a `message` (M-6).
