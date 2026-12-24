@@ -779,9 +779,9 @@ fn p_im_3_route_bijection() {
     let mut cexes: Vec<String> = Vec::new();
     for _ in 0..B_IM3 {
         let table = route_bijection();
-        if table.len() != 44 {
+        if table.len() != 45 {
             cexes.push(format!(
-                "routing table has {} rows, expected 44",
+                "routing table has {} rows, expected 45",
                 table.len()
             ));
         }
@@ -853,15 +853,16 @@ fn p_im_3_count_census_reconciled() {
     let table = route_bijection();
     assert_eq!(
         table.len(),
-        44,
-        "§3.1: the table carries 22 + 6 + 2 + 1 + 2 + 1 + 6 + 1 + 3 rows (ER-01W W1 appends the \
-         fact write row; ER-02 W3/W4 the two fact lifecycle rows; C3 the batch row; \
+        45,
+        "§3.1: the table carries 22 + 6 + 2 + 1 + 2 + 1 + 6 + 1 + 3 + 1 rows (ER-01W W1 appends \
+         the fact write row; ER-02 W3/W4 the two fact lifecycle rows; C3 the batch row; \
          ONTOLOGY-SHOULD-HAVE unit 1 its six record rows; unit 2 the incomplete view; \
-         WIKI-COMPILATION-SETTINGS its three settings rows)"
+         WIKI-COMPILATION-SETTINGS its three settings rows; WIKI-EXPORT its per-wiki export \
+         row)"
     );
 
-    // Derived from the table (never re-spelled): 37 distinct paths, 7 of them
-    // carrying two verbs, and 38 `.route(` registrations in the live router
+    // Derived from the table (never re-spelled): 38 distinct paths, 7 of them
+    // carrying two verbs, and 39 `.route(` registrations in the live router
     // (the two `/ontology/instances` rows are registered separately).
     let mut distinct_paths: Vec<&str> = Vec::new();
     let mut two_verb_paths: Vec<&str> = Vec::new();
@@ -875,17 +876,17 @@ fn p_im_3_count_census_reconciled() {
             distinct_paths.push(path);
         }
     }
-    assert_eq!(distinct_paths.len(), 37, "44 rows carry 37 distinct paths");
+    assert_eq!(distinct_paths.len(), 38, "45 rows carry 38 distinct paths");
     assert_eq!(
         two_verb_paths.len(),
         7,
-        "the 44 − 37 = 7 difference is seven two-verb paths"
+        "the 45 − 38 = 7 difference is seven two-verb paths"
     );
-    assert_eq!(two_verb_paths.len() + distinct_paths.len(), 44);
+    assert_eq!(two_verb_paths.len() + distinct_paths.len(), 45);
     let live_registrations = distinct_paths.len() + 1;
     assert_eq!(
-        live_registrations, 38,
-        "the instances path is registered twice, so the live router has 38 calls"
+        live_registrations, 39,
+        "the instances path is registered twice, so the live router has 39 calls"
     );
 
     let tests_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
@@ -933,15 +934,15 @@ fn p_im_3_count_census_reconciled() {
     );
 
     // props_a2's own literal is the table length.
-    assert_eq!(usize_literal(&read("props_a2.rs"), "IN_FORCE_ROWS"), 44);
+    assert_eq!(usize_literal(&read("props_a2.rs"), "IN_FORCE_ROWS"), 45);
 
     // AUTH's and props_auth's matrices (both carry the same five pinned values).
     for file in ["auth_transport_conformance.rs", "props_auth.rs"] {
         let src = read(file);
-        assert_eq!(usize_literal(&src, "TOTAL_ROWS"), 44, "{file}: 44 rows");
+        assert_eq!(usize_literal(&src, "TOTAL_ROWS"), 45, "{file}: 45 rows");
         assert_eq!(
             usize_literal(&src, "NON_EXEMPT_ROWS"),
-            43,
+            44,
             "{file}: /engine/status is the one exempt row"
         );
         assert_eq!(

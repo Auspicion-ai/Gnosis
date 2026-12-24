@@ -4129,10 +4129,10 @@ fn bo32_route_and_code_censuses_are_the_specs() {
     let rows = route_bijection();
     assert_eq!(
         rows.len(),
-        44,
-        "§11/report §3: 44 rows after the appends (C3 appended POST /batch; SHOULD-HAVE U1 \
-         appended its six record rows, U2 the incomplete view, and WIKI-COMPILATION-SETTINGS \
-         its three settings rows)"
+        45,
+        "§11/report §3: 45 rows after the appends (C3 appended POST /batch; SHOULD-HAVE U1 \
+         appended its six record rows, U2 the incomplete view, WIKI-COMPILATION-SETTINGS its \
+         three settings rows, and WIKI-EXPORT the per-wiki export)"
     );
     let paths: BTreeSet<&str> = rows
         .iter()
@@ -4140,8 +4140,8 @@ fn bo32_route_and_code_censuses_are_the_specs() {
         .collect();
     assert_eq!(
         paths.len(),
-        37,
-        "37 distinct route paths (44 rows, seven two-verb paths)"
+        38,
+        "38 distinct route paths (45 rows, seven two-verb paths)"
     );
     let handlers: BTreeSet<&str> = rows.iter().map(|(_, handler)| *handler).collect();
     assert_eq!(handlers.len(), rows.len(), "C-7: every handler is distinct");
@@ -4212,10 +4212,11 @@ fn bo32_route_and_code_censuses_are_the_specs() {
             "POST /wikis/:id/settings",
             "GET /wikis/:id/settings",
             "POST /wikis/:id/settings/:setting_key/retire",
+            "GET /wikis/:id/export",
         ],
-        "§14.8/§14.9/§14.10/§14.11/§14.13: the fact rows, the batch row, SHOULD-HAVE U1's six \
-         record rows, U2's incomplete view and WIKI-COMPILATION-SETTINGS' three settings rows are \
-         appended after the ontology rows"
+        "§14.8/§14.9/§14.10/§14.11/§14.13/§14.14: the fact rows, the batch row, SHOULD-HAVE U1's \
+         six record rows, U2's incomplete view, WIKI-COMPILATION-SETTINGS' three settings rows and \
+         WIKI-EXPORT's per-wiki export are appended after the ontology rows"
     );
     // No pre-growth row moved into the new families (note `/graph/facts/merge` is
     // a pre-growth row of the A2 family, not one of the appended ones).

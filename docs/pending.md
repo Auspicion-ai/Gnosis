@@ -5,7 +5,19 @@ constraints owned by the Auspicion Suite top-level architecture repo that Gnosis
 must respect; (b) DEFERRED — lower-value gaps parked until a use case surfaces;
 (c) SPECULATIVE — future features with their revisit conditions.
 
-## `WIKI-EXPORT` — **APPROVED AT GATE 1 — IMPLEMENTATION PENDING AUTHORISATION; import owed as the next unit for backup** (closed 2026-12-22)
+## `WIKI-EXPORT` — **LANDED 2026-12-23; import owed as the next unit for backup** (gate 1 closed 2026-12-22 — the gate-1 status word *"APPROVED AT GATE 1 — IMPLEMENTATION PENDING AUTHORISATION"* is kept below as the dated record)
+
+> **►► LANDED 2026-12-23 (`849d4e7`), E1b-fixed (`05ff34b`), closed out on `feat/wiki-export-unit`.** The
+> heading's parenthetical *"APPROVED AT GATE 1 — IMPLEMENTATION PENDING AUTHORISATION"* is the
+> gate-1 status word, kept verbatim as the dated record; **the in-force state is: landed.** The route, the store read, the wire shapes
+> and the target are on `feat/wiki-export-unit` — `GET /wikis/:id/export` is **row 45**, the
+> consumer-facing half is `docs/specs/engine-wire-contract.md` **§14.14**, and
+> `tests/wiki_export.rs` carries **37** cells (28 red-stage wire cells + 9 E1b cells). The
+> census below (`45 / 38 / 39 / 44`) is the landed one; the **only** figure the E1b fix pass
+> moved is the request-encoding partition's **term count** — the export is its own
+> `CLASS_EXPORT_READ = 1`, so the partition is **fourteen terms summing 44** (the review's
+> M-4 ruling; `wiki-export-review.md` §5.2/§5.3's dated errata). **Import remains owed as the
+> next unit for backup** (D-EX-7) — unchanged by the fix pass.
 
 A **per-wiki export of the graph** is **approved at gate 1** at
 `docs/specs/wiki-export-review.md` (**REVISION 4**): `GET /wikis/:id/export` as

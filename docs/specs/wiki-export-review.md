@@ -104,6 +104,37 @@ touched** by this commit.
 (§4.2, WX-11(f), **T-EX-18**). That is what makes §8.3's speculative additions
 **additive** rather than breaking.
 
+## REVISION 5 — THE E1b FIX PASS (2026-12-23): the review's conditions cleared
+
+**What this revision is.** The landed unit (`feat/wiki-export-unit` @ `849d4e7`)
+came back from independent review **PASS-WITH-CONDITIONS** (3 High / 7 Medium /
+7 Low / 5 package) and this pass clears all of it. **The contract clauses WX-1…WX-13
+are unchanged in meaning**; the four edits that touch §3-adjacent prose are
+recorded here and in `engine-wire-contract.md` §14.14, and the **numbers below are
+the only figures that move**:
+
+| finding | what changed | where |
+| --- | --- | --- |
+| **H-1** | a row that **vanishes** inside the page window is *the window moving* → bounded retry → the honest `200 retry:true`; `502` is reserved for a row that is there and cannot be decoded | `src/relate/store.rs::export_wiki_page*`, §14.14 clause 3 |
+| **H-3** | the retry branch now **executes**: `force_export_window_move_for_test` / `force_export_row_vanish_for_test` (the `fail_next_commit_for_test` seam shape) + an attempt counter, with cells for the retry shape, the recovery and the exhaustion | `tests/wiki_export.rs`'s `wx3_*` cells |
+| **M-1** | the citation-wiki lookup runs **on the page's own connection** (`wiki_ids_for_documents_on`), so WX-3's "one connection" claim is the code's | `src/relate/store.rs` |
+| **M-2/M-3** | the watermark's exclusion is **(b) the store-scoped `ontology` summary and (c) the `wiki` record — and nothing else** (the item bodies were wrongly excluded before); a residual records that each page materialises the wiki's **id lists** (bodies stay `O(limit)`) and **INV-EX-4** is softened to bodies | §14.14 clause 3 + residual (e); §6's INV-EX-4 |
+| **M-4** | the export is its **own** request-encoding class: **`CLASS_EXPORT_READ = 1`**, `CLASS_SHOULD_READ` back to **4**, partition **14 terms = 44** | §5.2's partition row, §5.3's sum, §14.14's errata |
+| **M-5** | a query string the transport cannot percent-decode is refused by the **route** as `400 validation_error` (JSON with a `code`), not axum's unclaimed plain-text body | `export_wiki_handler`, §14.14 clause 9 |
+| **L-5** | the cursor is documented as **echo-normalised** on a retry (canonical decimal) and `cursor: null` with `complete:false` is stated to be a first-page retry, whose non-watermark members are **advisory** | `ExportPage`'s doc, §14.14 clause 7 |
+| **L-6** | the export's `limit` window is the record family's own (`SHOULD_LIST_LIMIT_{DEFAULT,MAX}`), not a second literal pair | `src/relate/export.rs` |
+| **L-7** | §14.11.1 carries the forward pointer: **the in-force partition is §14.14's** | §14.11.1 |
+| **M-6/M-7/L-1…L-4** | the tests: the revalidation pair (T-EX-9(ii)/(iii)), the delete/insert-between-pages cells, the empty/undecodable query cell, the E1-parity cell, the `fn router` region parse, the consumer-side label, and the stale literals this unit created | `tests/wiki_export.rs`, `tests/props_auth.rs`, `tests/props_gnosis_server.rs`, `tests/auth_transport_conformance.rs` |
+| **P-1…P-5** | the package/foundation rows, recorded in `docs/defects.md` | `docs/defects.md` |
+
+**No clause is added or retired:** WX-1…WX-13 keep their ids and their meaning,
+the outcome set is still the four §11 rows plus the transport `401` and the
+`200 retry:true`, and **no census figure other than the partition's term count
+moves** (rows 45, paths 38, registrations 39, AUTH 44, caps `[97, 40, 31, 45, 92,
+40, 55]` all stand).
+
+---
+
 ## REVISION 4 — THE ORDERING DECISION (2026-12-22): settings first, export at **row 45**
 
 **The user has ruled the order: the settings unit lands FIRST, then the export
@@ -149,11 +180,11 @@ checked at the foot of §5.3 — `97 + 40 + 31 + 45 + 92 + 40 + 55 = 400`.
 | field | value |
 | --- | --- |
 | document | gate-1 proposal review — *a per-wiki export of the graph* (**REVISION 2.1**) |
-| **status** | **APPROVED / GATE 1 CLOSED — 2026-12-22.** The user ruled **D-EX-1…D-EX-6 as recommended** and **D-EX-7 with a correction: the primary consumer is BACKUP, and import is the required follow-up unit** (§8, REVISION 3). §3–§6 are the **contract**. **No implementation is authorised by this closure** — the **export unit needs its own go-ahead**, and **import is the next unit** after it (§10). |
+| **status** | **LANDED 2026-12-23 (`849d4e7`; E1b fix pass `05ff34b`) — the gate-1 state kept verbatim below as the dated record.** **APPROVED / GATE 1 CLOSED — 2026-12-22.** The user ruled **D-EX-1…D-EX-6 as recommended** and **D-EX-7 with a correction: the primary consumer is BACKUP, and import is the required follow-up unit** (§8, REVISION 3). §3–§6 are the **contract**. **No implementation is authorised by this closure** — the **export unit needs its own go-ahead**, and **import is the next unit** after it (§10). |
 | branch | `spec/wiki-export`, off `main` @ `20ffcd6`; **rebased onto `4aadb66`** (PR #21 licence, PR #22 settings proposal) |
 | **base (the census's authority)** | **`main` @ `44e4857`**, 2026-12-22 — **both** proposals are merged as docs (PR #22 settings, PR #23 export) and **neither is implemented**, so the route table is still **41** rows: `route_bijection()` **41** rows / **35** distinct paths / live `router()` **36** / non-exempt AUTH **40** / §11 codes **24** / `StoreError` **24** / closed `kind` set **21** / `ENGINE_ENDPOINTS` **11** / `BATCH_METHODS` **8** / `INIT_CONSTRAINTS` **7** / `registrySchemaVersion` **3** / AUTH executed **267** / AUTH caps **400** |
 | date | 2026-12-22 |
-| revision | **4** (the ordering decision) — revision 1 was `bb633cd`; **2** applied the independent review's **1 Blocker / 5 High / 9 Medium / 3 Low** in full (the table above), **added one clause** (`WX-13`), **added one invariant** (`INV-EX-9`), **struck one invariant's byte half** (`INV-EX-4`), **rescoped two** (`INV-EX-2`, `INV-EX-3`) and **added three cells** (`T-EX-15…17`); **2.1** applied the confirmation pass's **N-1 (Medium) / N-2 (Medium) / N-3 (Low)** in place (the second table above); **3** records the user's rulings and closes gate 1 (REVISION 3), adding **one requirement** (the open `kind` stream) and **one cell** (T-EX-18), and changing **no clause id, invariant, census figure or file**. **4** records the **ordering decision**: the settings unit lands first, so this route is **row 45** and §5's figures are restated at the post-settings base (`44 ⇒ 45` rows, `37 ⇒ 38` paths, `38 ⇒ 39` registrations, `43 ⇒ 44` AUTH, executed `279 ⇒ 283`, caps `400` via `P-IM-47` `49 ⇒ 45`), with the pre-ordering figures kept as a **dated record**; **no clause, invariant, cell, decision id or settings figure changed**. No decision id was added, removed or renumbered. |
+| revision | **5** (the E1b fix pass, the block above) — **4** (the ordering decision) — revision 1 was `bb633cd`; **2** applied the independent review's **1 Blocker / 5 High / 9 Medium / 3 Low** in full (the table above), **added one clause** (`WX-13`), **added one invariant** (`INV-EX-9`), **struck one invariant's byte half** (`INV-EX-4`), **rescoped two** (`INV-EX-2`, `INV-EX-3`) and **added three cells** (`T-EX-15…17`); **2.1** applied the confirmation pass's **N-1 (Medium) / N-2 (Medium) / N-3 (Low)** in place (the second table above); **3** records the user's rulings and closes gate 1 (REVISION 3), adding **one requirement** (the open `kind` stream) and **one cell** (T-EX-18), and changing **no clause id, invariant, census figure or file**. **4** records the **ordering decision**: the settings unit lands first, so this route is **row 45** and §5's figures are restated at the post-settings base (`44 ⇒ 45` rows, `37 ⇒ 38` paths, `38 ⇒ 39` registrations, `43 ⇒ 44` AUTH, executed `279 ⇒ 283`, caps `400` via `P-IM-47` `49 ⇒ 45`), with the pre-ordering figures kept as a **dated record**; **no clause, invariant, cell, decision id or settings figure changed**. No decision id was added, removed or renumbered. |
 | author-role | spec_writer |
 | shape | docs-only. This branch lands **this file**, one `docs/decisions.md` row now **ACTIVE** (Appendix A), one `docs/pending.md` row (Appendix B, *approved at gate 1 — implementation pending authorisation*) and **one `docs/defects.md` row** (Appendix D, required by **F-8**). It lands **no** route, **no** wire code, **no** `StoreError` variant, **no** `/changes` kind, **no** `src/` byte and **no** test. |
 | trigger | the owner's brief: a sibling service will offer *optional* cloud backup and remote search for Gnosis wikis; per-wiki backup, catalog rebuild and a local instance pulling a published wiki all need **a per-wiki export of the graph**, and the engine has none. |
@@ -628,7 +659,7 @@ re-derives the number.
 | `ROUTER_ROUTE_CALLS` | **38** | **39** | `tests/auth_transport_conformance.rs:196`, `tests/props_auth.rs:467` (`tests/props_gnosis_server.rs:947` **parses** it from source, so it needs no edit) |
 | `DISTINCT_PATHS` | **37** | **38** | `tests/auth_transport_conformance.rs:206`, `tests/props_auth.rs:473` |
 | `TWO_VERB_PATHS` | `[&str; 7]` (the settings unit's seventh is `/wikis/:id/settings`) | **unmoved** | `tests/auth_transport_conformance.rs:211`, `tests/props_auth.rs` — **the export is GET-only and must not be added here**; a unit that adds it has mis-modelled the route |
-| the request-encoding partition | 15 terms `= 43` (the settings unit's two write + one read terms) | **16 terms `= 44`** | `tests/auth_transport_conformance.rs:222-273`'s `CLASS_*` constants and the `11 + 4 + … = 43` identity comments: one new class `CLASS_EXPORT_READ = 1` (a plain-JSON, item-bounded read with a resume cursor), **or** the export joins `CLASS_PAGED_READ` `2 ⇒ 3`; the new class is recommended and either way the sum is **44** |
+| the request-encoding partition | 15 terms `= 43`; the landed unit joined `CLASS_SHOULD_READ` (`4 ⇒ 5`, 16 terms `= 44`) | **14 terms `= 44`** — **ERRATA E1b (2026-12-23): a new class `CLASS_EXPORT_READ = 1`**, and `CLASS_SHOULD_READ` stays **4** | `tests/auth_transport_conformance.rs`'s `CLASS_*` constants and the identity assertion. **The landed implementation joined `CLASS_SHOULD_READ` (`4 ⇒ 5`), which this line did not offer** — it offered `CLASS_EXPORT_READ = 1` **or** `CLASS_PAGED_READ 2 ⇒ 3`, recommending the former. **The ruling: `CLASS_EXPORT_READ = 1`** (the export is not a `should`-have record read and `CLASS_SHOULD_READ` is the wrong name for it), so the partition is **fourteen** terms summing **44**: `11 + 4 + 1 + 2 + 2 + 1 + 2 + 4 + 2 + 3 + 1 + 4 + 6 + 1 = 44`. **No other figure moves** — rows, paths, registrations, AUTH rows and every cap are identical under either spelling. The class-naming debt this leaves (`CLASS_SHOULD_READ` now means "the record-list reads", not "every read") is recorded in `docs/defects.md`, **not** renamed here: the rename would touch five units' pinned messages for no contract change |
 | `P-IM-44` cases | **86** (`43 × 2`) | **88** (`44 × 2`) | `tests/props_auth.rs:1200-1206`'s message prints the corpus size; the matrix is `NON_EXEMPT_ROWS × 2`. **Its cap equals its executed count**, so the cap moves `95 ⇒ 97` |
 | `P-IM-44` cap / `B_AUTH_IM44` | **95** | **97** | `tests/props_auth.rs:292` (`B_AUTH_IM44`), `:3807`'s `pinned_caps[0]` |
 | `P-IM-48` cases / cap | **90** | **92** | `tests/props_auth.rs:333` (`AUTH_EXECUTED_IM48`, `90` after the settings unit), `:296` (`B_AUTH_IM48`, `90`), `:3807`'s `pinned_caps[4]`, and `tests/auth_transport_conformance.rs:2834`'s message |
@@ -680,10 +711,13 @@ executed `279 ⇒ 283`, caps `400 ⇒ 400`. **A unit that raises a cap without
 naming its offset lands a RED register** — the PBT audit reads the sum.
 
 **The `§14.11.1`-style AUTH class sum** (15 terms `= 43` after the settings
-unit's two write + one read terms) becomes **16 terms `= 44`** — one term,
-whichever class constant the unit chooses (§5.2). The docs identity in
-`engine-wire-contract.md` §14.11.1 and in the new appendix must be restated with
-it; **that prose is a site**, not a comment.
+unit's two write + one read terms) becomes **fourteen terms `= 44`** — one new
+term, **`CLASS_EXPORT_READ = 1`**, with `CLASS_SHOULD_READ` left at **4**
+(*ERRATA E1b, 2026-12-23 — see §5.2's partition row: the landed join into
+`CLASS_SHOULD_READ` was corrected to its own class*). Written out:
+`11 + 4 + 1 + 2 + 2 + 1 + 2 + 4 + 2 + 3 + 1 + 4 + 6 + 1 = 44`. The docs identity
+in `engine-wire-contract.md` §14.11.1 and in the new appendix must be restated
+with it; **that prose is a site**, not a comment.
 
 ### 5.4 What does not move, and why (the no-new-code argument, restated as a census)
 
@@ -705,7 +739,7 @@ untouched and no new vector is owed.
 | **INV-EX-1** | **An export mutates nothing and holds nothing.** For any number of exports, no document's `revision`/`state`/`updated_at`, no `epoch()`/`commit_epoch()`, no `change_cursor()`/`retention_floor()`, no `/changes` row, no derived index, **no ontology revalidation (the dirty flag is not cleared and `valid`/`errors` are not rewritten)** changes; and no lock acquired by the request outlives the response. | WX-2; §4.2.7.2; `store.rs:4225-4243`; `SHARDED-RWLOCK-STORE`; T-EX-9 |
 | **INV-EX-2** | **A page's token and a page's content are one committed state (F-1, rewritten).** `watermark` is the **committed change head** `max(Meta{name:'head'}.seq, max(:Change.seq))`, read **on the page's connection**; the token is reported only when the read **after** the content equals the read before it; and every commit **on the served surface** that changes a byte **the watermark claims** (`items`/`counts`) writes a change row **in the same transaction**, so **it cannot land without moving the token** — while the store-scoped `ontology` summary is **outside** that claim (INV-EX-9, N-1). Across pages, coherence is the consumer's check: one watermark per artifact, or discard. | WX-3/WX-4; T-EX-7, **T-EX-15**, T-EX-17; P-EX-1 |
 | **INV-EX-3** | **Determinism, scoped (F-7).** Two exports of an **unchanged wiki** are byte-identical — head, watermark, cursor, counts, ontology, items — for any insertion history and any hash-map iteration order; **and the same holds across a restart**, because the watermark is a maximum over persisted state and cannot rewind. **Scope:** an unchanged *registry* is part of the premise (a declaration must change the bytes, G5). | WX-8; T-EX-10; P-EX-2 |
-| **INV-EX-4** | **Item-boundedness (F-2(ii): the byte half is struck).** No page carries more than `limit` items; the reader materialises **one document at a time**, never the wiki. **There is no byte bound** — the engine has none anywhere (**P-1**), and a unit that wants one must land the write-side cap of §10's follow-up **first**; this clause does not claim it. | WX-7; N-EX-11; §2.1 G6; R-EX-10; T-EX-12; P-EX-5 |
+| **INV-EX-4** | **Item-boundedness (F-2(ii): the byte half is struck; E1b/M-3: the *body* half restated).** No page carries more than `limit` items, and the reader materialises **one document body at a time**, never the wiki's bodies. **What a page does read beyond its window is the wiki's two ordered id lists** — `O(#documents + #facts)` small rows (id columns only), once per attempt and hence up to `EXPORT_SNAPSHOT_ATTEMPTS = 3` times on a retry page; that is the ordinal space's price, not body materialisation, and the appendix records it as a residual. **There is no byte bound** — the engine has none anywhere (**P-1**), and a unit that wants one must land the write-side cap of §10's follow-up **first**; this clause does not claim it. | WX-7; N-EX-11; §2.1 G6; R-EX-10; T-EX-12; P-EX-5; E1b/M-3 |
 | **INV-EX-5** | **Partition and completeness.** Concatenating all pages from a cold start yields **each item exactly once**; `complete` is `true` **iff** the last item is on that page; `counts` describes the wiki, not the page, and agrees with the concatenation. | WX-7/WX-11; T-EX-3; P-EX-4 |
 | **INV-EX-6** | **Wiki isolation, with cross-wiki references marked but never followed.** Only the named wiki's documents and facts are items; a citation into another wiki carries its `wiki_id`/`cross_wiki` marking (the E1 projection) and the other wiki's content is **not** inlined. **The `ontology` summary is store-scoped, not wiki-scoped**, and discloses only counts, never a name or a row (INV-EX-9). | §4.1.2, §4.2.2 (`crosslink`); ER-01 §13; T-EX-11, **T-EX-16** |
 | **INV-EX-7** | **No second source of truth.** The export is a **projection**; nothing derived from it is written back, and no engine path reads it. A mirror that diverges is a **consumer defect**, and the engine's copy remains the authority. | §4.2.7.2; WX-11; §7.1 R-EX-4 |
@@ -897,6 +931,8 @@ and the audit follows it.
 ---
 
 ## 10. Gate state
+
+> **►► CLOSED OUT — LANDED (2026-12-23).** Everything below is the gate-1 reading and is kept verbatim as the dated record. **The unit landed**: `849d4e7` (row **45**, the route, the store read, the wire shapes, `engine-wire-contract.md` **§14.14**) and, after the independent review's PASS-WITH-CONDITIONS, the **E1b fix pass** `05ff34b` (**H-1** the in-window delete is now retry-not-502, **H-3** the retry branch executes, **M-1…M-7**, **L-1…L-7**, **P-1…P-5**), with **errata E4 (§15)** pinning the blind set's eight readings and the blind set at **23/23**. Where this section says *"no implementation is authorised"* or *"approved and unimplemented"*, read the **dated gate-1 state**, not the in-force one; **import remains the required next unit** (D-EX-7), unchanged by the landing.
 
 - **Gate 1: CLOSED — APPROVED, 2026-12-22.** The user ruled **D-EX-1…D-EX-6 as
   recommended** and **D-EX-7 with a correction** (REVISION 3, §8.1): **the
@@ -1115,3 +1151,28 @@ The row is filed in `docs/defects.md`'s **OPEN** table, below `P-1`. Its text,
 verbatim (the row itself is the source):
 
 > | **`WATERMARK-COMMENT-DRIFT` — the fact-read watermark's stated rationale is false: the change sequence **does** move on a fact write** | `src/relate/port.rs:505-513` (`commit_epoch`'s doc block: *"This is **not** [`Self::epoch`]/`last_token()` (the adapter's *change* sequence, which does not move on a plain fact write — facts are not change rows today)"*) and `src/facts/mod.rs:9-13` (the same claim, one paragraph) — **versus the landed fact writers, which each write a `:Change` row inside their own transaction**: the create (`kind: create_fact`, `docs/specs/engine-wire-contract.md` §14.8 clause 3), the update (`update_fact`) and the delete (`delete_fact`, §14.9 W4), each returning that row's `seq` as its `commitToken`. The families that genuinely write **no** change row are the **ontology declarations**, the **instance/annotation assignment**, the **rule/waiver records** (§14.7 clause 5, §14.11 clause 7) and the **maintenance pass** — none of which is a fact write. | **OPEN (2026-12-22, filed by `WIKI-EXPORT`'s gate-1 review, finding F-8).** The **mechanism** is unaffected — the fact pager's watermark still separates pages correctly, it is merely *broader* than the comment claims (a fact write moves both the change sequence and `commit_epoch`) — but the **reason** is wrong, and the review that would build the next watermark consumer read it and nearly inherited it: the reason to prefer a **committed-state** token is *monotonicity and restart-stability*, **not** fact visibility (and `commit_epoch` has neither: it is an `AtomicU64` written by `record_bookmark` **after** `c.commit()` returns, `src/relate/store.rs:4830-4831`, and **seeded at open from the change head**, `:4623-4625`, so it can understate and rewind across a restart). **No test is red** — this is a **comment** drift, not a behaviour change, which is exactly why it survived. **Disposition: OPEN — owner = the next unit that touches the fact reads or a watermark (a comment-only fix, `docs/`-adjacent `src/` text, no register row); trigger = any change to `commit_epoch`/`facts/mod.rs`'s watermark, or a new consumer of either token.** Cross-refs: `docs/specs/wiki-export-review.md` §1.3/WX-4/Appendix D (`WIKI-EXPORT` deliberately does **not** use `commit_epoch` because of this row's second half); `docs/defects.md` `SHOULD-P1` (the two token value spaces, the adjacent drift). |
+
+---
+
+## 15. Errata E4, 2026-12-22 — readings the export's blind set had to choose
+
+**Authority.** The unit's blind set, `tests/blind_wiki_export_greens.rs` (**23**
+cells, **23/23** on the landed tree), authored from this document's clauses,
+invariants and decisions **alone** — no `src/`, no `tests/wiki_export.rs`, no
+`engine-wire-contract.md` §14.14 (E4-8). Eight readings were under-specified
+enough that the writer had to choose; each is pinned here with an `(E4)` mark
+so a later pass cannot "correct" a green cell, and **no clause id, invariant,
+census figure or decision changes**. Where a clause and an erratum could be read
+against each other, the clause is the contract and the erratum says how the
+**test** reads it.
+
+| # | reading | what is pinned, and why |
+| --- | --- | --- |
+| **E4-1** (E4) | **`cursor=` (empty) is a *present*, malformed cursor ⇒ `400`** | WX-7/WX-13 list "an empty `cursor=`" among the malformed forms, so an empty value is **not** "absent": a decoder that collapsed it to absent would silently serve page 1 — exactly the restart-on-garbage behaviour WX-13 refuses. Pinned: `GET /wikis/:id/export?cursor=` ⇒ **`400 validation_error`** whose message names the cursor. (WX-7, WX-13) |
+| **E4-2** (E4) | **The accepted test form of D-EX-1's byte claim is two assertions, in order** | (i) **value equality**: `items[i].document` decodes equal to `GET /documents/:id`'s `result` member; (ii) **the page body contains that member's compact JSON text** (`serde_json::to_string`, the serializer the store itself uses). A **spelling-only** drift inside the embedded body (key order, escaping, whitespace) reddens only (ii) — and that is the intended signal, because re-serialising the document through a different writer is the one thing D-EX-1 refuses. A future cell that asserts only (i) is **not** D-EX-1's claim. (D-EX-1, WX-5(ii)) |
+| **E4-3** (E4) | **`cursor` on a complete page is absent *or* `null`** | The contract says "no cursor"/"null" (§3's wire block, WX-7) and the wire shape prints `null`; both spellings satisfy it, so the cells **accept either** and refuse only a non-`null` value. A consumer (and a later test) must therefore treat "absent" and "null" as the same fact, and neither may be read as `""`. (WX-7) |
+| **E4-4** (E4) | **`retry` is present and `false` on normal traffic** | WX-4's head **lists** `retry` as a member, so "not true" is too weak: an absent member would break a consumer that decodes a boolean. Pinned: the member is **present**, is a **boolean**, and is **`false`** on every non-retry page (the `200 retry:true` outcome is the only `true`). (WX-4, WX-9) |
+| **E4-5** (E4) | **The position and path census is a *lib* assertion, not a wire one** | The wire cells show GET-only (a `POST` is 405), the token (401 token-less) and the absence of an F2 envelope; they **cannot** show a table position. Row **45**, the one-row/one-verb rule and the identity `45 = 38 + 7` are asserted against `route_bijection()` directly, because WX-1 is a statement about that table. No HTTP cell may be used to infer a row position or a path count. (WX-1, §5.1) |
+| **E4-6** (E4) | **`registry_schema_version == 3` is a pinned literal, not "some integer"** | INV-EX-8 puts the registry's format in the body, and §5.4 lists `registrySchemaVersion` **3** as **unmoved** by this unit. The blind set pins the **value** `3`, so a record-format move reddens this cell instead of passing as a well-typed integer. (WX-5(v), §5.4) |
+| **E4-7** (E4) | **The "no instance items" check is an item-kind enumeration *plus* a raw-body scan** for `"instance"` / `"annotation"` | The enumeration alone would miss a disclosure **nested inside a document or fact body**, which is the risk WX-6 names (the registry is store-global; there is no "this wiki's ontology", and annotations never travel). The raw scan is deliberately crude: a document **title** containing either word would **false-red**. That is the **accepted price** of catching a nested disclosure, and it is stated here rather than paid silently — a fixture that wants those words in a title must change this erratum first. (WX-6, INV-EX-9) |
+| **E4-8** (E4) | **Fixture provenance is declared as a process record, not a clause** | The blind writer read **only** contract documents for the landed fixture **routes** it used (the fact write, the ontology declare, the document delete, and the U4 pager) — **no** `src/`, **no** `tests/wiki_export.rs`, **no** `engine-wire-contract.md` §14.14 — so every expectation in the set is traceable to §3–§6 of this document. This is a **process record**: it binds no implementation and changes no contract, and it exists so a later reader can judge the set's independence instead of trusting it. |

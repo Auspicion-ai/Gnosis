@@ -180,11 +180,11 @@ const EXEMPT_PATH: &str = "/engine/status";
 /// `POST /ontology/properties` + the two `/ontology/instances` rows; **O4**
 /// inserted `POST /ontology/constraints` (the pre-unit `24 / 23` reading is the
 /// dated record).
-const TOTAL_ROWS: usize = 44;
+const TOTAL_ROWS: usize = 45;
 // `WIKI-COMPILATION-SETTINGS` (2026-12-22) appends three rows (42–44: the
-// settings declare, list and retire); `/engine/status` stays the one exempt row
-// (44 − 1 = 43).
-const NON_EXEMPT_ROWS: usize = 43;
+// settings declare, list and retire) and **`WIKI-EXPORT` (2026-12-23)** row 45
+// (the per-wiki export); `/engine/status` stays the one exempt row (45 − 1 = 44).
+const NON_EXEMPT_ROWS: usize = 44;
 
 /// §2.1/§2.2/§15 — the live `router()`'s `.route(` call count, **unmoved** by this
 /// unit (the layer is not a route). **A needle pinned at the pre-`A2` `14` would
@@ -193,8 +193,9 @@ const NON_EXEMPT_ROWS: usize = 43;
 /// registration (`GET /ontology`); **O2** appends the 21st (`POST
 /// /ontology/types`); **O3** appends the 22nd–24th (`POST
 /// /ontology/properties`, `GET /ontology/instances`, `POST /ontology/instances`)
-/// so the in-force count is **25**.
-const ROUTER_ROUTE_CALLS: usize = 38;
+/// so the in-force count is **25**; **`WIKI-EXPORT` (2026-12-23)** appends the
+/// 39th.
+const ROUTER_ROUTE_CALLS: usize = 39;
 
 /// §2.2 — the **path-set** property of the 28-row table, spelled as its own
 /// constant because `route_bijection()`'s tuple is `("VERB /path", "handler")`:
@@ -203,11 +204,13 @@ const ROUTER_ROUTE_CALLS: usize = 38;
 /// limb bound `(_, path)` — the HANDLER field — so it measured handler
 /// distinctness and printed a false "21 distinct paths" message.)* **O1** added
 /// `GET /ontology`; **O2** added `POST /ontology/types`; **O3** adds
-/// `POST /ontology/properties` and the two-verb `/ontology/instances` path.
-const DISTINCT_PATHS: usize = 37;
+/// `POST /ontology/properties` and the two-verb `/ontology/instances` path;
+/// **`WIKI-EXPORT` (2026-12-23)** adds the one GET-only `/wikis/:id/export` path,
+/// so the in-force count is **38** and `TWO_VERB_PATHS` is unmoved.
+const DISTINCT_PATHS: usize = 38;
 
 /// The **seven** paths that carry two verbs each — the whole of the
-/// `44 − 37 = 7` difference, pinned so the path-set property is checked rather
+/// `45 − 38 = 7` difference, pinned so the path-set property is checked rather
 /// than described. `/wikis/:id/settings` is the seventh (the settings declare
 /// and list share one `.post().get()` registration).
 const TWO_VERB_PATHS: [&str; 7] = [
@@ -276,6 +279,15 @@ const CLASS_BATCH: usize = 1;
 /// 4 + 1 + 2 + 2 + 1 + 2 + 4 + 2 + 3 + 1 + 4 + 6 = 43 == NON_EXEMPT_ROWS`.
 const CLASS_SHOULD_READ: usize = 4;
 const CLASS_SHOULD_WRITE: usize = 6;
+/// **`WIKI-EXPORT` (2026-12-23):** the per-wiki export is the **fourteenth**
+/// class — `CLASS_EXPORT_READ = 1`. A plain-JSON, item-bounded GET with a
+/// **resume cursor** and a **closed outcome set that includes the non-error
+/// `200 retry:true` outcome** is not a `should`-have record read, and the landed
+/// E1b join into `CLASS_SHOULD_READ` (`4 ⇒ 5`) was the mis-naming the review's
+/// M-4 rejected (this class is the ruling: `wiki-export-review.md` §5.2's dated
+/// errata). **The IDENTITY is:** `11 + 4 + 1 + 2 + 2 + 1 + 2 + 4 + 2 + 3 + 1 +
+/// 4 + 6 + 1 = 44 == NON_EXEMPT_ROWS` — **fourteen terms**.
+const CLASS_EXPORT_READ: usize = 1;
 
 /// §3.3/§7.3 — the hand-over frame's fixed prefix. The token is the **only**
 /// variable part.
@@ -1126,12 +1138,13 @@ async fn layer_covers_every_non_exempt_row_and_the_boot_order_is_five_moves() {
     assert_eq!(
         rows.len(),
         NON_EXEMPT_ROWS,
-        "§2.5: the partition is 11 + 4 + 1 + 2 + 2 + 1 + 2 + 4 + 2 + 1 = 30 non-exempt rows over the 31-row table"
+        "§2.5: the partition is 11 + 4 + 1 + 2 + 2 + 1 + 2 + 4 + 2 + 3 + 1 + 4 + 6 + 1 = 44 \
+         non-exempt rows over the 45-row table"
     );
     assert_eq!(
         route_bijection().len(),
         TOTAL_ROWS,
-        "§2.2/§15: `route_bijection()` keeps 31 rows — the layer is not a route"
+        "§2.2/§15: `route_bijection()` keeps 45 rows — the layer is not a route"
     );
     let wrapped = must_ok(
         wrap_with_transport_auth(test_router(), token),
@@ -1182,10 +1195,11 @@ async fn layer_covers_every_non_exempt_row_and_the_boot_order_is_five_moves() {
         );
     }
     assert_eq!(
-        cases, 86,
-        "§13.1 note 2: P-IM-44's matrix is 86 cases (43 non-exempt rows × 2; \
+        cases, 88,
+        "§13.1 note 2: P-IM-44's matrix is 88 cases (44 non-exempt rows × 2; \
          `ONTOLOGY-SHOULD-HAVE` unit 1 appended its six record rows and unit 2 the \
-         incomplete-view read, and `WIKI-COMPILATION-SETTINGS` appended its three)"
+         incomplete-view read, `WIKI-COMPILATION-SETTINGS` appended its three and \
+         `WIKI-EXPORT` appended the per-wiki export)"
     );
 
     // ---- the five classes are each covered, both SSE paths and both paged
@@ -1226,11 +1240,13 @@ async fn layer_covers_every_non_exempt_row_and_the_boot_order_is_five_moves() {
             + CLASS_FACT_WRITE
             + CLASS_BATCH
             + CLASS_SHOULD_READ
-            + CLASS_SHOULD_WRITE,
+            + CLASS_SHOULD_WRITE
+            + CLASS_EXPORT_READ,
         NON_EXEMPT_ROWS,
         "§2.5 (N5(a)) (`U5-INDEX-AVAILABILITY` / O1 / O2 / O3 / O4 / ER-01 / ER-01W / ER-02 / \
-         C3): the eleven request-encoding classes must sum to the non-exempt row count — \
-         `11 + 4 + 1 + 2 + 2 + 1 + 2 + 4 + 2 + 3 + 1 + 3 + 4 = 40` once every unit's rows land"
+         C3 / WIKI-COMPILATION-SETTINGS / WIKI-EXPORT): the fourteen request-encoding classes \
+         must sum to the non-exempt row count — \
+         `11 + 4 + 1 + 2 + 2 + 1 + 2 + 4 + 2 + 3 + 1 + 4 + 6 + 1 = 44` once every unit's rows land"
     );
 
     // ---- the near-miss spelling corpus (6 cases) --------------------------
@@ -1461,12 +1477,13 @@ async fn layer_covers_every_non_exempt_row_and_the_boot_order_is_five_moves() {
         count_occurrences(&bin, "try_from_declared_bytes")
     );
     assert_eq!(
-        cases, 95,
-        "§13.1 note 2: P-IM-44's terms are 86 matrix cases + 1 route-table check + 1 bin source-text \
+        cases, 97,
+        "§13.1 note 2: P-IM-44's terms are 88 matrix cases + 1 route-table check + 1 bin source-text \
          sweep + 1 five-move textual-order check + 6 near-miss spelling cases (the AUTH PBT audit's \
-         owed generator) = 95 — the declared literal moves with the 44-row table (SHOULD-HAVE U1's \
-         six record rows and U2's view read add the two matrix cases each, and \
-         WIKI-COMPILATION-SETTINGS' three rows add three more pairs)"
+         owed generator) = 97 — the declared literal moves with the 45-row table (SHOULD-HAVE U1's \
+         six record rows and U2's view read add the two matrix cases each, \
+         WIKI-COMPILATION-SETTINGS' three rows add three more pairs and WIKI-EXPORT's one row adds \
+         one)"
     );
     assert_eq!(
         skipped_counter(),
@@ -2834,12 +2851,12 @@ async fn auth_hermetic_seam_default_off_and_one_wrapper() {
          minus 32), {unusable} of them `UnusableToken`"
     );
     assert_eq!(
-        cases, 90,
-        "§13.1 note 2: P-IM-48's terms are 43 OFF-default rows + 43 ON rows + 1 unusable-token arm \
+        cases, 92,
+        "§13.1 note 2: P-IM-48's terms are 44 OFF-default rows + 44 ON rows + 1 unusable-token arm \
          + 1 GENERATED length corpus (the AUTH PBT audit's owed generator) + 1 env-read sweep + \
-         1 signature assertion = 90 — the declared literal moves with the 44-row table \
-         (SHOULD-HAVE U1 appends six non-exempt rows, U2 the view read, and \
-         WIKI-COMPILATION-SETTINGS its three settings rows)"
+         1 signature assertion = 92 — the declared literal moves with the 45-row table \
+         (SHOULD-HAVE U1 appends six non-exempt rows, U2 the view read, \
+         WIKI-COMPILATION-SETTINGS its three settings rows and WIKI-EXPORT the per-wiki export)"
     );
     println!(
         "[P-IM-48] the OFF limb asserts the TEST-OWNED router only (AUTH-R2-5): the lib-level \

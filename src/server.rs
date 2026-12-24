@@ -146,6 +146,24 @@ pub fn request_decode_status(e: &DecodeError) -> Option<u16> {
 /// The unit is **read-side only**: `ENGINE_ENDPOINTS` stays **11**, the §11 code
 /// table **24**, `StoreError` **24**, `BATCH_METHODS` **8**, the `/changes` kind
 /// set **21**, `INIT_CONSTRAINTS` **7** and `registrySchemaVersion` **3**.
+///
+/// **`WIKI-COMPILATION-SETTINGS` (2026-12-22)** appends the three **record**
+/// routes — `POST|GET /wikis/:id/settings` and
+/// `POST /wikis/:id/settings/:setting_key/retire` — so the table carries **44**
+/// rows over **37** distinct paths and the live `router()` carries **38**
+/// registrations. Rows 1–41 keep their positions and bytes.
+///
+/// **`WIKI-EXPORT` (2026-12-22)** appends the **45th** row —
+/// `GET /wikis/:id/export` -> `export_wiki_handler`, the per-wiki graph export
+/// (`docs/specs/wiki-export-review.md` §3 WX-1; `engine-wire-contract.md`
+/// §14.14) — so the table carries **45** rows over **38** distinct paths and the
+/// live `router()` carries **39** registrations. It is **GET-only**, so it adds
+/// **one path and no two-verb path**: the identity stays
+/// `45 rows = 38 paths + 7` (`TWO_VERB_PATHS` is unmoved at `[&str; 7]`), and
+/// `AUTH 44 = rows 45 − 1` (only `GET /engine/status` is exempt). The unit is
+/// read-side only: `ENGINE_ENDPOINTS` stays **11**, the §11 code table **24**,
+/// `StoreError` **24**, the `/changes` kind set **21**, `BATCH_METHODS` **8**,
+/// `INIT_CONSTRAINTS` **7** and `registrySchemaVersion` **3**.
 pub fn route_bijection() -> &'static [(&'static str, &'static str)] {
     &[
         // 11 CRUD paths (verbatim from P1a `ENGINE_ENDPOINTS`).
@@ -308,5 +326,19 @@ pub fn route_bijection() -> &'static [(&'static str, &'static str)] {
             "POST /wikis/:id/settings/:setting_key/retire",
             "retire_wiki_setting_handler",
         ),
+        // **`WIKI-EXPORT` (2026-12-22)** — the per-wiki graph export
+        // (`docs/specs/wiki-export-review.md` §3 WX-1; **row 45**, APPENDED
+        // after the settings unit's rows 42–44 so rows 1–44 keep their positions
+        // and bytes). GET-only, its own distinct handler
+        // (`export_wiki_handler`), one more `.route(` in the bin's `router()`.
+        // It is **not** an eighth two-verb path (`TWO_VERB_PATHS` stays
+        // `[&str; 7]`), adds **no** §11 code, **no** `StoreError` variant, **no**
+        // `/changes` kind and **no** `ENGINE_ENDPOINTS` row: it is a plain-JSON,
+        // paged **read** whose outcome set is `400 validation_error`,
+        // `404 wiki_not_found`, `502 engine_error`, `503 persistence_unavailable`
+        // plus the transport `401` and the `200 retry:true` "the store moved"
+        // outcome (WX-9). In force the table carries **45** rows over **38**
+        // distinct paths and the live `router()` carries **39** registrations.
+        ("GET /wikis/:id/export", "export_wiki_handler"),
     ]
 }

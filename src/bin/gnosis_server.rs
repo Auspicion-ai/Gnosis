@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use axum::{
     body::{Body, Bytes},
-    extract::{Path, Query, State},
+    extract::{rejection::QueryRejection, Path, Query, State},
     http::{header, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -2272,6 +2272,61 @@ async fn retire_wiki_setting_handler(
     }
 }
 
+// ---------------------------------------------------------------------------
+// `WIKI-EXPORT` (`docs/specs/wiki-export-review.md` §3 WX-1…WX-13;
+// `docs/specs/engine-wire-contract.md` §14.14; row **45**)
+//
+//   GET /wikis/:id/export?limit=<1..=100>&cursor=<opaque>
+//
+// A **plain-JSON**, paged **read**: no F2 envelope, no request body, no method
+// family. `:id` is the wiki and is authoritative. Every refusal is the paged
+// read family's **top-level** `{code, message}`; the outcome set is closed
+// (WX-9): `400 validation_error` (limit, malformed cursor — WX-13's deliberate
+// divergence), `404 wiki_not_found`, `502 engine_error`, `503
+// persistence_unavailable`, plus the transport `401 unauthenticated` and the
+// `200 retry:true` "the store moved under this page" outcome (never a 503).
+//
+// **Read-only** (WX-2): no `/changes` row, no cursor advance, no revision bump,
+// no ontology revalidation, no lock past the response.
+// ---------------------------------------------------------------------------
+
+/// `GET /wikis/:id/export` — one page of the per-wiki graph export (row 45).
+///
+/// **E1b/M-5 — the query is extracted fallibly.** `Query<HashMap<…>>` alone
+/// answers a non-percent-decodable query (`?cursor=%zz`) with axum's own
+/// **plain-text** rejection, which carries no `code` and is therefore outside
+/// this route's closed outcome set (§14.14 clause 9). The `Result` extractor
+/// keeps the rejection inside the handler, so it is rendered as the top-level
+/// `400 validation_error` every other query refusal on this route uses.
+async fn export_wiki_handler(
+    State(store): State<AppState>,
+    Path(wiki): Path<String>,
+    params: Result<Query<HashMap<String, String>>, QueryRejection>,
+) -> Response {
+    let Query(params) = match params {
+        Ok(query) => query,
+        // A malformed percent-encoding is a **request-shape** refusal, refused
+        // here with the family's own top-level `{code, message}` — never the
+        // transport's unclaimed plain-text body.
+        Err(_) => {
+            return transport_error_response(&StoreError::ValidationError(
+                "the query string must be percent-decodable".to_string(),
+            ))
+        }
+    };
+    let query = match gnosis::relate::parse_export_query(&params) {
+        Ok(query) => query,
+        // WX-10/E2-2's family rule: a plain-JSON read answers its query-param
+        // refusals at the top level, never inside an F2 envelope. WX-13: a
+        // *malformed* cursor is refused here (the sibling pagers restart).
+        Err(e) => return transport_error_response(&e),
+    };
+    match store.export_wiki_page(&WikiId(wiki), &query) {
+        Ok(page) => (StatusCode::OK, Json(page)).into_response(),
+        Err(e) => transport_error_response(&e),
+    }
+}
+
 fn router(store: Arc<Store>) -> Router {
     Router::new()
         .route("/rag/query", post(rag_query_handler))
@@ -2413,6 +2468,16 @@ fn router(store: Arc<Store>) -> Router {
             "/wikis/:id/settings/:setting_key/retire",
             post(retire_wiki_setting_handler),
         )
+        // `WIKI-EXPORT` (`docs/specs/wiki-export-review.md` §3 WX-1;
+        // `engine-wire-contract.md` §14.14; row **45**) — the per-wiki graph
+        // export, APPENDED after the settings rows so every pre-growth
+        // registration keeps its position and bytes. GET-only, its OWN distinct
+        // handler defined outside the counted span, so a wrong-verb probe answers
+        // **405** on a known path; one more registration makes the live count
+        // **39** for **45** rows and **38** distinct paths. It reads; it never
+        // writes (WX-2) — no `/changes` row, no cursor advance, no ontology
+        // revalidation, no lock held past the response.
+        .route("/wikis/:id/export", get(export_wiki_handler))
         .with_state(store)
 }
 
