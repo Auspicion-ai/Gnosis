@@ -744,7 +744,8 @@ fn concurrent_identical_declarations_are_one_apply_and_one_noop() {
     let mut conflicted = 0usize;
     for outcome in outcomes {
         match outcome {
-            Ok(gnosis::relate::OntologyDeclareOutcome::Applied { .. }) => applied += 1,
+            Ok(gnosis::relate::OntologyDeclareOutcome::Applied { .. })
+            | Ok(gnosis::relate::OntologyDeclareOutcome::Provenance { .. }) => applied += 1,
             Ok(gnosis::relate::OntologyDeclareOutcome::Unchanged { .. }) => unchanged += 1,
             Err(SpikeError::Store(StoreError::ConflictError)) => conflicted += 1,
             Err(other) => panic!("an unexpected declaration error: {other:?}"),

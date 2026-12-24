@@ -534,10 +534,15 @@ async fn create_fact(
     post_json(client, base, "/graph/facts", &envelope("createFact", args)).await
 }
 
-async fn declare_type(client: &reqwest::Client, base: &str, name: &str) -> (u16, Value) {
+async fn declare_type(
+    client: &reqwest::Client,
+    base: &str,
+    wiki: &str,
+    name: &str,
+) -> (u16, Value) {
     let body = envelope(
         "declareOntologyType",
-        json!({"caller": "user:alice", "entity": "node", "name": name}),
+        json!({"caller": "user:alice", "wikiId": wiki, "entity": "node", "name": name}),
     );
     post_json(client, base, "/ontology/types", &body).await
 }
@@ -545,6 +550,7 @@ async fn declare_type(client: &reqwest::Client, base: &str, name: &str) -> (u16,
 async fn declare_property(
     client: &reqwest::Client,
     base: &str,
+    wiki: &str,
     ty: &str,
     name: &str,
     value_type: &str,
@@ -554,6 +560,7 @@ async fn declare_property(
         "declareOntologyProperty",
         json!({
             "caller": "user:alice",
+            "wikiId": wiki,
             "entity": "node",
             "type": ty,
             "name": name,
@@ -567,12 +574,13 @@ async fn declare_property(
 
 /// A `Claim` type with `status` (string) and `count` (int) declared, both
 /// optional — the custom-type arm every `required_property` cell needs.
-async fn seed_claim_type(client: &reqwest::Client, base: &str) {
-    let (status, body) = declare_type(client, base, "Claim").await;
+async fn seed_claim_type(client: &reqwest::Client, base: &str, wiki: &str) {
+    let (status, body) = declare_type(client, base, wiki, "Claim").await;
     assert_eq!(status, 200, "declareOntologyType Claim: {body}");
-    let (status, body) = declare_property(client, base, "Claim", "status", "string", false).await;
+    let (status, body) =
+        declare_property(client, base, wiki, "Claim", "status", "string", false).await;
     assert_eq!(status, 200, "declareOntologyProperty status: {body}");
-    let (status, body) = declare_property(client, base, "Claim", "count", "int", false).await;
+    let (status, body) = declare_property(client, base, wiki, "Claim", "count", "int", false).await;
     assert_eq!(status, 200, "declareOntologyProperty count: {body}");
 }
 
@@ -787,8 +795,8 @@ fn assert_applied_false(body: &Value, cell: &str) {
 async fn sh03_node_arm_custom_type_declares() {
     let (guard, base, client) = spawn_server().await;
     let _guard = guard;
-    seed_claim_type(&client, &base).await;
     let wiki = create_wiki(&client, &base).await;
+    seed_claim_type(&client, &base, &wiki).await;
 
     let (status, body) = declare_rule(
         &client,
@@ -916,8 +924,8 @@ async fn sh03_community_is_refused_at_declare() {
 async fn sh03_fact_arm_carries_no_type() {
     let (guard, base, client) = spawn_server().await;
     let _guard = guard;
-    seed_claim_type(&client, &base).await;
     let wiki = create_wiki(&client, &base).await;
+    seed_claim_type(&client, &base, &wiki).await;
 
     let (status, body) = declare_rule(
         &client,
@@ -948,8 +956,8 @@ async fn sh03_fact_arm_carries_no_type() {
 async fn sh04_node_subject_round_trips() {
     let (guard, base, client) = spawn_server().await;
     let _guard = guard;
-    seed_claim_type(&client, &base).await;
     let wiki = create_wiki(&client, &base).await;
+    seed_claim_type(&client, &base, &wiki).await;
     let doc = create_document(&client, &base, &wiki).await;
     let (status, body) = set_graph(&client, &base, &doc, &["n1"], 0).await;
     assert_eq!(status, 200, "updateDocument: {body}");
@@ -1265,13 +1273,14 @@ async fn sh07_hard_and_soft_on_one_property_report_independently() {
     let (status, body) = set_graph(&client, &base, &doc, &["n1"], 0).await;
     assert_eq!(status, 200, "{body}");
 
-    let (status, body) = declare_type(&client, &base, "Claim").await;
+    let (status, body) = declare_type(&client, &base, &wiki, "Claim").await;
     assert_eq!(status, 200, "{body}");
     // `status` is hard-required; `summary` is optional.
-    let (status, body) = declare_property(&client, &base, "Claim", "status", "string", true).await;
+    let (status, body) =
+        declare_property(&client, &base, &wiki, "Claim", "status", "string", true).await;
     assert_eq!(status, 200, "the hard declaration lands: {body}");
     let (status, body) =
-        declare_property(&client, &base, "Claim", "summary", "string", false).await;
+        declare_property(&client, &base, &wiki, "Claim", "summary", "string", false).await;
     assert_eq!(status, 200, "{body}");
 
     // The same property also carries a soft rule — and a soft-only one.
@@ -1458,8 +1467,8 @@ async fn sh11_kind_is_closed_at_three() {
 async fn sh12_required_property_round_trips_on_a_custom_type() {
     let (guard, base, client) = spawn_server().await;
     let _guard = guard;
-    seed_claim_type(&client, &base).await;
     let wiki = create_wiki(&client, &base).await;
+    seed_claim_type(&client, &base, &wiki).await;
 
     let (status, body) = declare_rule(
         &client,
@@ -1507,8 +1516,8 @@ async fn sh12_required_property_round_trips_on_a_custom_type() {
 async fn sh12_required_property_on_an_undeclared_property_is_400() {
     let (guard, base, client) = spawn_server().await;
     let _guard = guard;
-    seed_claim_type(&client, &base).await;
     let wiki = create_wiki(&client, &base).await;
+    seed_claim_type(&client, &base, &wiki).await;
 
     let (status, body) = declare_rule(
         &client,
@@ -1546,8 +1555,8 @@ async fn sh12_required_property_on_an_undeclared_property_is_400() {
 async fn sh12_required_property_non_empty_on_a_non_string_or_list_is_400() {
     let (guard, base, client) = spawn_server().await;
     let _guard = guard;
-    seed_claim_type(&client, &base).await;
     let wiki = create_wiki(&client, &base).await;
+    seed_claim_type(&client, &base, &wiki).await;
 
     let (status, body) = declare_rule(
         &client,
@@ -1644,8 +1653,8 @@ async fn sh12_required_property_on_a_builtin_token_is_400() {
 async fn sh13_grounded_by_round_trips_on_both_arms() {
     let (guard, base, client) = spawn_server().await;
     let _guard = guard;
-    seed_claim_type(&client, &base).await;
     let wiki = create_wiki(&client, &base).await;
+    seed_claim_type(&client, &base, &wiki).await;
 
     let (status, body) =
         declare_fact_grounded_rule(&client, &base, &wiki, "fact-grounded-by-3", 3).await;
@@ -1865,8 +1874,8 @@ async fn sh15_citing_node_type_is_400_naming_the_deferral() {
 async fn sh16_reference_state_edge_kinds_are_closed() {
     let (guard, base, client) = spawn_server().await;
     let _guard = guard;
-    seed_claim_type(&client, &base).await;
     let wiki = create_wiki(&client, &base).await;
+    seed_claim_type(&client, &base, &wiki).await;
 
     let (status, body) = declare_rule(
         &client,
@@ -3073,8 +3082,8 @@ async fn sh39_non_should_severity_is_400() {
 async fn sh39_unknown_applies_to_type_is_400() {
     let (guard, base, client) = spawn_server().await;
     let _guard = guard;
-    seed_claim_type(&client, &base).await;
     let wiki = create_wiki(&client, &base).await;
+    seed_claim_type(&client, &base, &wiki).await;
 
     let (status, body) = declare_rule(
         &client,
@@ -3214,8 +3223,8 @@ async fn sh39_blank_waiver_reason_is_400() {
 async fn sh39_a_refused_declare_writes_nothing() {
     let (guard, base, client) = spawn_server().await;
     let _guard = guard;
-    seed_claim_type(&client, &base).await;
     let wiki = create_wiki(&client, &base).await;
+    seed_claim_type(&client, &base, &wiki).await;
 
     let refusals = [
         rule_args(
@@ -3264,8 +3273,8 @@ async fn sh39_a_refused_declare_writes_nothing() {
 async fn sh40_the_rule_view_field_set() {
     let (guard, base, client) = spawn_server().await;
     let _guard = guard;
-    seed_claim_type(&client, &base).await;
     let wiki = create_wiki(&client, &base).await;
+    seed_claim_type(&client, &base, &wiki).await;
 
     let (status, body) = declare_rule(
         &client,
@@ -3939,8 +3948,8 @@ async fn section_4_8_duplicate_keys_stays_zero_across_generations() {
 async fn sh44_declare_requires_an_enumerable_subject_set() {
     let (guard, base, client) = spawn_server().await;
     let _guard = guard;
-    seed_claim_type(&client, &base).await;
     let wiki = create_wiki(&client, &base).await;
+    seed_claim_type(&client, &base, &wiki).await;
 
     // Declared custom type: enumerable.
     let (status, body) = declare_rule(
@@ -4034,8 +4043,8 @@ async fn sh44_declare_requires_an_enumerable_subject_set() {
 async fn sh45_the_rule_view_carries_applies_to_resolvable() {
     let (guard, base, client) = spawn_server().await;
     let _guard = guard;
-    seed_claim_type(&client, &base).await;
     let wiki = create_wiki(&client, &base).await;
+    seed_claim_type(&client, &base, &wiki).await;
 
     let (status, body) = declare_rule(
         &client,
@@ -4107,8 +4116,8 @@ async fn sh45_the_rule_view_carries_applies_to_resolvable() {
 async fn e1_3_the_authored_form_is_what_is_stored_and_compared() {
     let (guard, base, client) = spawn_server().await;
     let _guard = guard;
-    seed_claim_type(&client, &base).await;
     let wiki = create_wiki(&client, &base).await;
+    seed_claim_type(&client, &base, &wiki).await;
     let cell = "e1_3_the_authored_form_is_what_is_stored_and_compared";
 
     // (a) `nonEmpty` omitted: the stored params has exactly ONE key — the

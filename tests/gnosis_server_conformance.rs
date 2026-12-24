@@ -344,9 +344,9 @@ fn route_bijection_has_17_rows() {
     // **`ONTOLOGY-SHOULD-HAVE` unit 1** the six record rows (35–40), **unit 2**
     // the derived view row (41), **`WIKI-COMPILATION-SETTINGS`** the three
     // settings rows (42–44), **`WIKI-EXPORT`** the per-wiki export row (45) and
-    // **`WIKI-IMPORT`** the per-wiki import row (46), so the in-force count is
-    // **46**.
-    assert_eq!(table.len(), 46, "the routing table has exactly 46 rows");
+    // **`WIKI-IMPORT`** the per-wiki import row (46) and **`ONTOLOGY-WIKI-SCOPED`**
+    // the per-wiki ontology read row (47), so the in-force count is **47**.
+    assert_eq!(table.len(), 47, "the routing table has exactly 47 rows");
 }
 
 /// §5.2 — the 17 paths are pairwise distinct (a bijection: each path maps to

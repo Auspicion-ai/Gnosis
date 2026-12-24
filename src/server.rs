@@ -175,6 +175,17 @@ pub fn request_decode_status(e: &DecodeError) -> Option<u16> {
 /// The unit adds no §11 code, no `StoreError` variant, no `/changes` kind, no
 /// `ENGINE_ENDPOINTS` row and no batch method; its route-scoped body bound
 /// (`413 payload_too_large`, D-WI-9 = A) is a transport code, not a §11 row.
+///
+/// **`ONTOLOGY-WIKI-SCOPED` (2026-12-24)** appends the **47th** row —
+/// `GET /wikis/:id/ontology` -> `wiki_ontology_read_handler`, the per-wiki
+/// ontology registry read (`docs/specs/ontology-wiki-scoped-review.md` OW-7) —
+/// so the table carries **47** rows over **40** distinct paths and the live
+/// `router()` carries **41** registrations. It is **GET-only**, so it adds
+/// **one path and no two-verb path**: the identity is `47 rows = 40 paths + 7`
+/// (`TWO_VERB_PATHS` is unmoved at `[&str; 7]`), and `AUTH 46 = rows 47 − 1`.
+/// `ENGINE_ENDPOINTS` stays **11**, the §11 code table **24**, `StoreError`
+/// **24**, the `/changes` kind set **21**, `BATCH_METHODS` **8** and
+/// `INIT_CONSTRAINTS` **7**; the record format moves **3 ⇒ 4** (OW-16).
 pub fn route_bijection() -> &'static [(&'static str, &'static str)] {
     &[
         // 11 CRUD paths (verbatim from P1a `ENGINE_ENDPOINTS`).
@@ -366,5 +377,9 @@ pub fn route_bijection() -> &'static [(&'static str, &'static str)] {
         // rows over **39** distinct paths and the live `router()` carries **40**
         // registrations.
         ("POST /wikis/:id/import", "import_wiki_handler"),
+        // **`ONTOLOGY-WIKI-SCOPED` OW-7 (row 47)** — the per-wiki ontology
+        // registry read, APPENDED after the import row so every pre-growth row
+        // keeps its position and bytes. GET-only, one distinct path, one handler.
+        ("GET /wikis/:id/ontology", "wiki_ontology_read_handler"),
     ]
 }

@@ -345,6 +345,8 @@ fn check_body(store: &RelateStore, ctx: &str, cex: &mut Vec<String>) -> bool {
             "constraints",
             "counts",
             "versions",
+            "distinct",
+            "wikis",
         ])
     {
         return flag(
@@ -1145,7 +1147,8 @@ fn p_ont_im56_name_grammar() {
         let expected_ok = validate_type_name(name).is_ok() && !is_reserved_type_name(name);
         let outcome = d_type(&store, OntologyEntity::Node, name);
         match outcome {
-            Ok(OntologyDeclareOutcome::Applied { .. }) => {
+            Ok(OntologyDeclareOutcome::Applied { .. })
+            | Ok(OntologyDeclareOutcome::Provenance { .. }) => {
                 if !expected_ok {
                     record(
                         &mut cex,
@@ -2130,8 +2133,8 @@ fn p_ont_sm18_lifecycle_cascade() {
             );
         }
         let status = store.ontology_status();
-        if key_set(&serde_json::to_value(status).expect("status json"))
-            != keyset(&["version", "valid", "counts"])
+        if key_set(&serde_json::to_value(&status).expect("status json"))
+            != keyset(&["version", "valid", "counts", "wikis"])
         {
             record(&mut cex, format!("{ctx}: the status key set moved"));
         }
@@ -2682,6 +2685,7 @@ fn p_ont_im59_leg_pre_a1_durable_reconciliation() {
     );
     {
         let store = RelateStore::open_path(&path, 4).expect("open the durable store");
+        store.create_wiki("W").expect("a wiki at fork time");
         d_type(&store, OntologyEntity::Node, "Legacy").expect("Legacy");
         d_prop(
             &store,
@@ -2743,7 +2747,8 @@ fn p_ont_im59_leg_pre_a1_durable_reconciliation() {
             );
             c.query_with_params(
                 "MATCH (m:Meta {name: 'ontology_registry'}) \
-                 SET m.constraints = $constraints, m.registry_schema_version = 1",
+                 SET m.constraints = $constraints, m.registry_schema_version = 1 \
+                 REMOVE m.layout",
                 params,
             )
             .expect("the legacy declaration is persisted");
@@ -2756,6 +2761,15 @@ fn p_ont_im59_leg_pre_a1_durable_reconciliation() {
         store.registry_schema_version(),
         REGISTRY_SCHEMA_VERSION_MIGRATED,
         "the format moved once"
+    );
+    let wiki_id = store.list_wikis().expect("wikis")[0].wiki_id.0.clone();
+    let term = gnosis::ontology::wiki_term(&wiki_id).expect("a wiki term");
+    let scoped = gnosis::ontology::wiki_constraint_name(
+        &term,
+        OntologyEntity::Node,
+        "Legacy",
+        "code",
+        OntologyConstraintKind::Unique,
     );
     let b = body(&store);
     assert_eq!(
@@ -2776,20 +2790,21 @@ fn p_ont_im59_leg_pre_a1_durable_reconciliation() {
     let record = migrations
         .iter()
         .rev()
-        .find(|m| m.kind == OntologyMigrationKind::LabelScope)
-        .expect("a labelScope record");
+        .find(|m| m.kind == OntologyMigrationKind::WikiScope)
+        .expect("a wikiScope record");
     assert_eq!(record.schema_version_from, REGISTRY_SCHEMA_VERSION_LEGACY);
     assert_eq!(record.schema_version_to, REGISTRY_SCHEMA_VERSION_MIGRATED);
-    let scope = record.label_scope.as_ref().expect("the labelScope payload");
+    let scope = record.wiki_scope.as_ref().expect("the wikiScope payload");
     assert!(
         scope
+            .labels
             .reconciled
             .iter()
             .any(|r| r.from == legacy && r.to == scoped),
         "the record names the rename: {scope:?}"
     );
     assert!(
-        scope.recreated.contains(&scoped),
+        scope.labels.recreated.contains(&scoped),
         "the record names the recreated constraint"
     );
     // A second reopen is idempotent: no second format move, no second rename.

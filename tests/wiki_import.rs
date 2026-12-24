@@ -118,9 +118,9 @@ const FORMAT_VERSION: u64 = 1;
 /// WI-1/§5.1: the route, its verb, its position (**row 46**), and the census it owes.
 const IMPORT_ROW: &str = "POST /wikis/:id/import";
 const IMPORT_ROW_INDEX: usize = 45;
-const IN_FORCE_ROWS: usize = 46;
-const DISTINCT_PATHS: usize = 39;
-const LIVE_REGISTRATIONS: usize = 40;
+const IN_FORCE_ROWS: usize = 47;
+const DISTINCT_PATHS: usize = 40;
+const LIVE_REGISTRATIONS: usize = 41;
 
 /// WI-1/§5.1: `46 rows = 39 paths + 7`; the import is POST-only and is **not** an eighth.
 const TWO_VERB_PATHS: [&str; 7] = [
@@ -748,10 +748,10 @@ impl Server {
         r.json_or_null()
     }
 
-    async fn declare_node_type(&self, name: &str) {
+    async fn declare_node_type(&self, wiki: &str, name: &str) {
         let body = envelope(
             "declareOntologyType",
-            json!({ "caller": "user:alice", "entity": "node", "name": name }),
+            json!({ "caller": "user:alice", "wikiId": wiki, "entity": "node", "name": name }),
         );
         let r = self.post("/ontology/types", &body).await;
         assert_eq!(
@@ -761,11 +761,12 @@ impl Server {
         );
     }
 
-    async fn declare_node_property(&self, type_name: &str, name: &str) {
+    async fn declare_node_property(&self, wiki: &str, type_name: &str, name: &str) {
         let body = envelope(
             "declareOntologyProperty",
             json!({
                 "caller": "user:alice",
+                "wikiId": wiki,
                 "entity": "node",
                 "type": type_name,
                 "name": name,
@@ -782,11 +783,12 @@ impl Server {
         );
     }
 
-    async fn declare_node_constraint(&self, type_name: &str, property: &str) {
+    async fn declare_node_constraint(&self, wiki: &str, type_name: &str, property: &str) {
         let body = envelope(
             "declareOntologyConstraint",
             json!({
                 "caller": "user:alice",
+                "wikiId": wiki,
                 "entity": "node",
                 "type": type_name,
                 "property": property,
@@ -821,10 +823,10 @@ impl Server {
         );
     }
 
-    async fn instance_page(&self, type_name: &str) -> Value {
+    async fn instance_page(&self, wiki: &str, type_name: &str) -> Value {
         let r = self
             .get(&format!(
-                "/ontology/instances?type={type_name}&page=1&pageSize=50"
+                "/ontology/instances?wikiId={wiki}&type={type_name}&page=1&pageSize=50"
             ))
             .await;
         assert_eq!(
@@ -1524,7 +1526,7 @@ async fn wi1_route_row_46_is_appended_after_the_export_and_is_post_only() {
     );
     assert_eq!(
         IN_FORCE_ROWS - 1,
-        45,
+        46,
         "§5.1: non-exempt AUTH rows are `rows − 1` (only `GET /engine/status` is exempt)"
     );
 
@@ -1556,6 +1558,7 @@ async fn wi1_route_row_46_is_appended_after_the_export_and_is_post_only() {
 #[tokio::test]
 async fn wi1_the_path_is_authoritative_and_both_wiki_ids_must_agree() {
     let src = Server::spawn().await;
+    let _burn = src.create_wiki("burn").await;
     let wiki = src.create_wiki("Field notes").await;
     let doc = src.create_document(&wiki, "One").await;
     src.set_graph(&doc, graph(&doc, &["n1"]), 0).await;
@@ -1615,6 +1618,7 @@ async fn wi1_the_path_is_authoritative_and_both_wiki_ids_must_agree() {
 #[tokio::test]
 async fn wi1_the_success_body_is_the_f2_envelope_with_the_report_members() {
     let src = Server::spawn().await;
+    let _burn = src.create_wiki("burn").await;
     let wiki = src.create_wiki("Field notes").await;
     let doc = src.create_document(&wiki, "Doc one").await;
     src.set_graph(&doc, graph(&doc, &["n1"]), 0).await;
@@ -3003,15 +3007,16 @@ async fn wi8_a_wrong_wiki_citation_is_refused_naming_both_wikis() {
 async fn wi9_no_annotation_instance_rows_travel_and_a_custom_constraint_is_vacuous() {
     // The source wiki is typed: a node type, a property, a constraint, and one instance.
     let src = Server::spawn().await;
-    src.declare_node_type("Claim").await;
-    src.declare_node_property("Claim", "email").await;
-    src.declare_node_constraint("Claim", "email").await;
+    let _burn = src.create_wiki("burn").await;
     let wiki = src.create_wiki("Field notes").await;
+    src.declare_node_type(&wiki, "Claim").await;
+    src.declare_node_property(&wiki, "Claim", "email").await;
+    src.declare_node_constraint(&wiki, "Claim", "email").await;
     let doc = src.create_document(&wiki, "Typed").await;
     src.set_graph(&doc, graph(&doc, &["n1"]), 0).await;
     src.assign_instance("Claim", &doc, "n1").await;
     assert_eq!(
-        src.instance_page("Claim").await["total"],
+        src.instance_page(&wiki, "Claim").await["total"],
         json!(1),
         "invariant of the fixture: the source wiki carries one annotation instance"
     );
@@ -3025,9 +3030,11 @@ async fn wi9_no_annotation_instance_rows_travel_and_a_custom_constraint_is_vacuo
     // The target store declares the SAME type (the shell's re-apply obligation, §10.2 step 8),
     // so the query this cell runs is meaningful rather than a 404 or an empty registry.
     let dst = Server::spawn().await;
-    dst.declare_node_type("Claim").await;
-    dst.declare_node_property("Claim", "email").await;
-    dst.declare_node_constraint("Claim", "email").await;
+    let dst_wiki = dst.create_wiki("target").await;
+    dst.declare_node_type(&dst_wiki, "Claim").await;
+    dst.declare_node_property(&dst_wiki, "Claim", "email").await;
+    dst.declare_node_constraint(&dst_wiki, "Claim", "email")
+        .await;
     let before = dst.ontology().await;
     assert_eq!(
         before["counts"]["nodeTypes"],
@@ -3041,7 +3048,7 @@ async fn wi9_no_annotation_instance_rows_travel_and_a_custom_constraint_is_vacuo
     );
 
     // 1. No ontology instance row exists for the restored wiki's nodes.
-    let page = dst.instance_page("Claim").await;
+    let page = dst.instance_page(&dst_wiki, "Claim").await;
     assert_eq!(
         page["total"],
         json!(0),

@@ -67,7 +67,7 @@ use gnosis::wire::graph::{
 };
 use gnosis::wire::ontology::{
     decode_ontology_request, encode_ontology_applied, encode_ontology_error, encode_ontology_noop,
-    ontology_result_value, OntologyMethod, OntologyRequestArgs,
+    encode_ontology_provenance, ontology_result_value, OntologyMethod, OntologyRequestArgs,
 };
 use gnosis::wire::settings::{
     closed_args_violation, decode_settings_request, encode_settings_applied, encode_settings_error,
@@ -130,6 +130,20 @@ async fn ontology_read_handler(State(store): State<AppState>) -> Response {
     (StatusCode::OK, Json(store.ontology_registry())).into_response()
 }
 
+/// **`ONTOLOGY-WIKI-SCOPED` OW-7** — `GET /wikis/:id/ontology`: the wiki's own
+/// registry body. Plain JSON (`application/json` exactly), no body, no envelope,
+/// no cursor; the path `:id` is authoritative. An unknown wiki is the landed
+/// `404 wiki_not_found`.
+async fn wiki_ontology_read_handler(
+    State(store): State<AppState>,
+    Path(wiki): Path<String>,
+) -> Response {
+    match store.wiki_ontology(&wiki) {
+        Ok(body) => (StatusCode::OK, Json(body)).into_response(),
+        Err(e) => transport_error_response(&e),
+    }
+}
+
 /// Map an ontology `StoreError` through the landed §11 table, in the family's
 /// `{method, error: {code, message}}` envelope.
 fn ontology_error_response(method: OntologyMethod, e: &StoreError) -> Response {
@@ -158,6 +172,27 @@ fn ontology_error_response(method: OntologyMethod, e: &StoreError) -> Response {
 /// transaction's own write bookmark, **not** a feed cursor. The ontology is
 /// global (Q2), so the change feed never carries a declaration; a consumer polls
 /// `GET /ontology`, exactly as it polls the status route.
+/// **OW-8** — extract the required `wikiId` declaration argument. An absent,
+/// non-string or empty value is the family's `validation_error` naming `wikiId`
+/// (not a transport `invalid_envelope`); the envelope itself decoded.
+fn ontology_wiki_arg(raw: Option<serde_json::Value>) -> Option<String> {
+    match raw {
+        Some(serde_json::Value::String(wiki)) if !wiki.is_empty() => Some(wiki),
+        _ => None,
+    }
+}
+
+/// The refusal when [`ontology_wiki_arg`] found no usable `wikiId`.
+fn missing_wiki_arg(method: OntologyMethod) -> Response {
+    ontology_error_response(
+        method,
+        &StoreError::ValidationError(
+            "the \"wikiId\" declaration argument is required and must be a non-empty string"
+                .to_string(),
+        ),
+    )
+}
+
 async fn declare_ontology_type_handler(State(store): State<AppState>, body: String) -> Response {
     let env = match Envelope::from_json(&body) {
         Ok(env) => env,
@@ -167,8 +202,12 @@ async fn declare_ontology_type_handler(State(store): State<AppState>, body: Stri
         Ok(x) => x,
         Err(e) => return decode_error_response(&e),
     };
-    let (entity, name) = match args {
-        OntologyRequestArgs::DeclareOntologyType { entity, name } => (entity, name),
+    let (entity, wiki_id, name) = match args {
+        OntologyRequestArgs::DeclareOntologyType {
+            entity,
+            wiki_id,
+            name,
+        } => (entity, wiki_id, name),
         _ => {
             return ontology_error_response(
                 method,
@@ -187,12 +226,23 @@ async fn declare_ontology_type_handler(State(store): State<AppState>, body: Stri
             )
         }
     };
-    match store.declare_ontology_type(entity, &name) {
+    let Some(wiki) = ontology_wiki_arg(wiki_id) else {
+        return missing_wiki_arg(method);
+    };
+    match store.declare_ontology_type_in(&wiki, entity, &name) {
         Ok(gnosis::relate::OntologyDeclareOutcome::Applied { declaration, token }) => {
             let result = ontology_result_value(&declaration);
             (
                 StatusCode::OK,
                 Json(encode_ontology_applied(method, result, token)),
+            )
+                .into_response()
+        }
+        Ok(gnosis::relate::OntologyDeclareOutcome::Provenance { declaration, token }) => {
+            let result = ontology_result_value(&declaration);
+            (
+                StatusCode::OK,
+                Json(encode_ontology_provenance(method, result, token)),
             )
                 .into_response()
         }
@@ -224,15 +274,18 @@ async fn declare_ontology_property_handler(
         Ok(x) => x,
         Err(e) => return decode_error_response(&e),
     };
-    let (entity, type_name, name, value_type, required, default) = match args {
+    let (entity, wiki_id, type_name, name, value_type, required, default) = match args {
         OntologyRequestArgs::DeclareOntologyProperty {
             entity,
+            wiki_id,
             type_name,
             name,
             value_type,
             required,
             default,
-        } => (entity, type_name, name, value_type, required, default),
+        } => (
+            entity, wiki_id, type_name, name, value_type, required, default,
+        ),
         _ => {
             return ontology_error_response(
                 method,
@@ -260,13 +313,25 @@ async fn declare_ontology_property_handler(
             )
         }
     };
-    match store.declare_ontology_property(entity, &type_name, &name, value_type, required, default)
-    {
+    let Some(wiki) = ontology_wiki_arg(wiki_id) else {
+        return missing_wiki_arg(method);
+    };
+    match store.declare_ontology_property_in(
+        &wiki, entity, &type_name, &name, value_type, required, default,
+    ) {
         Ok(gnosis::relate::OntologyPropertyDeclareOutcome::Applied { declaration, token }) => {
             let result = ontology_result_value(&declaration);
             (
                 StatusCode::OK,
                 Json(encode_ontology_applied(method, result, token)),
+            )
+                .into_response()
+        }
+        Ok(gnosis::relate::OntologyPropertyDeclareOutcome::Provenance { declaration, token }) => {
+            let result = ontology_result_value(&declaration);
+            (
+                StatusCode::OK,
+                Json(encode_ontology_provenance(method, result, token)),
             )
                 .into_response()
         }
@@ -301,13 +366,14 @@ async fn declare_ontology_constraint_handler(
         Ok(x) => x,
         Err(e) => return decode_error_response(&e),
     };
-    let (entity, type_name, property, kind) = match args {
+    let (entity, wiki_id, type_name, property, kind) = match args {
         OntologyRequestArgs::DeclareOntologyConstraint {
             entity,
+            wiki_id,
             type_name,
             property,
             kind,
-        } => (entity, type_name, property, kind),
+        } => (entity, wiki_id, type_name, property, kind),
         _ => {
             return ontology_error_response(
                 method,
@@ -337,12 +403,23 @@ async fn declare_ontology_constraint_handler(
             )
         }
     };
-    match store.declare_ontology_constraint(entity, &type_name, &property, kind) {
+    let Some(wiki) = ontology_wiki_arg(wiki_id) else {
+        return missing_wiki_arg(method);
+    };
+    match store.declare_ontology_constraint_in(&wiki, entity, &type_name, &property, kind) {
         Ok(gnosis::relate::OntologyConstraintDeclareOutcome::Applied { declaration, token }) => {
             let result = ontology_result_value(&declaration);
             (
                 StatusCode::OK,
                 Json(encode_ontology_applied(method, result, token)),
+            )
+                .into_response()
+        }
+        Ok(gnosis::relate::OntologyConstraintDeclareOutcome::Provenance { declaration, token }) => {
+            let result = ontology_result_value(&declaration);
+            (
+                StatusCode::OK,
+                Json(encode_ontology_provenance(method, result, token)),
             )
                 .into_response()
         }
@@ -434,7 +511,7 @@ async fn assign_ontology_instance_handler(State(store): State<AppState>, body: S
             }
         },
     };
-    match store.assign_ontology_instance(entity, &type_name, &identity, &properties) {
+    match store.assign_ontology_instance_scoped(entity, &type_name, &identity, &properties) {
         Ok(outcome) => {
             let result = outcome.instance.to_wire();
             (
@@ -456,6 +533,14 @@ async fn list_ontology_instances_handler(
     State(store): State<AppState>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
+    let wiki = match params.get("wikiId") {
+        Some(wiki) if !wiki.is_empty() => wiki.clone(),
+        _ => {
+            return transport_error_response(&StoreError::ValidationError(
+                "the \"wikiId\" query parameter is required".to_string(),
+            ))
+        }
+    };
     let type_name = match params.get("type") {
         Some(type_name) if !type_name.is_empty() => type_name.clone(),
         _ => {
@@ -475,7 +560,14 @@ async fn list_ontology_instances_handler(
     }
     let document_id = params.get("documentId").map(String::as_str);
     let node_id = params.get("nodeId").map(String::as_str);
-    match store.list_ontology_instances(&type_name, page, page_size, document_id, node_id) {
+    match store.list_ontology_instances_scoped(
+        &wiki,
+        &type_name,
+        page,
+        page_size,
+        document_id,
+        node_id,
+    ) {
         Ok((items, total)) => {
             let body = gnosis::ontology::OntologyInstancePage {
                 items: items.iter().map(|item| item.to_wire()).collect(),
@@ -2631,6 +2723,13 @@ fn router(store: Arc<Store>) -> Router {
         // region), so the one-wrapper transport check — which reads every
         // registration line's text — sees no per-route wrapper here.
         .route("/wikis/:id/import", import_method_router())
+        // `ONTOLOGY-WIKI-SCOPED` (OW-7; row **47**) — the per-wiki ontology
+        // registry read, APPENDED after the import's row so every pre-growth
+        // registration keeps its position and bytes. GET-only, its own distinct
+        // handler; one more registration makes the live count **41** for **47**
+        // rows and **40** distinct paths. It is **not** an eighth two-verb path
+        // (`TWO_VERB_PATHS` stays `[&str; 7]`). Plain JSON, no envelope, no body.
+        .route("/wikis/:id/ontology", get(wiki_ontology_read_handler))
         .with_state(store)
 }
 

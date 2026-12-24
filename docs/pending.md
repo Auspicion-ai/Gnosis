@@ -170,7 +170,7 @@ the `P-1` correction, and the §14.15 appendix.
 > annotation item kinds.
 
 
-## `ONTOLOGY-WIKI-SCOPED` — **APPROVED AT GATE 1 (SIX `C` ITEMS DECIDED 2026-12-23) — IMPLEMENTATION PENDING AUTHORISATION**
+## `ONTOLOGY-WIKI-SCOPED` — **APPROVED AT GATE 1 (SIX `C` ITEMS DECIDED 2026-12-23) — STAGE 1 LANDED 2026-12-24; STAGES 2/3 PENDING**
 
 **What this row is.** The ruling of **2026-12-23** — *"Ontologies should be wiki-specific
 anyway"* — together with its **gate-1 contract, approved the same day**, recorded in
@@ -363,6 +363,21 @@ kind it does not recognise, which is what makes the speculative additions additi
 AUTHORISATION.** No implementation is authorised by the approval: the **export unit needs
 its own go-ahead**, and **import is the next unit for this feature** after it. **Revisit
 trigger:** the export unit's go-ahead; then import's own gate-1 review.
+
+**LANDED — stage 1 (2026-12-24).** The registry split, the store-level record,
+the fork, the two reads, the required declaration and instance-read `wikiId`, the
+identity-column move and the per-wiki `should` resolution are implemented.
+`tests/ontology_wiki_scope.rs` is **17 passed / 0 failed / 3 ignored** (the three
+ignored cells need a served pre-fork producer and are unchanged);
+`engine-wire-contract.md` **§14.16** is the consumer appendix. Census in force:
+rows **47**, distinct paths **40**, live `router()` **41**, non-exempt AUTH **46**,
+executed **291**, caps `[101, 40, 31, 37, 96, 40, 55]` summing **400**, the
+request-encoding partition **16 terms = 46**; `registrySchemaVersion` **4**, the
+readable range **1..=4**, the migration kind set **4**, `ANNOTATION_IDENTITY_COLUMNS`
+**11**, `INIT_CONSTRAINTS` **7**. **Stage 2** (the export's ontology block + the
+`instance` item kind + the two-token pin) and **stage 3** (the import's restore of
+both) remain **pending**; §14.14/§14.15 carry the dated "reopened, stage 2/3"
+notes.
 
 ## BATCHED WRITES — C1–C6 LANDED AND MERGED (2026-12-19)
 

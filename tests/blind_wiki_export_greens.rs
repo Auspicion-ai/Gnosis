@@ -72,13 +72,13 @@ const LIMIT_MAX: u64 = 100;
 
 /// §5.1 (REVISION 4 — the ordering decision): this route is **row 45**, one new path, so
 /// `45 rows = 38 paths + 7` two-verb paths.
-const ROW_COUNT: usize = 46;
-const DISTINCT_PATHS: usize = 39;
+const ROW_COUNT: usize = 47;
+const DISTINCT_PATHS: usize = 40;
 const EXPORT_ROW: &str = "GET /wikis/:id/export";
 const EXPORT_PATH: &str = "/wikis/:id/export";
 
 /// §5.1: `registrySchemaVersion` stays **3** (the export only reads a summary).
-const REGISTRY_SCHEMA_VERSION: i64 = 3;
+const REGISTRY_SCHEMA_VERSION: i64 = 4;
 
 // ---------------------------------------------------------------------------------------------
 // Small JSON fixtures
@@ -409,10 +409,10 @@ impl Server {
 
     /// An ontology declaration — the store-scoped write that must **not** move the watermark
     /// (WX-3's N-1 narrowing).
-    async fn declare_node_type(&self, name: &str) -> Resp {
+    async fn declare_node_type(&self, wiki: &str, name: &str) -> Resp {
         let body = envelope(
             "declareOntologyType",
-            json!({ "caller": "user:alice", "entity": "node", "name": name }),
+            json!({ "caller": "user:alice", "wikiId": wiki, "entity": "node", "name": name }),
         );
         self.post("/ontology/types", &body).await
     }
@@ -945,7 +945,7 @@ async fn wx5_the_head_carries_the_pinned_member_set() {
     assert_eq!(
         ontology["registry_schema_version"],
         json!(REGISTRY_SCHEMA_VERSION),
-        "WX-5(v)/§5.1: `registry_schema_version` is the store's registry format (3): {page}"
+        "WX-5(v)/§5.1: `registry_schema_version` is the store's registry format (4): {page}"
     );
     for field in [
         "node_types",
@@ -1070,7 +1070,7 @@ async fn wx3_an_ontology_declaration_changes_the_ontology_block_while_the_waterm
         .as_u64()
         .unwrap_or_else(|| panic!("WX-5(v): `ontology.counts.node_types`: {before}"));
 
-    let r = s.declare_node_type("Widget").await;
+    let r = s.declare_node_type(&w.wiki, "Widget").await;
     assert_eq!(
         r.status, 200,
         "fixture declareOntologyType refused: {}",

@@ -2896,6 +2896,18 @@ variants **24**, the closed `/changes` `kind` set **21**, `BATCH_METHODS` **8**,
 `INIT_CONSTRAINTS` **7** and `registrySchemaVersion` **3** — no CRUD method, no
 new code and no record-format change.
 
+**Forward note — `INV-EX-9` / `WX-11(b),(d)` are REOPENED, stage 2/3
+(`ONTOLOGY-WIKI-SCOPED`, 2026-12-24).** `docs/specs/ontology-wiki-scoped-review.md`
+§5.7 reopens `INV-EX-9` and `WX-11(b)/(d)` **on the store-global assumption in
+terms**: once the per-wiki registry and the required instance accessor land
+(stage 1, this unit), the export's ontology block becomes **this wiki's** own
+definitions with `definitions`/`forked`/`valid`/`errors`, the `instance` item kind
+travels, and the page's pin becomes the pair **`(watermark, ontology_version)`**.
+None of that is in force here: this appendix's `ontology` clause (clause 5/6's
+store-scoped summary, instances out, the single-token pin) stands **until stage 2
+lands and its dated supersession is recorded in `wiki-export-review.md` §8**. A
+consumer must not read this note as a shipped change to the block.
+
 **Errata (E1b, 2026-12-23) — the class choice.** This appendix first landed the
 export **joined** into `CLASS_SHOULD_READ` (`4 ⇒ 5`); the review's M-4 corrected
 it and the in-force reading is **`CLASS_EXPORT_READ = 1`** with
@@ -3024,6 +3036,17 @@ POST /wikis/:id/import                                        (row 46, POST-only
 | **12** | **THE ROWS, THE FEED, AND WHAT A CURSOR IS** | The import writes **one row per record, reusing the landed kinds — no new `kind`, the closed set stays 21**: **one `create_wiki`**, **one `create_document` per document**, **one `create_fact` per fact**, in the import's own write order (documents, then facts), each with its own **contiguously reserved `seq`** and the same row shape the equivalent single write produces. **`rows = 1 + documents + facts`** and the response's **`cursor` is the last row's `seq`**. **What the feed does:** `GET /changes` **replays the retained window from the retention floor** and then tails; a presented `since` **below** the floor is `400 resync_required`, and **any other value is replaced by the floor** — there is **no delta selector**. A consumer detects the import by **comparing its filed cursor with the head** and then **de-duplicating** the replay; the response's `cursor` is what it files. | review WI-14, M-2, H-6 |
 | **13** | **AUTHORIZATION, ATTRIBUTION, AND WHAT THE ENGINE DOES NOT DECIDE** | The route requires the boot's **Bearer token** like every non-exempt row; a token-less request is the closed **`401`**, not a policy decision. `payload.caller` and `payload.authorship` (`{source, authority}`) are **required**, and a missing or malformed one is **`400 invalid_envelope`** — an import is not the one write that can be issued anonymously. The engine records **what the artifact said** and nothing about **who imported it**: a document's `author` and a fact's `authorship` are the artifact's values (written verbatim), the `:Change` rows carry no caller field, and the import's own `caller`/`authorship` are shape-checked and **echoed in `payload.by` but written to no row**. *"Who imported this wiki, and when"* is therefore a **shell-side audit obligation**; nothing may read the restored `author`/`authorship` as the importer's. | review WI-15, INV-WI-8, §14.5, §14.8 clause 1 |
 
+**Forward note — `WI-9` and §10.1's projection are REOPENED, stage 2/3
+(`ONTOLOGY-WIKI-SCOPED`, 2026-12-24).** `docs/specs/ontology-wiki-scoped-review.md`
+§5.7 reopens `WI-9`'s "writes nothing to the registry" and import §10.1's
+projection **on the store-global assumption in terms**. Stage 1 (the registry
+split, the fork and the routes — **this unit**) does **not** change this route:
+the import still writes no ontology. Stage 3 will restore the wiki's declarations
+and its `instance` items as a **projection** (canonical declarations/names/labels/
+instance rows reproduce; the enforced schema may differ where a constraint was
+inert), and its dated supersession lands in `wiki-import-review.md` §3/§10 with
+that stage. A consumer must not read this note as a shipped import change.
+
 **Count and census (as moved by this unit, at the export unit's base):**
 `route_bijection()` 45 → **46** (one row appended after row 45); live `router()`
 39 → **40** (one `.route(`); distinct paths 38 → **39**; non-exempt AUTH rows
@@ -3081,6 +3104,101 @@ annotation restore; no rules/waivers/settings restore; no embedding provider cal
 no repair of a malformed artifact (the remedy is a better artifact); and no
 stored importer identity. **Restore is not a replacement for the durable
 checkpoint**, which remains the only restore that brings back history.
+
+---
+
+### 14.16 Appendix — the **per-wiki ontology registry, the fork and the two reads** (`ONTOLOGY-WIKI-SCOPED`, `GET /wikis/:id/ontology`, row 47) (2026-12-24)
+
+**Authority.** `docs/specs/ontology-wiki-scoped-review.md` as **REVISION 3**
+(approved at gate 1, the six `C` items ruled 2026-12-23) — §3 (clauses
+**OW-1…OW-17**), §4 (the two records), §5 (the fork, its state table and the
+reopened set), §6 (the wire surface), §7 (the census) and §8 (invariants
+**INV-OW-1…INV-OW-9**). This appendix is **stage 1** of the ruling's C-5 order:
+the registry split, the store-level record, the fork, the routes and the
+identity-column move. **Stage 2** (the export's ontology block and `instance`
+item kind) and **stage 3** (the import's restore) are **not** in this unit; §14.14
+and §14.15 carry the dated "reopened, stage 2/3" notes above. **Additive only:**
+one route row (**47**), **no §11 code**, **no `StoreError` variant**, **no
+`/changes` `kind`**, **no `ENGINE_ENDPOINTS` row**, **no batch method** and no
+clause of §14.1–§14.15 moves. The record format moves **3 ⇒ 4** (the one pinned
+*value* that moves) and the annotation identity-column table **10 ⇒ 11**.
+
+**The wire shape, stated once.**
+
+```
+GET /wikis/:id/ontology                                         (row 47, GET-only)
+
+→ 200 application/json   { wikiId, wikiTerm, version, registrySchemaVersion: 4,
+                           valid, errors, builtins{nodeKinds,edgeKinds,constraints},
+                           nodeTypes, relationshipTypes, properties, constraints,
+                           counts, versions }
+→ 404 top-level { code: "wiki_not_found", message }
+→ 401 top-level { code: "unauthenticated", message }               (transport)
+
+GET /ontology                       — path, method, handler and key set UNCHANGED;
+                                     the same body plus `distinct` and `wikis[]`.
+
+GET /ontology/instances?wikiId=<id>&type=Person&page=1&pageSize=50[&documentId=…&nodeId=…]
+→ 400 top-level { code: "validation_error", message }             (absent/empty wikiId,
+                                                                   naming `wikiId`)
+
+POST /ontology/{types|properties|constraints}                     — paths/methods UNCHANGED
+  args … "wikiId": "<id>" …                                       (REQUIRED; absent, non-string
+                                                                   or empty ⇒ 400 validation_error
+                                                                   naming `wikiId` at payload.error;
+                                                                   unknown wiki ⇒ 404 wiki_not_found)
+```
+
+| # | clause | what the shell may rely on | cites |
+| --- | --- | --- | --- |
+| **1** | **THE PER-WIKI REGISTRY** | there is **exactly one** registry per wiki, the `:Meta` pair `(name:'ontology_registry_wiki', wiki_id)`; it carries `version`, `types`, `properties`, `constraints` and `versions` and **no** format and **no** migration log. It is created lazily by the first declaration into that wiki and by the fork for every wiki that exists at fork time. A wiki with no record reads an **empty registry at the store's format** — absence is not an error and not a `404`. An unknown `wikiId` is the landed **`404 wiki_not_found`**; a reserved name is refused in **every** wiki (the reservation is store-global). | OW-1, INV-OW-1, INV-OW-4 |
+| **2** | **THE STORE-LEVEL RECORD AND THE STATE TABLE** | the unchanged literal `:Meta{name:'ontology_registry'}` keeps **only** `layout:'per-wiki'`, `registry_schema_version:4` and `migrations` (one ordered log); it holds no declaration fields and no `version`. `init_schema` writes that record on a fresh store, so a store this build creates is **fresh — valid and not a fork candidate**. The open classifies the record **before anything else** against the nine-row §5.4 table: **fresh** (4, `layout`, no declarations, no per-wiki records) and **forked** (4, `layout`, no store-level declarations, per-wiki records present) are **valid**; **pre-fork** (format 1/2/3, no `layout`, no per-wiki records) **forks**; a **format-4 store with no `layout`**, an **unknown layout**, a **format that lags the layout**, and a **half-forked** store (store-level declarations beside per-wiki records) are **corruption — the open refuses**. Two live wikis normalising to one term refuse the open. | OW-2, §4.1, §5.4, INV-OW-5 |
+| **3** | **THE FORK (FORMAT 1/2/3 ⇒ 4)** | on a durable open, at the landed label-scope migration's call site and **before** the boot validator, **one relate transaction** forks the store: **copy every declaration to every existing wiki** (the `:Wiki` rows union the `:Doc` wikis), flag each copy `forked:true`/`forkedAt`, **rewrite every `contentHash`** (declarations **and** `versions` log entries) to the wiki-bearing preimage, **re-label every annotation** by its document's wiki (`Ont_<entity>_<w>_<type>`, `wiki_id` set) and **drop/recreate every compiled constraint** (`ont_<entity>_<w>_<type>_<prop>_<kind>`). It writes **exactly one** `wikiScope` migration record (never a `labelScope`), sets `registry_schema_version:4` and `layout:'per-wiki'`, and records **`tookMs`** (a compile-time ceiling, `FORK_WALL_CLOCK_CEILING`, not a configuration key). It is **a field rewrite, never a re-declaration**: no `add` entry, no version bump, no log growth. It is **idempotent** (a forked store is a no-op) and **fail-closed** (a contradiction refuses the open). | OW-16, §5.1, §5.2, §5.6, INV-OW-2, C-3 |
+| **4** | **IDENTITY CARRIES THE WIKI** | a type is keyed by `(wiki, entity, name)`, a property by `(wiki, entity, type, name)` and a constraint by `(wiki, entity, type, property, kind)`; every content-hash preimage gains the wiki term first. The compiled name is `ont_<entity>_<w>_<type>_<property>_<kind>` and the label `Ont_<entity>_<w>_<type>`, where `<w>` is the **normalised** term (`wiki-1 ⇒ wiki_1`; a collision is `400` naming both wikis; an empty term is refused). The annotation row carries `wiki_id`, and **`ANNOTATION_IDENTITY_COLUMNS` is `[&str; 11]`** (`wiki_id` is the eleventh) with **both** sweeps — the §6.4 boot validator and the rename's stored-column check — reading that one table. The reserved sets and grammars stay **store-wide**. | OW-3, OW-4, OW-5, OW-6, INV-OW-3, B-2 |
+| **5** | **THE TWO READS** | `GET /wikis/:id/ontology` is **row 47**, GET-only, its own handler, plain JSON (`application/json` exactly, no envelope, no cursor), `:id` authoritative; it serves **that wiki's** body with `wikiTerm`. `GET /ontology` keeps its path, method, handler and every landed key; its `counts` now counts **declaration copies** (N × M after copy-all) and a new **`distinct`** object carries the **by-key** count; a new **`wikis[]`** array carries `{wikiId, version, valid, term, counts}` per real wiki, ordered `wikiId` ascending. The format appears once per body and is the same number everywhere. A stray `?wikiId=` on `GET /ontology` is **ignored** and does **not** filter. | OW-7, OW-13, §6.1/§6.2, M-4/C-6 |
+| **6** | **THE INSTANCE READ REQUIRES `wikiId`; THE WRITE DERIVES IT** | `POST /ontology/instances` takes **no** `wikiId`: the wiki is the document's (a node) or the source document's (an edge), so a cross-wiki node annotation is not expressible. `GET /ontology/instances` **requires** `wikiId` alongside the landed `type`: absent or empty is a **top-level `400 validation_error` naming `wikiId`** on every store (single-wiki included); an unknown wiki is `404`. It returns only that wiki's rows. The write into a `valid:false` wiki refuses `503`, and a sibling's invalidity no longer refuses this wiki's writes. | OW-6, OW-9, C-2, H-4, INV-OW-7 |
+| **7** | **A `should` RULE RESOLVES AGAINST ITS OWN WIKI** | at declare time `appliesTo.type` must be declared **in the rule's own wiki** (or be a built-in token; `Community` stays refused), so a rule naming a type only a sibling declared is `400`; the incomplete view's `typeResolvable` is computed against the rule's own wiki. The evaluation, the score, the order and the waivers are untouched. | OW-10, INV-OW-1 |
+| **8** | **THE TWO NO-OP ARMS, AND WHAT A TOKEN MEANS** | the **pure** no-op (same key, same content, nothing to clear) keeps the landed token-less, version-free read envelope, with **`applied:false`** (the dated errata in the review's OW-8). The **provenance write** — a declare that would otherwise be that no-op but finds `forked:true` — **commits**, clears the flag, and returns the **mutating** envelope with a `commitToken`, **`applied:true`** and **`derived:{unchanged:true}`**, with **no** version bump, hash change or log entry. The two arms are distinguished by the **token's presence**. | OW-8, OW-16/N-1, C-1 |
+
+**Count and census (as moved by this unit, at the post-import base):**
+`route_bijection()` 46 → **47** (one row appended after row 46); live `router()`
+40 → **41** (one `.route(`); distinct paths 39 → **40**; non-exempt AUTH rows
+45 → **46** (`/engine/status` stays the one exemption); `P-IM-44` 99 → **101**
+(cap 99 → **101**), `P-IM-48` 94 → **96** (cap 94 → **96**),
+`AUTH_EXECUTED_TOTAL` 287 → **291**, and `Σ caps` held at **400** by the named
+offset `P-IM-47` 41 → **37** (`101 + 40 + 31 + 37 + 96 + 40 + 55 = 400`). The
+request-encoding partition gains its own term — the plain-JSON per-wiki read —
+so it is **sixteen** terms summing **46**:
+`11 + 4 + 1 + 2 + 2 + 1 + 2 + 4 + 2 + 3 + 1 + 4 + 6 + 1 + 1 + 1 = 46`, where the
+final `+ 1` is **`CLASS_WIKI_ONTOLOGY_READ`**. `TWO_VERB_PATHS` stays `[&str; 7]`.
+**Moved:** `registrySchemaVersion` 3 → **4**, the readable range `1..=3` →
+**1..=4**, the migration `kind` set 3 → **4** (`wikiScope`), and
+`ANNOTATION_IDENTITY_COLUMNS` 10 → **11**. **Unmoved:** `ENGINE_ENDPOINTS`
+**11**, the §11 code table **24**, `StoreError` variants **24**, the closed
+`/changes` `kind` set **21**, `BATCH_METHODS` **8**, `INIT_CONSTRAINTS` **7**
+(`C-4` ruled the eighth out), `MAX_VERSION_ENTRIES` **256**, the 4/9 kinds and
+the field set.
+
+**Recorded residuals (not contract, recorded so they are not rediscovered).**
+(a) **The fork copies N × M declarations**; there is **no declaration cap**
+anywhere (only the 256-entry log bound), so the cost is carried by the bench
+obligation, not assumed away. (b) **The disclosure is real**: copy-all gives
+every wiki a flagged copy of vocabulary another wiki authored, which a stage-2
+export can carry off the installation; the `forked` flag and the `definitions`
+marker are the instrument, and `C-1` priced it. (c) **A pre-4 binary cannot read a
+forked store** (the closed migration-kind enum, parsed with `?`); the operational
+rule is "do not run a pre-4 binary against a format-4 store". (d) **Rollback is
+operational** — copy the store directory before the first open under a format-4
+build — because the relate transaction, not a snapshot, is the in-process
+rollback. (e) **The pure no-op's `applied:false`** is the dated errata above, not
+a second envelope.
+
+**Unit boundary, stated so nothing is pre-wired.** There is no export ontology
+block, no `instance` item kind and no two-token export pin (stage 2); no import
+restore of declarations or annotations (stage 3); no `unfork`; no cross-wiki
+type inheritance, aliasing or shared layer; no engine interpretation of a
+consumer `schemaId`; and no change to `provident-graph/1` or the durable store's
+on-disk format.
 
 ---
 

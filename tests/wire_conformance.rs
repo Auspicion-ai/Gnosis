@@ -1212,7 +1212,7 @@ fn v8_health_reports_exact() {
         .expect("HealthReport is Serialize");
     assert_eq!(
         ready_json,
-        r#"{"schemaVersion":1,"idFormat":"opaque-string-v1","state":"Ready","version":"…","subsystems":{"store":true,"graph":true,"lexical":true,"vector":true,"embedding":true,"reranker":false},"lastError":null,"durability":"durable","ontology":{"version":0,"valid":true,"counts":{"nodeTypes":0,"relationshipTypes":0,"properties":0,"constraints":0}}}"#,
+        r#"{"schemaVersion":1,"idFormat":"opaque-string-v1","state":"Ready","version":"…","subsystems":{"store":true,"graph":true,"lexical":true,"vector":true,"embedding":true,"reranker":false},"lastError":null,"durability":"durable","ontology":{"version":0,"valid":true,"counts":{"nodeTypes":0,"relationshipTypes":0,"properties":0,"constraints":0},"wikis":[]}}"#,
         "V-8.1 ready report (U5 mask: a Reachable boot over a snapshot with an index ⇒ \
          vector true, reranker false; D-D1 §2.11: durability is the one added key)"
     );
@@ -1228,7 +1228,7 @@ fn v8_health_reports_exact() {
         .expect("HealthReport is Serialize");
     assert_eq!(
         degraded_json,
-        r#"{"schemaVersion":1,"idFormat":"opaque-string-v1","state":"Degraded","version":"…","subsystems":{"store":true,"graph":true,"lexical":true,"vector":false,"embedding":false,"reranker":false},"lastError":"the configured embedding provider is unreachable","durability":"in-memory","ontology":{"version":0,"valid":true,"counts":{"nodeTypes":0,"relationshipTypes":0,"properties":0,"constraints":0}}}"#,
+        r#"{"schemaVersion":1,"idFormat":"opaque-string-v1","state":"Degraded","version":"…","subsystems":{"store":true,"graph":true,"lexical":true,"vector":false,"embedding":false,"reranker":false},"lastError":"the configured embedding provider is unreachable","durability":"in-memory","ontology":{"version":0,"valid":true,"counts":{"nodeTypes":0,"relationshipTypes":0,"properties":0,"constraints":0},"wikis":[]}}"#,
         "V-8.2 degraded report (amended U3 mask: no embedding claim, no index, no reranker; \
          D-D1 §2.11: the same one key, its value moved)"
     );
@@ -1257,7 +1257,7 @@ fn v8_health_reports_exact() {
         .expect("HealthReport is Serialize");
     assert_eq!(
         unusable_json,
-        r#"{"schemaVersion":1,"idFormat":"opaque-string-v1","state":"Degraded","version":"…","subsystems":{"store":true,"graph":true,"lexical":true,"vector":false,"embedding":true,"reranker":false},"lastError":"the configured embedding provider cannot produce usable embeddings","durability":"durable","ontology":{"version":0,"valid":true,"counts":{"nodeTypes":0,"relationshipTypes":0,"properties":0,"constraints":0}}}"#,
+        r#"{"schemaVersion":1,"idFormat":"opaque-string-v1","state":"Degraded","version":"…","subsystems":{"store":true,"graph":true,"lexical":true,"vector":false,"embedding":true,"reranker":false},"lastError":"the configured embedding provider cannot produce usable embeddings","durability":"durable","ontology":{"version":0,"valid":true,"counts":{"nodeTypes":0,"relationshipTypes":0,"properties":0,"constraints":0},"wikis":[]}}"#,
         "V-8.3 capability-degraded report (U13b: wired provider, unusable vectors; \
          the one additive Degraded cause beside V-8.2's unreachable cause)"
     );
@@ -1284,8 +1284,8 @@ fn v8_goldens_admit_the_ontology_key() {
     keys.sort_unstable();
     assert_eq!(
         keys,
-        vec!["counts", "valid", "version"],
-        "the ontology projection carries exactly its three keys"
+        vec!["counts", "valid", "version", "wikis"],
+        "the ontology projection carries exactly its three keys plus the additive `wikis`"
     );
     assert_eq!(obj["version"], 0, "an empty registry projects version 0");
     assert_eq!(obj["valid"], true, "an empty registry is valid");
@@ -1317,6 +1317,7 @@ fn v8_goldens_admit_the_ontology_key() {
             properties: 5,
             constraints: 2,
         },
+        wikis: Vec::new(),
     };
     let report = status::health(&status_in, &summary);
     assert_eq!(
@@ -1334,7 +1335,8 @@ fn v8_goldens_admit_the_ontology_key() {
                 "relationshipTypes": 1,
                 "properties": 5,
                 "constraints": 2
-            }
+            },
+            "wikis": []
         }),
         "§6.5: the non-zero projection is the documented camelCase shape"
     );

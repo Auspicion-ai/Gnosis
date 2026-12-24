@@ -270,17 +270,21 @@ impl RelateEngine {
         // migrated store keeps its bumped format and its log.
         // **R9 (2026-12-18)** — "the base format" is the CURRENT format
         // (`REGISTRY_SCHEMA_VERSION_CURRENT`), not the legacy floor: a fresh
-        // durable store is born at 3 and therefore owes no migration record
-        // (before R9 it was created at 1 and every first durable open rewrote a
-        // format it had just written, logging a `labelScope` move over an empty
-        // legacy set). An older store's recorded value is untouched here and
-        // migrates 1/2 → 3 with its record.
+        // durable store is born at the current format (now 4) and therefore owes
+        // no migration record (before R9 it was created at 1 and every first
+        // durable open rewrote a format it had just written, logging a move over
+        // an empty legacy set). An older store's recorded value is untouched here
+        // and is forked 1/2/3 → 4 with its `wikiScope` record.
+        // **`ONTOLOGY-WIKI-SCOPED` OW-2/§4.1** — the store-level record now keeps
+        // only the layout, the record format and the migration log. The five
+        // declaration keys leave the creation statement (a fresh store is in the
+        // *fresh* state: valid, empty, at format 4, and not a fork candidate);
+        // `layout` enters it, so a format-4 store's layout is never absent. Every
+        // per-wiki declaration lives on its own `ontology_registry_wiki` record.
         c.query(&format!(
-            "MERGE (m:Meta {{name: '{}'}}) ON CREATE SET m.version = {}, \
-             m.registry_schema_version = {}, m.types = '[]', m.properties = '[]', \
-             m.constraints = '[]', m.versions = '[]', m.migrations = '[]'",
+            "MERGE (m:Meta {{name: '{}'}}) ON CREATE SET m.layout = 'per-wiki', \
+             m.registry_schema_version = {}, m.migrations = '[]'",
             crate::ontology::REGISTRY_META_NAME,
-            crate::ontology::INITIAL_ONTOLOGY_VERSION,
             crate::ontology::REGISTRY_SCHEMA_VERSION_CURRENT
         ))?;
         // Kept only for the D-6(b) comparison (`bm25_relate`); the port does not

@@ -285,10 +285,10 @@ impl Server {
     }
 
     /// Fixture: `POST /ontology/types` (`declareOntologyType`), node entity.
-    async fn declare_node_type(&self, name: &str) {
+    async fn declare_node_type(&self, wiki: &str, name: &str) {
         let body = envelope(
             "declareOntologyType",
-            json!({ "caller": "user:alice", "entity": "node", "name": name }),
+            json!({ "caller": "user:alice", "wikiId": wiki, "entity": "node", "name": name }),
         );
         let r = self.post("/ontology/types", &body).await;
         assert_eq!(
@@ -299,11 +299,18 @@ impl Server {
     }
 
     /// Fixture: `POST /ontology/properties` (`declareOntologyProperty`), node entity.
-    async fn declare_node_property(&self, type_name: &str, name: &str, value_type: &str) {
+    async fn declare_node_property(
+        &self,
+        wiki: &str,
+        type_name: &str,
+        name: &str,
+        value_type: &str,
+    ) {
         let body = envelope(
             "declareOntologyProperty",
             json!({
                 "caller": "user:alice",
+                "wikiId": wiki,
                 "entity": "node",
                 "type": type_name,
                 "name": name,
@@ -343,10 +350,11 @@ struct Fix {
 async fn fixture() -> Fix {
     let srv = Server::spawn().await;
     let wiki = srv.create_wiki("should-have").await;
-    srv.declare_node_type("Claim").await;
-    srv.declare_node_property("Claim", "summary", "string")
+    srv.declare_node_type(&wiki, "Claim").await;
+    srv.declare_node_property(&wiki, "Claim", "summary", "string")
         .await;
-    srv.declare_node_property("Claim", "count", "int").await;
+    srv.declare_node_property(&wiki, "Claim", "count", "int")
+        .await;
     Fix { srv, wiki }
 }
 

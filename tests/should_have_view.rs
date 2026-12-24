@@ -408,27 +408,27 @@ impl Api {
         document_id
     }
 
-    async fn declare_type(&self, name: &str) {
+    async fn declare_type(&self, wiki: &str, name: &str) {
         let (status, response) = self
             .post(
                 "/ontology/types",
                 &envelope(
                     "declareOntologyType",
-                    json!({"caller": "user:alice", "entity": "node", "name": name}),
+                    json!({"caller": "user:alice", "wikiId": wiki, "entity": "node", "name": name}),
                 ),
             )
             .await;
         assert_eq!(status, 200, "declareOntologyType {name}: {response}");
     }
 
-    async fn declare_property(&self, type_name: &str, name: &str, value_type: &str) {
+    async fn declare_property(&self, wiki: &str, type_name: &str, name: &str, value_type: &str) {
         let (status, response) = self
             .post(
                 "/ontology/properties",
                 &envelope(
                     "declareOntologyProperty",
                     json!({
-                        "caller": "user:alice", "entity": "node", "type": type_name,
+                        "caller": "user:alice", "wikiId": wiki, "entity": "node", "type": type_name,
                         "name": name, "valueType": value_type, "required": false,
                         "default": null,
                     }),
@@ -812,7 +812,7 @@ fn assert_reason_names(item: &Value, rule_key: &str, numbers: &[u64]) {
 async fn sh20_item_shape_node_and_fact_arms() {
     let api = Api::spawn().await;
     let wiki = api.wiki("shape").await;
-    api.declare_type("Claim").await;
+    api.declare_type(&wiki, "Claim").await;
 
     let doc = api
         .doc_with(&wiki, "home", None, &[("n1", "Content", Some("x"))])
@@ -982,7 +982,7 @@ async fn sh20_builtin_kind_token_node_is_resolvable() {
 async fn sh21_each_term_contributes_to_the_weighted_sum() {
     let api = Api::spawn().await;
     let wiki = api.wiki("terms").await;
-    api.declare_type("Claim").await;
+    api.declare_type(&wiki, "Claim").await;
 
     // The subject's own document: the subject + two community nodes.
     let doc = api
@@ -1076,7 +1076,7 @@ async fn sh21_each_term_contributes_to_the_weighted_sum() {
 async fn sh41_caps_bound_the_secondary_terms_at_the_citation_count() {
     let api = Api::spawn().await;
     let wiki = api.wiki("caps").await;
-    api.declare_type("Claim").await;
+    api.declare_type(&wiki, "Claim").await;
 
     let doc = api
         .doc_with(
@@ -1238,7 +1238,7 @@ async fn sh41_fact_home_coordinate_supplies_r_p_m() {
 async fn sh41_normative_case_no_citation_cannot_rank() {
     let api = Api::spawn().await;
     let wiki = api.wiki("zero").await;
-    api.declare_type("Claim").await;
+    api.declare_type(&wiki, "Claim").await;
 
     let doc = api
         .doc_with(&wiki, "subject", None, &[("z", "Content", Some("v"))])
@@ -1307,7 +1307,7 @@ async fn sh41_normative_case_no_citation_cannot_rank() {
 async fn sh41_normative_case_saturated_four_outranks_bare_eight() {
     let api = Api::spawn().await;
     let wiki = api.wiki("rank").await;
-    api.declare_type("Claim").await;
+    api.declare_type(&wiki, "Claim").await;
 
     // A: four citations, saturated secondary terms.
     let doc_a = api
@@ -1528,7 +1528,7 @@ async fn sh24_worked_arithmetic_on_the_fact_arm() {
 async fn sh22_ten_citations_from_one_document_count_once() {
     let api = Api::spawn().await;
     let wiki = api.wiki("dedup").await;
-    api.declare_type("Claim").await;
+    api.declare_type(&wiki, "Claim").await;
 
     let doc = api
         .doc_with(&wiki, "subject", None, &[("s", "Content", Some("v"))])
@@ -1625,7 +1625,7 @@ async fn sh22_one_document_citing_twice_counts_once() {
 async fn sh22_own_document_is_excluded_for_a_node() {
     let api = Api::spawn().await;
     let wiki = api.wiki("own-doc").await;
-    api.declare_type("Claim").await;
+    api.declare_type(&wiki, "Claim").await;
 
     let doc = api
         .doc_with(
@@ -1727,7 +1727,7 @@ async fn sh22_fact_measured_count_includes_the_home_document() {
 async fn sh22_citation_union_covers_link_embed_and_crosslink() {
     let api = Api::spawn().await;
     let wiki = api.wiki("union").await;
-    api.declare_type("Claim").await;
+    api.declare_type(&wiki, "Claim").await;
 
     let doc = api
         .doc_with(
@@ -1791,7 +1791,7 @@ async fn sh22_citation_union_covers_link_embed_and_crosslink() {
 async fn sh22_membership_counts_only_incoming_community_members() {
     let api = Api::spawn().await;
     let wiki = api.wiki("membership").await;
-    api.declare_type("Claim").await;
+    api.declare_type(&wiki, "Claim").await;
 
     let doc = api
         .doc_with(
@@ -2120,8 +2120,9 @@ async fn sh9_another_facts_attestation_document_still_counts() {
 async fn sh16_required_property_absent_blank_and_present() {
     let api = Api::spawn().await;
     let wiki = api.wiki("required-property").await;
-    api.declare_type("Note").await;
-    api.declare_property("Note", "summary", "string").await;
+    api.declare_type(&wiki, "Note").await;
+    api.declare_property(&wiki, "Note", "summary", "string")
+        .await;
 
     let doc = api
         .doc_with(
@@ -2209,15 +2210,18 @@ async fn sh16_required_property_absent_blank_and_present() {
 async fn sh16_required_property_reads_the_rule_arms_instance_map() {
     let api = Api::spawn().await;
     let wiki = api.wiki("two-types").await;
-    api.declare_type("Alpha").await;
-    api.declare_type("Beta").await;
+    api.declare_type(&wiki, "Alpha").await;
+    api.declare_type(&wiki, "Beta").await;
     // The same property name is declared by both types (the register is keyed
     // `(entity, type, name)`, so this is two declarations); `Alpha` also declares
     // an always-present property so a rule on it can enumerate both nodes
     // without adding a violation.
-    api.declare_property("Alpha", "summary", "string").await;
-    api.declare_property("Alpha", "alpha_only", "string").await;
-    api.declare_property("Beta", "summary", "string").await;
+    api.declare_property(&wiki, "Alpha", "summary", "string")
+        .await;
+    api.declare_property(&wiki, "Alpha", "alpha_only", "string")
+        .await;
+    api.declare_property(&wiki, "Beta", "summary", "string")
+        .await;
 
     let doc = api
         .doc_with(
@@ -2382,7 +2386,7 @@ async fn sh16_reference_state_stale_broken_and_null_violate() {
     let api = Api::spawn().await;
     let wiki = api.wiki("refstate").await;
     let other = api.wiki("refstate-other").await;
-    api.declare_type("Ref").await;
+    api.declare_type(&wiki, "Ref").await;
 
     let doc = api
         .doc_with(
@@ -2487,7 +2491,7 @@ async fn sh16_reference_state_stale_broken_and_null_violate() {
 async fn sh16_crosslink_both_state_domains_are_reachable() {
     let api = Api::spawn().await;
     let wiki = api.wiki("crosslink").await;
-    api.declare_type("XRef").await;
+    api.declare_type(&wiki, "XRef").await;
 
     let doc = api
         .doc_with(
@@ -2561,7 +2565,7 @@ async fn sh16_crosslink_both_state_domains_are_reachable() {
 async fn sh25_score_descending_then_field_wise_tie_break() {
     let api = Api::spawn().await;
     let wiki = api.wiki("order").await;
-    api.declare_type("Claim").await;
+    api.declare_type(&wiki, "Claim").await;
 
     // Two documents; the first holds the high scorer, the second three tied
     // nodes (one whose nodeId contains `:` — a concatenated key would have to
@@ -2673,7 +2677,7 @@ async fn sh25_score_descending_then_field_wise_tie_break() {
 async fn sh25_equal_scores_order_fact_before_node() {
     let api = Api::spawn().await;
     let wiki = api.wiki("cross-kind").await;
-    api.declare_type("Claim").await;
+    api.declare_type(&wiki, "Claim").await;
 
     // A node with one citing document: C = 1, score 1.0.
     let doc = api
@@ -2729,7 +2733,7 @@ async fn sh25_equal_scores_order_fact_before_node() {
 async fn sh25_two_reads_over_an_unchanged_store_are_identical() {
     let api = Api::spawn().await;
     let wiki = api.wiki("stable").await;
-    api.declare_type("Claim").await;
+    api.declare_type(&wiki, "Claim").await;
     let doc = api
         .doc_with(
             &wiki,
@@ -2773,7 +2777,7 @@ async fn sh25_two_reads_over_an_unchanged_store_are_identical() {
 async fn sh28_limit_and_offset_bounds() {
     let api = Api::spawn().await;
     let wiki = api.wiki("bounds").await;
-    api.declare_type("Claim").await;
+    api.declare_type(&wiki, "Claim").await;
     let doc = api
         .doc_with(&wiki, "d", None, &[("n", "Content", Some("v"))])
         .await;
@@ -2851,7 +2855,7 @@ async fn sh27_order_is_a_closed_single_value() {
 async fn sh28_offset_past_the_end_is_a_valid_empty_page() {
     let api = Api::spawn().await;
     let wiki = api.wiki("past-end").await;
-    api.declare_type("Claim").await;
+    api.declare_type(&wiki, "Claim").await;
     let doc = api
         .doc_with(
             &wiki,
@@ -2903,8 +2907,8 @@ async fn sh28_offset_past_the_end_is_a_valid_empty_page() {
 async fn sh29_type_filter_implies_node_and_rejects_contradictions() {
     let api = Api::spawn().await;
     let wiki = api.wiki("filters").await;
-    api.declare_type("Claim").await;
-    api.declare_type("Note").await;
+    api.declare_type(&wiki, "Claim").await;
+    api.declare_type(&wiki, "Note").await;
 
     let doc = api
         .doc_with(
@@ -3008,8 +3012,8 @@ async fn sh29_type_filter_implies_node_and_rejects_contradictions() {
 async fn sh29_no_cursor_and_filters_repage() {
     let api = Api::spawn().await;
     let wiki = api.wiki("no-cursor").await;
-    api.declare_type("Claim").await;
-    api.declare_type("Note").await;
+    api.declare_type(&wiki, "Claim").await;
+    api.declare_type(&wiki, "Note").await;
     let doc = api
         .doc_with(
             &wiki,
@@ -3074,7 +3078,7 @@ async fn sh29_no_cursor_and_filters_repage() {
 async fn sh29_a_stray_cursor_is_ignored() {
     let api = Api::spawn().await;
     let wiki = api.wiki("stray-cursor").await;
-    api.declare_type("Claim").await;
+    api.declare_type(&wiki, "Claim").await;
     let doc = api
         .doc_with(
             &wiki,
@@ -3117,7 +3121,7 @@ async fn sh29_a_stray_cursor_is_ignored() {
 async fn sh31_evaluation_is_complete_over_the_candidate_set() {
     let api = Api::spawn().await;
     let wiki = api.wiki("complete").await;
-    api.declare_type("Claim").await;
+    api.declare_type(&wiki, "Claim").await;
 
     let mut names = Vec::new();
     let nodes: Vec<(String, String, Option<String>)> = (0..25)
@@ -3199,8 +3203,8 @@ async fn sh31_evaluation_is_complete_over_the_candidate_set() {
 async fn sh46_aggregates_and_their_invariants() {
     let api = Api::spawn().await;
     let wiki = api.wiki("aggregates").await;
-    api.declare_type("Claim").await;
-    api.declare_type("Note").await;
+    api.declare_type(&wiki, "Claim").await;
+    api.declare_type(&wiki, "Note").await;
 
     let doc = api
         .doc_with(
@@ -3290,7 +3294,7 @@ async fn sh46_aggregates_and_their_invariants() {
 async fn sh46_waived_subjects_leave_total_and_count_in_waived() {
     let api = Api::spawn().await;
     let wiki = api.wiki("suppression").await;
-    api.declare_type("Claim").await;
+    api.declare_type(&wiki, "Claim").await;
     let doc = api
         .doc_with(&wiki, "d", None, &[("s", "Content", Some("v"))])
         .await;
@@ -3345,7 +3349,7 @@ async fn sh46_waived_subjects_leave_total_and_count_in_waived() {
 async fn sh46_waiver_on_a_satisfied_subject_counts_nothing() {
     let api = Api::spawn().await;
     let wiki = api.wiki("satisfied-waiver").await;
-    api.declare_type("Claim").await;
+    api.declare_type(&wiki, "Claim").await;
     let doc = api
         .doc_with(&wiki, "d", None, &[("s", "Content", Some("v"))])
         .await;
@@ -3387,7 +3391,7 @@ async fn sh46_waiver_on_a_satisfied_subject_counts_nothing() {
 async fn sh46_one_waived_and_one_live_violation_stays_in_total() {
     let api = Api::spawn().await;
     let wiki = api.wiki("partial-waiver").await;
-    api.declare_type("Claim").await;
+    api.declare_type(&wiki, "Claim").await;
     let doc = api
         .doc_with(&wiki, "d", None, &[("s", "Content", Some("v"))])
         .await;
@@ -3587,7 +3591,7 @@ async fn sh8_fiat_approval_does_not_credit_the_fact() {
 async fn sh8_fiat_approval_does_not_credit_the_home_node() {
     let api = Api::spawn().await;
     let wiki = api.wiki("fiat-node").await;
-    api.declare_type("Claim").await;
+    api.declare_type(&wiki, "Claim").await;
 
     // The node subject: a Claim instance on a Content node, which also hosts the
     // fact below.
@@ -3692,7 +3696,7 @@ async fn sh8_fiat_approval_does_not_credit_the_home_node() {
 async fn sh17_incompleteness_is_derived_per_read() {
     let api = Api::spawn().await;
     let wiki = api.wiki("derived").await;
-    api.declare_type("Claim").await;
+    api.declare_type(&wiki, "Claim").await;
     let doc = api
         .doc_with(&wiki, "d", None, &[("s", "Content", Some("v"))])
         .await;
@@ -3751,7 +3755,7 @@ async fn sh17_incompleteness_is_derived_per_read() {
 async fn sh18_retired_rule_stops_flagging_on_the_next_read() {
     let api = Api::spawn().await;
     let wiki = api.wiki("retire-rule").await;
-    api.declare_type("Claim").await;
+    api.declare_type(&wiki, "Claim").await;
     let doc = api
         .doc_with(&wiki, "d", None, &[("s", "Content", Some("v"))])
         .await;
@@ -3789,7 +3793,7 @@ async fn sh18_retired_rule_stops_flagging_on_the_next_read() {
 async fn sh26_reading_the_view_writes_nothing() {
     let api = Api::spawn().await;
     let wiki = api.wiki("read-only").await;
-    api.declare_type("Claim").await;
+    api.declare_type(&wiki, "Claim").await;
     let doc = api
         .doc_with(&wiki, "d", None, &[("s", "Content", Some("v"))])
         .await;

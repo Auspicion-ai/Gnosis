@@ -515,6 +515,17 @@ a reserved name or a malformed identifier is **400 `validation_error`** (§3.4/�
 No `/changes` frame is emitted — the ontology is global (Q2), and `GET /ontology`
 is the read surface (§3.4).
 
+> **Dated marker (2026-12-24, `ONTOLOGY-WIKI-SCOPED` stage 1).** The sentence above
+> is **narrowed, not repealed**: the **pure** no-op remains token-less and
+> version-free (it carries `applied:false`, the landed envelope), but a declare
+> that finds a copied declaration's **`forked:true`** is a **provenance write** and
+> returns a token with `applied:true` and `derived:{unchanged:true}`, no version
+> bump and no hash change (the review's OW-8 second arm / OW-16). The **`global
+> (Q2)`** half is **superseded**: the registry is per wiki, and the store-level
+> record keeps only the format and the migration log. See
+> `docs/specs/ontology-wiki-scoped-review.md` §3/§5.7 and
+> `engine-wire-contract.md` §14.16.
+
 **The instance shapes (routes 27–28), camelCase.** A node instance's `identity` is
 `{documentId, nodeId}`; a relationship instance's is the six-term `edgeKey`
 (`[srcDoc, srcNode, targetDoc, targetNode, EdgeKind, relationType|null]`) — there is
@@ -1390,7 +1401,7 @@ The user accepted all six recommendations; they are now the contract:
 | Q | Decision (in force) |
 |---|---|
 | Q1 | Types match `^[A-Z][A-Za-z0-9]{0,63}$`, case-sensitive; properties match `^[a-z][a-z0-9_]{0,62}$`; the annotation label derives from the `(entity, type)` pair — `Ont_<entity>_<type>` with the internal entity token `node`/`rel` (B1) — and the wire entity token stays `node`/`relationship`. Immutable once data exists. |
-| Q2 | **One global registry per engine store** (schema, not content); no per-wiki scope key, no second version axis. |
+| Q2 | **One global registry per engine store** (schema, not content); no per-wiki scope key, no second version axis. **SUPERSEDED 2026-12-24 by `ONTOLOGY-WIKI-SCOPED` stage 1** — the registry is per wiki (`:Meta{name:'ontology_registry_wiki', wiki_id}`) and the store-level record keeps only the format and the migration log; see `docs/specs/ontology-wiki-scoped-review.md` and `engine-wire-contract.md` §14.16. |
 | Q3 | **Per-type properties only**; a type with no properties is legal; a global property layer is deferred. |
 | Q4 | **Tombstone-first** deletion; a hard remove is a separate breaking migration and only after zero instances. |
 | Q5 | `caller` is required; the A1 `{source, authority}` provenance is **optional** in v1 (no equality guard). |

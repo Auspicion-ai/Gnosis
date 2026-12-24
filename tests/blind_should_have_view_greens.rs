@@ -302,10 +302,10 @@ impl Server {
         assert_eq!(r.status, 200, "fixture updateDocument {doc}: {}", r.body);
     }
 
-    async fn declare_node_type(&self, name: &str) {
+    async fn declare_node_type(&self, wiki: &str, name: &str) {
         let body = envelope(
             "declareOntologyType",
-            json!({ "caller": "user:alice", "entity": "node", "name": name }),
+            json!({ "caller": "user:alice", "wikiId": wiki, "entity": "node", "name": name }),
         );
         let r = self.post("/ontology/types", &body).await;
         assert_eq!(
@@ -315,11 +315,12 @@ impl Server {
         );
     }
 
-    async fn declare_node_property(&self, type_name: &str, name: &str) {
+    async fn declare_node_property(&self, wiki: &str, type_name: &str, name: &str) {
         let body = envelope(
             "declareOntologyProperty",
             json!({
                 "caller": "user:alice",
+                "wikiId": wiki,
                 "entity": "node",
                 "type": type_name,
                 "name": name,
@@ -1069,7 +1070,7 @@ async fn sh9_e4_fiat_approval_does_not_credit_the_home_node() {
         .await;
     assert_eq!(created.status, 200, "fixture createFact: {}", created.body);
 
-    s.declare_node_type("Claim").await;
+    s.declare_node_type(&w.wiki, "Claim").await;
     s.assign_instance("Claim", &home, "h1", json!({})).await;
     s.declare_rule(
         &w.wiki,
@@ -1359,7 +1360,7 @@ async fn sh22_the_member_direction_and_duplicates() {
     )
     .await;
 
-    s.declare_node_type("Claim").await;
+    s.declare_node_type(&w.wiki, "Claim").await;
     for node in ["in", "out"] {
         s.assign_instance("Claim", &subjects, node, json!({})).await;
     }
@@ -1466,7 +1467,7 @@ async fn sh21_each_term_contributes_and_the_caps_bound_the_rest() {
     )
     .await;
 
-    s.declare_node_type("Claim").await;
+    s.declare_node_type(&w.wiki, "Claim").await;
     for node in ["x", "y"] {
         s.assign_instance("Claim", &subjects, node, json!({})).await;
     }
@@ -1539,7 +1540,7 @@ async fn sh41_zero_citations_score_zero_whatever_the_degree() {
     )
     .await;
 
-    s.declare_node_type("Claim").await;
+    s.declare_node_type(&w.wiki, "Claim").await;
     s.assign_instance("Claim", &subjects, "z", json!({})).await;
     s.declare_rule(
         &w.wiki,
@@ -1643,7 +1644,7 @@ async fn sh41_a_saturated_four_citation_subject_outranks_a_bare_eight() {
     all.push(edge("DocEnd", (&comm, "cm0"), (&comm, "END"), None, false));
     s.set_graph(&comm, comm_nodes, all, 0).await;
 
-    s.declare_node_type("Claim").await;
+    s.declare_node_type(&w.wiki, "Claim").await;
     s.assign_instance("Claim", &a_doc, "a", json!({})).await;
     s.assign_instance("Claim", &b_doc, "b", json!({})).await;
     s.declare_rule(
@@ -1815,7 +1816,7 @@ async fn sh25_equal_scores_order_fact_before_node_then_fieldwise() {
             .await;
         assert_eq!(created.status, 200, "fixture createFact: {}", created.body);
     }
-    s.declare_node_type("Claim").await;
+    s.declare_node_type(&w.wiki, "Claim").await;
     for (doc, node) in [(&doc_a, "n1"), (&doc_a, "n2"), (&doc_b, "n1")] {
         s.assign_instance("Claim", doc, node, json!({})).await;
     }
@@ -2004,7 +2005,7 @@ async fn sh29_a_stray_cursor_is_ignored_and_filters_repage() {
         .create_fact(&w.wiki, &home, "h1", "fact-one", &[(&home, "h1")])
         .await;
     assert_eq!(created.status, 200, "fixture createFact: {}", created.body);
-    s.declare_node_type("Claim").await;
+    s.declare_node_type(&w.wiki, "Claim").await;
     s.assign_instance("Claim", &node_doc, "n1", json!({})).await;
     s.declare_rule(
         &w.wiki,
@@ -2089,7 +2090,7 @@ async fn sh29_type_implies_subjectkind_node_and_a_contradiction_is_refused() {
         .create_fact(&w.wiki, &home, "h1", "fact-one", &[(&home, "h1")])
         .await;
     assert_eq!(created.status, 200, "fixture createFact: {}", created.body);
-    s.declare_node_type("Claim").await;
+    s.declare_node_type(&w.wiki, "Claim").await;
     s.assign_instance("Claim", &node_doc, "n1", json!({})).await;
     s.declare_rule(
         &w.wiki,
@@ -2223,9 +2224,9 @@ async fn sh46_aggregates_partition_candidates_into_incomplete_waived_and_complet
             created.body
         );
     }
-    s.declare_node_type("Alpha").await;
-    s.declare_node_type("Beta").await;
-    s.declare_node_type("Gamma").await;
+    s.declare_node_type(&w.wiki, "Alpha").await;
+    s.declare_node_type(&w.wiki, "Beta").await;
+    s.declare_node_type(&w.wiki, "Gamma").await;
     s.assign_instance("Alpha", &doc_a, "n_a", json!({})).await;
     s.assign_instance("Beta", &doc_b, "n_b", json!({})).await;
     s.assign_instance("Gamma", &doc_g, "n_g", json!({})).await;
@@ -2632,11 +2633,12 @@ async fn sh12_required_property_reads_the_rules_arm_type_on_a_multi_type_node() 
         0,
     )
     .await;
-    s.declare_node_type("Alpha").await;
-    s.declare_node_type("Beta").await;
-    s.declare_node_property("Alpha", "alpha_only").await;
-    s.declare_node_property("Alpha", "shared").await;
-    s.declare_node_property("Beta", "shared").await;
+    s.declare_node_type(&w.wiki, "Alpha").await;
+    s.declare_node_type(&w.wiki, "Beta").await;
+    s.declare_node_property(&w.wiki, "Alpha", "alpha_only")
+        .await;
+    s.declare_node_property(&w.wiki, "Alpha", "shared").await;
+    s.declare_node_property(&w.wiki, "Beta", "shared").await;
     // m1: Beta's map has `shared`; m2: only the reported Alpha map has it.
     s.assign_instance("Alpha", &doc, "m1", json!({ "alpha_only": "a" }))
         .await;
@@ -2847,7 +2849,7 @@ async fn sh16_reference_state_all_four_states_and_an_unknown_state() {
     ));
     s.set_graph(&subjects, nodes, edges, 0).await;
 
-    s.declare_node_type("Claim").await;
+    s.declare_node_type(&w.wiki, "Claim").await;
     for (id, _) in [
         ("s_fresh", 0),
         ("s_resolved", 0),

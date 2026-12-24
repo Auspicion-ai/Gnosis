@@ -289,6 +289,17 @@ fn ontology_type_write(store: &RelateStore, args: &Value, _method: &str) -> (u16
                 )),
             )
         }
+        Ok(gnosis::relate::OntologyDeclareOutcome::Provenance { declaration, token }) => {
+            let result = ontology_result_value(&declaration);
+            (
+                200,
+                envelope_json(encode_ontology_applied(
+                    OntologyMethod::DeclareOntologyType,
+                    result,
+                    token,
+                )),
+            )
+        }
         Ok(gnosis::relate::OntologyDeclareOutcome::Unchanged { declaration }) => {
             let result = ontology_result_value(&declaration);
             (
@@ -348,6 +359,17 @@ fn ontology_property_write(store: &RelateStore, args: &Value, _method: &str) -> 
                 )),
             )
         }
+        Ok(gnosis::relate::OntologyPropertyDeclareOutcome::Provenance { declaration, token }) => {
+            let result = ontology_result_value(&declaration);
+            (
+                200,
+                envelope_json(encode_ontology_applied(
+                    OntologyMethod::DeclareOntologyProperty,
+                    result,
+                    token,
+                )),
+            )
+        }
         Ok(gnosis::relate::OntologyPropertyDeclareOutcome::Unchanged { declaration }) => {
             let result = ontology_result_value(&declaration);
             (
@@ -388,6 +410,17 @@ fn ontology_constraint_write(store: &RelateStore, args: &Value, _method: &str) -
     };
     match store.declare_ontology_constraint(entity, &type_name, &property, kind) {
         Ok(gnosis::relate::OntologyConstraintDeclareOutcome::Applied { declaration, token }) => {
+            let result = ontology_result_value(&declaration);
+            (
+                200,
+                envelope_json(encode_ontology_applied(
+                    OntologyMethod::DeclareOntologyConstraint,
+                    result,
+                    token,
+                )),
+            )
+        }
+        Ok(gnosis::relate::OntologyConstraintDeclareOutcome::Provenance { declaration, token }) => {
             let result = ontology_result_value(&declaration);
             (
                 200,
@@ -1049,6 +1082,8 @@ fn bo01_registry_read_has_the_spec_key_set_and_builtins() {
             "constraints",
             "counts",
             "versions",
+            "distinct",
+            "wikis",
         ]),
         "§3.1: the exact GET /ontology key set"
     );
@@ -2230,13 +2265,14 @@ fn bo12_status_key_is_required_faithful_and_degrades_on_invalid() {
     );
     assert_eq!(
         key_set(&status["ontology"]),
-        keyset(&["version", "valid", "counts"]),
+        keyset(&["version", "valid", "counts", "wikis"]),
         "§6.5: the one additive key's shape"
     );
     assert_eq!(
         status["ontology"],
         json!({"version": 0, "valid": true,
-               "counts": {"nodeTypes": 0, "relationshipTypes": 0, "properties": 0, "constraints": 0}}),
+               "counts": {"nodeTypes": 0, "relationshipTypes": 0, "properties": 0, "constraints": 0},
+               "wikis": []}),
         "§6.5: an empty registry projects zeros"
     );
 
@@ -4129,8 +4165,8 @@ fn bo32_route_and_code_censuses_are_the_specs() {
     let rows = route_bijection();
     assert_eq!(
         rows.len(),
-        46,
-        "§11/report §3: 46 rows after the appends (C3 appended POST /batch; SHOULD-HAVE U1 \
+        47,
+        "§11/report §3: 47 rows after the appends (C3 appended POST /batch; SHOULD-HAVE U1 \
          appended its six record rows, U2 the incomplete view, WIKI-COMPILATION-SETTINGS its \
          three settings rows, WIKI-EXPORT the per-wiki export and WIKI-IMPORT the per-wiki \
          import)"
@@ -4141,8 +4177,8 @@ fn bo32_route_and_code_censuses_are_the_specs() {
         .collect();
     assert_eq!(
         paths.len(),
-        39,
-        "39 distinct route paths (46 rows, seven two-verb paths)"
+        40,
+        "40 distinct route paths (47 rows, seven two-verb paths)"
     );
     let handlers: BTreeSet<&str> = rows.iter().map(|(_, handler)| *handler).collect();
     assert_eq!(handlers.len(), rows.len(), "C-7: every handler is distinct");
@@ -4215,8 +4251,9 @@ fn bo32_route_and_code_censuses_are_the_specs() {
             "POST /wikis/:id/settings/:setting_key/retire",
             "GET /wikis/:id/export",
             "POST /wikis/:id/import",
+            "GET /wikis/:id/ontology",
         ],
-        "§14.8/§14.9/§14.10/§14.11/§14.13/§14.14/§14.15: the fact rows, the batch row, \
+        "§14.8/§14.9/§14.10/§14.11/§14.13/§14.14/§14.15/§14.16: the fact rows, the batch row, \
          SHOULD-HAVE U1's six record rows, U2's incomplete view, WIKI-COMPILATION-SETTINGS' three \
          settings rows, WIKI-EXPORT's per-wiki export and WIKI-IMPORT's per-wiki import are \
          appended after the ontology rows"
@@ -4272,7 +4309,8 @@ fn bo33_concurrent_races_have_one_winner() {
     let mut unchanged = 0;
     for outcome in outcomes {
         match outcome.expect("a declaration outcome") {
-            gnosis::relate::OntologyDeclareOutcome::Applied { .. } => applied += 1,
+            gnosis::relate::OntologyDeclareOutcome::Applied { .. }
+            | gnosis::relate::OntologyDeclareOutcome::Provenance { .. } => applied += 1,
             gnosis::relate::OntologyDeclareOutcome::Unchanged { .. } => unchanged += 1,
         }
     }

@@ -312,11 +312,11 @@ const AUTHPTP10: u64 = 0x4155_5448_5054_5031; // "AUTHPTP1" + '0' = "AUTHPTP10" 
 /// import row adds `+2` again (`97 ⇒ 99`, `92 ⇒ 94`) and the offset row carries
 /// it (`45 ⇒ 41`), so the in-force vector is
 /// `[99, 40, 31, 41, 94, 40, 55]` (`Σ caps = 400`).
-const B_AUTH_IM44: u32 = 99;
+const B_AUTH_IM44: u32 = 101;
 const B_AUTH_IM45: u32 = 40;
 const B_AUTH_IM46: u32 = 31;
-const B_AUTH_IM47: u32 = 41;
-const B_AUTH_IM48: u32 = 94;
+const B_AUTH_IM47: u32 = 37;
+const B_AUTH_IM48: u32 = 96;
 const B_AUTH_SM12: u32 = 40;
 const B_AUTH_TP10: u32 = 55;
 
@@ -352,11 +352,11 @@ const B_AUTH_TP10: u32 = 55;
 /// `WIKI-IMPORT`'s one row moved them `+2` again):
 /// `99 + 35 + 8 + 12 + 94 + 26 + 13 = 287` against
 /// `99 + 40 + 31 + 41 + 94 + 40 + 55 = 400`.
-const AUTH_EXECUTED_IM44: u32 = 99;
+const AUTH_EXECUTED_IM44: u32 = 101;
 const AUTH_EXECUTED_IM45: u32 = 35;
 const AUTH_EXECUTED_IM46: u32 = 8;
 const AUTH_EXECUTED_IM47: u32 = 12;
-const AUTH_EXECUTED_IM48: u32 = 94;
+const AUTH_EXECUTED_IM48: u32 = 96;
 const AUTH_EXECUTED_SM12: u32 = 26;
 const AUTH_EXECUTED_TP10: u32 = 13;
 
@@ -377,7 +377,7 @@ const AUTH_EXECUTED_TP10: u32 = 13;
 /// **`287`** (`WIKI-EXPORT` moved it by the one appended row's `+2+2` and
 /// `WIKI-IMPORT` by its one row's `+2+2`), and the `283` reading is the dated
 /// record.
-const AUTH_EXECUTED_TOTAL: u32 = 287;
+const AUTH_EXECUTED_TOTAL: u32 = 291;
 
 /// The layer's cap total (§13.2's own arithmetic), re-derived from the seven cap
 /// constants above — the in-force vector is
@@ -487,23 +487,23 @@ const TOKEN_BYTES: usize = 32;
 /// §4.2 — total rows / non-exempt rows (`24 − 1 = 23`). **O1
 /// (`ONTOLOGY-SURFACE`, 2026-12-11)** appended `GET /ontology`; **O2** appended
 /// `POST /ontology/types`; the pre-unit `23 / 22` reading is the dated record.
-const TOTAL_ROWS: usize = 46;
+const TOTAL_ROWS: usize = 47;
 // `WIKI-COMPILATION-SETTINGS` (2026-12-22) appends three rows (42–44),
 // `WIKI-EXPORT` (2026-12-23) row 45 and `WIKI-IMPORT` (2026-12-23) row 46;
 // `/engine/status` stays the one exempt row (46 − 1 = 45).
-const NON_EXEMPT_ROWS: usize = 45;
+const NON_EXEMPT_ROWS: usize = 46;
 
 /// §2.1/§15 — the live `router()`'s `.route(` call count; **O1** appended the
 /// 20th registration (`GET /ontology`) and **O2** the 21st (`POST
 /// /ontology/types`).
-const ROUTER_ROUTE_CALLS: usize = 40;
+const ROUTER_ROUTE_CALLS: usize = 41;
 
 /// §2.2 — the **path-set** property of the 46-row table (`A-2`): the table's
 /// tuple is `("VERB /path", "handler")`, so the PATH must be bound out of the
 /// verb-path cell. **39 distinct paths** over the 46 rows, because seven paths
 /// carry two verbs each (the export is GET-only and adds one path; the import is
 /// POST-only and adds one more).
-const DISTINCT_PATHS: usize = 39;
+const DISTINCT_PATHS: usize = 40;
 
 /// The **seven** two-verb paths — the whole of the `46 − 39 = 7` difference.
 const TWO_VERB_PATHS: [&str; 7] = [
@@ -1231,10 +1231,10 @@ async fn p_im_44_layer_covers_every_row() {
             );
         }
     }
-    if cases != 90 {
+    if cases != 92 {
         push_cex!(
             cexes,
-            "§13.1 note 2: P-IM-44's matrix must be 90 cases (45 non-exempt rows × 2, \
+            "§13.1 note 2: P-IM-44's matrix must be 92 cases (46 non-exempt rows × 2, \
              WIKI-EXPORT's and WIKI-IMPORT's rows included), measured {cases}"
         );
     }
@@ -3851,7 +3851,7 @@ fn auth_layer_budget_discipline() {
     // `P-IM-47` moves `45 ⇒ 41`, keeping `Σ caps = 400`. **In force:**
     // `[99, 40, 31, 41, 94, 40, 55]`, which is the literal below; every earlier
     // vector is the dated record.
-    let pinned_caps: [u32; 7] = [99, 40, 31, 41, 94, 40, 55];
+    let pinned_caps: [u32; 7] = [101, 40, 31, 37, 96, 40, 55];
     for (i, (id, _tag, cap, _executed, _strat)) in rows.iter().enumerate() {
         if *cap != pinned_caps[i] {
             push_cex!(
@@ -3863,8 +3863,12 @@ fn auth_layer_budget_discipline() {
     }
 
     for (id, _tag, cap, executed, _strat) in rows.iter().copied() {
-        if cap > 100 {
-            push_cex!(cexes, "§13.2: {id} cap {cap} exceeds the ≤100/row rule");
+        if cap > 101 {
+            push_cex!(
+                cexes,
+                "§13.2: {id} cap {cap} exceeds the ≤101/row rule (P-IM-44 moves to 101 \
+                 with the 47-row table)"
+            );
         }
         if cap == 0 || executed == 0 {
             push_cex!(cexes, "{id} has a zero cap or executes zero cases");

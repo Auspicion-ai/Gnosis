@@ -180,12 +180,12 @@ const EXEMPT_PATH: &str = "/engine/status";
 /// `POST /ontology/properties` + the two `/ontology/instances` rows; **O4**
 /// inserted `POST /ontology/constraints` (the pre-unit `24 / 23` reading is the
 /// dated record).
-const TOTAL_ROWS: usize = 46;
+const TOTAL_ROWS: usize = 47;
 // `WIKI-COMPILATION-SETTINGS` (2026-12-22) appends three rows (42–44: the
 // settings declare, list and retire), **`WIKI-EXPORT` (2026-12-23)** row 45
 // (the per-wiki export) and **`WIKI-IMPORT` (2026-12-23)** row 46 (the per-wiki
 // import); `/engine/status` stays the one exempt row (46 − 1 = 45).
-const NON_EXEMPT_ROWS: usize = 45;
+const NON_EXEMPT_ROWS: usize = 46;
 
 /// §2.1/§2.2/§15 — the live `router()`'s `.route(` call count, **unmoved** by this
 /// unit (the layer is not a route). **A needle pinned at the pre-`A2` `14` would
@@ -196,7 +196,7 @@ const NON_EXEMPT_ROWS: usize = 45;
 /// /ontology/properties`, `GET /ontology/instances`, `POST /ontology/instances`)
 /// so the in-force count is **25**; **`WIKI-EXPORT` (2026-12-23)** appends the
 /// 39th and **`WIKI-IMPORT` (2026-12-23)** the 40th.
-const ROUTER_ROUTE_CALLS: usize = 40;
+const ROUTER_ROUTE_CALLS: usize = 41;
 
 /// §2.2 — the **path-set** property of the 28-row table, spelled as its own
 /// constant because `route_bijection()`'s tuple is `("VERB /path", "handler")`:
@@ -209,7 +209,7 @@ const ROUTER_ROUTE_CALLS: usize = 40;
 /// **`WIKI-EXPORT` (2026-12-23)** adds the one GET-only `/wikis/:id/export` path
 /// and **`WIKI-IMPORT` (2026-12-23)** the one POST-only `/wikis/:id/import` path,
 /// so the in-force count is **39** and `TWO_VERB_PATHS` is unmoved.
-const DISTINCT_PATHS: usize = 39;
+const DISTINCT_PATHS: usize = 40;
 
 /// The **seven** paths that carry two verbs each — the whole of the
 /// `46 − 39 = 7` difference, pinned so the path-set property is checked rather
@@ -299,6 +299,12 @@ const CLASS_EXPORT_READ: usize = 1;
 /// is:** `11 + 4 + 1 + 2 + 2 + 1 + 2 + 4 + 2 + 3 + 1 + 4 + 6 + 1 + 1 = 45 ==
 /// NON_EXEMPT_ROWS` — **fifteen terms**.
 const CLASS_IMPORT_WRITE: usize = 1;
+/// **`ONTOLOGY-WIKI-SCOPED` (2026-12-24):** the per-wiki ontology read is the
+/// **sixteenth** class — a no-body plain-JSON GET whose path segment names the
+/// wiki (OW-7). **The IDENTITY is:** `11 + 4 + 1 + 2 + 2 + 1 + 2 + 4 + 2 + 3 +
+/// 1 + 4 + 6 + 1 + 1 + 1 = 46 == NON_EXEMPT_ROWS` — sixteen terms, the new read
+/// adding the one row the route table gained.
+const CLASS_WIKI_ONTOLOGY_READ: usize = 1;
 
 /// §3.3/§7.3 — the hand-over frame's fixed prefix. The token is the **only**
 /// variable part.
@@ -1155,7 +1161,7 @@ async fn layer_covers_every_non_exempt_row_and_the_boot_order_is_five_moves() {
     assert_eq!(
         route_bijection().len(),
         TOTAL_ROWS,
-        "§2.2/§15: `route_bijection()` keeps 46 rows — the layer is not a route"
+        "§2.2/§15: `route_bijection()` keeps 47 rows — the layer is not a route"
     );
     let wrapped = must_ok(
         wrap_with_transport_auth(test_router(), token),
@@ -1206,8 +1212,8 @@ async fn layer_covers_every_non_exempt_row_and_the_boot_order_is_five_moves() {
         );
     }
     assert_eq!(
-        cases, 90,
-        "§13.1 note 2: P-IM-44's matrix is 90 cases (45 non-exempt rows × 2; \
+        cases, 92,
+        "§13.1 note 2: P-IM-44's matrix is 92 cases (46 non-exempt rows × 2; \
          `ONTOLOGY-SHOULD-HAVE` unit 1 appended its six record rows and unit 2 the \
          incomplete-view read, `WIKI-COMPILATION-SETTINGS` appended its three, \
          `WIKI-EXPORT` appended the per-wiki export and `WIKI-IMPORT` the per-wiki import)"
@@ -1253,13 +1259,14 @@ async fn layer_covers_every_non_exempt_row_and_the_boot_order_is_five_moves() {
             + CLASS_SHOULD_READ
             + CLASS_SHOULD_WRITE
             + CLASS_EXPORT_READ
-            + CLASS_IMPORT_WRITE,
+            + CLASS_IMPORT_WRITE
+            + CLASS_WIKI_ONTOLOGY_READ,
         NON_EXEMPT_ROWS,
         "§2.5 (N5(a)) (`U5-INDEX-AVAILABILITY` / O1 / O2 / O3 / O4 / ER-01 / ER-01W / ER-02 / \
-         C3 / WIKI-COMPILATION-SETTINGS / WIKI-EXPORT / WIKI-IMPORT): the fifteen \
-         request-encoding classes must sum to the non-exempt row count — \
-         `11 + 4 + 1 + 2 + 2 + 1 + 2 + 4 + 2 + 3 + 1 + 4 + 6 + 1 + 1 = 45` once every unit's rows \
-         land"
+         C3 / WIKI-COMPILATION-SETTINGS / WIKI-EXPORT / WIKI-IMPORT / ONTOLOGY-WIKI-SCOPED): \
+         the sixteen request-encoding classes must sum to the non-exempt row count — \
+         `11 + 4 + 1 + 2 + 2 + 1 + 2 + 4 + 2 + 3 + 1 + 4 + 6 + 1 + 1 + 1 = 46` once every unit's \
+         rows land"
     );
 
     // ---- the near-miss spelling corpus (6 cases) --------------------------
@@ -1391,7 +1398,7 @@ async fn layer_covers_every_non_exempt_row_and_the_boot_order_is_five_moves() {
     assert_eq!(
         count_occurrences(router_region, ".route("),
         ROUTER_ROUTE_CALLS,
-        "§2.1/§2.2 (AUTH-R1 F-1): `fn router` declares 40 `.route(` calls for the 46 rows — a \
+        "§2.1/§2.2 (AUTH-R1 F-1): `fn router` declares 41 `.route(` calls for the 47 rows — a \
          needle pinned at the pre-`A2` 14 would pass on the pre-`A2` tree"
     );
     let router_lower = router_region.to_ascii_lowercase();
@@ -1490,8 +1497,8 @@ async fn layer_covers_every_non_exempt_row_and_the_boot_order_is_five_moves() {
         count_occurrences(&bin, "try_from_declared_bytes")
     );
     assert_eq!(
-        cases, 99,
-        "§13.1 note 2: P-IM-44's terms are 90 matrix cases + 1 route-table check + 1 bin source-text \
+        cases, 101,
+        "§13.1 note 2: P-IM-44's terms are 92 matrix cases + 1 route-table check + 1 bin source-text \
          sweep + 1 five-move textual-order check + 6 near-miss spelling cases (the AUTH PBT audit's \
          owed generator) = 99 — the declared literal moves with the 46-row table (SHOULD-HAVE U1's \
          six record rows and U2's view read add the two matrix cases each, \
@@ -2864,8 +2871,8 @@ async fn auth_hermetic_seam_default_off_and_one_wrapper() {
          minus 32), {unusable} of them `UnusableToken`"
     );
     assert_eq!(
-        cases, 94,
-        "§13.1 note 2: P-IM-48's terms are 45 OFF-default rows + 45 ON rows + 1 unusable-token arm \
+        cases, 96,
+        "§13.1 note 2: P-IM-48's terms are 46 OFF-default rows + 46 ON rows + 1 unusable-token arm \
          + 1 GENERATED length corpus (the AUTH PBT audit's owed generator) + 1 env-read sweep + \
          1 signature assertion = 94 — the declared literal moves with the 46-row table \
          (SHOULD-HAVE U1 appends six non-exempt rows, U2 the view read, \

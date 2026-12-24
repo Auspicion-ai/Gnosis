@@ -79,8 +79,8 @@ const FORMAT_VERSION: i64 = 1;
 
 /// §5.1 (in force after the import unit): **row 46**, one new path, so
 /// `46 rows = 39 paths + 7` two-verb paths.
-const ROW_COUNT: usize = 46;
-const DISTINCT_PATHS: usize = 39;
+const ROW_COUNT: usize = 47;
+const DISTINCT_PATHS: usize = 40;
 const EXPORT_ROW: &str = "GET /wikis/:id/export";
 const IMPORT_ROW: &str = "POST /wikis/:id/import";
 
@@ -446,10 +446,10 @@ impl Server {
         r.json()
     }
 
-    async fn declare_node_type(&self, name: &str) -> Resp {
+    async fn declare_node_type(&self, wiki: &str, name: &str) -> Resp {
         let body = envelope(
             "declareOntologyType",
-            json!({ "caller": "user:alice", "entity": "node", "name": name }),
+            json!({ "caller": "user:alice", "wikiId": wiki, "entity": "node", "name": name }),
         );
         self.post("/ontology/types", &body).await
     }
@@ -505,9 +505,21 @@ impl Server {
         r.json()
     }
 
-    async fn instances_of(&self, type_name: &str) -> Value {
+    async fn wiki_ontology(&self, wiki: &str) -> Value {
+        let r = self.get(&format!("/wikis/{wiki}/ontology")).await;
+        assert_eq!(
+            r.status, 200,
+            "GET /wikis/{wiki}/ontology is 200: {}",
+            r.body
+        );
+        r.json()
+    }
+
+    async fn instances_of(&self, wiki: &str, type_name: &str) -> Value {
         let r = self
-            .get(&format!("/ontology/instances?type={type_name}"))
+            .get(&format!(
+                "/ontology/instances?wikiId={wiki}&type={type_name}"
+            ))
             .await;
         assert_eq!(r.status, 200, "GET /ontology/instances is 200: {}", r.body);
         r.json()
@@ -2404,13 +2416,16 @@ async fn wi9_a_restored_wiki_carries_no_instance_rows_and_the_registry_is_untouc
     let source = Server::spawn().await;
     let target = Server::spawn().await;
 
+    // Burn the source's first id so the artifact's wiki does not collide with the
+    // target's own pre-declared wiki (both allocators start at `wiki-0`).
+    let _burn = source.create_wiki("burn").await;
     // The source has a declared type and a node-type annotation on a document's node.
-    assert_eq!(
-        source.declare_node_type("Topic").await.status,
-        200,
-        "fixture: declare a node type in the source store"
-    );
     let w = source.create_wiki("annotated").await;
+    assert_eq!(
+        source.declare_node_type(&w, "Topic").await.status,
+        200,
+        "fixture: declare a node type in the source wiki"
+    );
     let d = source.create_document(&w, "annotated document").await;
     let r = source.update_document(&d, "annotated document").await;
     assert_eq!(r.status, 200, "fixture updateDocument: {}", r.body);
@@ -2419,7 +2434,7 @@ async fn wi9_a_restored_wiki_carries_no_instance_rows_and_the_registry_is_untouc
         200,
         "fixture: give the source node an instance annotation"
     );
-    let source_instances = source.instances_of("Topic").await;
+    let source_instances = source.instances_of(&w, "Topic").await;
     assert_eq!(
         source_instances["total"],
         json!(1),
@@ -2427,12 +2442,13 @@ async fn wi9_a_restored_wiki_carries_no_instance_rows_and_the_registry_is_untouc
     );
     let body = source.export_body(&w).await;
 
-    // The target declares the same type (so the read has something to answer with) and the
-    // registry is captured before the import.
+    // The target declares the same type in its own wiki (so the read has something to answer
+    // with); the artifact's own wiki is not pre-created (WI-2).
+    let target_wiki = target.create_wiki("target").await;
     assert_eq!(
-        target.declare_node_type("Topic").await.status,
+        target.declare_node_type(&target_wiki, "Topic").await.status,
         200,
-        "fixture: declare the same type in the target store"
+        "fixture: declare the same type in the target wiki"
     );
     let before = target.ontology().await;
 
@@ -2444,10 +2460,18 @@ async fn wi9_a_restored_wiki_carries_no_instance_rows_and_the_registry_is_untouc
         "INV-WI-7/WI-9: the import writes no registry state — no declaration, no version bump, \
          no count move, no dirty-flag move"
     );
-    let instances = target.instances_of("Topic").await;
+    let instances = target.instances_of(&target_wiki, "Topic").await;
     assert_eq!(
         instances["total"],
         json!(0),
-        "WI-9: the restored wiki carries no instance rows — annotations do not travel: {instances}"
+        "WI-9: the target wiki carries no instance rows — annotations do not travel: {instances}"
+    );
+    // The restored wiki has no definitions either: the import writes no ontology,
+    // so its per-wiki body is empty at the store's format.
+    let restored = target.wiki_ontology(&w).await;
+    assert_eq!(
+        restored["counts"]["nodeTypes"],
+        json!(0),
+        "WI-9/OW-7: the restored wiki carries no ontology definitions: {restored}"
     );
 }

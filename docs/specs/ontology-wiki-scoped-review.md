@@ -770,6 +770,13 @@ reservation cell, not a route cell.)
   *"identical redeclaration is the read-only no-op"*); it carries **no `applied` key**,
   because the ontology family's no-op is the *read* shape and not the settings family's
   `applied:false`.
+  > **ERRATA 2026-12-24 — the pure no-op's envelope.** The clause's "no `applied` key"
+  > is corrected to **`applied:false`**. The landed `encode_ontology_noop` (pinned by
+  > `ontology_live` and `ontology_wire_conformance`) already emits `applied:false`,
+  > exactly as the settings family's no-op does; removing it would break those landed
+  > goldens for no consumer benefit, and the two arms remain distinguished by the
+  > **token's presence** (no token ⇒ nothing written; token ⇒ something was). The
+  > no-op stays token-less and version-free.
 - **The provenance write is the second arm (N-1, revision 3).** A declare that would be
   that same no-op **but finds `forked:true`** **is a write** (OW-16): it clears the flag,
   commits, and returns the **mutating** envelope (`resultVersion:2`) with a

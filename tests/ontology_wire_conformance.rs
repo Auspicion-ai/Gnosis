@@ -49,7 +49,11 @@ fn ontology_request_decode_matrix() {
     assert_eq!(method, OntologyMethod::DeclareOntologyType);
     assert_eq!(method.method_str(), "declareOntologyType");
     match args {
-        OntologyRequestArgs::DeclareOntologyType { entity, name } => {
+        OntologyRequestArgs::DeclareOntologyType {
+            entity,
+            name,
+            wiki_id: _,
+        } => {
             assert_eq!(entity, "node");
             assert_eq!(name, "Person");
         }
@@ -385,6 +389,7 @@ fn ontology_property_request_decode_matrix() {
     match args {
         OntologyRequestArgs::DeclareOntologyProperty {
             entity,
+            wiki_id: _,
             type_name,
             name,
             value_type,
@@ -687,6 +692,7 @@ fn ontology_constraint_request_decode_matrix() {
     match args {
         OntologyRequestArgs::DeclareOntologyConstraint {
             entity,
+            wiki_id: _,
             type_name,
             property,
             kind,

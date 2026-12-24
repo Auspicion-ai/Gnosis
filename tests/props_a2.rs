@@ -329,7 +329,7 @@ const LANDED_ROWS: usize = 17;
 /// (2026-12-22)** its three (42–44), **`WIKI-EXPORT` (2026-12-23)** the per-wiki
 /// export as row **45** and **`WIKI-IMPORT` (2026-12-23)** the per-wiki import as
 /// row **46**: the table now carries **46**.
-const IN_FORCE_ROWS: usize = 46;
+const IN_FORCE_ROWS: usize = 47;
 const ENGINE_ENDPOINT_ROWS: usize = 11;
 
 /// §3.3's token sets, in the §3.2 table's order.
@@ -3037,10 +3037,13 @@ fn p_im_43_route_surface_closed() {
     // (POST-only, so it adds a path and no two-verb path), and the closure stays
     // exact.
     pinned.push("POST /wikis/:id/import");
+    // **`ONTOLOGY-WIKI-SCOPED` (2026-12-24):** the per-wiki ontology read is the
+    // appended 47th row (GET-only), and the closure stays exact.
+    pinned.push("GET /wikis/:id/ontology");
     if pinned.len() != IN_FORCE_ROWS {
         push_cex!(
             cexes,
-            "§2.3: the pinned set is 46 paths, not {}",
+            "§2.3: the pinned set is 47 paths, not {}",
             pinned.len()
         );
     }
@@ -3470,7 +3473,7 @@ fn p_tp_9_count_census_and_reservation_probe() {
     // **`U5-INDEX-AVAILABILITY` RED STAGE (2026-09-27 — coupled edit (iii)):** the two
     // runtime-built needles move with the in-force literals (`22` / `17 + 5`), and so
     // does the in-force expectation prose below. `expected_class1` is NOT lowered.
-    let row_count = needle(&["4", "6"]); // 46 — the in-force `route_bijection()` row count
+    let row_count = needle(&["4", "7"]); // 47 — the in-force `route_bijection()` row count
     let arithmetic = needle(&["1", "7", " + ", "1", "7"]); // 17 + 17
     let endpoints = needle(&["1", "1"]); // 11 — the `ENGINE_ENDPOINTS` count
 
@@ -3606,7 +3609,7 @@ fn p_tp_9_count_census_and_reservation_probe() {
                     push_cex!(
                         cexes,
                         "§13.1 P-TP-9(i): {}:{} carries a STALE row-count literal ({}) — the \
-                         in-force value is 31 / 17 + 16",
+                         in-force value is 47 / 17 + 17",
                         site.file,
                         site.line,
                         site.text

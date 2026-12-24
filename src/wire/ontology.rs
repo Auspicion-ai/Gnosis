@@ -85,6 +85,11 @@ pub struct DeclareOntologyTypeArgs {
     /// `"node"` or `"relationship"`. Decoded as a string so an unknown token is
     /// a `validation_error` (§3.5), not an `invalid_envelope`.
     pub entity: String,
+    /// **OW-8** — the declaration's wiki. Decoded as a `Value` so an absent,
+    /// non-string or empty one is the family's `validation_error` naming
+    /// `wikiId`, not a transport `invalid_envelope`.
+    #[serde(rename = "wikiId", default)]
+    pub wiki_id: Option<Value>,
     /// The type name, validated against the §9 Q1 grammar by the store.
     pub name: String,
 }
@@ -96,6 +101,9 @@ pub struct DeclareOntologyTypeArgs {
 pub struct DeclareOntologyPropertyArgs {
     pub caller: String,
     pub entity: String,
+    /// **OW-8** — the declaration's wiki (validated by the handler).
+    #[serde(rename = "wikiId", default)]
+    pub wiki_id: Option<Value>,
     #[serde(rename = "type")]
     pub type_name: String,
     pub name: String,
@@ -114,6 +122,9 @@ pub struct DeclareOntologyPropertyArgs {
 pub struct DeclareOntologyConstraintArgs {
     pub caller: String,
     pub entity: String,
+    /// **OW-8** — the declaration's wiki (validated by the handler).
+    #[serde(rename = "wikiId", default)]
+    pub wiki_id: Option<Value>,
     #[serde(rename = "type")]
     pub type_name: String,
     pub property: String,
@@ -145,10 +156,12 @@ pub struct AssignOntologyInstanceArgs {
 pub enum OntologyRequestArgs {
     DeclareOntologyType {
         entity: String,
+        wiki_id: Option<Value>,
         name: String,
     },
     DeclareOntologyProperty {
         entity: String,
+        wiki_id: Option<Value>,
         type_name: String,
         name: String,
         value_type: String,
@@ -157,6 +170,7 @@ pub enum OntologyRequestArgs {
     },
     DeclareOntologyConstraint {
         entity: String,
+        wiki_id: Option<Value>,
         type_name: String,
         property: String,
         kind: String,
@@ -219,6 +233,7 @@ fn decode_ontology_args(
                 serde_json::from_value(args.clone()).map_err(invalid)?;
             Ok(OntologyRequestArgs::DeclareOntologyType {
                 entity: a.entity,
+                wiki_id: a.wiki_id,
                 name: a.name,
             })
         }
@@ -227,6 +242,7 @@ fn decode_ontology_args(
                 serde_json::from_value(args.clone()).map_err(invalid)?;
             Ok(OntologyRequestArgs::DeclareOntologyProperty {
                 entity: a.entity,
+                wiki_id: a.wiki_id,
                 type_name: a.type_name,
                 name: a.name,
                 value_type: a.value_type,
@@ -239,6 +255,7 @@ fn decode_ontology_args(
                 serde_json::from_value(args.clone()).map_err(invalid)?;
             Ok(OntologyRequestArgs::DeclareOntologyConstraint {
                 entity: a.entity,
+                wiki_id: a.wiki_id,
                 type_name: a.type_name,
                 property: a.property,
                 kind: a.kind,
@@ -273,6 +290,21 @@ pub fn encode_ontology_applied(method: OntologyMethod, result: Value, token: u64
         "resultVersion": RESULT_VERSION_TOKENED,
         "result": result,
         "commitToken": token.to_string(),
+    });
+    Envelope::with_payload(payload)
+}
+
+/// **OW-16/N-1** — the provenance write's envelope: the mutating shape carrying
+/// a token and `applied:true`, plus `derived:{unchanged:true}` (the derived
+/// content — hash, version, log — did not move).
+pub fn encode_ontology_provenance(method: OntologyMethod, result: Value, token: u64) -> Envelope {
+    let payload = serde_json::json!({
+        "method": method.method_str(),
+        "resultVersion": RESULT_VERSION_TOKENED,
+        "result": result,
+        "commitToken": token.to_string(),
+        "applied": true,
+        "derived": { "unchanged": true },
     });
     Envelope::with_payload(payload)
 }

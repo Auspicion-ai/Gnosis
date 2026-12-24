@@ -256,7 +256,8 @@ const IN_FORCE_ROWS: usize = LANDED_ROWS
     + SHOULD_VIEW_ROW_GROWTH
     + SETTINGS_ROW_GROWTH
     + EXPORT_ROW_GROWTH
-    + IMPORT_ROW_GROWTH; // 46
+    + IMPORT_ROW_GROWTH
+    + WIKI_ONTOLOGY_ROW_GROWTH; // 47
 
 /// The unit's appended row, in the table's own `(verb + path, handler)` spelling.
 const MAINTENANCE_ROWS: [(&str, &str); 1] =
@@ -371,6 +372,15 @@ const IMPORT_ROWS: [(&str, &str); 1] = [("POST /wikis/:id/import", "import_wiki_
 /// is POST-only, so it is **not** an eighth two-verb path (`TWO_VERB_PATHS` stays
 /// `[&str; 7]`), and it adds no `ENGINE_ENDPOINTS` row.
 const IMPORT_ROW_GROWTH: usize = 1;
+/// **`ONTOLOGY-WIKI-SCOPED` (2026-12-24):** the per-wiki ontology read's appended
+/// row, in the table's own `(verb + path, handler)` spelling.
+const WIKI_ONTOLOGY_ROWS: [(&str, &str); 1] =
+    [("GET /wikis/:id/ontology", "wiki_ontology_read_handler")];
+/// **`ONTOLOGY-WIKI-SCOPED` (2026-12-24).** The per-wiki registry read appends one
+/// GET row after the import's row 46, so the in-force count moves `46 ⇒ 47` and
+/// the path roster grows with it. It is GET-only, so it is **not** an eighth
+/// two-verb path (`TWO_VERB_PATHS` stays `[&str; 7]`).
+const WIKI_ONTOLOGY_ROW_GROWTH: usize = 1;
 
 /// §2.3 / §3.1: `ENGINE_ENDPOINTS` stays **11** (A2 adds no `CrudMethod`).
 const ENGINE_ENDPOINT_ROWS: usize = 11;
@@ -1038,6 +1048,9 @@ fn route_surface_is_closed_at_the_21_pinned_rows() {
     // **`WIKI-IMPORT` (2026-12-23):** the per-wiki import appends as row 46 (one
     // POST-only path, no eighth two-verb path).
     pinned.extend(IMPORT_ROWS.iter().map(|(vp, _)| *vp));
+    // **`ONTOLOGY-WIKI-SCOPED` (2026-12-24):** the per-wiki registry read appends
+    // as row 47 (one GET-only path, no eighth two-verb path).
+    pinned.extend(WIKI_ONTOLOGY_ROWS.iter().map(|(vp, _)| *vp));
     assert_eq!(
         pinned.len(),
         IN_FORCE_ROWS,
@@ -1049,7 +1062,7 @@ fn route_surface_is_closed_at_the_21_pinned_rows() {
     actual_sorted.sort_unstable();
     assert_eq!(
         actual_sorted, pinned_sorted,
-        "§13.1 P-IM-43: the table's path set equals the pinned 46-path set exactly \
+        "§13.1 P-IM-43: the table's path set equals the pinned 47-path set exactly \
          (no extra, no missing)"
     );
 

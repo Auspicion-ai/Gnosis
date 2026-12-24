@@ -270,13 +270,13 @@ impl Api {
         assert_eq!(status, 200, "updateDocument {document_id}: {response}");
     }
 
-    async fn declare_type(&self, name: &str) {
+    async fn declare_type(&self, wiki: &str, name: &str) {
         let (status, response) = self
             .post(
                 "/ontology/types",
                 &envelope(
                     "declareOntologyType",
-                    json!({"caller": "user:alice", "entity": "node", "name": name}),
+                    json!({"caller": "user:alice", "wikiId": wiki, "entity": "node", "name": name}),
                 ),
             )
             .await;
@@ -344,7 +344,7 @@ impl Api {
 async fn should_have_incomplete_view_bench() {
     let api = Api::spawn().await;
     let wiki = api.wiki("bench").await;
-    api.declare_type("Claim").await;
+    api.declare_type(&wiki, "Claim").await;
 
     // The subject document: one Claim instance per candidate, plus two Community
     // nodes per candidate (the incoming `Member` edges — the `M` term), one

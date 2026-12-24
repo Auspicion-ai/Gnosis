@@ -586,6 +586,87 @@ impl PortStore {
         self.inner.ontology_registry()
     }
 
+    /// **`ONTOLOGY-WIKI-SCOPED` OW-7** — one wiki's registry body
+    /// (`GET /wikis/:id/ontology`). An unknown wiki is `wiki_not_found`.
+    pub fn wiki_ontology(&self, wiki: &str) -> Result<crate::ontology::OntologyBody, StoreError> {
+        self.inner.wiki_ontology(wiki).map_err(store_error)
+    }
+
+    /// **OW-8** — declare a type into one wiki.
+    pub fn declare_ontology_type_in(
+        &self,
+        wiki: &str,
+        entity: crate::ontology::OntologyEntity,
+        name: &str,
+    ) -> Result<crate::relate::OntologyDeclareOutcome, StoreError> {
+        self.inner
+            .declare_ontology_type_in(wiki, entity, name)
+            .map_err(store_error)
+    }
+
+    /// **OW-8** — declare a property into one wiki.
+    #[allow(clippy::too_many_arguments)]
+    pub fn declare_ontology_property_in(
+        &self,
+        wiki: &str,
+        entity: crate::ontology::OntologyEntity,
+        type_name: &str,
+        name: &str,
+        value_type: crate::ontology::OntologyValueType,
+        required: bool,
+        default: Option<serde_json::Value>,
+    ) -> Result<crate::relate::OntologyPropertyDeclareOutcome, StoreError> {
+        self.inner
+            .declare_ontology_property_in(
+                wiki, entity, type_name, name, value_type, required, default,
+            )
+            .map_err(store_error)
+    }
+
+    /// **OW-8** — declare a constraint into one wiki.
+    pub fn declare_ontology_constraint_in(
+        &self,
+        wiki: &str,
+        entity: crate::ontology::OntologyEntity,
+        type_name: &str,
+        property: &str,
+        kind: crate::ontology::OntologyConstraintKind,
+    ) -> Result<crate::relate::OntologyConstraintDeclareOutcome, StoreError> {
+        self.inner
+            .declare_ontology_constraint_in(wiki, entity, type_name, property, kind)
+            .map_err(store_error)
+    }
+
+    /// **OW-6/OW-9** — the wire's instance write; the wiki is derived from the
+    /// document.
+    pub fn assign_ontology_instance_scoped(
+        &self,
+        entity: crate::ontology::OntologyEntity,
+        type_name: &str,
+        identity: &crate::ontology::OntologyIdentity,
+        properties: &std::collections::BTreeMap<String, serde_json::Value>,
+    ) -> Result<crate::relate::OntologyInstanceWriteOutcome, StoreError> {
+        self.inner
+            .assign_ontology_instance_scoped(entity, type_name, identity, properties)
+            .map_err(store_error)
+    }
+
+    /// **OW-9/C-2** — the per-wiki instance read.
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_ontology_instances_scoped(
+        &self,
+        wiki: &str,
+        type_name: &str,
+        page: u64,
+        page_size: u64,
+        document_id: Option<&str>,
+        node_id: Option<&str>,
+    ) -> Result<(Vec<crate::ontology::OntologyInstance>, u64), StoreError> {
+        self.inner
+            .list_ontology_instances_scoped(wiki, type_name, page, page_size, document_id, node_id)
+            .map_err(store_error)
+    }
+
     /// O2 — declare a custom node/relationship type (`POST /ontology/types`,
     /// spec §3.4/§3.5). A content-identical repeat is a no-op (no commit, no
     /// token, no version bump); a same-key/different-content repeat is
