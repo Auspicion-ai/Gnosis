@@ -10,8 +10,9 @@ must respect; (b) DEFERRED — lower-value gaps parked until a use case surfaces
 **What this row is.** A **proposal** for the ruling of **2026-12-23** — *"Ontologies should
 be wiki-specific anyway"* — recorded in `docs/decisions.md` as **`ONTOLOGY-WIKI-SCOPED`,
 PROPOSED AT GATE 1, NOT AUTHORISED**. The contract is
-`docs/specs/ontology-wiki-scoped-review.md`, now at **revision 2**, which applied an
-independent review's **2 Blocker / 9 High / 10 Medium / 5 Low**; the two Blockers are
+`docs/specs/ontology-wiki-scoped-review.md`, now at **revision 3**, which applied an
+independent review's **2 Blocker / 9 High / 10 Medium / 5 Low** and then the confirmation
+pass's **N-1 / N-2 / N-3**; the two Blockers are
 worth naming because both were fatal: **a fresh store would not have opened** (the
 store-level record's creation state was outside the state machine) and **every annotation
 row would have read as an "undeclared column"** (a new identity column missing from

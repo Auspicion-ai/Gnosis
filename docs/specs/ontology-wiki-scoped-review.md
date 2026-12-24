@@ -24,7 +24,7 @@ applied below.
 decisions are now `C-1`…`C-6`** (§10) — the nine `D-OW-n` questions of revision 1 are
 **settled by this revision's contract** (the dated settlement table is §10.2), because a
 proposal that keeps re-asking its own recommendations never converges. The cell set grows
-`47 → 53`.
+`47 → 53` in revision 2 and `53 → 54` in revision 3.
 
 | # | sev | finding (as filed) | where it is closed | what changed |
 | --- | --- | --- | --- | --- |
@@ -60,6 +60,25 @@ copy-all migration rule, the wiki-scoped label and compiled name, the annotation
 `wiki_id`, the per-wiki `should`-have resolution, the no-new-code rule, and the
 "contract change with a migration, not a parameter" framing.
 
+## REVISION 3 — the confirmation pass's three items, applied
+
+**What this revision is.** The confirmation pass closed **10 of 11** items and left three.
+**N-1 blocks `C-1`** — the recommended filter of `C-1` would have returned an empty block
+for ever — so it is a **HIGH** and it is fixed by a supervisor's ruling (option A: a
+flag-clearing declare is a write). N-2 names the C-3 budget's surface; N-3 completes
+§5.4's state table. **No clause id is added or removed, and the clause count stays 17**;
+the cell set grows `53 → 54`.
+
+| # | sev | finding (as filed) | where it is closed | what changed |
+| --- | --- | --- | --- | --- |
+| **N-1** | **High — blocks `C-1`** | **the `forked` flag can never be cleared.** OW-16 said "a redeclaration … clears the flag", but a same-key/same-content declare reaches `DeclarePlan::Unchanged`, which **rolls back and writes nothing** (`store.rs:1598-1603`; `ontology-surface-spec.md` §3.4 pins *"identical redeclaration is the read-only no-op"*), and OW-8 said the no-op branch is **token-less and version-free**. So no path cleared the flag, `definitions:"own"` was unreachable, and C-1's recommended `"own"` filter returned an **empty block for ever** | **OW-16** (the clearing rule), **OW-8** (two arms), **§5.7** (the §3.4 sentence, narrowed), **T-OW-3** (split), **T-OW-40** (the flag-clearing assertion) | **Supervisor's ruling, option A:** a declare that would otherwise be a no-op but finds `forked:true` **is a write** — it clears the flag, commits, returns the mutating envelope with a **token**, **`applied:true`** and **`derived:{unchanged:true}`**, with **no version bump and no hash change**. The pure no-op keeps the token-less read envelope. `ontology-surface-spec.md` §3.4's sentence is **narrowed** (not repealed) and joins §5.7's reopened list with that wording |
+| **N-2** | Medium | **C-3's "configured ceiling" named no surface** — it was either a compile-time constant or a **sixth configuration form**, and the second moves the closed configuration set, `P-TP-6`'s witness and the `GNOSIS-SERVER-*` decision row | **C-3**, **§5.2**, **§11.3**, **T-OW-54 (new)** | **Supervisor's ruling: a fixed constant.** It is **`FORK_WALL_CLOCK_CEILING`**, **not configurable** (no configuration read, no environment variable, no `GNOSIS-SERVER-*` key, no sixth form), it is a **bench acceptance criterion and not a runtime gate**, the bench reports the **margin** against it, the fork **records `tookMs`**, and **no configuration census moves** |
+| **N-3** | Low | **§5.4's "exhaustive" table missed one combination**: `(rsv ≤ 3) ∧ (no layout) ∧ (declarations present) ∧ (per-wiki records present)` matched no row, though OW-2 catches it | **§5.4** (the ninth row), **§5.4's heading** ("nine-row"), **T-OW-5** (the matching arm) | the row is added with its reason — a per-wiki record set **cannot predate format 4**, so the format lags the layout and the pre-fork declarations were never retired — and T-OW-5 gains that arm explicitly |
+
+**What did *not* change:** every clause id and its count (17), the registry key shape, the
+fork rule and its three reasons, the route, the instance-read argument, the two-token pin,
+the six open decisions and their prices, the nine invariants, and the five property rows.
+
 ---
 
 ## 0. Status block
@@ -68,7 +87,7 @@ copy-all migration rule, the wiki-scoped label and compiled name, the annotation
 | --- | --- |
 | document | gate-1 proposal review — *per-wiki ontology registries, identities, constraints, annotations, migration and artifact* |
 | **status** | **PROPOSED — GATE 1 OPEN.** **Six** decisions are the user's (§10: `C-1`…`C-6`). **No implementation is authorised, and none exists**: there is no per-wiki registry record, no `wiki_id` term in any compiled name, no `wikiScope` migration, no `GET /wikis/:id/ontology` row and no test, on any branch. |
-| revision | **2** — revision 1 was `574a110`; this revision applies the independent review's **2 Blocker / 9 High / 10 Medium / 5 Low** in full (the table above) |
+| revision | **3** — revision 1 was `574a110`; revision 2 was `f535494`, which applied an independent review's **2 Blocker / 9 High / 10 Medium / 5 Low**; revision 3 applies the confirmation pass's **N-1 (High — blocks `C-1`) / N-2 (Medium) / N-3 (Low)**, tabulated at the top of this file |
 | branch | `spec/ontology-wiki-scoped`, off `main` @ `44e4857` |
 | **base for the census (primary)** | **the post-import base** — the figures the import unit owes on the export unit's tree (`spec/wiki-import`; `docs/specs/wiki-import-review.md` @ `b3b05f0` §0): `route_bijection()` **46** rows / **39** distinct paths / **7** two-verb paths; live `router()` **40** `.route(` calls; non-exempt AUTH rows **45**; AUTH executed **287**; AUTH caps **400** as the **seven** pinned terms `[97, 40, 31, 45, 92, 40, 55]`. **That tree is not merged**, so these are the import's *owed* figures, not a measured tree this branch carries; every literal is re-derived at red time (§7.3). Settings (44), export (45) and import (46) all land before this route (§6.1). |
 | **base (dated record)** | **this branch's own tree** (`main` @ `44e4857`, PR #23 merged): rows **41**, distinct paths **35**, two-verb paths **6**, live `router()` **36**, non-exempt AUTH **40**, executed **267**, caps **400** as `[89, 40, 31, 61, 84, 40, 55]`. Kept as the record of what was measured when revision 1 was written; **it is not the base** any more (H-1). |
@@ -709,11 +728,23 @@ reservation cell, not a route cell.)
   decimal `commitToken`, and the declaration view — which now also echoes `wikiId`.
   The token is the relate commit bookmark (the landed behaviour; the `SHOULD-P1`
   two-value-spaces defect is not this proposal's to fix).
-- **Idempotency, conflict and the `409` are per `(wiki, …)`** (OW-3/OW-4/OW-5), and the
-  `applied:false` branch remains token-less and version-free.
+- **Idempotency, conflict and the `409` are per `(wiki, …)`** (OW-3/OW-4/OW-5). The
+  **pure** no-op — same key, same content, **and nothing to clear** — keeps the landed
+  token-less, version-free **read** envelope (`ontology-surface-spec.md` §3.4's
+  *"identical redeclaration is the read-only no-op"*); it carries **no `applied` key**,
+  because the ontology family's no-op is the *read* shape and not the settings family's
+  `applied:false`.
+- **The provenance write is the second arm (N-1, revision 3).** A declare that would be
+  that same no-op **but finds `forked:true`** **is a write** (OW-16): it clears the flag,
+  commits, and returns the **mutating** envelope (`resultVersion:2`) with a
+  `commitToken`, **`applied:true`** and **`derived:{unchanged:true}`** — `applied:true`
+  because a write happened, `unchanged:true` because the *derived content* (hash,
+  `version`, log) did not change. The two arms are distinguishable by the **token's
+  presence**, which is what a consumer keys on: no token ⇒ nothing was written; token ⇒
+  something was.
 
 *Home:* this clause; `ontology-surface-spec.md` §3.5; `engine-wire-contract.md` §14.7
-clause 2. *Cells:* T-OW-20, T-OW-21.
+clause 2. *Cells:* T-OW-3 (its second arm), T-OW-20, T-OW-21.
 
 ### OW-9 — The instance **write** derives its wiki; the instance **read** requires one
 
@@ -1036,9 +1067,20 @@ is the contract sentence.)*
   `version` and the store-level `version` (the max) are the **same numbers after the
   fork as before it**.
   **The `forked` flag is H-3's instrument**: it is what lets an artifact (OW-14) and an
-  operator tell a copied declaration from an authored one. A **redeclaration** by the
-  wiki (same key, same content) **clears it** — the wiki has now authored it — and that
-  is the one case where the flag changes without the content changing.
+  operator tell a copied declaration from an authored one. **Clearing it is a write, and
+  revision 3 specifies how (N-1).** A declare that is otherwise a no-op — same key, same
+  content hash — **but finds `forked:true`** is a **provenance write**: it clears the
+  flag (and `forkedAt`), **commits**, and returns the **mutating** envelope with a
+  `commitToken`, `applied:true` and `derived:{unchanged:true}` (OW-8's second arm). It
+  **does not** bump `ontologyVersion`, **does not** change the content hash, **does not**
+  append a `versions` entry and **does not** grow any log. This is the one case where
+  the flag moves without the content moving. **Why it must be a write and cannot be a
+  silent no-op:** the landed `DeclarePlan::Unchanged` branch **rolls back and writes
+  nothing** (`store.rs:1598-1603`), so under the landed rule the flag could never clear,
+  `definitions:"own"` would be unreachable, and C-1's recommended `"own"` filter would
+  return an **empty block for ever** — a provenance label with no path to shed it. The
+  write is the minimum that makes the provenance mean something, and it is the reason
+  `ontology-surface-spec.md` §3.4's no-op sentence is **narrowed**, not kept (§5.7).
 - **It is one relate transaction**: a fault rolls back the records, the relabels, the
   field rewrites and the DDL together, and the next open is a clean first attempt (the
   label-scope precedent, `ontology-surface-spec.md` §6.3). Atomicity rests on relate's
@@ -1064,7 +1106,7 @@ is the contract sentence.)*
   store's on-disk format and not a change to the pushed document body.
 
 *Home:* this clause; §5; `ontology-surface-spec.md` §6.1/§6.3; `durable-store-spec.md`
-§2.5. *Cells:* T-OW-29, T-OW-30, T-OW-40, T-OW-42, T-OW-47, T-OW-51, T-OW-52.
+§2.5. *Cells:* T-OW-29, T-OW-30, T-OW-40, T-OW-42, T-OW-47, T-OW-51, T-OW-52, T-OW-54.
 
 ### OW-17 — The settings namespace and the ontology namespace stay separate, and the artifact carries only one of them
 
@@ -1319,6 +1361,16 @@ reads `registry_schema_version ≤ 3`, carries **no `layout`**, and **no**
 **Idempotency:** a reopen after step 7 sees the *forked* state ⇒ no-op. A reopen after a
 **rollback** sees the *pre-fork* state ⇒ a clean first attempt.
 
+**The budget, and why it is a constant (N-2).** The fork's acceptance budget is the
+compile-time constant **`FORK_WALL_CLOCK_CEILING`** — ≤ 5 s per 10 000 annotations on the
+reference box. It is **not configurable**: no configuration read, no environment
+variable, no `GNOSIS-SERVER-*` key, no sixth configuration form, and **no configuration
+census movement**. It is a **bench acceptance criterion**, not a runtime gate — the fork
+**records** its elapsed time (`tookMs`) in the `wikiScope` record and in the open's
+diagnostic, and a measured overrun is a **return to this gate** (§11.3), never a refused
+open: a compile-time constant cannot adapt to a store, and a runtime refusal would brick
+precisely the large stores the fork is riskiest for.
+
 **Atomicity, re-homed (H-6).** The claim is that the whole fork is **one relate
 transaction**, whose redo log carries the created constraints
 (`WriteTarget::CreateConstraint`) and the dropped ones (`RedoOp::DropConstraint`), so a
@@ -1356,10 +1408,12 @@ the row count, or a recreate without the catalog, is not acceptable — the M1/M
 precedent ("the drop is asserted against the schema, never against our own record
 alone").
 
-### 5.4 Refusals: the eight-row state table, and the half-forked store
+### 5.4 Refusals: the nine-row state table, and the half-forked store
 
 **The open classifies the store-level record *before* it does anything else**, and the
-table is exhaustive (B-1's fix — the *fresh* row is why a new store opens at all):
+table is exhaustive over the four properties that matter (B-1's fix — the *fresh* row is
+why a new store opens at all; N-3 added the ninth, whose only tell is the per-wiki
+records):
 
 | `registry_schema_version` | `layout` | declarations on the store record | per-wiki records | verdict |
 | --- | --- | --- | --- | --- |
@@ -1367,6 +1421,7 @@ table is exhaustive (B-1's fix — the *fresh* row is why a new store opens at a
 | 1, 2 or 3 | absent | present (possibly `'[]'`) | none | **pre-fork — fork (§5.2)** |
 | 1, 2 or 3 | absent | absent | none | **pre-fork (a store that never ran the ontology unit) — fork, zero counts** |
 | 4 | `'per-wiki'` | absent | some | **forked — valid** |
+| **1, 2 or 3** | **absent** | **present** | **some** | **corruption — refuse** (a per-wiki record set cannot predate format 4: the format lags the layout, and the pre-fork declarations were never retired) |
 | 4 | absent | any | any | **corruption — refuse the open** (a format-4 store's layout is not optional) |
 | ≤ 3 | `'per-wiki'` | any | any | **corruption — refuse** (the format lags the layout) |
 | any | `'per-wiki'` | present | any | **corruption — refuse** (half-forked; never guess which side is authoritative) |
@@ -1445,11 +1500,13 @@ migration's work in its own pass** (H-7).
 ### 5.7 What this reopens, named and dated (M-7)
 
 The ruling does not only reopen decisions; it reopens **invariants and consumer
-obligations** that were written *against* the store-global registry. They are named here
-so a reader does not discover them by contradiction.
+obligations** that were written *against* the store-global registry — and one landed
+sentence of the ontology contract itself, which **N-1** (revision 3) forces. They are
+named here so a reader does not discover them by contradiction.
 
 | reopened item | what it said | what is in force if this proposal is ruled | dated marker required in |
 | --- | --- | --- | --- |
+| `ontology-surface-spec.md` **§3.4** | ***"an identical redeclaration is the read-only no-op"*** — no commit, no token, no version bump | **narrowed, not repealed (N-1):** still true for the **pure** no-op; a declare that finds **`forked:true`** is a **provenance write** — it clears the flag and returns a token, with **no version bump and no hash change**. The contract's sentence becomes *"an identical redeclaration is the read-only no-op **unless it clears a provenance flag**"* | `ontology-surface-spec.md` §3.4 (a dated marker beside the sentence) |
 | `wiki-export-review.md` **`D-EX-5`** | the artifact carries **counts + version + `registry_schema_version` only** | the wiki's **full definitions**, `valid`/`errors`, `definitions`, per-declaration `forked` | that record's §8 (a dated supersession, not an edit) |
 | `wiki-export-review.md` **`D-EX-6`** | instances **out** of v1 | instances **in**, as the `instance` item kind | that record's §8 |
 | `wiki-export-review.md` **`INV-EX-9`** | *"the ontology summary is store-scoped metadata, **not a state claim about this wiki's rows**"* | **exactly the opposite**: the block **is** this wiki's registry, and its `version`/`counts` **are** a claim about this wiki's declarations | that record's §6 |
@@ -1755,7 +1812,7 @@ they are now the contract above, not questions.
 | --- | --- | --- | --- |
 | **C-1** | **May a per-wiki artifact carry the pre-fork *global* vocabulary?** Under copy-all, wiki A's registry holds flagged copies of declarations **wiki B authored**, and OW-14 ships them. This is F-5's class (the artifact leaves the installation), created by the only migration rule that loses nothing. | **Yes, with provenance and a filter**: every copied declaration carries `forked:true` + `forkedAt`, the artifact carries the flags and a derived block-level `definitions:"own"\|"inherited"`, and a consumer may filter to `"own"`. The store **records** the disclosure (`wikiScope.forked[]`), and `GET /wikis/:id/ontology` shows each declaration's flag. **Cost:** an extra field on every declaration, a redeclaration clears it, and a consumer that ignores the marker sees inherited vocabulary as the wiki's own. | **(a) Accept with a new, named F-5 exception** and no flags: cheapest, and the artifact can no longer distinguish "A declared this" from "A inherited this" — the disclosure is then **unbounded in time**, because nothing changes when B later hard-removes its copy. **(b) Fork-per-use** (A-OW-3): no disclosure at all, and a `should` rule's zero-instance target becomes unresolvable — a live rule's `resolvable` flips and the incomplete view silently reports less. **(c) `definitions` marker only** (no per-declaration flag): one bit for the whole block, so a wiki with one inherited type is marked "inherited" forever, including for the vocabulary it authored. |
 | **C-2** | **Does the instance read get a wiki term, and in which form?** After copy-all every type name is in every wiki, so `GET /ontology/instances?type=…` is ambiguous on **every** multi-wiki store, and revision 1's "require `documentId` when ambiguous" made "all `Person` instances in this wiki" a permanent `400`. | **One required argument**: `GET /ontology/instances?wikiId=…&type=…`, absent ⇒ 400 naming `wikiId`. **Census: nothing moves** (no new row). The accessor `list_ontology_instances(wiki, …)` is its implementation and is no longer lib-only. **Cost:** a breaking argument change for the shell (the same class as the declaration `wikiId` requirement), and the route family is split — reads take the wiki as an argument while the new registry read takes it as a path segment. | **(a) One route** `GET /wikis/:id/ontology/instances`: +1 row (47 ⇒ 48 if the registry route lands first), +1 path, +1 registration, +1 AUTH row, +4 executed; and the family becomes symmetric with the registry read. **(b) Keep `documentId` required when ambiguous** (revision 1): zero census, and the engine cannot answer the question the surface exists for — refused. **(c) Serve `type` unqualified across all wikis** (a union, with each item's `wikiId`): one route, and it re-introduces a cross-wiki read on a per-wiki surface — refused. |
-| **C-3** | **May the fork take the store offline for an unbounded time?** The fork is one transaction at open; it copies N × M declarations (**no cap exists**, M-10) and relabels every annotation; the store is unavailable while it runs. | **Yes, with a stated budget and a refusal above it**: ≤ **5 s** per 10 000 annotations on the reference box (the L8 precedent's shape), the bench recorded in the unit's DONE row, and an open that **refuses** (fail closed) above a configured wall-clock ceiling rather than running for minutes. **Cost:** an operator with a large store must fork offline in a maintenance window once, and the ceiling is a new failure mode that must be documented. | **(a) No budget**: simplest, and a multi-minute open is indistinguishable from a hang — the state a disaster recovery is least able to diagnose. **(b) A paged, resumable fork**: no long transaction, and it produces exactly the **half-forked** store §5.4 must refuse — refused. **(c) A per-wiki declaration cap first** (e.g. 64 types / 512 properties): bounds the work, and it is a **new contract surface** with its own refusals, which this proposal does not own. |
+| **C-3** | **May the fork take the store offline for an unbounded time?** The fork is one transaction at open; it copies N × M declarations (**no cap exists**, M-10) and relabels every annotation; the store is unavailable while it runs. | **Yes, with a stated budget — and the budget is a compile-time constant, not a configuration form (N-2, revision 3):** the acceptance criterion is ≤ **5 s per 10 000 annotations** on the reference box (the L8 precedent's shape), pinned as **`FORK_WALL_CLOCK_CEILING`** — a **fixed constant**, *not configurable*, with **no configuration read**, **no `GNOSIS-SERVER-*` key**, **no sixth configuration form and no configuration census movement**; the bench reports the **margin** against it (measured ÷ ceiling), and the fork **records its own elapsed time** (`tookMs`) in the `wikiScope` record and the open's diagnostic so an operator sees the cost. **The ceiling is a bench acceptance, not a runtime gate** — a compile-time constant cannot adapt to a store, and a runtime refusal would refuse the open for precisely the large stores the fork is riskiest for; a store that exceeds the budget is a **return to this gate** for the unit, not an unopenable store. **Cost:** an operator with a large store must fork offline in a maintenance window once, and the elapsed time is reported rather than bounded at run time. | **(a) No budget at all**: simplest, and a multi-minute open is indistinguishable from a hang — the state a disaster recovery is least able to diagnose. **(b) A paged, resumable fork**: no long transaction, and it produces exactly the **half-forked** store §5.4 must refuse — refused. **(c) A per-wiki declaration cap first** (e.g. 64 types / 512 properties): bounds the work, and it is a **new contract surface** with its own refusals, which this proposal does not own. **(d) A sixth configuration form** for the ceiling: operationally tunable, and it moves the closed configuration set, `P-TP-6`'s witness and the `GNOSIS-SERVER-*` decision row — a configuration census this proposal does not own. |
 | **C-4** | **May `INIT_CONSTRAINTS` grow 7 ⇒ 8, to put a native `UNIQUE` on the per-wiki registry's `(name, wiki_id)`?** Today the one-record-per-wiki rule rests on `MERGE` + `ontology_lock` + relate's single-writer lease, and a hand-edited duplicate is reported rather than prevented. | **No — keep 7.** The guarantee is real for every path this build writes, the duplicate is detected and reported per wiki (`valid:false`, naming the wiki), and the reserved table stays untouched (`reserved_set_matches_the_tree`, the `ontology-surface-spec.md` §1.4 prose table, the §5.5 reserved list all stay byte-identical). **Cost:** a hand-edited store can hold two records for one wiki until the next validity read; the operator repairs it. | **Yes, add it.** Cost, in full: `INIT_CONSTRAINTS` **7 ⇒ 8**, the `ontology-surface-spec.md` §1.4 table and its prose, `reserved_set_matches_the_tree` and the §5.5 reserved list all move; a store created before the eighth constraint gains it lazily at open (`IF NOT EXISTS`), which is a **new open-time DDL step on every store**; and the reserved set's "22/22, 4/9, seven" identity becomes "eight" in every record that states it. It is **legal** — §1.6 forbids changing the seven, not adding beside them (M-2) — and it is the only way to make the uniqueness a *physical* guarantee. |
 | **C-5** | **Do export and import carry the ontology in v1 — definitions *and* instances, or definitions now and instances later?** | **Both, in v1**: the `instance` item kind, the per-wiki instance accessor (required by OW-9 anyway), and the pinned `(entity, type, documentId, nodeId\|edgeKey)` order. The round trip becomes available as a **projection** (§5.7). `D-EX-5`/`D-EX-6`/`WI-9`/`INV-EX-9`/`WX-11(d)` become dated records. **Cost:** the accessor work `D-EX-6` priced (a wiki term, a pinned order, a count), one more item family in the artifact, and the two-token pin (OW-14). | **(a) Definitions now, instances later** (A-OW-9): cheaper, and a restored wiki has **no annotations** — half a backup for exactly the part the ruling made wiki-specific, which `D-EX-7` refused in principle. **(b) Both in v2**: the export/import units then land against a store-global assumption that is false, forcing a second reopening. **(c) Neither**: the artifact would carry counts of a registry that is no longer the store's — not even the old contract. |
 | **C-6** | **May `GET /ontology`'s `counts` change meaning to "the sum of per-wiki copies"** (so one type in a 3-wiki store reads 3), with a new `distinct` object carrying the by-key count? | **Yes — `counts` = copies, plus `distinct` = by key.** Both are derived per read; the existing keys keep their type; a consumer that wants "how many kinds of thing" reads `distinct`, and one that wants "how many declaration rows" reads `counts`. **Cost:** one more additive key, and the consumer obligation is a **meaning change** for `counts` that a consumer must be told about (§6.4). | **(a) `counts` = copies only, documented**: smallest surface, and every consumer that reads `counts.nodeTypes` as "the store's types" is silently wrong by a factor of N. **(b) `counts` = distinct only** (the current *reading*, new arithmetic): the key keeps the meaning a reader expects, and it can no longer answer "how much vocabulary does this store hold" — the number the export's summary used to give. **(c) Drop `counts` from the store-level body** and serve only `distinct`: breaking for every existing consumer and golden. |
@@ -1771,7 +1828,7 @@ contract is fixed, and each is priced so the cost of the alternative is visible.
 | --- | --- | --- |
 | **C-1** | OW-16 step 3 keeps `forked`, OW-14 keeps `definitions`; **no census movement** | (a) delete the flag and the marker — OW-16/OW-14 lose a field, no census movement; (b) **rewrite OW-16 step 3 and §5.2's three reasons**, re-open A-OW-3, and accept `resolvable` flips; (c) keep the block marker only |
 | **C-2** | OW-9 as written; **no census movement** | (a) **+1 route** (row 47 ⇒ 48, paths 40 ⇒ 41, router 41 ⇒ 42, AUTH 46 ⇒ 47, executed 291 ⇒ 295) and OW-9's argument becomes a path segment |
-| **C-3** | §5.2 gains a ceiling and a refusal; §11.3's bench is the acceptance | (a) the ceiling disappears and R-OW-6 becomes an unbounded risk; (c) a new contract surface this proposal does not own |
+| **C-3** | §5.2 gains the fixed `FORK_WALL_CLOCK_CEILING`, the recorded `tookMs`, and §11.3's bench margin as the acceptance (no configuration census moves) | (a) the budget disappears and R-OW-6 becomes an unbounded risk; (c) a new contract surface this proposal does not own; (d) a sixth configuration form moves the closed configuration set, `P-TP-6`'s witness and the `GNOSIS-SERVER-*` row |
 | **C-4** | OW-1's uniqueness sentence stands; `INIT_CONSTRAINTS` stays 7 | `INIT_CONSTRAINTS` **7 ⇒ 8**, `reserved_set_matches_the_tree`, the §1.4 table, §5.5's list and every "seven" in this record move |
 | **C-5** | OW-14/OW-15 as written; §5.7's reopening stands | (a) OW-14 drops the `instance` kind and OW-15 drops the annotation path; §5.7 keeps `D-EX-6` standing |
 | **C-6** | OW-7 keeps `distinct` + `wikis[]`; §6.4 item 1 stands | (a) `distinct` is deleted; (b) `counts`' arithmetic becomes by-key; (c) `counts` leaves the store-level body (breaking) |
@@ -1801,16 +1858,16 @@ revision 2.
 ### 11.1 Red-first cells (behavioural, one clause each)
 
 Every cell is written **before** the code, from this document alone, and each names the
-clause it reddens. **53 cells: 52 behaviour cells and 1 census cell** (T-OW-19 — the
-reservation/census assertion, which is not a behaviour cell; L-5).
+clause it reddens. **54 cells: 49 behaviour cells, 4 AUTH cells (T-OW-16's four request
+arms) and 1 census cell** (T-OW-19, the reservation/census assertion; L-5).
 
 | cell | what it drives | clause |
 | --- | --- | --- |
 | **T-OW-1** | **after** the fork, a **new** declaration into wiki A serves in `GET /wikis/A/ontology` and **not** in `GET /wikis/B/ontology`; B's body is unchanged by it. (The fork's copy-all is T-OW-40's claim, so this cell must be built **after** a fork — otherwise "B is empty" would contradict INV-OW-2.) | OW-1, INV-OW-1 |
 | **T-OW-2** | the same `(entity, name)` declared in A and B with **different** property sets is two declarations; neither is a `409`; both serve | OW-1, OW-3 |
-| **T-OW-3** | an **identical** declaration in A and B is `applied:false` in each, with **no** shared version bump | OW-1, OW-3 |
+| **T-OW-3** | **two arms, split in revision 3 (N-1).** **(a) Pure no-op:** an identical declaration of an **authored** type in A and in B is the **token-less read envelope** in each — no `applied` key, no version bump, nothing written. **(b) Provenance write:** the same declare against a **`forked:true`** declaration returns the **mutating** envelope with a token, **`applied:true`**, `derived:{unchanged:true}`, the flag cleared, and **no** change to `version`, `contentHash` or the log; a **second** identical declare is then arm (a). | OW-1, OW-3, OW-8 |
 | **T-OW-4** | **on a FRESH store** (created by this build, no fork): the store-level record carries `layout:'per-wiki'`, `registrySchemaVersion:4`, `migrations:[]` and **no** declaration fields; the open **succeeds**; the wiki body is empty at format 4; and the fresh store is **not** a fork candidate (no per-wiki record is written). **This is the B-1 cell.** | OW-2, §4.1 |
-| **T-OW-5** | a store-level record in a **contradictory** state (format 4 with no `layout`; `layout` with declarations; half-forked) ⇒ the open **refuses** — one arm per row of §5.4's table | OW-2, §5.4 |
+| **T-OW-5** | a store-level record in a **contradictory** state ⇒ the open **refuses** — **one arm per row of §5.4's table**, including the **(≤3, no layout, declarations present, per-wiki records present)** row, whose only tell is the per-wiki records | OW-2, §5.4 |
 | **T-OW-6** | the same type name in A and B with different `valueType` for one property serves two bodies; the annotation of each wiki validates against **its** declaration | OW-3, OW-4 |
 | **T-OW-7** | a redeclaration after the fork is `200 applied:false` (the hash rewrite, declarations **and** log) — **the R-OW-1 cell** | OW-3, INV-OW-6 |
 | **T-OW-8** | a `required:true` property declared in A is refused when an **A** instance lacks it, and **never** counted against a B instance | OW-4 |
@@ -1845,7 +1902,7 @@ reservation/census assertion, which is not a behaviour cell; L-5).
 | **T-OW-37** | an artifact whose `wiki_term` collides with a live wiki is refused **before** any write | OW-15 |
 | **T-OW-38** | an `instance` item whose `type` is absent from the artifact's ontology block is 400 with nothing written | OW-15 |
 | **T-OW-39** | the import's custom constraints are **created** (not assumed), and a duplicate inside the artifact is 400 | OW-15 |
-| **T-OW-40** | the fork copies **every** declaration to **every** wiki, **flags each `forked:true`**, and a zero-instance type that is a rule's target still resolves `true`; a redeclaration clears the flag | OW-16, INV-OW-2, C-1 |
+| **T-OW-40** | the fork copies **every** declaration to **every** wiki, **flags each `forked:true`**, and a zero-instance type that is a rule's target still resolves `true`. **Then (N-1):** a redeclaration of one flagged declaration **clears that declaration's flag** — it is the provenance write of T-OW-3(b), token and `applied:true`, no version bump — and, **once the last flagged declaration has cleared**, that wiki's `definitions` marker becomes **`"own"`**; a **second** identical declare is the **pure no-op** (T-OW-3(a)), and the flag stays cleared. | OW-16, INV-OW-2, C-1 |
 | **T-OW-41** | the format is one number: every per-wiki body and the store body serve `registrySchemaVersion: 4`; a legacy store reads `3` until the open moves it | OW-2, INV-OW-5 |
 | **T-OW-42** | a legacy store's annotations are relabelled to the wiki-scoped labels with `wiki_id` set; **zero** legacy labels remain; the record's `moved` equals the rows moved | OW-16, R-OW-2 |
 | **T-OW-43** | a `should` rule in A whose type A hard-removes reports `resolvable:false` and no candidates; the rules view still serves it | OW-10, OW-11 |
@@ -1859,9 +1916,10 @@ reservation/census assertion, which is not a behaviour cell; L-5).
 | **T-OW-51** | a **format-3** store forks in **one pass**, writing exactly **one** `wikiScope` record and **no** `labelScope`; a format-1 store does the same with the entity-scope relabel folded in. **The H-7 cell.** | OW-16, §5.6 |
 | **T-OW-52** | **file-level kill**: spawn a server on a seeded format-3 store, `SIGKILL` it during the fork, reopen, and assert the store is either **pre-fork** (clean retry) or **forked** (one record, consistent) — never half. **The H-6 cell**, substituting for the deleted boot-time seam. | §5.2, §5.5 |
 | **T-OW-53** | `GET /ontology/instances` without `wikiId` on a **single-wiki** store is still 400 naming `wikiId` (the argument is required, not conditional) | OW-9 |
+| **T-OW-54** | the fork records its elapsed time (`tookMs`) in the `wikiScope` record and in the open's diagnostic; **`FORK_WALL_CLOCK_CEILING` is a source constant** with **no** configuration key, environment read or `GNOSIS-SERVER-*` entry anywhere (a source-level assertion, the reserved-set precedent), so the **configuration census does not move**. **The N-2 cell.** | OW-16, C-3 |
 
-**Count:** 53 cells. **4 AUTH cells** (T-OW-16's 200/401/404/empty-wiki arms) are the
-reason executed moves `287 ⇒ 291`; **1 is a census cell** (T-OW-19); the remaining **48**
+**Count:** **54 cells**. **4 AUTH cells** (T-OW-16's 200/401/404/empty-wiki arms) are the
+reason executed moves `287 ⇒ 291`; **1 is a census cell** (T-OW-19); the remaining **49**
 are behaviour cells.
 
 ### 11.2 The property layer (five rows; the shape `PBT-GATE-MANDATORY` wants)
@@ -1888,10 +1946,12 @@ are stated here so a later "the layer is thin" claim has a number to argue with.
 - **The bench that matters** (R-OW-6, C-3): a seeded store with **N wikis × M declarations
   × K annotations**, forked at open, with the wall clock, the row counts and the
   constraint count recorded — the L8 precedent (15.67 s → 0.17 s at 1k annotations) is the
-  baseline, and the budget (≤ 5 s per 10 000 annotations across all wikis on the reference
-  box, C-3) is stated rather than discovered. **M-10 is why the bench is the only place
-  the N × M cost is bounded**: the engine has **no declaration cap**, and a per-wiki cap
-  is a named follow-up, not an assumption.
+  baseline, and the budget (`FORK_WALL_CLOCK_CEILING` = ≤ 5 s per 10 000 annotations across
+  all wikis on the reference box, C-3/N-2) is stated rather than discovered. **The bench
+  reports the margin** — measured ÷ ceiling — and an overrun reopens this gate rather than
+  being absorbed. **M-10 is why the bench is the only place the N × M cost is bounded**:
+  the engine has **no declaration cap**, and a per-wiki cap is a named follow-up, not an
+  assumption.
 - **A boot-time fault seam, or the kill cell instead** (H-6). The deterministic alternative
   to T-OW-52 is a `#[cfg(test)]` injection point at the fork's transaction boundary; the
   deleted `src/store/durable.rs` took the last one (`7cd23b8`), so **naming one is owed
@@ -1991,7 +2051,7 @@ AUTHORISED**. It does **not** make it ACTIVE, which is the unit's close-out.
 
 | Decision | Date | What it pins |
 | --- | --- | --- |
-| **`ONTOLOGY-WIKI-SCOPED` — PROPOSED AT GATE 1, NOT AUTHORISED** | 2026-12-23 (ruling); proposal at gate 1, revision 2 | **The ruling (verbatim, 2026-12-23, during the import review): *"Ontologies should be wiki-specific anyway."*** It **supersedes `ontology-surface-spec.md` §9.1 Q2** (*one global registry per engine store*) and, by consequence, §3.4's *"the ontology is global (Q2)"*, §3.1's store-wide body, and `engine-wire-contract.md` §14.7 clause 5; it **reopens** `wiki-export-review.md` **D-EX-5**/**D-EX-6**/**INV-EX-9**/**WX-11(b)/(d)**/**WX-3** and `wiki-import-review.md`'s **WI-9**/**§10.1**, all of which were decided **on the store-global assumption in terms** (§5.7 of the proposal). **The proposal is `docs/specs/ontology-wiki-scoped-review.md`** (**REVISION 2**: 17 clauses OW-1…OW-17, 9 invariants, 53 red-first cells, a 5-row property layer, and **six open decisions, C-1…C-6**; the nine `D-OW-n` questions of revision 1 are **settled** in its §10.2). **Status: PROPOSED — GATE 1 OPEN. No code is authorised and none exists**; the in-force reading is still Q2 until the user rules §10 and the spec gate's reviewer loop returns `EMPTY`. **This is a contract change with a migration** (registry key, content-hash preimage, compiled constraint name, annotation label, **the identity-column table 10 ⇒ 11**, record format 3 ⇒ 4, one appended route, a required argument on the instance read, two reopened export decisions, one reopened import clause and **four reopened invariants/obligations**), **not a parameter**. |
+| **`ONTOLOGY-WIKI-SCOPED` — PROPOSED AT GATE 1, NOT AUTHORISED** | 2026-12-23 (ruling); proposal at gate 1, revision 3 | **The ruling (verbatim, 2026-12-23, during the import review): *"Ontologies should be wiki-specific anyway."*** It **supersedes `ontology-surface-spec.md` §9.1 Q2** (*one global registry per engine store*) and, by consequence, §3.4's *"the ontology is global (Q2)"*, §3.1's store-wide body, and `engine-wire-contract.md` §14.7 clause 5; it **reopens** `wiki-export-review.md` **D-EX-5**/**D-EX-6**/**INV-EX-9**/**WX-11(b)/(d)**/**WX-3** and `wiki-import-review.md`'s **WI-9**/**§10.1**, all of which were decided **on the store-global assumption in terms** (§5.7 of the proposal). **The proposal is `docs/specs/ontology-wiki-scoped-review.md`** (**REVISION 3**: 17 clauses OW-1…OW-17, 9 invariants, 54 red-first cells, a 5-row property layer, and **six open decisions, C-1…C-6**; the nine `D-OW-n` questions of revision 1 are **settled** in its §10.2). **Status: PROPOSED — GATE 1 OPEN. No code is authorised and none exists**; the in-force reading is still Q2 until the user rules §10 and the spec gate's reviewer loop returns `EMPTY`. **This is a contract change with a migration** (registry key, content-hash preimage, compiled constraint name, annotation label, **the identity-column table 10 ⇒ 11**, record format 3 ⇒ 4, one appended route, a required argument on the instance read, two reopened export decisions, one reopened import clause and **four reopened invariants/obligations**), **not a parameter**. |
 
 ## Appendix B — `docs/pending.md`: the `ONTOLOGY-WIKI-SCOPED` section
 
