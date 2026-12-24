@@ -1159,6 +1159,17 @@ names the whole reopened set.)*
   `dropped.instances`/`dropped.annotations` `"skipped-not-restored"` string with
   a real restoration (see `engine-wire-contract.md` §14.15 clause 9 and
   `wiki-import-review.md` WI-9/INV-WI-7).
+- **Stage 3 LANDED (2026-12-24) — this bullet closes the two above.** The import
+  restores the block's declarations (ordinary declare semantics, the hashes
+  recomputed against the target's wiki term, the custom constraints actually
+  created) and the `instance` items (the ordinary instance write) in its **one**
+  transaction, with `ontology.version` from the block (never recomputed from
+  `versions`); `dropped.annotations`/`dropped.instances` are **counts** (`0` on a
+  clean restore) — the strings are retired. The **orphan arm chosen is `refuse`**:
+  `400 validation_error`, nothing written (a re-point has no contract target and
+  travel-and-flag would need a new field). The dated supersessions are
+  `wiki-import-review.md` **REVISION 5** and `engine-wire-contract.md` **§14.15
+  clause 9**; the cells are `tests/ontology_import.rs` (**14**).
 
 *Home:* this clause; `wiki-export-review.md` WX-3/WX-5/WX-6/WX-11(b), T-EX-18.
 *Cells:* T-OW-33, T-OW-34, T-OW-35, T-OW-46, T-OW-49, T-OW-50.
@@ -2233,7 +2244,10 @@ are stated here so a later "the layer is thin" claim has a number to argue with.
 
 ## 12. Gate state
 
-**`APPROVED AT GATE 1 — IMPLEMENTATION PENDING AUTHORISATION.`** The six decisions were
+**`APPROVED AT GATE 1 — IMPLEMENTATION PENDING AUTHORISATION.`** *(the dated record: all
+three stages have since landed — 1 on 2026-12-24, 2 on 2026-12-24, 3 on 2026-12-24; see
+the per-stage DONE rows in `docs/next-steps.md` and the §14.16/§14.14/§14.15 appendixes.)*
+The six decisions were
 ruled as recommended on **2026-12-23** (§10, §10.3), so §3–§6 **are the contract**. **No
 code is authorised by that approval**: the implementation needs its own go-ahead, and
 nothing exists yet — not the registry split, not the hash term, not the label term, not the

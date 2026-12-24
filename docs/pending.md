@@ -418,15 +418,26 @@ The provenance write is the **one** named block-visible exception outside the to
 REVISION 6). The consumer appendix is `engine-wire-contract.md` **§14.14**
 (REVISION 6), with the dated **errata E7** for the blind set's seven readings in
 `docs/specs/ontology-wiki-scoped-review.md`.
-**Stage 3** (the import's restore of declarations **and** instances) remains
-**pending**: the import still skips the `instance` kind and reports
-`dropped.instances: "skipped-not-restored"`. **Recorded stage-2 residuals (not
-dropped):** `docs/defects.md::EXPORT-INSTANCE-FAMILY-O-ANNOTATIONS` and
+**Stage 3** (the import's restore of declarations **and** instances) has **LANDED —
+2026-12-24** (`ONTOLOGY-WIKI-SCOPED` stage 3, branch `feat/ontology-import`). The import
+now restores, in its **one transaction**, the artifact's `ontology` block (the
+ordinary declaration semantics with the content hashes **recomputed** against the
+target's wiki term, the **custom constraints actually created**) and the `instance`
+items (the ordinary instance write, the pinned order), taking `ontology.version`
+**from the block** and never recomputing it from `versions`. `dropped.annotations`/
+`dropped.instances` are **counts** now (`0` on a clean restore) — the stage-2 strings
+are retired — and the orphan arm is **refuse** (`400`, nothing written). The dated
+supersessions are `docs/specs/wiki-import-review.md` **REVISION 5** (`WI-9`,
+`INV-WI-7`, `INV-WI-4`'s last clause, `N-WI-5`, §10.1) and `engine-wire-contract.md`
+**§14.15 clause 9**. Stage 3's cells are `tests/ontology_import.rs` (**14**).
+**Recorded stage-2 residuals (not dropped):**
+`docs/defects.md::EXPORT-INSTANCE-FAMILY-O-ANNOTATIONS` and
 `docs/defects.md::EXPORT-VALIDITY-WHOLE-STORE-SWEEP`; the four **stage-1** conditions
 (T-OW-28, T-OW-29, T-OW-52, the hidden-shim signature migration) remain open.
 **Census:** rows **47** (no route moved; the export stays row 45), export **item**
-kinds **2 → 3**; full suite **1661 / 0 / 4 over 91 result lines** (the new blind
-binary is the 91st).
+kinds **3**, no new `/changes` kind, no new §11 code; full suite **1675 / 0 / 4 over
+92 result lines** (5 unittests + 86 integration binaries + 1 doctest; the stage-3
+test file is the 86th binary, one more result line than stage 2's 91).
 
 ## BATCHED WRITES — C1–C6 LANDED AND MERGED (2026-12-19)
 

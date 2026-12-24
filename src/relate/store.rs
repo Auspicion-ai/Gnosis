@@ -850,6 +850,99 @@ fn normalize_declared_default(
     }
 }
 
+/// One declared property with the value the annotation row will carry.
+type MaterializedProperty<'a> = (&'a OntologyPropertyDeclaration, serde_json::Value);
+
+/// The outcome of the instance write's steps 3–5: the properties to **set** (a
+/// supplied value, or the declaration's default) and the absent ones to **remove**.
+type MaterializedAnnotation<'a> = (
+    Vec<MaterializedProperty<'a>>,
+    Vec<&'a OntologyPropertyDeclaration>,
+);
+
+/// **O3 steps 3–5, one rule for the write path and the import's restore
+/// (OW-15).** Every supplied property must be declared for the type; every value
+/// must match its declared type; an absent value takes the declaration's default
+/// or fails when the property is required.
+///
+/// R8a blind red (2026-12-18): a *present* null is not "absent" — the closed
+/// value-type set has no null (§4.1) and §4.3 forbids an implicit
+/// null-vs-absent ambiguity. Omit the key to mean absent.
+fn materialize_annotation_properties<'a>(
+    type_name: &str,
+    declarations: &'a [OntologyPropertyDeclaration],
+    supplied: &BTreeMap<String, serde_json::Value>,
+) -> SpikeResult<MaterializedAnnotation<'a>> {
+    for key in supplied.keys() {
+        if !declarations.iter().any(|d| d.name == *key) {
+            return Err(SpikeError::Store(StoreError::ValidationError(format!(
+                "ontology property {key:?} is not declared for type {type_name:?}"
+            ))));
+        }
+    }
+    let mut materialized: Vec<(&OntologyPropertyDeclaration, serde_json::Value)> = Vec::new();
+    let mut absent: Vec<&OntologyPropertyDeclaration> = Vec::new();
+    for declaration in declarations {
+        if supplied
+            .get(&declaration.name)
+            .is_some_and(|value| value.is_null())
+        {
+            return Err(SpikeError::Store(StoreError::ValidationError(format!(
+                "ontology property {:?} must not be null; omit it to mean absent",
+                declaration.name
+            ))));
+        }
+        match supplied.get(&declaration.name) {
+            Some(value) => {
+                let normalized =
+                    normalize_property_value(declaration.value_type, value).map_err(|message| {
+                        SpikeError::Store(StoreError::ValidationError(format!(
+                            "ontology property {:?}: {message}",
+                            declaration.name
+                        )))
+                    })?;
+                materialized.push((declaration, normalized));
+            }
+            _ => match &declaration.default {
+                Some(default) => materialized.push((declaration, default.clone())),
+                None if declaration.required => {
+                    return Err(SpikeError::Store(StoreError::ValidationError(format!(
+                        "required ontology property {:?} is absent and has no default",
+                        declaration.name
+                    ))))
+                }
+                None => absent.push(declaration),
+            },
+        }
+    }
+    Ok((materialized, absent))
+}
+
+/// **OW-15 (stage 3) — one artifact's declarations as the import restored them,
+/// inside the import's one transaction.**
+///
+/// The record write and the instance rows' `MERGE` must agree about the same
+/// declarations (value types, defaults, the compiled constraint names), so the
+/// restore builds them **once** and hands the same set to both. It is a
+/// transient value: the record is the single source of truth, and the post-commit
+/// reload is what the served caches hold.
+struct RestoredOntology {
+    types: Vec<OntologyTypeDeclaration>,
+    properties: Vec<OntologyPropertyDeclaration>,
+    constraints: Vec<OntologyConstraintDeclaration>,
+}
+
+/// One registry field as the record stores it: the JSON text of `value`.
+fn json_text<T: serde::Serialize>(value: &T) -> SpikeResult<relate::Value> {
+    serde_json::to_string(value)
+        .map(|text| relate::Value::String(text.into()))
+        .map_err(|e| {
+            SpikeError::Relate(relate::Error::Semantic(format!(
+                "the restored ontology record does not serialize: {e}"
+            )))
+        })
+}
+
 /// **`ONTOLOGY-WIKI-SCOPED` M-4/C-6** — the by-key counts beside `counts` (which
 /// counts declaration copies): deduplicated on `(entity, name)` and so on.
 fn distinct_ontology_counts(
@@ -4736,58 +4829,65 @@ impl RelateStore {
                 }
             }
         }
-        // 3. every supplied property is declared for the type.
-        for key in supplied.keys() {
-            if !declarations.iter().any(|d| d.name == *key) {
-                return Err(SpikeError::Store(StoreError::ValidationError(format!(
-                    "ontology property {key:?} is not declared for type {type_name:?}"
-                ))));
-            }
-        }
-        // 4/5. values type-check; absent values default or fail when required.
-        let mut materialized: Vec<(&OntologyPropertyDeclaration, serde_json::Value)> = Vec::new();
-        let mut absent: Vec<&OntologyPropertyDeclaration> = Vec::new();
-        for declaration in &declarations {
-            // R8a blind red (2026-12-18): a *present* null is not "absent" — the
-            // closed value-type set has no null (§4.1) and §4.3 forbids an
-            // implicit null-vs-absent ambiguity. Omit the key to mean absent.
-            if supplied
-                .get(&declaration.name)
-                .is_some_and(|value| value.is_null())
-            {
-                return Err(SpikeError::Store(StoreError::ValidationError(format!(
-                    "ontology property {:?} must not be null; omit it to mean absent",
-                    declaration.name
-                ))));
-            }
-            match supplied.get(&declaration.name) {
-                Some(value) => {
-                    let normalized = normalize_property_value(declaration.value_type, value)
-                        .map_err(|message| {
-                            SpikeError::Store(StoreError::ValidationError(format!(
-                                "ontology property {:?}: {message}",
-                                declaration.name
-                            )))
-                        })?;
-                    materialized.push((declaration, normalized));
-                }
-                _ => match &declaration.default {
-                    Some(default) => materialized.push((declaration, default.clone())),
-                    None if declaration.required => {
-                        return Err(SpikeError::Store(StoreError::ValidationError(format!(
-                            "required ontology property {:?} is absent and has no default",
-                            declaration.name
-                        ))))
-                    }
-                    None => absent.push(declaration),
-                },
-            }
-        }
+        // 3./4./5. the declared property set materialised against the supplied
+        // values (one shared rule: the import's restore runs the same steps).
+        let (materialized, absent) =
+            materialize_annotation_properties(type_name, &declarations, supplied)?;
         // 6. O4's constraint hook. O4 compiles `unique`/`exists`/`key` into
         // label-scoped relate constraints; O3 keeps the boundary here so the
         // write path does not move when that unit lands.
         self.check_ontology_constraints_on(c, wiki, entity, type_name, identity, &materialized)?;
+        // 7. the annotation row itself, on the label this wiki's term derives.
+        self.write_annotation_on(c, wiki, entity, type_name, identity, &materialized, &absent)?;
+        // **OW-14/T-OW-49 — the second token moves with the annotation set.**
+        // An annotation write emits no `:Change` row and moves no head (OW-6), so
+        // `watermark` cannot see it. The export's `ontology_version` is the
+        // wiki's registry version, and this bump is what makes an annotation
+        // between two pages detectable at all. It is **not** a declaration: no
+        // `versions` entry is appended (that log stays the declaration log) and
+        // no content hash moves. `read_wiki_record_on` reads the row on this
+        // transaction's own connection, so several annotation ops in one batch
+        // see each other's bump.
+        //
+        // **Stage 3 exception, stated:** the import's restore does **not** bump —
+        // the restored version is the artifact's block's, written once after the
+        // declarations (OW-15: never recomputed from the log).
+        let next = self.read_wiki_record_on(c, wiki)?.version.saturating_add(1);
+        let mut bump = BTreeMap::new();
+        bump.insert("version".to_string(), Value::Int(next as i64));
+        self.write_wiki_fields(c, wiki, bump)?;
+        let mut properties = BTreeMap::new();
+        for declaration in &declarations {
+            let value = materialized
+                .iter()
+                .find(|(d, _)| d.name == declaration.name)
+                .map(|(_, v)| v.clone())
+                .unwrap_or(serde_json::Value::Null);
+            properties.insert(declaration.name.clone(), value);
+        }
+        Ok(OntologyInstance {
+            identity: identity.clone(),
+            type_name: type_name.to_string(),
+            properties,
+        })
+    }
 
+    /// **O3 steps 6–7, shared with the import's restore (OW-15).** The
+    /// label-scoped annotation row: `MERGE` on the identity under
+    /// `Ont_<entity>_<term>_<type>`, set every materialised property and remove
+    /// every absent one. The same statement the single instance write issues, so
+    /// a restored row and a written row cannot differ.
+    #[allow(clippy::too_many_arguments)]
+    fn write_annotation_on(
+        &self,
+        c: &mut relate::Connection,
+        wiki: &str,
+        entity: OntologyEntity,
+        type_name: &str,
+        identity: &OntologyIdentity,
+        materialized: &[MaterializedProperty<'_>],
+        absent: &[&OntologyPropertyDeclaration],
+    ) -> SpikeResult<()> {
         let label = {
             let term = wiki_term(wiki).unwrap_or_default();
             wiki_annotation_label(&term, entity, type_name)
@@ -4861,7 +4961,7 @@ impl RelateStore {
             sets.push(format!("v.{} = ${param}", declaration.name));
             params.insert(param, json_to_stored_value(declaration.value_type, value));
         }
-        for declaration in &absent {
+        for declaration in absent {
             removes.push(format!("v.{}", declaration.name));
         }
         let identity_pattern = match identity {
@@ -4875,37 +4975,10 @@ impl RelateStore {
         if !removes.is_empty() {
             query.push_str(&format!(" REMOVE {}", removes.join(", ")));
         }
-
         self.engine
             .write(c, &query, params)
             .map_err(map_constraint_write_error)?;
-        // **OW-14/T-OW-49 — the second token moves with the annotation set.**
-        // An annotation write emits no `:Change` row and moves no head (OW-6), so
-        // `watermark` cannot see it. The export's `ontology_version` is the
-        // wiki's registry version, and this bump is what makes an annotation
-        // between two pages detectable at all. It is **not** a declaration: no
-        // `versions` entry is appended (that log stays the declaration log) and
-        // no content hash moves. `read_wiki_record_on` reads the row on this
-        // transaction's own connection, so several annotation ops in one batch
-        // see each other's bump.
-        let next = self.read_wiki_record_on(c, wiki)?.version.saturating_add(1);
-        let mut bump = BTreeMap::new();
-        bump.insert("version".to_string(), Value::Int(next as i64));
-        self.write_wiki_fields(c, wiki, bump)?;
-        let mut properties = BTreeMap::new();
-        for declaration in &declarations {
-            let value = materialized
-                .iter()
-                .find(|(d, _)| d.name == declaration.name)
-                .map(|(_, v)| v.clone())
-                .unwrap_or(serde_json::Value::Null);
-            properties.insert(declaration.name.clone(), value);
-        }
-        Ok(OntologyInstance {
-            identity: identity.clone(),
-            type_name: type_name.to_string(),
-            properties,
-        })
+        Ok(())
     }
 
     /// O3 — the paged instance read (spec §3.1 row 27/§4.5). One scan of the
@@ -5271,19 +5344,46 @@ impl RelateStore {
         entity: OntologyEntity,
         type_name: &str,
         identity: &OntologyIdentity,
-        materialized: &[(&OntologyPropertyDeclaration, serde_json::Value)],
+        materialized: &[MaterializedProperty<'_>],
     ) -> SpikeResult<()> {
         let constraints: Vec<OntologyConstraintDeclaration> = self
             .ontology_constraints()
             .into_iter()
             .filter(|c| c.wiki_id == wiki && c.entity == entity && c.type_name == type_name)
             .collect();
+        self.check_ontology_constraints_with(
+            c,
+            wiki,
+            entity,
+            type_name,
+            identity,
+            materialized,
+            &constraints,
+        )
+    }
+
+    /// The same hook against an **explicit** constraint set, for the import's
+    /// restore (OW-15): inside the import's one transaction the declarations were
+    /// just written and the served cache does not hold them yet, so the restored
+    /// rows are checked against the constraints this transaction created — the one
+    /// place where the import's validation set grows (OW-15, stated).
+    #[allow(clippy::too_many_arguments)]
+    fn check_ontology_constraints_with(
+        &self,
+        c: &mut relate::Connection,
+        wiki: &str,
+        entity: OntologyEntity,
+        type_name: &str,
+        identity: &OntologyIdentity,
+        materialized: &[MaterializedProperty<'_>],
+        constraints: &[OntologyConstraintDeclaration],
+    ) -> SpikeResult<()> {
         if constraints.is_empty() {
             return Ok(());
         }
         let term = wiki_term(wiki).unwrap_or_default();
         let label = wiki_annotation_label(&term, entity, type_name);
-        for constraint in &constraints {
+        for constraint in constraints {
             let value = materialized
                 .iter()
                 .find(|(declaration, _)| declaration.name == constraint.property);
@@ -9580,6 +9680,12 @@ impl RelateStore {
                      wiki the store does not hold"
                 )));
             }
+            // **OW-15 — the wiki term is recomputed on the target and a collision
+            // refuses before any write.** The term is what the annotation label and
+            // the compiled constraint name are built from, so two wikis on one term
+            // would share a label — the precondition, never a rename.
+            self.refuse_wiki_term_collision_on(&mut c, wiki)
+                .map_err(ImportRefusal::from)?;
             for document in &artifact.documents {
                 let mut p = BTreeMap::new();
                 p.insert(
@@ -9921,6 +10027,36 @@ impl RelateStore {
                 self.write_change_on(&mut c, &req)?;
             }
 
+            // --- 4b. the wiki's ontology and its annotations (OW-15) ----------
+            //
+            // The declarations are restored from the artifact's block by the
+            // ordinary declaration semantics — including the content hashes,
+            // **recomputed** against the target's wiki term — and the custom
+            // constraints are **actually created**. The version written is the
+            // block's, never recomputed from the log (an annotation write advances
+            // it and appends no entry; OW-S2b/AR2-11).
+            let restored_ontology = match artifact.ontology_block.as_ref() {
+                Some(block) => Some(
+                    self.import_ontology_on(&mut c, wiki, block)
+                        .map_err(ImportRefusal::from)?,
+                ),
+                None => None,
+            };
+            // The `instance` items: the ordinary instance write against the rows
+            // this transaction just wrote. An identity that does not resolve is a
+            // refusal (the import's `decode` already proved it resolves inside the
+            // artifact; this is the store's own check, on this transaction).
+            let restored_instances = self
+                .import_instances_on(
+                    &mut c,
+                    wiki,
+                    restored_ontology.as_ref(),
+                    &artifact.instances,
+                )
+                .map_err(ImportRefusal::from)?;
+            let dropped_instances =
+                (artifact.instances.len() as u64).saturating_sub(restored_instances);
+
             // --- 5. the counter, as a monotone maximum (WI-3/B-2/H-1) --------
             //
             // **I1b/C1** — the allocator is ONE counter for both halves of the scheme
@@ -10006,13 +10142,17 @@ impl RelateStore {
                 },
                 dropped: ImportDropped {
                     attestation_bindings: dropped_bindings,
-                    // **OW-S2b (AR2-02)** — stage 2's export carries the wiki's
-                    // annotations as `instance` items, so "the artifact never
-                    // carried them" is no longer true. The import (stage 3 not
-                    // landed) skips the kind and restores nothing; the field
-                    // states the loss instead of denying the carriage.
-                    annotations: "skipped-not-restored",
-                    instances: "skipped-not-restored",
+                    // **OW-S2b/§14.15 clause 9 (stage 3)** — the two
+                    // `"skipped-not-restored"` strings are retired. Each member is
+                    // the **count of rows the import could not restore** (the same
+                    // shape as `attestation_bindings`), `0` on a clean restore. A
+                    // row the import cannot restore is a **refusal** today, so the
+                    // difference is zero by construction and the count states it
+                    // rather than asserting it; an annotation has no item family of
+                    // its own (it travels as an `instance`), so `annotations`
+                    // tracks `instances`, member for member.
+                    annotations: dropped_instances,
+                    instances: dropped_instances,
                 },
                 source: ImportSource {
                     watermark: artifact.watermark.clone(),
@@ -10066,6 +10206,25 @@ impl RelateStore {
         self.change_epoch
             .store(last_seq, std::sync::atomic::Ordering::Release);
 
+        // --- 8b. the ontology caches, from the record that just committed ---
+        //
+        // The restore wrote one per-wiki registry record; the served read and
+        // every later write resolve declarations through the in-memory caches, so
+        // they are reloaded **from the store** (never patched by hand: the record
+        // is the single source of truth — §4.2.7.2) and the §6.4 sweep is run once,
+        // so a restored wiki answers `valid`/`errors` about its **restored** rows
+        // rather than about a state that no longer exists. Nothing here can fail the
+        // import: the graph committed. A reload failure answers `applied: true` and
+        // names the effect, the lexical rule's own posture (M-6); the boot load is
+        // the backstop. Skipped when the artifact carried no block (nothing was
+        // written).
+        if artifact.ontology_block.is_some() {
+            match self.load_ontology_registry() {
+                Ok(()) => self.refresh_ontology_validation(),
+                Err(_) => report.failed = Some("ontology".to_string()),
+            }
+        }
+
         // --- 9. the derived lexical leg, after the commit (WI-11/M-6) -------
         // A failure here is reported with `applied: true` naming the effect: the
         // graph already landed. The boot rebuild is the backstop.
@@ -10095,6 +10254,380 @@ impl RelateStore {
             }
         }
         Ok(report)
+    }
+
+    /// **OW-15 — the wiki term, recomputed on the target, and the collision
+    /// refusal.** The term is the `w` in every annotation label
+    /// (`Ont_<entity>_<w>_<type>`) and every compiled constraint name, so two
+    /// wikis on one term would share a label and one wiki's `exists`/`key` would
+    /// judge a sibling's rows (OW-5). The check runs **before any write**, on this
+    /// transaction's connection, and names both wikis and the shared term.
+    fn refuse_wiki_term_collision_on(
+        &self,
+        c: &mut relate::Connection,
+        wiki: &str,
+    ) -> SpikeResult<String> {
+        let term = wiki_term(wiki).ok_or_else(|| {
+            SpikeError::Store(StoreError::ValidationError(format!(
+                "wiki {wiki:?} normalises to an empty ontology term"
+            )))
+        })?;
+        let rows =
+            self.engine
+                .write(c, "MATCH (w:Wiki) RETURN w.wiki_id AS id", BTreeMap::new())?;
+        for row in &rows.rows {
+            let Some(other) = as_str(&row[0]) else {
+                continue;
+            };
+            if other == wiki {
+                continue;
+            }
+            if wiki_term(&other).as_deref() == Some(term.as_str()) {
+                return Err(SpikeError::Store(StoreError::ValidationError(format!(
+                    "the wiki {other:?} already holds the normalised ontology term \
+                     {term:?}; importing {wiki:?} would put two wikis on one term (the \
+                     annotation label and the compiled constraint names carry it)"
+                ))));
+            }
+        }
+        Ok(term)
+    }
+
+    /// **OW-15 — restore the artifact's `ontology` block into the target wiki, in
+    /// the import's one transaction.**
+    ///
+    /// Per declaration this is the **ordinary declaration semantics**, in the
+    /// declaration path's own order, with the store's own rules for the parts that
+    /// are derived:
+    ///
+    /// * the **grammar** and the **reserved-name** checks ran at decode (the
+    ///   artifact is validated before anything is written, WI-12), together with
+    ///   the in-artifact duplicate and the type-before-member rules;
+    /// * the **content hash** is **recomputed** against the target's wiki
+    ///   (`wiki_type_content_hash` &c.) — never taken from the artifact, which
+    ///   carries provenance, not authority;
+    /// * the **wiki term** is the target's, recomputed from the restored id, and it
+    ///   is what the annotation label and the compiled constraint name are built
+    ///   from (`wiki_constraint_name`), so a **custom constraint is actually
+    ///   created** by the ordinary `CREATE CONSTRAINT` statement;
+    /// * the **version log** is the artifact's, bounded at
+    ///   [`crate::ontology::MAX_VERSION_ENTRIES`], with each entry's content hash
+    ///   recomputed from the declaration it names (an entry that names nothing
+    ///   restorable keeps the artifact's hash) and a constraint entry's derived
+    ///   `name` recompiled against the target term;
+    /// * the **declaration versions/`at`** are history and are **copied**, not
+    ///   re-derived (the ledger of what happened on the source); only `version`,
+    ///   the hashes and the compiled names are the target's;
+    /// * the **`forked` provenance flag travels** (C-1/OW-15), so a restored wiki
+    ///   keeps the provenance it had, and `definitions` is recomputed from the
+    ///   restored declarations (never trusted from the block).
+    ///
+    /// `version` is the **block's**, written once after every declaration: taken
+    /// verbatim, **never** recomputed from `versions` (an annotation write advances
+    /// it and appends no entry — OW-S2b/AR2-11). The record is written once, with
+    /// the four arrays and the log, so the wiki can never be read half-restored.
+    fn import_ontology_on(
+        &self,
+        c: &mut relate::Connection,
+        wiki: &str,
+        block: &crate::relate::ImportOntology,
+    ) -> SpikeResult<RestoredOntology> {
+        let term = wiki_term(wiki).ok_or_else(|| {
+            SpikeError::Store(StoreError::ValidationError(format!(
+                "wiki {wiki:?} normalises to an empty ontology term"
+            )))
+        })?;
+
+        let mut types: Vec<OntologyTypeDeclaration> = Vec::with_capacity(block.types.len());
+        for declaration in &block.types {
+            types.push(OntologyTypeDeclaration {
+                entity: declaration.entity,
+                name: declaration.name.clone(),
+                content_hash: wiki_type_content_hash(wiki, declaration.entity, &declaration.name),
+                version: declaration.version,
+                at: declaration.at.clone(),
+                deprecated: declaration.deprecated,
+                wiki_id: wiki.to_string(),
+                forked: declaration.forked,
+                forked_at: declaration.forked_at.clone(),
+            });
+        }
+        let mut properties: Vec<OntologyPropertyDeclaration> =
+            Vec::with_capacity(block.properties.len());
+        for declaration in &block.properties {
+            let default =
+                normalize_declared_default(declaration.value_type, declaration.default.clone())?;
+            properties.push(OntologyPropertyDeclaration {
+                entity: declaration.entity,
+                type_name: declaration.type_name.clone(),
+                name: declaration.name.clone(),
+                value_type: declaration.value_type,
+                required: declaration.required,
+                content_hash: wiki_property_content_hash(
+                    wiki,
+                    declaration.entity,
+                    &declaration.type_name,
+                    &declaration.name,
+                    declaration.value_type,
+                    declaration.required,
+                    default.as_ref(),
+                ),
+                default,
+                version: declaration.version,
+                at: declaration.at.clone(),
+                wiki_id: wiki.to_string(),
+                forked: declaration.forked,
+                forked_at: declaration.forked_at.clone(),
+            });
+        }
+        let mut constraints: Vec<OntologyConstraintDeclaration> =
+            Vec::with_capacity(block.constraints.len());
+        for declaration in &block.constraints {
+            let name = wiki_constraint_name(
+                &term,
+                declaration.entity,
+                &declaration.type_name,
+                &declaration.property,
+                declaration.kind,
+            );
+            constraints.push(OntologyConstraintDeclaration {
+                entity: declaration.entity,
+                type_name: declaration.type_name.clone(),
+                property: declaration.property.clone(),
+                kind: declaration.kind,
+                name,
+                content_hash: wiki_constraint_content_hash(
+                    wiki,
+                    declaration.entity,
+                    &declaration.type_name,
+                    &declaration.property,
+                    declaration.kind,
+                ),
+                version: declaration.version,
+                at: declaration.at.clone(),
+                wiki_id: wiki.to_string(),
+                forked: declaration.forked,
+                forked_at: declaration.forked_at.clone(),
+            });
+            // **The native schema is actually created**, by the ordinary
+            // declaration path's statement — never a hand-built DDL, and never
+            // assumed. A relate policy refusal is the declaration surface's own
+            // `409`/`400` (its transaction half rolls this one back).
+            c.query(&wiki_compile_constraint_cypher(
+                &term,
+                declaration.entity,
+                &declaration.type_name,
+                &declaration.property,
+                declaration.kind,
+            ))
+            .map_err(map_constraint_declaration_error)?;
+        }
+
+        // The declaration log: the artifact's entries, bounded, with the hash and
+        // the derived constraint name recomputed against this wiki.
+        let type_hash = |entity: OntologyEntity, name: &str| -> Option<&str> {
+            types
+                .iter()
+                .find(|declaration| declaration.entity == entity && declaration.name == name)
+                .map(|declaration| declaration.content_hash.as_str())
+        };
+        let property_hash = |entity: OntologyEntity, type_name: &str, name: &str| -> Option<&str> {
+            properties
+                .iter()
+                .find(|declaration| {
+                    declaration.entity == entity
+                        && declaration.type_name == type_name
+                        && declaration.name == name
+                })
+                .map(|declaration| declaration.content_hash.as_str())
+        };
+        let constraint_hash = |entity: OntologyEntity,
+                               type_name: &str,
+                               property: &str,
+                               kind: OntologyConstraintKind|
+         -> Option<&str> {
+            constraints
+                .iter()
+                .find(|declaration| {
+                    declaration.entity == entity
+                        && declaration.type_name == type_name
+                        && declaration.property == property
+                        && declaration.kind == kind
+                })
+                .map(|declaration| declaration.content_hash.as_str())
+        };
+        let mut versions: Vec<OntologyVersionEntry> = Vec::with_capacity(block.versions.len());
+        for entry in &block.versions {
+            let kind = entry
+                .kind
+                .as_deref()
+                .and_then(OntologyConstraintKind::from_wire);
+            // A type entry names the type (`name == type`, both the `add` and the
+            // `tombstone` op); a property entry names the property and carries the
+            // owning type in `type`. The hash is the declaration's, recomputed.
+            let declared_type = entry.type_name.as_deref().unwrap_or(entry.name.as_str());
+            let (name, content_hash) = match (entry.property.as_deref(), kind) {
+                (Some(property), Some(kind)) => (
+                    wiki_constraint_name(&term, entry.entity, declared_type, property, kind),
+                    constraint_hash(entry.entity, declared_type, property, kind),
+                ),
+                _ if declared_type == entry.name.as_str() => {
+                    (entry.name.clone(), type_hash(entry.entity, declared_type))
+                }
+                _ => (
+                    entry.name.clone(),
+                    property_hash(entry.entity, declared_type, entry.name.as_str())
+                        .or_else(|| type_hash(entry.entity, declared_type)),
+                ),
+            };
+            versions.push(OntologyVersionEntry {
+                version: entry.version,
+                op: entry.op.clone(),
+                entity: entry.entity,
+                name,
+                type_name: entry.type_name.clone(),
+                property: entry.property.clone(),
+                kind: entry.kind.clone(),
+                at: entry.at.clone(),
+                content_hash: content_hash
+                    .map(str::to_string)
+                    .unwrap_or_else(|| entry.content_hash.clone()),
+                wiki_id: wiki.to_string(),
+            });
+        }
+        bound_log(&mut versions);
+
+        let mut fields = BTreeMap::new();
+        fields.insert("version".to_string(), Value::Int(block.version as i64));
+        fields.insert("types".to_string(), json_text(&types)?);
+        fields.insert("properties".to_string(), json_text(&properties)?);
+        fields.insert("constraints".to_string(), json_text(&constraints)?);
+        fields.insert("versions".to_string(), json_text(&versions)?);
+        self.write_wiki_fields(c, wiki, fields)?;
+        Ok(RestoredOntology {
+            types,
+            properties,
+            constraints,
+        })
+    }
+
+    /// **OW-15 — restore the artifact's `instance` items**, each as the ordinary
+    /// instance write, against the declarations this transaction just wrote (the
+    /// served cache does not hold them until the commit).
+    ///
+    /// The validation order is the one instance-write boundary's: the type is
+    /// declared **in this wiki** (the block's, restored above); the identity exists
+    /// in the graph this transaction wrote; every supplied property is declared for
+    /// the type and type-checks; absent values default or fail when required; then
+    /// the restored constraints are checked and the label-scoped row is merged.
+    ///
+    /// **No version bump**: the ordinary instance write advances the wiki's token
+    /// by one (OW-14/AR2-11), but the restore's token is the artifact's and is
+    /// already written by [`Self::import_ontology_on`]. The rows are the artifact's;
+    /// the count is what the response's `dropped.instances` is derived from.
+    ///
+    /// The identity was proved to resolve **inside the artifact** at decode
+    /// (OW-S2b/AR2-08's `refuse` arm); this is the store's own check that the row it
+    /// just wrote is the one the annotation names — a relation edge the artifact
+    /// carries can still have been pruned (I1b/M-4), and an annotation over a
+    /// pruned edge would be an orphan.
+    fn import_instances_on(
+        &self,
+        c: &mut relate::Connection,
+        wiki: &str,
+        restored: Option<&RestoredOntology>,
+        instances: &[crate::relate::ImportInstance],
+    ) -> SpikeResult<u64> {
+        let mut restored_count = 0u64;
+        for instance in instances {
+            let Some(restored) = restored else {
+                return Err(SpikeError::Store(StoreError::ValidationError(format!(
+                    "the `instance` item for the type {:?} has no restored declaration set",
+                    instance.type_name
+                ))));
+            };
+            if !restored.types.iter().any(|declaration| {
+                declaration.entity == instance.entity && declaration.name == instance.type_name
+            }) {
+                return Err(SpikeError::Store(StoreError::ValidationError(format!(
+                    "the `instance` item names the {} type {:?}, which this wiki does not \
+                     declare",
+                    instance.entity.as_str(),
+                    instance.type_name
+                ))));
+            }
+            match &instance.identity {
+                OntologyIdentity::Node {
+                    document_id,
+                    node_id,
+                } => {
+                    if !self.node_exists_on(
+                        c,
+                        &DocumentId(document_id.clone()),
+                        &NodeId(node_id.clone()),
+                    )? {
+                        return Err(SpikeError::Store(StoreError::ValidationError(format!(
+                            "the `instance` item annotates the node {document_id}/{node_id}, \
+                             which the restored graph does not carry: the identity does not \
+                             resolve (refuse, never re-point)"
+                        ))));
+                    }
+                }
+                OntologyIdentity::Relationship(edge) => {
+                    if !self.edge_identity_exists_on(c, edge)? {
+                        return Err(SpikeError::Store(StoreError::ValidationError(format!(
+                            "the `instance` item annotates the edge {}, which the restored \
+                             graph does not carry: the identity does not resolve (refuse, \
+                             never re-point)",
+                            edge.encode()
+                        ))));
+                    }
+                }
+            }
+            let declarations: Vec<OntologyPropertyDeclaration> = restored
+                .properties
+                .iter()
+                .filter(|declaration| {
+                    declaration.entity == instance.entity
+                        && declaration.type_name == instance.type_name
+                })
+                .cloned()
+                .collect();
+            let constraints: Vec<OntologyConstraintDeclaration> = restored
+                .constraints
+                .iter()
+                .filter(|declaration| {
+                    declaration.entity == instance.entity
+                        && declaration.type_name == instance.type_name
+                })
+                .cloned()
+                .collect();
+            let (materialized, absent) = materialize_annotation_properties(
+                &instance.type_name,
+                &declarations,
+                &instance.properties,
+            )?;
+            self.check_ontology_constraints_with(
+                c,
+                wiki,
+                instance.entity,
+                &instance.type_name,
+                &instance.identity,
+                &materialized,
+                &constraints,
+            )?;
+            self.write_annotation_on(
+                c,
+                wiki,
+                instance.entity,
+                &instance.type_name,
+                &instance.identity,
+                &materialized,
+                &absent,
+            )?;
+            restored_count += 1;
+        }
+        Ok(restored_count)
     }
 
     /// WI-5/WI-6/WI-11 phase 1 — write one restored document's `:Doc`, `:N` and

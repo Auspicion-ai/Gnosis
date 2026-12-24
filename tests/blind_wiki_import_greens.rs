@@ -1134,15 +1134,15 @@ async fn wi1_a_success_is_the_write_envelope_with_the_difference_report() {
     );
     assert_eq!(
         p["dropped"]["annotations"],
-        json!("skipped-not-restored"),
-        "WI-9 (OW-S2b/AR2-02): the artifact carries annotations as `instance` items and the \
-         stage-3 import skips them; the field states the loss: {p}"
+        json!(0),
+        "§14.15 clause 9 (stage 3): `dropped.annotations` is the count of annotation rows the \
+         import could not restore — 0, and the retired string is gone: {p}"
     );
     assert_eq!(
         p["dropped"]["instances"],
-        json!("skipped-not-restored"),
-        "WI-9 (OW-S2b/AR2-02): the artifact carries instances and the stage-3 import skips \
-         them; the field states the loss: {p}"
+        json!(0),
+        "§14.15 clause 9 (stage 3): `dropped.instances` is the count of rows the import could \
+         not restore — 0 here: {p}"
     );
     assert_eq!(
         p["skipped"]["items"],
@@ -2412,13 +2412,20 @@ async fn wi13_the_outcome_set_is_the_documented_six_and_the_rows_use_only_landed
 }
 
 // =============================================================================================
-// WI-9 / INV-WI-7 — no annotations, no registry write
+// WI-9 / INV-WI-7 — the annotations and the declarations DO travel (amended by stage 3)
 // =============================================================================================
 
-/// **WI-9 / INV-WI-7 / T-WI-18.** A restored wiki carries **no instance rows** — the source's
-/// annotation does not travel — and the import writes **nothing** to the store-global registry:
-/// `GET /ontology` is byte-identical before and after, even though the artifact carries an
-/// `ontology` summary of a store that had a declaration.
+/// **WI-9 (as superseded by OW-15, stage 3) / INV-WI-7 (as superseded) / T-WI-18.** The
+/// restored wiki **carries the annotation row** — the source's `instance` item is restored at
+/// the artifact's own identity — and the target's **own** wiki's registry is `byte`-identical
+/// across the import: the registry is **per wiki**, so the restore writes the artifact's wiki's
+/// record and nothing of any other wiki's. The restored wiki's own body is the artifact block's
+/// (`counts.nodeTypes: 1`, its version), and the store-level read's **copy** counts gain exactly
+/// the one restored declaration.
+///
+/// *(The pre-stage-3 cell asserted the gap — no instance rows, a byte-identical `GET /ontology`,
+/// an empty restored registry. This cell is that dated record's replacement; the blind set keeps
+/// its cell count.)*
 #[tokio::test]
 async fn wi9_a_restored_wiki_carries_no_instance_rows_and_the_registry_is_untouched() {
     let source = Server::spawn().await;
@@ -2459,36 +2466,59 @@ async fn wi9_a_restored_wiki_carries_no_instance_rows_and_the_registry_is_untouc
         "fixture: declare the same type in the target wiki"
     );
     let before = target.ontology().await;
+    let target_body_before = target.wiki_ontology(&target_wiki).await;
 
     import_ok(&target.import(&w, &body).await);
 
+    // The target's own wiki is untouched: the per-wiki record is a different wiki's.
+    assert_eq!(
+        target.wiki_ontology(&target_wiki).await,
+        target_body_before,
+        "INV-WI-7 (as superseded, stage 3): the import writes no other wiki's registry — no \
+         declaration, no version bump, no dirty-flag move"
+    );
+    // The store-level read counts **copies**, so it gains the restored wiki's one type.
     let after = target.ontology().await;
     assert_eq!(
-        before, after,
-        "INV-WI-7/WI-9: the import writes no registry state — no declaration, no version bump, \
-         no count move, no dirty-flag move"
+        after["counts"]["nodeTypes"].as_u64().unwrap_or(0),
+        before["counts"]["nodeTypes"].as_u64().unwrap_or(0) + 1,
+        "OW-13/C-6: `GET /ontology` counts declaration copies; the restore adds its own wiki's \
+         one: before {before}, after {after}"
     );
-    let instances = target.instances_of(&target_wiki, "Topic").await;
+    // The artifact's own wiki carries the annotation row and its definition.
+    let instances = target.instances_of(&w, "Topic").await;
     assert_eq!(
         instances["total"],
-        json!(0),
-        "WI-9: the target wiki carries no instance rows — annotations do not travel: {instances}"
+        json!(1),
+        "OW-15 (stage 3): the restored wiki carries the source's annotation row: {instances}"
     );
-    // The restored wiki has no definitions either: the import writes no ontology,
-    // so its per-wiki body is empty at the store's format.
     let restored = target.wiki_ontology(&w).await;
     assert_eq!(
         restored["counts"]["nodeTypes"],
-        json!(0),
-        "WI-9/OW-7: the restored wiki carries no ontology definitions: {restored}"
+        json!(1),
+        "WI-9/OW-7/OW-15: the restored wiki carries the block's definition: {restored}"
+    );
+    assert_eq!(
+        restored["version"], body["ontology"]["version"],
+        "OW-15: the restored version is the block's: {restored}"
+    );
+    assert_eq!(
+        restored["valid"],
+        json!(true),
+        "OW-15: the restored, self-consistent wiki is valid: {restored}"
     );
 }
 
-/// **WI-9 / INV-WI-7 / OW-S2b (AR2-02) — the genuine stage-2 artifact.** A real export of a
-/// wiki that holds one annotation carries `counts.instances: 1`, an `instance` item and the
-/// wiki's definitions. The stage-3 import does not know the kind: it **skips** it and the
-/// report says `dropped.instances: "skipped-not-restored"` — the artifact carried the row and
-/// the import dropped it, which the old `"not-exported"` string denied.
+/// **WI-9 (as superseded by OW-15, stage 3) / OW-S2b (AR2-02).** A real export of a wiki that
+/// holds one annotation carries `counts.instances: 1`, an `instance` item and the wiki's
+/// definitions. The stage-3 import **knows the kind**: the item is restored, `skipped.kinds` is
+/// empty, and `dropped.instances`/`dropped.annotations` are the **count of rows the import could
+/// not restore** — `0`, the retired-from-strings shape (§14.15 clause 9). The re-export carries
+/// the row and `counts.instances: 1` again.
+///
+/// *(The pre-stage-3 cell asserted `skipped.kinds: ["instance"]` and the literal
+/// `"skipped-not-restored"`. The string is retired by stage 3; the cell is amended, not
+/// removed.)*
 #[tokio::test]
 async fn wi9_a_genuine_stage2_artifact_carries_instances_and_the_import_states_the_skip() {
     let source = Server::spawn().await;
@@ -2537,28 +2567,33 @@ async fn wi9_a_genuine_stage2_artifact_carries_instances_and_the_import_states_t
     let p = import_ok(&target.import(&w, &body).await);
     assert_eq!(
         p["skipped"]["kinds"],
-        json!(["instance"]),
-        "AR2-02: the stage-3 import does not know the kind and names it: {p}"
+        json!([]),
+        "AR2-02/OW-15 (stage 3): `instance` is a known kind, so nothing is skipped: {p}"
     );
     assert_eq!(
         p["dropped"]["instances"],
-        json!("skipped-not-restored"),
-        "AR2-02: the field states the loss — the artifact carried the row and the import \
-         skipped it: {p}"
+        json!(0),
+        "§14.15 clause 9 (stage 3): `dropped.instances` is the count of rows the import could \
+         not restore — the row landed, so it is 0 and the retired string is gone: {p}"
+    );
+    assert_eq!(
+        p["dropped"]["annotations"],
+        json!(0),
+        "§14.15 clause 9 (stage 3): `dropped.annotations` tracks `dropped.instances`: {p}"
     );
 
     let restored = target.export_body(&w).await;
     assert_eq!(
         restored["counts"]["instances"],
-        json!(0),
-        "AR2-02/stage 3 pending: the restored wiki carries no instance row: {restored}"
+        json!(1),
+        "OW-15 (stage 3): the restored wiki carries the instance row: {restored}"
     );
     assert!(
-        !restored["items"]
+        restored["items"]
             .as_array()
             .expect("items")
             .iter()
             .any(|item| item["kind"] == json!("instance")),
-        "AR2-02: the re-export proves the row was not restored: {restored}"
+        "OW-15 (stage 3): the re-export proves the row was restored: {restored}"
     );
 }
