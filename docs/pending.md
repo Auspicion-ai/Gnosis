@@ -170,7 +170,7 @@ the `P-1` correction, and the §14.15 appendix.
 > annotation item kinds.
 
 
-## `ONTOLOGY-WIKI-SCOPED` — **APPROVED AT GATE 1 (SIX `C` ITEMS DECIDED 2026-12-23) — STAGE 1 LANDED 2026-12-24; STAGES 2/3 PENDING**
+## `ONTOLOGY-WIKI-SCOPED` — **APPROVED AT GATE 1 (SIX `C` ITEMS DECIDED 2026-12-23) — STAGES 1–2 LANDED 2026-12-24; STAGE 3 PENDING**
 
 **What this row is.** The ruling of **2026-12-23** — *"Ontologies should be wiki-specific
 anyway"* — together with its **gate-1 contract, approved the same day**, recorded in
@@ -396,6 +396,37 @@ file-level SIGKILL cell); and **the hidden single-wiki shim signature
 migration** (the 332 landed call sites still use the `#[doc(hidden)]` shims; the
 wire boundary is the `_in`/`_scoped` five). These are recorded in §14.16
 residual (d)/(f), not silently closed.
+
+**LANDED — stage 2 (2026-12-24).** The export amendment and the `instance` item kind
+are implemented (commits `257d7d4`, `49c0106`, `381b86b` on `feat/ontology-export`;
+the independent blind set `tests/blind_ontology_export_greens.rs` is **17/17**).
+**What landed:** the `GET /wikis/:id/export` `ontology` block is **this wiki's**
+registry — the **13** OW-14 members (`version`, `registry_schema_version`, `wiki_id`,
+`wiki_term`, `definitions`, `valid`, `errors`, `node_types`, `relationship_types`,
+`properties`, `constraints`, `counts`, `versions`); the page gains the top-level
+**`ontology_version`** (the wiki's registry version) and the consumer compares the
+**pair** `(watermark, ontology_version)`; the **`instance`** item kind travels after
+documents then facts in the pinned `(entity, type, documentId, nodeId|edgeKey)`
+order; the head's `counts` gains **`instances`**; the block carries the bounded
+(**256**) `versions` log. `valid`/`errors` come from the **non-mutating**
+`validity_snapshot(wiki)`. The stage-2 review's **CRITICAL (AR2-01)** — the token
+sampled once, after the content — was cleared by the **`o1` → instance content →
+`o2`** sandwich; the two **HIGHs** are cleared (`dropped.*` is
+`"skipped-not-restored"`, AR2-02; the `version`/`versions` split is tested, AR2-03).
+The provenance write is the **one** named block-visible exception outside the token
+(AR2-07, `engine-wire-contract.md` §14.16 clause 8 and `wiki-export-review.md`
+REVISION 6). The consumer appendix is `engine-wire-contract.md` **§14.14**
+(REVISION 6), with the dated **errata E7** for the blind set's seven readings in
+`docs/specs/ontology-wiki-scoped-review.md`.
+**Stage 3** (the import's restore of declarations **and** instances) remains
+**pending**: the import still skips the `instance` kind and reports
+`dropped.instances: "skipped-not-restored"`. **Recorded stage-2 residuals (not
+dropped):** `docs/defects.md::EXPORT-INSTANCE-FAMILY-O-ANNOTATIONS` and
+`docs/defects.md::EXPORT-VALIDITY-WHOLE-STORE-SWEEP`; the four **stage-1** conditions
+(T-OW-28, T-OW-29, T-OW-52, the hidden-shim signature migration) remain open.
+**Census:** rows **47** (no route moved; the export stays row 45), export **item**
+kinds **2 → 3**; full suite **1661 / 0 / 4 over 91 result lines** (the new blind
+binary is the 91st).
 
 ## BATCHED WRITES — C1–C6 LANDED AND MERGED (2026-12-19)
 

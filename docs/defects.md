@@ -10,6 +10,11 @@ is fixed here.
 **From the `OW-S2b` fix pass (2026-12-24, `feat/ontology-export`).** The stage-2
 export review's cost and fork findings, recorded rather than fixed. None is a
 wrong behaviour; each is a bound or a semantic edge the next unit owns.
+**Re-read at the stage-2 close-out (2026-12-24):** both stage-2 rows
+(`EXPORT-INSTANCE-FAMILY-O-ANNOTATIONS`, `EXPORT-VALIDITY-WHOLE-STORE-SWEEP`)
+match the landed tree — the instance scan still materialises the whole family
+and the dirty snapshot still runs the whole-store sweep — and
+`FORK-REWINDS-CONTENT-VERSION` still has no live path.
 
 | row | surface | disposition |
 | --- | --- | --- |
