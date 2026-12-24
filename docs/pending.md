@@ -16,12 +16,34 @@ must respect; (b) DEFERRED — lower-value gaps parked until a use case surfaces
 > census below (`45 / 38 / 39 / 44`) is the landed one; the **only** figure the E1b fix pass
 > moved is the request-encoding partition's **term count** — the export is its own
 > `CLASS_EXPORT_READ = 1`, so the partition is **fourteen terms summing 44** (the review's
-> M-4 ruling; `wiki-export-review.md` §5.2/§5.3's dated errata). **Import remains owed as the
-> next unit for backup** (D-EX-7) — unchanged by the fix pass.
-## `WIKI-IMPORT` — **APPROVED AT GATE 1 — IMPLEMENTATION PENDING AUTHORISATION** (2026-12-23)
+> M-4 ruling; `wiki-export-review.md` §5.2/§5.3's dated errata). **Import has since LANDED (2026-12-24)** — see the `WIKI-IMPORT` section below; **the backup
+> story is closed** (export out, import in) and this export note is the dated record.
+## `WIKI-IMPORT` — **LANDED 2026-12-24** (gate 1 was 2026-12-23; the gate-1 record follows)
 
+> **►► LANDED 2026-12-24 — the per-wiki graph import is implemented, green and on the
+> branch.** `POST /wikis/:id/import` is **row 46**, POST-only, one path, one registration, its
+> own handler, in the batch's F2 frame with a bespoke `payload`; the store path is
+> `RelateStore::import_wiki` (one transaction on the batch's plumbing); the consumer appendix is
+> `engine-wire-contract.md` **§14.15**; the tests are `tests/wiki_import.rs` **41/0** and the
+> blind set `tests/blind_wiki_import_greens.rs` **22/22**. **Commits:** `258e97e` (the unit),
+> `1337a3b` (the I1b PASS-WITH-CONDITIONS fix pass), `0f3adfc` (I1c — the blind set's finding).
+> **The five claims this section's gate-1 state made are now all false and are kept only as
+> that dated record:** the route, the handler, the store accessor, the tests and `§14.15` all
+> exist. **Census in force:** rows **46**, distinct paths **39**, live `router()` **40**,
+> non-exempt AUTH **45**; executed **287**, `Σ caps` **400** via the `P-IM-47` **41** offset.
+> **The I1c gap (found by the blind set, not by any suite):** no engine-produced artifact
+> carrying a fact was importable — `createFact` homes a fact at the virtual `fact-<fact_key>`
+> coordinate, which the export's `Document` body cannot carry — so WI-7 now accepts exactly
+> that shape and nothing wider. **The backup story is CLOSED: the artifact the export produces
+> is now a RESTORABLE backup, not merely a portable copy** (the durable checkpoint remains the
+> only restore that brings back *history*). **THE NEXT UNIT IS THE ONTOLOGY UNIT AT ROW 47**
+> (`ONTOLOGY-WIKI-SCOPED`, below), which needs its own gate-1 proposal; **merge order:
+> settings → export → import → ontology.**
+>
+> **The gate-1 record, kept verbatim as the dated record.**
+>
 > **What this row is.** The per-wiki **import/restore** that `D-EX-7` made the required
-> follow-up to the export, now **APPROVED AT GATE 1 (2026-12-23)**: the contract is
+> follow-up to the export, **APPROVED AT GATE 1 (2026-12-23)**: the contract is
 > `docs/specs/wiki-import-review.md` (**revision 4**), all **nine** decisions are ruled
 > (§8.1), and **§3–§6 are the contract**. **Nothing is implemented** — no route, no
 > handler, no store accessor, no test, no `engine-wire-contract.md` `§14.15` — and **no
@@ -93,9 +115,22 @@ must respect; (b) DEFERRED — lower-value gaps parked until a use case surfaces
 > *"portable copy, not a restorable backup"* and *"whole-store restore from the durable
 > checkpoint remains the only restore path"* **stay in force** until an import unit
 > **lands green**.
-> **Status:** **APPROVED AT GATE 1 (2026-12-23) — IMPLEMENTATION PENDING AUTHORISATION.**
-> **Revisit trigger:** the import unit's go-ahead; the `ONTOLOGY-WIKI-SCOPED` proposal;
-> then the unit.
+> **Status:** **LANDED 2026-12-24** *(the gate-1 status above is the dated record)*.
+> **Revisit trigger:** the `ONTOLOGY-WIKI-SCOPED` proposal (row 47); any later import
+> amendment (the 64 MiB cap's revisit, the parked remap mode, annotations once the ontology
+> is wiki-scoped).
+
+### `WIKI-IMPORT` — OWED AFTER THE LANDING (2026-12-24, the close-out's own register)
+
+| # | owed | state and the precise reason |
+| --- | --- | --- |
+| **IMPORT-BENCH-1** | **the bench** (U-WI-2/R-WI-2): a 500-document, 2 000-fact import — wall time and spread, the transaction's row count, the retention floor's move — recorded so a later "the import is slow"/"the import resets my cursor" claim has a number | **OWED.** No bench target was written; the unit's greens are wire cells on small fixtures, and the one-run-per-pass discipline makes a 500-document wall-time run a separate, deliberate exercise rather than a gate appendage. Owner: the next import-touching pass (or the ontology unit if it re-measures the write path). Trigger: any import performance claim or any change to the import transaction. |
+| **IMPORT-LIVE-1** | **`R-L12`** (the next free live-battery id after `R-L11`): a live import of a seeded wiki's artifact over real HTTP with the Bearer token, a byte comparison of the pre-import artifact against the re-export's content projection, and a `dryRun` followed by the real call | **OWED.** The unit's cells spawn the real bin and speak real HTTP (so the route is exercised end-to-end), but the **formal live-battery row** belongs to the live-scenario gate's register, which the import unit did not run; writing a row without executing it would be the `R-L11` "CONTRACT-ONLY" shape. Owner: the live-scenario gate. |
+| **CROSS-WIKI-CITATION-LABEL** | **a consumer obligation, NOT a defect**: when a fact citation's document is absent from the store the projection reports `wiki_id: null, cross_wiki: false`, and a consumer must read that as "not in this store", never as "intra-wiki" | **LANDED as a contract note** — the import review's Appendix D text is now a clause of `engine-wire-contract.md` **§14.14** (one clause, no numbering change) and §14.15 points at it; there is **no** `docs/defects.md` row because the projection behaves as written and documented (the review's own conclusion). This is the pass that touched both files. |
+
+The other close-out items are **done, not owed**: the trackers (`docs/next-steps.md`'s DONE row,
+`docs/decisions.md`'s dated LANDED line, this section and `docs/HANDOFF.md`'s consumer notice),
+the `P-1` correction, and the §14.15 appendix.
 
 ## `ONTOLOGY-WIKI-SCOPED` — **DECIDED IN PRINCIPLE — ITS OWN GATE-1 PROPOSAL IS REQUIRED; NOTHING IS IMPLEMENTED** (2026-12-23)
 
