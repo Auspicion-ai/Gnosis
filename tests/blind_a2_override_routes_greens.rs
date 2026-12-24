@@ -137,6 +137,9 @@ const SETTINGS_ROWS: [&str; 3] = [
 /// **`WIKI-EXPORT` (2026-12-23):** the per-wiki graph export, appended as row 45
 /// (GET-only, so the path count grows by one and the two-verb roster does not).
 const EXPORT_ROWS: [&str; 1] = ["GET /wikis/:id/export"];
+/// **`WIKI-IMPORT` (2026-12-23):** the per-wiki graph import, appended as row 46
+/// (POST-only, so the path count grows by one and the two-verb roster does not).
+const IMPORT_ROWS: [&str; 1] = ["POST /wikis/:id/import"];
 
 fn a(source: AuthorshipSource, authority: Authority) -> Authorship {
     Authorship { source, authority }
@@ -259,11 +262,11 @@ fn a2g01_route_bijection_carries_the_21_pinned_rows_with_the_four_appended() {
     let table = route_bijection();
     assert_eq!(
         table.len(),
-        45,
+        46,
         "§2.3 / O4 / ER-01 E1 / ER-01W W1 / ER-02 W3/W4 / C3 / SHOULD-HAVE U1+U2 / \
-         WIKI-COMPILATION-SETTINGS / WIKI-EXPORT: route_bijection() carries \
-         17 + 4 + 1 + 1 + 1 + 1 + 1 + 2 + 2 + 1 + 2 + 1 + 6 + 1 + 3 + 1 = 45 rows (the pre-unit \
-         27 is the dated record)"
+         WIKI-COMPILATION-SETTINGS / WIKI-EXPORT / WIKI-IMPORT: route_bijection() carries \
+         17 + 4 + 1 + 1 + 1 + 1 + 1 + 2 + 2 + 1 + 2 + 1 + 6 + 1 + 3 + 1 + 1 = 46 rows (the \
+         pre-unit 27 is the dated record)"
     );
 
     let rows: Vec<&str> = table.iter().map(|(p, _)| *p).collect();
@@ -298,9 +301,9 @@ fn a2g01_route_bijection_carries_the_21_pinned_rows_with_the_four_appended() {
     sorted_rows.dedup();
     assert_eq!(
         sorted_rows.len(),
-        45,
+        46,
         "§13.1 P-IM-38 / O4 / ER-01 E1 / ER-01W W1 / ER-02 / C3 / WIKI-COMPILATION-SETTINGS / \
-         WIKI-EXPORT: the table's rows stay pairwise distinct"
+         WIKI-EXPORT / WIKI-IMPORT: the table's rows stay pairwise distinct"
     );
 
     let mut sorted_handlers = handlers.clone();
@@ -308,7 +311,7 @@ fn a2g01_route_bijection_carries_the_21_pinned_rows_with_the_four_appended() {
     sorted_handlers.dedup();
     assert_eq!(
         sorted_handlers.len(),
-        45,
+        46,
         "§2.2 note 2: every handler is reachable by exactly one path — the handler bijection \
          (§2.2's four rows may not share one generic handler)"
     );
@@ -342,13 +345,15 @@ fn a2g02_route_surface_is_closed_at_the_pinned_paths() {
     expected.extend(SHOULD_VIEW_ROWS.iter().map(|p| (*p).to_string()));
     expected.extend(SETTINGS_ROWS.iter().map(|p| (*p).to_string()));
     expected.extend(EXPORT_ROWS.iter().map(|p| (*p).to_string()));
+    expected.extend(IMPORT_ROWS.iter().map(|p| (*p).to_string()));
     expected.sort();
     assert_eq!(
         expected.len(),
-        45,
+        46,
         "§2.3 / O4 / ER-01 E1 / ER-01W W1 / ER-02 / C3 / SHOULD-HAVE U1+U2 / \
-         WIKI-COMPILATION-SETTINGS / WIKI-EXPORT: \
-         11 + 3 + 3 + 4 + 1 + 1 + 1 + 1 + 1 + 2 + 2 + 1 + 2 + 1 + 6 + 1 + 3 + 1 = 45 pinned paths"
+         WIKI-COMPILATION-SETTINGS / WIKI-EXPORT / WIKI-IMPORT: \
+         11 + 3 + 3 + 4 + 1 + 1 + 1 + 1 + 1 + 2 + 2 + 1 + 2 + 1 + 6 + 1 + 3 + 1 + 1 = 46 pinned \
+         paths"
     );
 
     let mut actual: Vec<String> = route_rows().iter().map(|p| (*p).to_string()).collect();
@@ -356,10 +361,10 @@ fn a2g02_route_surface_is_closed_at_the_pinned_paths() {
 
     assert_eq!(
         actual, expected,
-        "§13.1 P-IM-43: the table's path set equals the pinned 45-path set exactly — no extra, \
+        "§13.1 P-IM-43: the table's path set equals the pinned 46-path set exactly — no extra, \
          no missing (a read route or an excluded-override route would be an extra path; \
-         ER-01W W1's createFact row, ER-02's two lifecycle rows, C3's batch row and the two \
-         WIKI-COMPILATION-SETTINGS paths are pinned)"
+         ER-01W W1's createFact row, ER-02's two lifecycle rows, C3's batch row, the two \
+         WIKI-COMPILATION-SETTINGS paths and WIKI-IMPORT's import path are pinned)"
     );
 
     // §13.1 P-IM-43's named negatives: no pagination/snapshot/revision surface rides a row.

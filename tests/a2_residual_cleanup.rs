@@ -672,11 +672,16 @@ fn the_residual_fact_paths_take_the_home_lock() {
     // **C3**: the executor's shared body is `apply_batch_mode` (the commit and
     // `dryRun` entries delegate to it), so that is the member that holds the
     // lock — same single call, same fixed order.
+    // **`WIKI-IMPORT` (2026-12-23):** the per-wiki import is the second
+    // whole-transaction writer and adopts the batch's plumbing wholesale (H-4:
+    // `change_lock → fact_home_lock → ontology_lock`), so it joins the member set
+    // as `import_wiki` — the same single call, in the same fixed order.
     let expected = vec![
         "apply_batch_mode",
         "create_fact_inner",
         "delete_document_inner",
         "delete_fact",
+        "import_wiki",
         "merge_facts",
         "merge_facts_checked",
         "try_update_document_meta",

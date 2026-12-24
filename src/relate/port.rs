@@ -892,6 +892,18 @@ impl PortStore {
             .map_err(store_error)
     }
 
+    /// **`WIKI-IMPORT`** — the per-wiki graph import (restore)
+    /// (`POST /wikis/:id/import`, row 46). One transaction on the batch's plumbing:
+    /// the whole wiki, its records, its rows, its counter move and one retention trim
+    /// commit together, or nothing does (WI-4/INV-WI-1). A `dryRun` request runs the
+    /// whole executor and rolls back (WI-13).
+    pub fn import_wiki(
+        &self,
+        request: &crate::relate::ImportRequest,
+    ) -> Result<crate::relate::ImportReport, crate::relate::ImportRefusal> {
+        self.inner.import_wiki(request)
+    }
+
     /// `POST /engine/maintenance`'s whole effect: rebuild the tantivy lexical
     /// sidecar from the graph. Nothing else moves (D-3).
     pub fn rebuild_lexical_index(&self) -> Result<(), StoreError> {

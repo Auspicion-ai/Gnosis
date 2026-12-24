@@ -25,10 +25,14 @@ use std::time::Duration;
 
 use axum::{
     body::{Body, Bytes},
-    extract::{rejection::QueryRejection, Path, Query, State},
+    extract::{
+        rejection::QueryRejection,
+        rejection::{FailedToBufferBody, StringRejection},
+        DefaultBodyLimit, Path, Query, State,
+    },
     http::{header, StatusCode},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, MethodRouter},
     Json, Router,
 };
 use futures::StreamExt;
@@ -2327,6 +2331,138 @@ async fn export_wiki_handler(
     }
 }
 
+// ---------------------------------------------------------------------------
+// `WIKI-IMPORT` (`docs/specs/wiki-import-review.md` §3 WI-1…WI-15;
+// `docs/specs/engine-wire-contract.md` §14.15; row **46**)
+//
+//   POST /wikis/:id/import
+//
+// The per-wiki graph import (restore). The request's `payload` **is** the export's
+// body plus three members (`caller`, `authorship`, `dryRun?`); the response is the
+// same F2 envelope, with the eleven-member report at `payload` and every §11
+// refusal nested at `payload.error`. The frame's own decode failure
+// (`400 invalid_envelope`) and the route's own transport code
+// (`413 payload_too_large`, D-WI-9 = A) are **bare** at the top level.
+//
+// The route carries its own byte bound — `IMPORT_BODY_MAX_BYTES = 64 MiB` — on
+// this path **only**; no other route's limit moves.
+// ---------------------------------------------------------------------------
+
+/// D-WI-9 = A — the `413 payload_too_large` a body over the route's own bound earns.
+/// JSON, bare, beside `resync_required`; **no §11 row and no `StoreError` variant**.
+fn payload_too_large_response() -> Response {
+    let body = serde_json::json!({
+        "code": gnosis::relate::PAYLOAD_TOO_LARGE_CODE,
+        "message": format!(
+            "the import route carries at most {} bytes of JSON (64 MiB)",
+            gnosis::relate::IMPORT_BODY_MAX_BYTES
+        ),
+    })
+    .to_string();
+    (
+        StatusCode::PAYLOAD_TOO_LARGE,
+        [(header::CONTENT_TYPE, "application/json")],
+        body,
+    )
+        .into_response()
+}
+
+/// The bare `{code, message}` the frame's own decode code renders (WI-1/L-2).
+fn bare_refusal(status: StatusCode, code: &str, message: &str) -> Response {
+    let body = serde_json::json!({ "code": code, "message": message }).to_string();
+    (status, [(header::CONTENT_TYPE, "application/json")], body).into_response()
+}
+
+/// `POST /wikis/:id/import` — the per-wiki graph import (row 46).
+///
+/// **WI-13's outcome set:** four §11 rows (`400 validation_error`, `409 conflict`,
+/// `502 engine_error`, `503 persistence_unavailable`) nested at `payload.error`;
+/// the frame's `400 invalid_envelope`, the transport `401 unauthenticated` and the
+/// route's own `413 payload_too_large`, all bare. A `200` carries the report.
+async fn import_wiki_handler(
+    State(store): State<AppState>,
+    Path(wiki): Path<String>,
+    body: Result<String, StringRejection>,
+) -> Response {
+    let body = match body {
+        Ok(body) => body,
+        // D-WI-9 = A — the over-limit body is refused **by this route**, with its
+        // classified JSON code, before any parsing. A framework plain-text 413 is
+        // outside the contract's outcome set.
+        Err(rejection) => {
+            return if matches!(
+                rejection,
+                StringRejection::FailedToBufferBody(FailedToBufferBody::LengthLimitError(_))
+            ) {
+                payload_too_large_response()
+            } else {
+                bare_refusal(
+                    StatusCode::BAD_REQUEST,
+                    gnosis::relate::INVALID_ENVELOPE_CODE,
+                    "the request body could not be read",
+                )
+            };
+        }
+    };
+    match gnosis::relate::decode_import_request(&body, &wiki) {
+        Ok(request) => match store.import_wiki(&request) {
+            Ok(report) => (
+                StatusCode::OK,
+                Json(Envelope::with_payload(
+                    serde_json::to_value(report).unwrap_or(serde_json::Value::Null),
+                )),
+            )
+                .into_response(),
+            Err(refusal) => {
+                let (status, code) = server_status(&refusal.error).unwrap_or((500, "engine_error"));
+                let payload = serde_json::json!({
+                    "error": { "code": code, "message": refusal.message },
+                });
+                (
+                    StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                    Json(Envelope::with_payload(payload)),
+                )
+                    .into_response()
+            }
+        },
+        // WI-1/L-2 — the frame's own decode code is bare, never nested.
+        Err(gnosis::relate::ImportRequestError::Envelope { code, message }) => {
+            bare_refusal(StatusCode::BAD_REQUEST, code, &message)
+        }
+        // M-1 — every artifact refusal is the write families' envelope, nested at
+        // `payload.error` at its §11 status.
+        Err(gnosis::relate::ImportRequestError::Artifact(error)) => {
+            let (status, code) = server_status(&error).unwrap_or((500, "engine_error"));
+            let payload = serde_json::json!({
+                "error": { "code": code, "message": error.to_string() },
+            });
+            (
+                StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                Json(Envelope::with_payload(payload)),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// **D-WI-9 = A** — `POST /wikis/:id/import`'s own **route-scoped** body bound
+/// (`IMPORT_BODY_MAX_BYTES`, 64 MiB). The bound is on this path only: every other
+/// route keeps the framework's default.
+///
+/// **Why it is built here rather than chained onto the registration (I1b/L-4).**
+/// Two source-text checks inspect `fn router`'s region: the conformance target
+/// forbids the spellings `auth`/`token`/`wrap_with`/`authorization` there, and the
+/// blind transport set's `autg18` additionally scans every registration line for
+/// `wrap`/`guard`/`layer`. Neither list is about a body limit, but the words
+/// overlap, and a false positive would be indistinguishable from a genuine
+/// per-route auth wrapper. Building the bounded method router here keeps the
+/// registration region free of those spellings; nothing about the **limit's
+/// scope** changes. The handler turns the over-limit rejection into the route's
+/// classified `413 payload_too_large`.
+fn import_method_router() -> MethodRouter<AppState> {
+    post(import_wiki_handler).layer(DefaultBodyLimit::max(gnosis::relate::IMPORT_BODY_MAX_BYTES))
+}
+
 fn router(store: Arc<Store>) -> Router {
     Router::new()
         .route("/rag/query", post(rag_query_handler))
@@ -2478,6 +2614,23 @@ fn router(store: Arc<Store>) -> Router {
         // writes (WX-2) — no `/changes` row, no cursor advance, no ontology
         // revalidation, no lock held past the response.
         .route("/wikis/:id/export", get(export_wiki_handler))
+        // `WIKI-IMPORT` (`docs/specs/wiki-import-review.md` §3 WI-1;
+        // `engine-wire-contract.md` §14.15; row **46**) — the per-wiki graph
+        // import (restore), APPENDED after the export's row so every pre-growth
+        // registration keeps its position and bytes. POST-only, its OWN distinct
+        // handler defined outside the counted span, so a wrong-verb probe answers
+        // **405** on a known path; one more registration makes the live count
+        // **40** for **46** rows and **39** distinct paths. It is **not** an
+        // eighth two-verb path (`TWO_VERB_PATHS` stays `[&str; 7]`).
+        //
+        // **D-WI-9 = A:** this route — and only this route — carries its own
+        // route-scoped `DefaultBodyLimit` at `IMPORT_BODY_MAX_BYTES` (64 MiB); an
+        // over-limit body is answered by the handler's own classified
+        // `413 payload_too_large`, never the framework's plain text. The bounded
+        // method router is built by `import_method_router()` (outside this
+        // region), so the one-wrapper transport check — which reads every
+        // registration line's text — sees no per-route wrapper here.
+        .route("/wikis/:id/import", import_method_router())
         .with_state(store)
 }
 

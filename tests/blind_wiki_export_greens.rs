@@ -72,8 +72,8 @@ const LIMIT_MAX: u64 = 100;
 
 /// §5.1 (REVISION 4 — the ordering decision): this route is **row 45**, one new path, so
 /// `45 rows = 38 paths + 7` two-verb paths.
-const ROW_COUNT: usize = 45;
-const DISTINCT_PATHS: usize = 38;
+const ROW_COUNT: usize = 46;
+const DISTINCT_PATHS: usize = 39;
 const EXPORT_ROW: &str = "GET /wikis/:id/export";
 const EXPORT_PATH: &str = "/wikis/:id/export";
 
@@ -791,17 +791,18 @@ fn wx1_route_bijection_carries_the_export_as_row_45_on_one_new_path() {
     assert_eq!(
         table.len(),
         ROW_COUNT,
-        "WX-1/§5.1: route_bijection() carries 45 rows (44 after the settings unit + this route)"
+        "WX-1/§5.1: route_bijection() carries 46 rows (45 after the export unit + WIKI-IMPORT)"
     );
+    // WIKI-IMPORT appended row 46 after this route, so the export's own position is
+    // `45` (index 44) and is no longer `ROW_COUNT - 1`.
     assert_eq!(
-        table[ROW_COUNT - 1].0,
-        EXPORT_ROW,
+        table[44].0, EXPORT_ROW,
         "WX-1: the export is appended as **row 45**; got {:?}",
-        table[ROW_COUNT - 1]
+        table[44]
     );
 
     // Rows 42–44 are the settings unit's three record routes (§5.1's ordering decision).
-    for (offset, row) in table[ROW_COUNT - 4..ROW_COUNT - 1].iter().enumerate() {
+    for (offset, row) in table[41..44].iter().enumerate() {
         assert!(
             row.0.contains("/settings"),
             "WX-1/§5.1: row {} is a settings record route; got {:?}",
@@ -837,7 +838,7 @@ fn wx1_route_bijection_carries_the_export_as_row_45_on_one_new_path() {
     assert_eq!(
         paths.len(),
         DISTINCT_PATHS,
-        "WX-1/§5.1: the table is 45 rows over 38 distinct paths; got {} paths",
+        "WX-1/§5.1: the table is 46 rows over 39 distinct paths; got {} paths",
         paths.len()
     );
 }

@@ -3813,9 +3813,10 @@ fn http_batch_route_census() {
     let routes = gnosis::route_bijection();
     assert_eq!(
         routes.len(),
-        45,
+        46,
         "the batch row is still row 34; later units append after it (SHOULD-HAVE U2's view row is \
-         41, the settings family's three rows are 42–44 and WIKI-EXPORT's per-wiki export is 45)"
+         41, the settings family's three rows are 42–44, WIKI-EXPORT's per-wiki export is 45 and \
+         WIKI-IMPORT's per-wiki import is 46)"
     );
     assert_eq!(routes[33], ("POST /batch", "batch_handler"));
     assert_eq!(

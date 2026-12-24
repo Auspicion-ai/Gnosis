@@ -59,6 +59,10 @@ use crate::relate::export::{
     ExportCounts, ExportItem, ExportOntology, ExportOntologyCounts, ExportPage, ExportQuery,
     EXPORT_FORMAT, EXPORT_FORMAT_VERSION, EXPORT_SNAPSHOT_ATTEMPTS,
 };
+use crate::relate::import::{
+    counter_suffix, ImportDerived, ImportDropped, ImportProvenance, ImportRefusal, ImportReport,
+    ImportRequest, ImportSkipped, ImportSource, ImportedRecord, ImportedWiki,
+};
 
 /// The serde JSON value the store's record columns carry (`params`,
 /// `properties`).
@@ -8261,6 +8265,846 @@ impl RelateStore {
     }
 
     // ------------------------------------------------------------------
+    // `WIKI-IMPORT` — the per-wiki graph import (restore)
+    // (`docs/specs/wiki-import-review.md` §3 WI-1…WI-15; row 46)
+    // ------------------------------------------------------------------
+
+    /// **WI-4 — one transaction, the whole wiki, on the batch's plumbing.**
+    ///
+    /// `POST /wikis/:id/import` reconstructs **one** wiki under the artifact's own
+    /// ids (WI-3), or writes **nothing** (INV-WI-1). The locks are taken once, in the
+    /// batch's fixed order — `change_lock → fact_home_lock → ontology_lock` (the
+    /// ontology lock is taken although the import writes no annotation: a lock order
+    /// with a hole is how the next additive item family re-orders it). The change
+    /// epoch is loaded once and **N contiguous `seq`s** are reserved for the
+    /// `create_wiki` row and the one row per imported record (WI-14); **one**
+    /// retention trim runs after the last row; the derived lexical leg runs **after**
+    /// the commit, and its failure is reported with `applied: true` (M-6).
+    ///
+    /// **State is an initial condition** (WI-6): a restored document is written at
+    /// `revision 0` with the artifact's `state`/timestamps/author — no transition
+    /// runs, so neither `InvalidState` nor `UnresolvedReference` can refuse an import.
+    ///
+    /// **Edge states are derived once, after every node and edge is written** (WI-11,
+    /// H-3): phase 1 stores `state = NULL` for every edge; phase 2 runs the store's
+    /// own `derive_edge_state` over the completed wiki, so a forward reference lands
+    /// `Resolved` rather than `Broken`. The artifact's own `state` is dropped.
+    ///
+    /// **The approval is reconstructed, not re-run** (WI-10/`D-WI-RECONSTRUCT`): the
+    /// ten `attests_*` fields are written verbatim **iff** exactly one document
+    /// that the fact names (its citation set or its home) carries
+    /// `attests_wiki == this wiki` and `attests_fact == this fact key`; `|D| == 0`
+    /// and `|D| > 1` write no binding and report the fact.
+    pub fn import_wiki(&self, request: &ImportRequest) -> Result<ImportReport, ImportRefusal> {
+        let artifact = &request.artifact;
+        let wiki = artifact.wiki_id.as_str();
+
+        // The one fixed lock order (`store.rs::apply_batch_mode`'s, adopted
+        // wholesale — H-4). Nothing below re-acquires any of these.
+        let _change_guard = self.change_lock.lock().unwrap();
+        let _home_guard = self.lock_fact_home();
+        let _ontology_guard = match self.ontology_lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+
+        let mut c = self
+            .engine
+            .connection()
+            .map_err(|error| ImportRefusal::from_error(error.into()))?;
+        if let Err(error) = c.begin() {
+            return Err(ImportRefusal::from_error(SpikeError::Relate(error).into()));
+        }
+
+        let outcome = (|| -> Result<(ImportReport, u64), ImportRefusal> {
+            // --- 1. the identity preconditions (WI-2/WI-3, M-3) ---------------
+            //
+            // The wiki must be absent **and** no id in the artifact may exist: a
+            // store that already minted `doc-1` for another wiki collides with the
+            // artifact's `doc-1`, so "warm" means "the ids the artifact does not
+            // use". Every refusal names the colliding id.
+            let mut p = BTreeMap::new();
+            p.insert("wiki".to_string(), Value::String(wiki.into()));
+            let existing_wiki = self.engine.write(
+                &mut c,
+                "MATCH (w:Wiki {wiki_id: $wiki}) RETURN w.wiki_id AS id",
+                p,
+            )?;
+            if !existing_wiki.rows.is_empty() {
+                return Err(ImportRefusal::conflict(format!(
+                    "the wiki {wiki:?} already exists in this store; an import reconstructs a \
+                     wiki the store does not hold"
+                )));
+            }
+            for document in &artifact.documents {
+                let mut p = BTreeMap::new();
+                p.insert(
+                    "doc".to_string(),
+                    Value::String(document.document_id.0.as_str().into()),
+                );
+                let existing = self.engine.write(
+                    &mut c,
+                    "MATCH (d:Doc {doc_id: $doc}) RETURN d.doc_id AS id",
+                    p,
+                )?;
+                if !existing.rows.is_empty() {
+                    return Err(ImportRefusal::conflict(format!(
+                        "the document id {:?} already exists in this store",
+                        document.document_id.0
+                    )));
+                }
+            }
+
+            // --- 2. the citation wiki agreement (WI-7/WI-8/M-5) --------------
+            let artifact_docs: HashMap<&str, &Document> = artifact
+                .documents
+                .iter()
+                .map(|document| (document.document_id.0.as_str(), document))
+                .collect();
+            for fact in &artifact.facts {
+                if fact.citations.is_empty() {
+                    return Err(ImportRefusal::validation(format!(
+                        "the fact {:?} requires at least one citation",
+                        fact.fact_key
+                    )));
+                }
+                for citation in &fact.citations {
+                    let located = match artifact_docs.get(citation.document_id.as_str()) {
+                        Some(document) => Some((
+                            artifact.wiki_id.clone(),
+                            document
+                                .graph
+                                .nodes
+                                .iter()
+                                .any(|node| node.node_id.0 == citation.node_id),
+                        )),
+                        None => {
+                            let stored_wiki = self
+                                .doc_wiki_on(&mut c, &DocumentId(citation.document_id.clone()))?;
+                            let live = self.node_exists_on(
+                                &mut c,
+                                &DocumentId(citation.document_id.clone()),
+                                &NodeId(citation.node_id.clone()),
+                            )?;
+                            stored_wiki.map(|stored| (stored, live))
+                        }
+                    };
+                    let named = citation
+                        .wiki_id
+                        .clone()
+                        .unwrap_or_else(|| artifact.wiki_id.clone());
+                    let pair = format!("({}, {})", citation.document_id, citation.node_id);
+                    let Some((actual_wiki, live)) = located else {
+                        // WI-8: a dangling citation is mislabelled as intra-wiki by the
+                        // read (an absent document yields `wiki_id: null,
+                        // cross_wiki: false`), so it is a refusal naming the missing wiki.
+                        return Err(ImportRefusal::validation(format!(
+                            "the citation {pair} does not resolve: the wiki {named:?} it names \
+                             is absent from this store. Restore that wiki first"
+                        )));
+                    };
+                    // **I1b/C2** — the citation must resolve **into the wiki it
+                    // names**, and the comparison is `named == the resolved
+                    // document's actual wiki` in **both** branches. `:Fact.citations`
+                    // stores only the `(doc, node)` pair, so a mismatch the import
+                    // accepted would be silently re-labelled to the found wiki by the
+                    // next export — the read cannot represent the disagreement.
+                    if named != actual_wiki {
+                        return Err(ImportRefusal::validation(format!(
+                            "the citation {pair} names the wiki {named:?} but the cited \
+                             document is stored in the wiki {actual_wiki:?}; a citation must \
+                             resolve into the wiki it names"
+                        )));
+                    }
+                    if citation.cross_wiki {
+                        if actual_wiki == artifact.wiki_id {
+                            return Err(ImportRefusal::validation(format!(
+                                "the cross-wiki citation {pair} names the wiki {named:?} but the \
+                                 cited document is stored in this wiki {actual_wiki:?}"
+                            )));
+                        }
+                    } else if actual_wiki != artifact.wiki_id {
+                        return Err(ImportRefusal::validation(format!(
+                            "the intra-wiki citation {pair} names the wiki {named:?} but the \
+                             cited document is stored in the wiki {actual_wiki:?}"
+                        )));
+                    }
+                    if !live {
+                        return Err(ImportRefusal::validation(format!(
+                            "the citation {pair} does not resolve: the wiki {named:?} it names \
+                             carries no such node"
+                        )));
+                    }
+                }
+            }
+
+            // --- 3. the reconstruction predicate (WI-10) ---------------------
+            //
+            // ``D`` = the documents the fact names (its citation set ∪ its home)
+            // that carry `(attests_wiki, attests_fact) == (this wiki, this fact key)`.
+            // `|D| == 1` restores that document's binding verbatim; `|D| == 0` or
+            // `> 1` writes no binding, and a fact that *had* a candidate binding is
+            // reported (`attestation: "not-bound"`).
+            let mut bound_documents: HashSet<String> = HashSet::new();
+            let mut not_bound_facts: Vec<String> = Vec::new();
+            for fact in &artifact.facts {
+                let mut candidates: Vec<&Document> = Vec::new();
+                if let Some(home) = artifact_docs.get(fact.document_id.as_str()) {
+                    candidates.push(home);
+                }
+                for citation in &fact.citations {
+                    if let Some(document) = artifact_docs.get(citation.document_id.as_str()) {
+                        if !candidates
+                            .iter()
+                            .any(|seen| seen.document_id == document.document_id)
+                        {
+                            candidates.push(document);
+                        }
+                    }
+                }
+                let bound: Vec<&Document> = candidates
+                    .iter()
+                    .copied()
+                    .filter(|document| {
+                        document.attests_wiki.as_deref() == Some(artifact.wiki_id.as_str())
+                            && document.attests_fact.as_deref() == Some(fact.fact_key.as_str())
+                    })
+                    .collect();
+                if bound.len() == 1 {
+                    bound_documents.insert(bound[0].document_id.0.clone());
+                } else if candidates.iter().any(|document| {
+                    document.attests_wiki.is_some() || document.attests_fact.is_some()
+                }) && !not_bound_facts.iter().any(|key| key == &fact.fact_key)
+                {
+                    not_bound_facts.push(fact.fact_key.clone());
+                }
+            }
+            // **I1b/M-1** — the artifact-wide pre-pass. A document that carries any
+            // binding field and is **not** restored is an approval the import did not
+            // reproduce: it is counted, and the fact it names is reported. Without
+            // this, a binding named by no fact (or a second candidate) vanished from
+            // the response entirely.
+            let mut dropped_bindings = 0u64;
+            for document in &artifact.documents {
+                if (document.attests_wiki.is_some() || document.attests_fact.is_some())
+                    && !bound_documents.contains(&document.document_id.0)
+                {
+                    dropped_bindings += 1;
+                    if let Some(key) = document.attests_fact.as_deref() {
+                        if !not_bound_facts.iter().any(|seen| seen == key) {
+                            not_bound_facts.push(key.to_string());
+                        }
+                    }
+                }
+            }
+
+            // --- 4. the rows: one per record, contiguous `seq`s (WI-14) -----
+            let mut next_seq = self.change_epoch.load(std::sync::atomic::Ordering::Acquire);
+
+            // The wiki's own `create_wiki` row (M-2: `rows = 1 + documents + facts`).
+            let wiki_seq = bump_seq(&mut next_seq);
+            let mut p = BTreeMap::new();
+            p.insert("wiki".to_string(), Value::String(wiki.into()));
+            p.insert(
+                "name".to_string(),
+                Value::String(artifact.wiki_name.as_str().into()),
+            );
+            self.engine.write(
+                &mut c,
+                "CREATE (w:Wiki {wiki_id: $wiki, name: $name}) RETURN w.wiki_id AS id",
+                p,
+            )?;
+            let wiki_req = self.change_req_at(
+                ChangeSpec {
+                    kind: "create_wiki".to_string(),
+                    wiki_id: Some(artifact.wiki_id.clone()),
+                    node_ids: Vec::new(),
+                    edge_ids: Vec::new(),
+                },
+                wiki_seq,
+            );
+            self.write_change_on(&mut c, &wiki_req)?;
+
+            // Phase 1 — every `:Doc`, `:N` and `:Edge`, the last with `state = NULL`.
+            for document in &artifact.documents {
+                // **I1b/L-6 + C3** — a duplicate `node_id` inside one document would
+                // trip the `N.key` unique constraint at write time and surface as a
+                // `502`; the contract says a malformed artifact is a `400` naming the
+                // field. The check runs **inside the transaction** at this document's
+                // write point (the wiki row and any earlier document are already
+                // written), so the refusal still proves the rollback.
+                let mut seen_nodes: HashSet<&str> = HashSet::new();
+                for node in &document.graph.nodes {
+                    if !seen_nodes.insert(node.node_id.0.as_str()) {
+                        return Err(ImportRefusal::validation(format!(
+                            "the document {:?} carries the node id {:?} more than once",
+                            document.document_id.0, node.node_id.0
+                        )));
+                    }
+                }
+                let seq = bump_seq(&mut next_seq);
+                self.import_document_rows_on(
+                    &mut c,
+                    wiki,
+                    document,
+                    bound_documents.contains(&document.document_id.0),
+                )?;
+                let req = self.change_req_at(
+                    ChangeSpec {
+                        kind: "create_document".to_string(),
+                        wiki_id: Some(artifact.wiki_id.clone()),
+                        node_ids: Vec::new(),
+                        edge_ids: Vec::new(),
+                    },
+                    seq,
+                );
+                self.write_change_on(&mut c, &req)?;
+            }
+
+            // Phase 2 — derive **every** reference edge's state once, over the
+            // completed wiki (WI-11/H-3). A forward reference therefore sees its
+            // target already in the transaction.
+            let mut edge_states = 0u64;
+            let mut unresolved: HashMap<String, u64> = HashMap::new();
+            for document in &artifact.documents {
+                let node_map: HashMap<NodeId, (Option<String>, NodeKind)> = document
+                    .graph
+                    .nodes
+                    .iter()
+                    .map(|node| (node.node_id.clone(), (node.value.clone(), node.kind)))
+                    .collect();
+                for edge in &document.graph.edges {
+                    // **I1b/M-4** — the same prune `update_document_tx` applies: a
+                    // `relation` edge whose same-document endpoint the graph does not
+                    // carry is not written, so a hand-assembled artifact cannot land a
+                    // zombie triple.
+                    if relation_edge_is_pruned(edge, &document.document_id, &document.graph.nodes) {
+                        continue;
+                    }
+                    // The artifact's own `state` is dropped (A-WI-7): derivate from a
+                    // `state: None` probe so only the store's rule decides.
+                    let mut probe = edge.clone();
+                    probe.state = None;
+                    let state =
+                        self.derive_edge_state(&mut c, &probe, &document.document_id, &node_map)?;
+                    let reference = matches!(
+                        edge.kind,
+                        EdgeKind::Link | EdgeKind::Embed | EdgeKind::Crosslink
+                    ) && !edge.cross_wiki;
+                    if reference {
+                        edge_states += 1;
+                        if matches!(state, Some(ReferenceState::Broken | ReferenceState::Stale)) {
+                            *unresolved
+                                .entry(document.document_id.0.clone())
+                                .or_default() += 1;
+                        }
+                    }
+                    let mut p = BTreeMap::new();
+                    p.insert("id".to_string(), Value::String(edge_id(edge).into()));
+                    p.insert(
+                        "state".to_string(),
+                        match state {
+                            Some(state) => Value::String(state_str(state).into()),
+                            None => Value::Null,
+                        },
+                    );
+                    self.engine.write(
+                        &mut c,
+                        "MATCH (e:Edge {edge_id: $id}) SET e.state = $state",
+                        p,
+                    )?;
+                }
+            }
+
+            // Facts — the artifact's pair, value, order-preserving citations, home,
+            // `authorship` and `updated_at`; `last_seq` is this fact's own row (WI-5).
+            for fact in &artifact.facts {
+                let seq = bump_seq(&mut next_seq);
+                let citations = dedup(&fact.citation_pairs());
+                let mut p = BTreeMap::new();
+                p.insert("wiki".to_string(), Value::String(wiki.into()));
+                p.insert(
+                    "key".to_string(),
+                    Value::String(fact.fact_key.as_str().into()),
+                );
+                p.insert(
+                    "value".to_string(),
+                    Value::String(fact.value.as_str().into()),
+                );
+                p.insert(
+                    "doc".to_string(),
+                    Value::String(fact.document_id.as_str().into()),
+                );
+                p.insert(
+                    "node".to_string(),
+                    Value::String(fact.node_id.as_str().into()),
+                );
+                p.insert(
+                    "uid".to_string(),
+                    Value::String(format!("{}\u{1f}{}", wiki, fact.fact_key).as_str().into()),
+                );
+                p.insert(
+                    "now".to_string(),
+                    Value::String(fact.updated_at.as_str().into()),
+                );
+                p.insert("cites".to_string(), citations_value(&citations));
+                p.insert("last_seq".to_string(), Value::Int(seq as i64));
+                p.insert(
+                    "auth_source".to_string(),
+                    Value::String(authorship_source_str(fact.authorship.source).into()),
+                );
+                p.insert(
+                    "auth_authority".to_string(),
+                    Value::String(authorship_authority_str(fact.authorship.authority).into()),
+                );
+                self.engine.write(
+                    &mut c,
+                    "CREATE (f:Fact {uid: $uid, wiki_id: $wiki, fact_key: $key, value: $value, \
+                                   document_id: $doc, node_id: $node, updated_at: $now, \
+                                   citations: $cites, last_seq: $last_seq, \
+                                   auth_source: $auth_source, auth_authority: $auth_authority})",
+                    p,
+                )?;
+                let req = self.change_req_at(
+                    ChangeSpec {
+                        kind: "create_fact".to_string(),
+                        wiki_id: Some(artifact.wiki_id.clone()),
+                        node_ids: vec![fact.node_id.clone()],
+                        edge_ids: Vec::new(),
+                    },
+                    seq,
+                );
+                self.write_change_on(&mut c, &req)?;
+            }
+
+            // --- 5. the counter, as a monotone maximum (WI-3/B-2/H-1) --------
+            //
+            // **I1b/C1** — the allocator is ONE counter for both halves of the scheme
+            // (`doc-N` and `wiki-N`), so the maximum folds the artifact's **wiki** id
+            // and every **document** id; a **document-less** artifact still moves it
+            // (otherwise a later `createWiki` can re-mint the imported `wiki-N`).
+            // **I1b/M-2** — `counter_suffix` is the same `≤ 19`-digit canonical test
+            // the validator applies, so a 20-digit body the validator called "not a
+            // scheme id" can never be parsed and clamped into `m.next`.
+            let mut max_suffix = counter_suffix(wiki);
+            for document in &artifact.documents {
+                if let Some(suffix) = counter_suffix(&document.document_id.0) {
+                    max_suffix = Some(max_suffix.map_or(suffix, |seen| seen.max(suffix)));
+                }
+            }
+            if let Some(max_suffix) = max_suffix {
+                let wanted = max_suffix.saturating_add(1);
+                let p = BTreeMap::new();
+                self.engine.write(
+                    &mut c,
+                    "MERGE (m:Meta {name: 'id'}) ON CREATE SET m.next = 0",
+                    p.clone(),
+                )?;
+                let current = self.engine.write(
+                    &mut c,
+                    "MATCH (m:Meta {name: 'id'}) RETURN m.next AS n",
+                    p.clone(),
+                )?;
+                let current = current
+                    .rows
+                    .first()
+                    .and_then(|row| as_i64(&row[0]))
+                    .unwrap_or(0);
+                if (wanted as i64) > current {
+                    let mut p = BTreeMap::new();
+                    p.insert("n".to_string(), Value::Int(wanted as i64));
+                    self.engine
+                        .write(&mut c, "MATCH (m:Meta {name: 'id'}) SET m.next = $n", p)?;
+                }
+            }
+
+            // --- 6. the ephemeral report (§4.5/M-4) --------------------------
+            let mut state_report: Vec<serde_json::Value> = Vec::new();
+            for document in &artifact.documents {
+                if let Some(count) = unresolved.get(&document.document_id.0) {
+                    if *count > 0 {
+                        state_report.push(serde_json::json!({
+                            "document_id": document.document_id.0,
+                            "state": doc_state_token(document.state),
+                            "unresolved": count,
+                        }));
+                    }
+                }
+            }
+            for fact_key in &not_bound_facts {
+                state_report.push(serde_json::json!({
+                    "fact_key": fact_key,
+                    "attestation": "not-bound",
+                }));
+            }
+
+            let rows = 1 + artifact.documents.len() as u64 + artifact.facts.len() as u64;
+            let report = ImportReport {
+                imported: ImportedRecord {
+                    wiki: ImportedWiki {
+                        wiki_id: artifact.wiki_id.clone(),
+                        name: artifact.wiki_name.clone(),
+                    },
+                    documents: artifact.documents.len() as u64,
+                    facts: artifact.facts.len() as u64,
+                },
+                by: ImportProvenance {
+                    caller: request.caller.clone(),
+                    authorship: request.authorship,
+                },
+                skipped: ImportSkipped {
+                    items: artifact.skipped_items,
+                    kinds: artifact.skipped_kinds.clone(),
+                },
+                derived: ImportDerived {
+                    edge_states,
+                    revision: 0,
+                },
+                dropped: ImportDropped {
+                    attestation_bindings: dropped_bindings,
+                    annotations: "not-exported",
+                    instances: "not-exported",
+                },
+                source: ImportSource {
+                    watermark: artifact.watermark.clone(),
+                    revision_max: artifact.revision_max,
+                    ontology: artifact.ontology.clone(),
+                },
+                state_report,
+                rows,
+                cursor: Some(next_seq.to_string()),
+                valid: true,
+                applied: true,
+                failed: None,
+            };
+            Ok((report, next_seq))
+        })();
+
+        let (mut report, last_seq) = match outcome {
+            Ok(value) => value,
+            Err(refusal) => {
+                let _ = c.rollback();
+                return Err(refusal);
+            }
+        };
+
+        // --- 7. `dryRun`: the whole executor ran and the transaction has passed its
+        // own checks; roll it back and return the preview (WI-13/S-WI-7). -----------
+        if request.dry_run {
+            let _ = c.rollback();
+            report.cursor = None;
+            report.applied = false;
+            return Ok(report);
+        }
+
+        // --- 8. one retention trim, after the last row (H-4) -----------------
+        let cut = match self.trim_changes_on(&mut c, last_seq) {
+            Ok(cut) => cut,
+            Err(error) => {
+                let _ = c.rollback();
+                return Err(ImportRefusal::from_error(error.into()));
+            }
+        };
+        let bookmark = match self.commit(&mut c) {
+            Ok(bookmark) => bookmark,
+            Err(error) => return Err(ImportRefusal::from_error(error.into())),
+        };
+        self.engine.record_bookmark(bookmark);
+        if let Some(cut) = cut {
+            self.change_floor
+                .store(cut, std::sync::atomic::Ordering::Release);
+        }
+        self.change_epoch
+            .store(last_seq, std::sync::atomic::Ordering::Release);
+
+        // --- 9. the derived lexical leg, after the commit (WI-11/M-6) -------
+        // A failure here is reported with `applied: true` naming the effect: the
+        // graph already landed. The boot rebuild is the backstop.
+        for document in &artifact.documents {
+            let doc_tags = document.tags.join(" ");
+            let pairs: Vec<(String, String)> = document
+                .graph
+                .nodes
+                .iter()
+                .map(|node| {
+                    let value = node.value.clone().unwrap_or_default();
+                    (
+                        node.node_id.0.clone(),
+                        format!("{value} {} {doc_tags}", document.title)
+                            .trim()
+                            .to_string(),
+                    )
+                })
+                .collect();
+            if self
+                .engine
+                .replace_lexical_doc(wiki, &document.document_id.0, &pairs)
+                .is_err()
+            {
+                report.failed = Some("lexical".to_string());
+                break;
+            }
+        }
+        Ok(report)
+    }
+
+    /// WI-5/WI-6/WI-11 phase 1 — write one restored document's `:Doc`, `:N` and
+    /// `:Edge` rows on the caller's transaction. The document lands at **revision 0**
+    /// with the artifact's `state`, `created_at`/`updated_at`, `tags` and `author`;
+    /// every edge lands with `state = NULL` (phase 2 derives them). `write_binding`
+    /// is WI-10's predicate result: only then are the `attests_*` fields written.
+    fn import_document_rows_on(
+        &self,
+        c: &mut relate::Connection,
+        wiki: &str,
+        document: &Document,
+        write_binding: bool,
+    ) -> SpikeResult<()> {
+        let doc_id = document.document_id.0.as_str();
+        let mut p = BTreeMap::new();
+        p.insert("doc".to_string(), Value::String(doc_id.into()));
+        p.insert("wiki".to_string(), Value::String(wiki.into()));
+        p.insert(
+            "title".to_string(),
+            Value::String(document.title.as_str().into()),
+        );
+        p.insert(
+            "state".to_string(),
+            Value::String(doc_state_token(document.state).into()),
+        );
+        p.insert(
+            "tags".to_string(),
+            Value::List(
+                document
+                    .tags
+                    .iter()
+                    .map(|tag| Value::String(tag.as_str().into()))
+                    .collect::<Vec<_>>()
+                    .into(),
+            ),
+        );
+        p.insert(
+            "author".to_string(),
+            Value::String(document.author.as_deref().unwrap_or("").into()),
+        );
+        p.insert(
+            "created".to_string(),
+            Value::String(document.created_at.as_str().into()),
+        );
+        p.insert(
+            "updated".to_string(),
+            Value::String(document.updated_at.as_str().into()),
+        );
+        self.engine.write(
+            c,
+            "CREATE (d:Doc {doc_id: $doc, wiki_id: $wiki, title: $title, revision: 0, \
+                           state: $state, tags: $tags, author: $author, created_at: $created, \
+                           updated_at: $updated})",
+            p,
+        )?;
+
+        if write_binding {
+            // WI-10 — the artifact's ten binding/audit fields, verbatim.
+            let mut pb = BTreeMap::new();
+            pb.insert("doc".to_string(), Value::String(doc_id.into()));
+            let fields = [
+                ("attests_wiki", &document.attests_wiki),
+                ("attests_fact", &document.attests_fact),
+                ("attests_caller", &document.attests_caller),
+                (
+                    "attests_authorship_source",
+                    &document.attests_authorship_source,
+                ),
+                (
+                    "attests_authorship_authority",
+                    &document.attests_authorship_authority,
+                ),
+                (
+                    "attests_replaced_document",
+                    &document.attests_replaced_document,
+                ),
+                ("attests_replaced_node", &document.attests_replaced_node),
+                ("attests_prior_source", &document.attests_prior_source),
+                ("attests_prior_authority", &document.attests_prior_authority),
+                ("attests_reason", &document.attests_reason),
+            ];
+            for (name, value) in fields {
+                pb.insert(
+                    name.to_string(),
+                    match value {
+                        Some(value) => Value::String(value.as_str().into()),
+                        None => Value::Null,
+                    },
+                );
+            }
+            self.engine.write(
+                c,
+                "MATCH (d:Doc {doc_id: $doc}) \
+                 SET d.attests_wiki = $attests_wiki, d.attests_fact = $attests_fact, \
+                     d.attests_caller = $attests_caller, \
+                     d.attests_authorship_source = $attests_authorship_source, \
+                     d.attests_authorship_authority = $attests_authorship_authority, \
+                     d.attests_replaced_document = $attests_replaced_document, \
+                     d.attests_replaced_node = $attests_replaced_node, \
+                     d.attests_prior_source = $attests_prior_source, \
+                     d.attests_prior_authority = $attests_prior_authority, \
+                     d.attests_reason = $attests_reason",
+                pb,
+            )?;
+        }
+
+        // Nodes — no embedding (N-WI-9: the vector leg is empty for a restored wiki).
+        let node_rows: Vec<Value> = document
+            .graph
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(ord, node)| {
+                let mut m = BTreeMap::new();
+                m.insert(
+                    "key".to_string(),
+                    Value::String(format!("{doc_id}/{}", node.node_id.0).into()),
+                );
+                m.insert(
+                    "nid".to_string(),
+                    Value::String(node.node_id.0.as_str().into()),
+                );
+                m.insert(
+                    "kind".to_string(),
+                    Value::String(node_kind_str(node.kind).into()),
+                );
+                m.insert(
+                    "value".to_string(),
+                    match &node.value {
+                        Some(value) => Value::String(value.as_str().into()),
+                        None => Value::Null,
+                    },
+                );
+                m.insert(
+                    "fk".to_string(),
+                    match &node.fact_key {
+                        Some(key) => Value::String(key.as_str().into()),
+                        None => Value::Null,
+                    },
+                );
+                let (td, tn) = match &node.target {
+                    Some((target_doc, target_node)) => (
+                        Value::String(target_doc.0.as_str().into()),
+                        Value::String(target_node.0.as_str().into()),
+                    ),
+                    None => (Value::Null, Value::Null),
+                };
+                m.insert("td".to_string(), td);
+                m.insert("tn".to_string(), tn);
+                m.insert("ord".to_string(), Value::Int(ord as i64));
+                Value::Map(m.into())
+            })
+            .collect();
+        if !node_rows.is_empty() {
+            let mut pn = BTreeMap::new();
+            pn.insert("doc".to_string(), Value::String(doc_id.into()));
+            pn.insert("wiki".to_string(), Value::String(wiki.into()));
+            pn.insert("rows".to_string(), Value::List(node_rows.into()));
+            self.engine.write(
+                c,
+                "UNWIND $rows AS r \
+                 CREATE (n:N {key: r.key, wiki_id: $wiki, doc_id: $doc, node_id: r.nid, \
+                              kind: r.kind, value: r.value, fact_key: r.fk, \
+                              target_doc: r.td, target_node: r.tn, ord: r.ord})",
+                pn,
+            )?;
+            let mut pk = BTreeMap::new();
+            pk.insert("doc".to_string(), Value::String(doc_id.into()));
+            pk.insert(
+                "nodes".to_string(),
+                Value::List(
+                    document
+                        .graph
+                        .nodes
+                        .iter()
+                        .map(|node| Value::String(node.node_id.0.as_str().into()))
+                        .collect::<Vec<_>>()
+                        .into(),
+                ),
+            );
+            self.engine.write(
+                c,
+                "UNWIND $nodes AS nid MERGE (k:Known {key: $doc + '\u{1f}' + nid}) \
+                 SET k.doc_id = $doc, k.node_id = nid",
+                pk,
+            )?;
+        }
+
+        // Edges — `state = NULL` (phase 2 derives it over the completed wiki).
+        // **I1b/M-4** — the same `relation_edge_is_pruned` rule as
+        // `update_document_tx`: a `relation` edge whose same-document endpoint the
+        // graph does not carry is skipped in **both** phases, never written.
+        let edges: Vec<Value> = document
+            .graph
+            .edges
+            .iter()
+            .enumerate()
+            .filter(|(_, edge)| {
+                !relation_edge_is_pruned(edge, &document.document_id, &document.graph.nodes)
+            })
+            .map(|(ord, edge)| {
+                let mut m = BTreeMap::new();
+                m.insert("id".to_string(), Value::String(edge_id(edge).into()));
+                m.insert(
+                    "sd".to_string(),
+                    Value::String(edge.source.0 .0.as_str().into()),
+                );
+                m.insert(
+                    "sn".to_string(),
+                    Value::String(edge.source.1 .0.as_str().into()),
+                );
+                m.insert(
+                    "td".to_string(),
+                    Value::String(edge.target.0 .0.as_str().into()),
+                );
+                m.insert(
+                    "tn".to_string(),
+                    Value::String(edge.target.1 .0.as_str().into()),
+                );
+                m.insert(
+                    "kind".to_string(),
+                    Value::String(edge_kind_str(edge.kind).into()),
+                );
+                m.insert("cross".to_string(), Value::Bool(edge.cross_wiki));
+                m.insert(
+                    "rt".to_string(),
+                    match &edge.relation_type {
+                        Some(relation) => Value::String(relation.as_str().into()),
+                        None => Value::Null,
+                    },
+                );
+                m.insert("ord".to_string(), Value::Int(ord as i64));
+                m.insert(
+                    "created".to_string(),
+                    Value::String(document.created_at.as_str().into()),
+                );
+                Value::Map(m.into())
+            })
+            .collect();
+        if !edges.is_empty() {
+            let mut pe = BTreeMap::new();
+            pe.insert("doc".to_string(), Value::String(doc_id.into()));
+            pe.insert("wiki".to_string(), Value::String(wiki.into()));
+            pe.insert("edges".to_string(), Value::List(edges.into()));
+            self.engine.write(
+                c,
+                "UNWIND $edges AS e \
+                 CREATE (:Edge {edge_id: e.id, doc_id: $doc, wiki_id: $wiki, \
+                                src_doc: e.sd, src_node: e.sn, tgt_doc: e.td, tgt_node: e.tn, \
+                                kind: e.kind, state: null, cross_wiki: e.cross, \
+                                relation_type: e.rt, ord: e.ord, created_at: e.created})",
+                pe,
+            )?;
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------
     // C1/C2 — the ordered batch executor + the post-state validator
     // ------------------------------------------------------------------
 
@@ -14842,6 +15686,23 @@ fn parse_community_state(s: &str) -> CommunityState {
 
 fn require_wiki_query() -> &'static str {
     "MATCH (w:Wiki {wiki_id: $wiki}) RETURN 1 AS ok"
+}
+
+/// WI-14 — one reserved, contiguous change sequence. The import loads the epoch
+/// once and numbers every row of its transaction from that base.
+fn bump_seq(seq: &mut u64) -> u64 {
+    *seq = seq.saturating_add(1);
+    *seq
+}
+
+/// WI-6 — the stored `state` token for a restored document's **initial condition**
+/// (the artifact records `Draft`/`Published`/`Archived`; no transition runs).
+fn doc_state_token(state: DocState) -> &'static str {
+    match state {
+        DocState::Draft => "Draft",
+        DocState::Published => "Published",
+        DocState::Archived => "Archived",
+    }
 }
 
 fn dedup(citations: &[(DocumentId, NodeId)]) -> Vec<(DocumentId, NodeId)> {

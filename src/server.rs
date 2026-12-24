@@ -164,6 +164,17 @@ pub fn request_decode_status(e: &DecodeError) -> Option<u16> {
 /// read-side only: `ENGINE_ENDPOINTS` stays **11**, the §11 code table **24**,
 /// `StoreError` **24**, the `/changes` kind set **21**, `BATCH_METHODS` **8**,
 /// `INIT_CONSTRAINTS` **7** and `registrySchemaVersion` **3**.
+///
+/// **`WIKI-IMPORT` (2026-12-23)** appends the **46th** row —
+/// `POST /wikis/:id/import` -> `import_wiki_handler`, the per-wiki graph import
+/// (restore) (`docs/specs/wiki-import-review.md` §3 WI-1; `engine-wire-contract.md`
+/// §14.15) — so the table carries **46** rows over **39** distinct paths and the
+/// live `router()` carries **40** registrations. It is **POST-only**, so it adds
+/// **one path and no two-verb path**: the identity is `46 rows = 39 paths + 7`
+/// (`TWO_VERB_PATHS` is unmoved at `[&str; 7]`), and `AUTH 45 = rows 46 − 1`.
+/// The unit adds no §11 code, no `StoreError` variant, no `/changes` kind, no
+/// `ENGINE_ENDPOINTS` row and no batch method; its route-scoped body bound
+/// (`413 payload_too_large`, D-WI-9 = A) is a transport code, not a §11 row.
 pub fn route_bijection() -> &'static [(&'static str, &'static str)] {
     &[
         // 11 CRUD paths (verbatim from P1a `ENGINE_ENDPOINTS`).
@@ -340,5 +351,20 @@ pub fn route_bijection() -> &'static [(&'static str, &'static str)] {
         // outcome (WX-9). In force the table carries **45** rows over **38**
         // distinct paths and the live `router()` carries **39** registrations.
         ("GET /wikis/:id/export", "export_wiki_handler"),
+        // **`WIKI-IMPORT` (2026-12-23)** — the per-wiki graph import (restore)
+        // (`docs/specs/wiki-import-review.md` §3 WI-1; **row 46**, APPENDED after
+        // the export's row 45 so rows 1–45 keep their positions and bytes).
+        // POST-only, its own distinct handler (`import_wiki_handler`), one more
+        // `.route(` in the bin's `router()`. It is **not** an eighth two-verb path
+        // (`TWO_VERB_PATHS` stays `[&str; 7]`), adds **no** §11 code, **no**
+        // `StoreError` variant, **no** `/changes` kind and **no**
+        // `ENGINE_ENDPOINTS` row: it is a bespoke-payload **write** in the batch's
+        // F2 frame whose outcome set is `400 validation_error`, `409 conflict`,
+        // `502 engine_error`, `503 persistence_unavailable` at `payload.error`,
+        // plus the bare `400 invalid_envelope`, the transport `401` and the route's
+        // own `413 payload_too_large` (D-WI-9 = A). In force the table carries **46**
+        // rows over **39** distinct paths and the live `router()` carries **40**
+        // registrations.
+        ("POST /wikis/:id/import", "import_wiki_handler"),
     ]
 }

@@ -1176,3 +1176,43 @@ against each other, the clause is the contract and the erratum says how the
 | **E4-6** (E4) | **`registry_schema_version == 3` is a pinned literal, not "some integer"** | INV-EX-8 puts the registry's format in the body, and §5.4 lists `registrySchemaVersion` **3** as **unmoved** by this unit. The blind set pins the **value** `3`, so a record-format move reddens this cell instead of passing as a well-typed integer. (WX-5(v), §5.4) |
 | **E4-7** (E4) | **The "no instance items" check is an item-kind enumeration *plus* a raw-body scan** for `"instance"` / `"annotation"` | The enumeration alone would miss a disclosure **nested inside a document or fact body**, which is the risk WX-6 names (the registry is store-global; there is no "this wiki's ontology", and annotations never travel). The raw scan is deliberately crude: a document **title** containing either word would **false-red**. That is the **accepted price** of catching a nested disclosure, and it is stated here rather than paid silently — a fixture that wants those words in a title must change this erratum first. (WX-6, INV-EX-9) |
 | **E4-8** (E4) | **Fixture provenance is declared as a process record, not a clause** | The blind writer read **only** contract documents for the landed fixture **routes** it used (the fact write, the ontology declare, the document delete, and the U4 pager) — **no** `src/`, **no** `tests/wiki_export.rs`, **no** `engine-wire-contract.md` §14.14 — so every expectation in the set is traceable to §3–§6 of this document. This is a **process record**: it binds no implementation and changes no contract, and it exists so a later reader can judge the set's independence instead of trusting it. |
+
+## Date note — 2026-12-23: **`ONTOLOGY-WIKI-SCOPED` REOPENS `D-EX-5` AND `D-EX-6`** (recorded by the `WIKI-IMPORT` gate-1 rulings)
+
+**Authority.** `docs/specs/wiki-import-review.md` §8.1 **`D-WI-5`** and §8.4
+**`ONTOLOGY-WIKI-SCOPED`** — the user's ruling of 2026-12-23: *"Ontologies should be
+wiki-specific anyway."* **This is an additive dated note, not a revision of this
+document**: **no clause id, invariant, cell, decision id or census figure of the export
+contract moves**, and this review's revision numbering is untouched. The note exists
+because the two decisions it reopens were taken **here**, and a reader of this file must
+not carry them as the target state.
+
+**What changes.** **`D-EX-5`** (the store-scoped ontology **summary** — `version` +
+`registry_schema_version` + four custom counts) and **`D-EX-6`** (**instances out of v1**)
+were **both decided on the store-global registry assumption** — one `:Meta` registry node
+per engine store, keyed with no wiki term (`src/relate/mod.rs:272`, `store.rs:1405`).
+**That assumption is superseded:** custom ontologies are **wiki-scoped**, recorded as
+**`ONTOLOGY-WIKI-SCOPED`**, **decided in principle, with its own gate-1 proposal required
+before any code**. Under it, a per-wiki artifact must eventually carry a **wiki-scoped
+ontology block — the wiki's definitions _and_ its instances** — so:
+
+- **`D-EX-5`'s summary-only choice becomes a dated record, not the target state.** The
+  store-scoped `ontology` block remains the **in-force wire shape** until that decision
+  lands and this route is amended — and the amendment is **additive** in exactly the way
+  §8.3 predicted, because **the item stream is open by `kind`** (`WX-5`, `WX-11(e)`).
+- **`D-EX-6`'s instances-out choice likewise.** The accessor work it priced (a wiki term,
+  a wiki→document join, a pinned order, a count, a page-cost number) is now **required
+  work for a later export unit**, not a deferred nice-to-have.
+- **`INV-EX-9` is unaffected as a statement** — the summary *is* store-scoped metadata and
+  *is* outside the watermark's claim — **but its premise is temporary**: once the registry
+  is wiki-scoped, the `ontology` block becomes a **per-wiki** projection with a per-wiki
+  `version`, and §4.2's "store-scoped" footnote and `WX-6`'s registry paragraph must be
+  rewritten **in that pass**.
+- **`WX-6`'s exclusion list is otherwise unchanged** (rules/waivers, the registry *body*,
+  feeds, derived artifacts, durable bytes, history, secrets, `last_seq`), and the
+  artifact's **current bytes do not change**.
+
+**What this note does *not* do:** it authorises **no** export code and **no** import code.
+The ontology decision needs **its own gate-1 review** (proposal, adversarial pass, census
+re-derivation — seven affected surfaces are named in `wiki-import-review.md` §8.4), and the
+export amendment needs **its own go-ahead** after that. Nothing here is implemented.

@@ -180,11 +180,12 @@ const EXEMPT_PATH: &str = "/engine/status";
 /// `POST /ontology/properties` + the two `/ontology/instances` rows; **O4**
 /// inserted `POST /ontology/constraints` (the pre-unit `24 / 23` reading is the
 /// dated record).
-const TOTAL_ROWS: usize = 45;
+const TOTAL_ROWS: usize = 46;
 // `WIKI-COMPILATION-SETTINGS` (2026-12-22) appends three rows (42–44: the
-// settings declare, list and retire) and **`WIKI-EXPORT` (2026-12-23)** row 45
-// (the per-wiki export); `/engine/status` stays the one exempt row (45 − 1 = 44).
-const NON_EXEMPT_ROWS: usize = 44;
+// settings declare, list and retire), **`WIKI-EXPORT` (2026-12-23)** row 45
+// (the per-wiki export) and **`WIKI-IMPORT` (2026-12-23)** row 46 (the per-wiki
+// import); `/engine/status` stays the one exempt row (46 − 1 = 45).
+const NON_EXEMPT_ROWS: usize = 45;
 
 /// §2.1/§2.2/§15 — the live `router()`'s `.route(` call count, **unmoved** by this
 /// unit (the layer is not a route). **A needle pinned at the pre-`A2` `14` would
@@ -194,8 +195,8 @@ const NON_EXEMPT_ROWS: usize = 44;
 /// /ontology/types`); **O3** appends the 22nd–24th (`POST
 /// /ontology/properties`, `GET /ontology/instances`, `POST /ontology/instances`)
 /// so the in-force count is **25**; **`WIKI-EXPORT` (2026-12-23)** appends the
-/// 39th.
-const ROUTER_ROUTE_CALLS: usize = 39;
+/// 39th and **`WIKI-IMPORT` (2026-12-23)** the 40th.
+const ROUTER_ROUTE_CALLS: usize = 40;
 
 /// §2.2 — the **path-set** property of the 28-row table, spelled as its own
 /// constant because `route_bijection()`'s tuple is `("VERB /path", "handler")`:
@@ -205,12 +206,13 @@ const ROUTER_ROUTE_CALLS: usize = 39;
 /// distinctness and printed a false "21 distinct paths" message.)* **O1** added
 /// `GET /ontology`; **O2** added `POST /ontology/types`; **O3** adds
 /// `POST /ontology/properties` and the two-verb `/ontology/instances` path;
-/// **`WIKI-EXPORT` (2026-12-23)** adds the one GET-only `/wikis/:id/export` path,
-/// so the in-force count is **38** and `TWO_VERB_PATHS` is unmoved.
-const DISTINCT_PATHS: usize = 38;
+/// **`WIKI-EXPORT` (2026-12-23)** adds the one GET-only `/wikis/:id/export` path
+/// and **`WIKI-IMPORT` (2026-12-23)** the one POST-only `/wikis/:id/import` path,
+/// so the in-force count is **39** and `TWO_VERB_PATHS` is unmoved.
+const DISTINCT_PATHS: usize = 39;
 
 /// The **seven** paths that carry two verbs each — the whole of the
-/// `45 − 38 = 7` difference, pinned so the path-set property is checked rather
+/// `46 − 39 = 7` difference, pinned so the path-set property is checked rather
 /// than described. `/wikis/:id/settings` is the seventh (the settings declare
 /// and list share one `.post().get()` registration).
 const TWO_VERB_PATHS: [&str; 7] = [
@@ -286,8 +288,17 @@ const CLASS_SHOULD_WRITE: usize = 6;
 /// E1b join into `CLASS_SHOULD_READ` (`4 ⇒ 5`) was the mis-naming the review's
 /// M-4 rejected (this class is the ruling: `wiki-export-review.md` §5.2's dated
 /// errata). **The IDENTITY is:** `11 + 4 + 1 + 2 + 2 + 1 + 2 + 4 + 2 + 3 + 1 +
-/// 4 + 6 + 1 = 44 == NON_EXEMPT_ROWS` — **fourteen terms**.
+/// 4 + 6 + 1 = 44 == NON_EXEMPT_ROWS` — fourteen terms.
 const CLASS_EXPORT_READ: usize = 1;
+/// **`WIKI-IMPORT` (2026-12-23):** the per-wiki import is the **fifteenth**
+/// class — `CLASS_IMPORT_WRITE = 1`. A bespoke-payload **write** in the batch's
+/// F2 frame (no `method` token, no `args`, its own report members) is not a CRUD
+/// envelope, not a batch (whose payload is the `operations` array) and not a
+/// record write (the `should`-have family's envelope), so it carries its own
+/// class — the export's M-4 argument, in the write direction. **The IDENTITY
+/// is:** `11 + 4 + 1 + 2 + 2 + 1 + 2 + 4 + 2 + 3 + 1 + 4 + 6 + 1 + 1 = 45 ==
+/// NON_EXEMPT_ROWS` — **fifteen terms**.
+const CLASS_IMPORT_WRITE: usize = 1;
 
 /// §3.3/§7.3 — the hand-over frame's fixed prefix. The token is the **only**
 /// variable part.
@@ -1138,13 +1149,13 @@ async fn layer_covers_every_non_exempt_row_and_the_boot_order_is_five_moves() {
     assert_eq!(
         rows.len(),
         NON_EXEMPT_ROWS,
-        "§2.5: the partition is 11 + 4 + 1 + 2 + 2 + 1 + 2 + 4 + 2 + 3 + 1 + 4 + 6 + 1 = 44 \
-         non-exempt rows over the 45-row table"
+        "§2.5: the partition is 11 + 4 + 1 + 2 + 2 + 1 + 2 + 4 + 2 + 3 + 1 + 4 + 6 + 1 + 1 = 45 \
+         non-exempt rows over the 46-row table"
     );
     assert_eq!(
         route_bijection().len(),
         TOTAL_ROWS,
-        "§2.2/§15: `route_bijection()` keeps 45 rows — the layer is not a route"
+        "§2.2/§15: `route_bijection()` keeps 46 rows — the layer is not a route"
     );
     let wrapped = must_ok(
         wrap_with_transport_auth(test_router(), token),
@@ -1195,11 +1206,11 @@ async fn layer_covers_every_non_exempt_row_and_the_boot_order_is_five_moves() {
         );
     }
     assert_eq!(
-        cases, 88,
-        "§13.1 note 2: P-IM-44's matrix is 88 cases (44 non-exempt rows × 2; \
+        cases, 90,
+        "§13.1 note 2: P-IM-44's matrix is 90 cases (45 non-exempt rows × 2; \
          `ONTOLOGY-SHOULD-HAVE` unit 1 appended its six record rows and unit 2 the \
-         incomplete-view read, `WIKI-COMPILATION-SETTINGS` appended its three and \
-         `WIKI-EXPORT` appended the per-wiki export)"
+         incomplete-view read, `WIKI-COMPILATION-SETTINGS` appended its three, \
+         `WIKI-EXPORT` appended the per-wiki export and `WIKI-IMPORT` the per-wiki import)"
     );
 
     // ---- the five classes are each covered, both SSE paths and both paged
@@ -1241,12 +1252,14 @@ async fn layer_covers_every_non_exempt_row_and_the_boot_order_is_five_moves() {
             + CLASS_BATCH
             + CLASS_SHOULD_READ
             + CLASS_SHOULD_WRITE
-            + CLASS_EXPORT_READ,
+            + CLASS_EXPORT_READ
+            + CLASS_IMPORT_WRITE,
         NON_EXEMPT_ROWS,
         "§2.5 (N5(a)) (`U5-INDEX-AVAILABILITY` / O1 / O2 / O3 / O4 / ER-01 / ER-01W / ER-02 / \
-         C3 / WIKI-COMPILATION-SETTINGS / WIKI-EXPORT): the fourteen request-encoding classes \
-         must sum to the non-exempt row count — \
-         `11 + 4 + 1 + 2 + 2 + 1 + 2 + 4 + 2 + 3 + 1 + 4 + 6 + 1 = 44` once every unit's rows land"
+         C3 / WIKI-COMPILATION-SETTINGS / WIKI-EXPORT / WIKI-IMPORT): the fifteen \
+         request-encoding classes must sum to the non-exempt row count — \
+         `11 + 4 + 1 + 2 + 2 + 1 + 2 + 4 + 2 + 3 + 1 + 4 + 6 + 1 + 1 = 45` once every unit's rows \
+         land"
     );
 
     // ---- the near-miss spelling corpus (6 cases) --------------------------
@@ -1378,7 +1391,7 @@ async fn layer_covers_every_non_exempt_row_and_the_boot_order_is_five_moves() {
     assert_eq!(
         count_occurrences(router_region, ".route("),
         ROUTER_ROUTE_CALLS,
-        "§2.1/§2.2 (AUTH-R1 F-1): `fn router` declares 30 `.route(` calls for the 33 rows — a \
+        "§2.1/§2.2 (AUTH-R1 F-1): `fn router` declares 40 `.route(` calls for the 46 rows — a \
          needle pinned at the pre-`A2` 14 would pass on the pre-`A2` tree"
     );
     let router_lower = router_region.to_ascii_lowercase();
@@ -1477,13 +1490,13 @@ async fn layer_covers_every_non_exempt_row_and_the_boot_order_is_five_moves() {
         count_occurrences(&bin, "try_from_declared_bytes")
     );
     assert_eq!(
-        cases, 97,
-        "§13.1 note 2: P-IM-44's terms are 88 matrix cases + 1 route-table check + 1 bin source-text \
+        cases, 99,
+        "§13.1 note 2: P-IM-44's terms are 90 matrix cases + 1 route-table check + 1 bin source-text \
          sweep + 1 five-move textual-order check + 6 near-miss spelling cases (the AUTH PBT audit's \
-         owed generator) = 97 — the declared literal moves with the 45-row table (SHOULD-HAVE U1's \
+         owed generator) = 99 — the declared literal moves with the 46-row table (SHOULD-HAVE U1's \
          six record rows and U2's view read add the two matrix cases each, \
-         WIKI-COMPILATION-SETTINGS' three rows add three more pairs and WIKI-EXPORT's one row adds \
-         one)"
+         WIKI-COMPILATION-SETTINGS' three rows add three more pairs, WIKI-EXPORT's one row adds one \
+         and WIKI-IMPORT's one row adds one)"
     );
     assert_eq!(
         skipped_counter(),
@@ -2851,12 +2864,13 @@ async fn auth_hermetic_seam_default_off_and_one_wrapper() {
          minus 32), {unusable} of them `UnusableToken`"
     );
     assert_eq!(
-        cases, 92,
-        "§13.1 note 2: P-IM-48's terms are 44 OFF-default rows + 44 ON rows + 1 unusable-token arm \
+        cases, 94,
+        "§13.1 note 2: P-IM-48's terms are 45 OFF-default rows + 45 ON rows + 1 unusable-token arm \
          + 1 GENERATED length corpus (the AUTH PBT audit's owed generator) + 1 env-read sweep + \
-         1 signature assertion = 92 — the declared literal moves with the 45-row table \
+         1 signature assertion = 94 — the declared literal moves with the 46-row table \
          (SHOULD-HAVE U1 appends six non-exempt rows, U2 the view read, \
-         WIKI-COMPILATION-SETTINGS its three settings rows and WIKI-EXPORT the per-wiki export)"
+         WIKI-COMPILATION-SETTINGS its three settings rows, WIKI-EXPORT the per-wiki export and \
+         WIKI-IMPORT the per-wiki import)"
     );
     println!(
         "[P-IM-48] the OFF limb asserts the TEST-OWNED router only (AUTH-R2-5): the lib-level \
@@ -3205,8 +3219,9 @@ async fn auth_exempt_status_has_no_content() {
 // spelling and status, disjoint from the §11 map, and the closed sets did NOT
 // move. Terms: 1 one-site count + 1 one-site INSTRUMENT SELF-TEST (the A-1
 // positive control) + 1 + 2 + 5 + 1 + 1 + 1 = 13 ≤ cap 55, of which the two sweep
-// cases cover 138 and 161 SUB-CHECKS respectively (§13.1 note 2; the 132/154
-// forms are the AUTH-era record — D-41 grew the map to 23 rows).
+// cases cover 168 and 192 SUB-CHECKS respectively (§13.1 note 2; the 132/154
+// forms are the AUTH-era record — D-41 grew the map to 23 rows; I1b added the
+// import route's `payload_too_large` to both rosters, so 7 × 24 and 8 × 24).
 // ===========================================================================
 
 /// [`AUTH_PTP10`] — **`P-TP-10`** (§5.3/§5.5/§15: the code's one home, its bytes,
@@ -3355,25 +3370,31 @@ async fn auth_transport_code_disjoint() {
     );
     cases += 1;
 
-    // ---- SWEEP 1: the tree-wide `7 × 23 = 161`, as ONE case --------------
+    // ---- SWEEP 1: the tree-wide `8 × 24 = 192`, as ONE case -------------
     // §5.3's counting criterion is the count of transport-code SPELLINGS outside
     // the §11 map — i.e. the distinct wire-code string literals a transport
     // renderer can emit and that `StoreError::from_wire` does not resolve.
-    let family: [&str; 6] = [
+    // **I1b (L-2/L-3):** the import route's `payload_too_large` is a route-level
+    // transport code beside `resync_required`, so both rosters gain it and it is
+    // swept against the 24-row map (it is absent from it, as a transport code must
+    // be).
+    let family: [&str; 7] = [
         "invalid_json",
         "invalid_envelope",
         "unsupported_schema_version",
         "unknown_id_format",
         "unknown_method",
+        gnosis::relate::PAYLOAD_TOO_LARGE_CODE,
         TRANSPORT_AUTH_CODE,
     ];
-    let tree: [&str; 7] = [
+    let tree: [&str; 8] = [
         "invalid_json",
         "invalid_envelope",
         "unsupported_schema_version",
         "unknown_id_format",
         "unknown_method",
         "resync_required",
+        gnosis::relate::PAYLOAD_TOO_LARGE_CODE,
         TRANSPORT_AUTH_CODE,
     ];
     let map: Vec<&'static str> = code_table().iter().map(|row| row.code).collect();
@@ -3408,12 +3429,13 @@ async fn auth_transport_code_disjoint() {
         }
     }
     assert_eq!(
-        tree_checks, 168,
-        "§15: 7 × 23 = 161 tree-wide pairs at D-41's date"
+        tree_checks, 192,
+        "§15: 8 × 24 = 192 tree-wide pairs (D-41's 7 × 23 = 161 plus the import's \
+         payload_too_large)"
     );
     cases += 1;
 
-    // ---- SWEEP 2: the family sub-sweep `6 × 23 = 138`, as ONE case -------
+    // ---- SWEEP 2: the family sub-sweep `7 × 24 = 168`, as ONE case -------
     let mut family_checks: u32 = 0;
     for code in family {
         for row in &map {
@@ -3422,8 +3444,9 @@ async fn auth_transport_code_disjoint() {
         }
     }
     assert_eq!(
-        family_checks, 144,
-        "§6.2 row 14: 6 × 24 = 144 family pairs at ER-01's date"
+        family_checks, 168,
+        "§6.2 row 14: 7 × 24 = 168 family pairs at ER-01's date (the six decode codes \
+         plus the import's payload_too_large)"
     );
     // this unit's OWN new pairs, named inside the sweep
     let mut own_checks: u32 = 0;
@@ -3613,7 +3636,7 @@ async fn auth_transport_code_disjoint() {
     println!("[P-TP-10][strat:auth-code-disjoint] HELD");
     println!("[P-TP-10] generated cases: {cases} HELD=true");
     println!(
-        "[P-TP-10] sub-checks: {tree_checks} (tree-wide 7 × 24) + {family_checks} (family 6 × 24) + \
+        "[P-TP-10] sub-checks: {tree_checks} (tree-wide 8 × 24) + {family_checks} (family 7 × 24) + \
          {own_checks} (this unit's 1 × 24) pair comparisons inside the sweep cases"
     );
     assert_eq!(
