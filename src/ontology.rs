@@ -88,10 +88,12 @@ pub const REGISTRY_SCHEMA_VERSION_CURRENT: u32 = 4;
 pub const REGISTRY_SCHEMA_VERSION_MIGRATED: u32 = REGISTRY_SCHEMA_VERSION_CURRENT;
 
 /// **`ONTOLOGY-WIKI-SCOPED` C-3/N-2 (decided 2026-12-23)** — the fork's
-/// acceptance ceiling, a compile-time constant (never a configuration read, an
-/// environment variable, a `GNOSIS-SERVER-*` key or a sixth configuration form).
-/// The fork records its own elapsed time (`tookMs`) and the open refuses if the
-/// measured fork exceeds this ceiling.
+/// **bench acceptance ceiling**, a compile-time constant (never a configuration
+/// read, an environment variable, a `GNOSIS-SERVER-*` key or a sixth
+/// configuration form). It is **not a runtime gate**: the fork records its own
+/// elapsed time (`tookMs`) in the `wikiScope` record and warns above this
+/// ceiling, but the open **never refuses** — a store that exceeds the budget is
+/// a return to the gate, not an unopenable store.
 pub const FORK_WALL_CLOCK_CEILING: u64 = 5_000;
 
 /// A fresh registry's `ontologyVersion` (spec §6.1: no custom entries yet; the
@@ -202,9 +204,9 @@ pub struct OntologyTypeDeclaration {
     #[serde(default)]
     pub deprecated: bool,
     /// **`ONTOLOGY-WIKI-SCOPED` OW-3/§4.1** — the declaration's wiki,
-    /// denormalised from the owning record's key. Empty on a legacy/global
-    /// record; `skip_serializing_if` keeps a legacy declaration's bytes
-    /// unchanged on the wire.
+    /// denormalised from the owning record's key. Every declaration is per-wiki;
+    /// `skip_serializing_if` keeps a pre-proposal record's bytes unchanged on
+    /// the wire.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub wiki_id: String,
     /// **OW-16/H-3** — the provenance flag: a declaration the fork copied
@@ -862,6 +864,10 @@ pub struct OntologyConstraintDrop {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OntologyMigrationRemovals {
+    /// **OW-11/H-2** — the wiki the removal was scoped to. Absent on a
+    /// pre-proposal record, which is read as store-wide (it was).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub wiki_id: String,
     #[serde(rename = "type")]
     pub removed_type: OntologyTypeDeclaration,
     pub properties: Vec<OntologyPropertyDeclaration>,
@@ -877,6 +883,9 @@ pub struct OntologyMigrationRemovals {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OntologyMigrationRename {
+    /// **OW-11/H-2** — the wiki the rename was scoped to.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub wiki_id: String,
     pub from: String,
     pub to: String,
     /// The measured number of `:Ont_<from>` records re-labelled `:Ont_<to>`.
@@ -961,6 +970,10 @@ pub struct OntologyWikiScopeHashes {
 #[serde(rename_all = "camelCase")]
 pub struct OntologyWikiScopeLabels {
     pub moved: u64,
+    /// **M-13** — annotation rows whose document could not be resolved. They are
+    /// reported, never deleted (the §6.4 orphan rule).
+    #[serde(default)]
+    pub orphans: u64,
     pub legacy_labels: Vec<String>,
     pub native_constraints: Vec<OntologyConstraintDrop>,
     pub recreated: Vec<String>,

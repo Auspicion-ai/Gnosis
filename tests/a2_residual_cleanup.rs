@@ -555,10 +555,59 @@ fn a_legacy_format_store_migrates_to_the_current_format_with_one_record() {
             // Hand-build the older recorded format (the pre-R9 shapes: 1 from a
             // fresh O1–O6 store, 2 after a pre-B1 hard remove/rename).
             let mut c = store.engine().connection().expect("a connection");
-            c.query(&format!(
-                "MATCH (m:Meta {{name: 'ontology_registry'}}) SET m.registry_schema_version = {from} REMOVE m.layout"
-            ))
+            // Forge the pre-fork (format <= 3) store: move the per-wiki
+            // declarations to the store-level record and delete the per-wiki
+            // record (the fork input).
+            let wiki = store.list_wikis().expect("wikis")[0].wiki_id.0.clone();
+            let mut wp = std::collections::BTreeMap::new();
+            wp.insert(
+                "wiki".to_string(),
+                relate::Value::String(wiki.clone().into()),
+            );
+            let r = c
+                .query_with_params(
+                    "MATCH (m:Meta {name: 'ontology_registry_wiki', wiki_id: $wiki}) \
+                     RETURN m.types AS types, m.properties AS properties, \
+                            m.constraints AS constraints, m.versions AS versions",
+                    wp,
+                )
+                .expect("the per-wiki record reads");
+            let types_json = r.rows[0][0].as_string().expect("types JSON").to_string();
+            let properties_json = r.rows[0][1].as_string().unwrap_or("[]").to_string();
+            let constraints_json = r.rows[0][2].as_string().unwrap_or("[]").to_string();
+            let versions_json = r.rows[0][3].as_string().unwrap_or("[]").to_string();
+            let mut params = std::collections::BTreeMap::new();
+            params.insert(
+                "types".to_string(),
+                relate::Value::String(types_json.into()),
+            );
+            params.insert(
+                "properties".to_string(),
+                relate::Value::String(properties_json.into()),
+            );
+            params.insert(
+                "constraints".to_string(),
+                relate::Value::String(constraints_json.into()),
+            );
+            params.insert(
+                "versions".to_string(),
+                relate::Value::String(versions_json.into()),
+            );
+            params.insert(
+                "registry_schema_version".to_string(),
+                relate::Value::Int(i64::from(from)),
+            );
+            c.query_with_params(
+                "MATCH (m:Meta {name: 'ontology_registry'}) \
+                 SET m.types = $types, m.properties = $properties, \
+                     m.constraints = $constraints, m.versions = $versions, \
+                     m.registry_schema_version = $registry_schema_version \
+                 REMOVE m.layout",
+                params,
+            )
             .expect("the older format is written");
+            c.query("MATCH (m:Meta {name: 'ontology_registry_wiki'}) DELETE m")
+                .expect("the per-wiki record is removed for the pre-fork fixture");
         }
 
         let migrated = RelateStore::open_path(path, 4).expect("the older store migrates at open");

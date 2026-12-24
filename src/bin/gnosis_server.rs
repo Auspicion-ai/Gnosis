@@ -170,8 +170,8 @@ fn ontology_error_response(method: OntologyMethod, e: &StoreError) -> Response {
 ///
 /// **No `/changes` frame is emitted** (§3.4): the token is the declaration
 /// transaction's own write bookmark, **not** a feed cursor. The ontology is
-/// global (Q2), so the change feed never carries a declaration; a consumer polls
-/// `GET /ontology`, exactly as it polls the status route.
+/// **per wiki** (OW-1), and the change feed never carries a declaration; a
+/// consumer polls `GET /wikis/:id/ontology` or the status route.
 /// **OW-8** — extract the required `wikiId` declaration argument. An absent,
 /// non-string or empty value is the family's `validation_error` naming `wikiId`
 /// (not a transport `invalid_envelope`); the envelope itself decoded.

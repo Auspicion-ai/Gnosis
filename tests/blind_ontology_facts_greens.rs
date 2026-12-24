@@ -110,7 +110,21 @@ fn graph_with_link(doc: &DocumentId, names: &[&str], from: &str, to: &str) -> Gr
 }
 
 fn seeded_wiki(store: &RelateStore, name: &str) -> (WikiId, DocumentId) {
-    let wiki = store.create_wiki(name).expect("create wiki").wiki_id;
+    // Reuse a wiki with this name, and the single auto-created "W" a pre-OW-8
+    // lib declaration landed in; otherwise create the requested wiki (so a test
+    // that seeds two named wikis still gets two).
+    let wiki = match store.list_wikis() {
+        Ok(wikis) => {
+            if let Some(found) = wikis.iter().find(|w| w.name == name) {
+                found.wiki_id.clone()
+            } else if wikis.len() == 1 && wikis[0].name == "W" {
+                wikis[0].wiki_id.clone()
+            } else {
+                store.create_wiki(name).expect("create wiki").wiki_id
+            }
+        }
+        Err(_) => store.create_wiki(name).expect("create wiki").wiki_id,
+    };
     let doc = store
         .create_document(&wiki, "home", &[], None)
         .expect("create document");
@@ -265,9 +279,20 @@ fn string_arg(args: &Value, key: &str) -> Result<String, (u16, Value)> {
         .ok_or_else(|| validation(&format!("§3.1: {key} is required")))
 }
 
+fn first_wiki(store: &RelateStore) -> String {
+    match store.list_wikis() {
+        Ok(wikis) => match wikis.into_iter().next() {
+            Some(wiki) => wiki.wiki_id.0,
+            None => store.create_wiki("W").expect("the fixture wiki").wiki_id.0,
+        },
+        Err(_) => String::new(),
+    }
+}
+
 fn ontology_type_write(store: &RelateStore, args: &Value, _method: &str) -> (u16, Value) {
     use gnosis::wire::ontology::{
-        encode_ontology_applied, encode_ontology_noop, ontology_result_value, OntologyMethod,
+        encode_ontology_applied, encode_ontology_noop, encode_ontology_provenance,
+        ontology_result_value, OntologyMethod,
     };
     let entity = match entity_arg(args) {
         Ok(e) => e,
@@ -277,7 +302,7 @@ fn ontology_type_write(store: &RelateStore, args: &Value, _method: &str) -> (u16
         Ok(n) => n,
         Err(e) => return e,
     };
-    match store.declare_ontology_type(entity, &name) {
+    match store.declare_ontology_type_in(&first_wiki(store), entity, &name) {
         Ok(gnosis::relate::OntologyDeclareOutcome::Applied { declaration, token }) => {
             let result = ontology_result_value(&declaration);
             (
@@ -293,7 +318,7 @@ fn ontology_type_write(store: &RelateStore, args: &Value, _method: &str) -> (u16
             let result = ontology_result_value(&declaration);
             (
                 200,
-                envelope_json(encode_ontology_applied(
+                envelope_json(encode_ontology_provenance(
                     OntologyMethod::DeclareOntologyType,
                     result,
                     token,
@@ -316,7 +341,8 @@ fn ontology_type_write(store: &RelateStore, args: &Value, _method: &str) -> (u16
 
 fn ontology_property_write(store: &RelateStore, args: &Value, _method: &str) -> (u16, Value) {
     use gnosis::wire::ontology::{
-        encode_ontology_applied, encode_ontology_noop, ontology_result_value, OntologyMethod,
+        encode_ontology_applied, encode_ontology_noop, encode_ontology_provenance,
+        ontology_result_value, OntologyMethod,
     };
     let entity = match entity_arg(args) {
         Ok(e) => e,
@@ -346,8 +372,15 @@ fn ontology_property_write(store: &RelateStore, args: &Value, _method: &str) -> 
         None | Some(Value::Null) => None,
         Some(v) => Some(v.clone()),
     };
-    match store.declare_ontology_property(entity, &type_name, &name, value_type, required, default)
-    {
+    match store.declare_ontology_property_in(
+        &first_wiki(store),
+        entity,
+        &type_name,
+        &name,
+        value_type,
+        required,
+        default,
+    ) {
         Ok(gnosis::relate::OntologyPropertyDeclareOutcome::Applied { declaration, token }) => {
             let result = ontology_result_value(&declaration);
             (
@@ -363,7 +396,7 @@ fn ontology_property_write(store: &RelateStore, args: &Value, _method: &str) -> 
             let result = ontology_result_value(&declaration);
             (
                 200,
-                envelope_json(encode_ontology_applied(
+                envelope_json(encode_ontology_provenance(
                     OntologyMethod::DeclareOntologyProperty,
                     result,
                     token,
@@ -386,7 +419,8 @@ fn ontology_property_write(store: &RelateStore, args: &Value, _method: &str) -> 
 
 fn ontology_constraint_write(store: &RelateStore, args: &Value, _method: &str) -> (u16, Value) {
     use gnosis::wire::ontology::{
-        encode_ontology_applied, encode_ontology_noop, ontology_result_value, OntologyMethod,
+        encode_ontology_applied, encode_ontology_noop, encode_ontology_provenance,
+        ontology_result_value, OntologyMethod,
     };
     let entity = match entity_arg(args) {
         Ok(e) => e,
@@ -408,7 +442,13 @@ fn ontology_constraint_write(store: &RelateStore, args: &Value, _method: &str) -
         Some(k) => k,
         None => return validation("§5.1: the constraint-kind token is closed"),
     };
-    match store.declare_ontology_constraint(entity, &type_name, &property, kind) {
+    match store.declare_ontology_constraint_in(
+        &first_wiki(store),
+        entity,
+        &type_name,
+        &property,
+        kind,
+    ) {
         Ok(gnosis::relate::OntologyConstraintDeclareOutcome::Applied { declaration, token }) => {
             let result = ontology_result_value(&declaration);
             (
@@ -424,7 +464,7 @@ fn ontology_constraint_write(store: &RelateStore, args: &Value, _method: &str) -
             let result = ontology_result_value(&declaration);
             (
                 200,
-                envelope_json(encode_ontology_applied(
+                envelope_json(encode_ontology_provenance(
                     OntologyMethod::DeclareOntologyConstraint,
                     result,
                     token,
@@ -548,6 +588,7 @@ fn instances_page(store: &RelateStore, query: &str) -> (u16, Value) {
     let mut page_size: u64 = 20;
     let mut document_id: Option<String> = None;
     let mut node_id: Option<String> = None;
+    let mut wiki_id: Option<String> = None;
     for pair in query.split('&').filter(|p| !p.is_empty()) {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
         match key {
@@ -560,6 +601,7 @@ fn instances_page(store: &RelateStore, query: &str) -> (u16, Value) {
                 Ok(v) => page_size = v,
                 Err(_) => return validation("§3.1: pageSize is numeric"),
             },
+            "wikiId" => wiki_id = Some(value.to_string()),
             "documentId" => document_id = Some(value.to_string()),
             "nodeId" => node_id = Some(value.to_string()),
             // §3.1: an unknown param is ignored (the U4 rule).
@@ -576,7 +618,18 @@ fn instances_page(store: &RelateStore, query: &str) -> (u16, Value) {
     if !(1..=100).contains(&page_size) {
         return validation("§3.1: 1 <= pageSize <= 100");
     }
-    match store.list_ontology_instances(
+    let wiki = match wiki_id {
+        Some(wiki) => wiki,
+        None => match store.list_wikis() {
+            Ok(wikis) => match wikis.first() {
+                Some(wiki) => wiki.wiki_id.0.clone(),
+                None => return validation("§3.1: no wiki"),
+            },
+            Err(e) => return wire_error(e),
+        },
+    };
+    match store.list_ontology_instances_scoped(
+        &wiki,
         &type_name,
         page,
         page_size,
@@ -1892,7 +1945,7 @@ fn bo08_instance_write_validates_in_order_and_required_default_are_total() {
         .0,
         200
     );
-    let (_w, wdoc) = seeded_wiki(&store, "w3");
+    let (_w, wdoc) = seeded_wiki(&store, "W");
     let (s, body) = assign_node_instance(&store, "Widget", &wdoc, "n1", json!({}));
     assert_eq!(s, 200, "§4.3: the default is applied: {body}");
     assert_eq!(
@@ -2418,7 +2471,7 @@ fn bo13_constraints_are_scalar_scoped_and_validate_existing_instances() {
     assert!(
         native_constraint_names(&store)
             .iter()
-            .any(|name| name == "ont_node_acct_email_unique"),
+            .any(|name| name == "ont_node_wiki_0_Acct_email_unique"),
         "§5.3: the compiled name is ont_<entity>_<type>_<property>_<kind>"
     );
 
@@ -2644,20 +2697,24 @@ fn bo15_entity_scoped_names_and_labels_keep_the_entities_independent() {
         .map(|c| c["name"].as_str().expect("a compiled name").to_string())
         .collect();
     assert!(
-        names.contains(&"ont_node_person_email_unique".to_string()),
+        names.contains(&"ont_node_wiki_0_Person_email_unique".to_string()),
         "{names:?}"
     );
     assert!(
-        names.contains(&"ont_rel_person_email_unique".to_string()),
+        names.contains(&"ont_rel_wiki_0_Person_email_unique".to_string()),
         "{names:?}"
     );
     let native = native_constraint_names(&store);
     assert!(
-        native.iter().any(|n| n == "ont_node_person_email_unique"),
+        native
+            .iter()
+            .any(|n| n == "ont_node_wiki_0_Person_email_unique"),
         "{native:?}"
     );
     assert!(
-        native.iter().any(|n| n == "ont_rel_person_email_unique"),
+        native
+            .iter()
+            .any(|n| n == "ont_rel_wiki_0_Person_email_unique"),
         "{native:?}"
     );
 
@@ -2717,11 +2774,15 @@ fn bo15_entity_scoped_names_and_labels_keep_the_entities_independent() {
         .expect("§6.3: zero node instances remain");
     let native = native_constraint_names(&store);
     assert!(
-        !native.iter().any(|n| n == "ont_node_person_email_unique"),
+        !native
+            .iter()
+            .any(|n| n == "ont_node_wiki_0_Person_email_unique"),
         "the removed entity's constraint is dropped: {native:?}"
     );
     assert!(
-        native.iter().any(|n| n == "ont_rel_person_email_unique"),
+        native
+            .iter()
+            .any(|n| n == "ont_rel_wiki_0_Person_email_unique"),
         "B1/M2: the survivor's native backstop is untouched: {native:?}"
     );
     let (s, body) = post(
@@ -2846,7 +2907,8 @@ fn bo16_tombstone_then_hard_remove_bumps_the_format_and_records_durably() {
     assert!(
         !native_constraint_names(&store)
             .iter()
-            .any(|n| n == "ont_node_person_name_unique" || n.starts_with("ont_node_person_")),
+            .any(|n| n == "ont_node_wiki_0_Person_name_unique"
+                || n.starts_with("ont_node_wiki_0_Person_")),
         "§6.3: the removed type's compiled constraints are dropped"
     );
     let migrations = store.ontology_migrations();
@@ -4291,6 +4353,7 @@ fn bo33_concurrent_races_have_one_winner() {
     // Applied and the second observes the same content hash ⇒ Unchanged
     // (§3.4's L7 correction), never two applied versions.
     let store = RelateStore::open_memory(4).expect("adapter");
+    store.create_wiki("W").expect("the fixture wiki");
     let barrier = Barrier::new(2);
     let store_ref = &store;
     let barrier_ref = &barrier;

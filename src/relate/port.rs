@@ -667,10 +667,11 @@ impl PortStore {
             .map_err(store_error)
     }
 
-    /// O2 — declare a custom node/relationship type (`POST /ontology/types`,
-    /// spec §3.4/§3.5). A content-identical repeat is a no-op (no commit, no
-    /// token, no version bump); a same-key/different-content repeat is
-    /// `409 conflict`.
+    /// **Hidden single-wiki test shim** — the documented boundary is
+    /// [`Self::declare_ontology_type_in`]. This resolves the store's one wiki
+    /// and writes its per-wiki record; it never writes a store-level
+    /// declaration.
+    #[doc(hidden)]
     pub fn declare_ontology_type(
         &self,
         entity: crate::ontology::OntologyEntity,
@@ -681,10 +682,10 @@ impl PortStore {
             .map_err(store_error)
     }
 
-    /// O3 — declare a custom property for one `(entity, type)` (spec
-    /// §4.2/§3.4). Content-identical repeat is a no-op; a changed definition is
-    /// `409 conflict`; only an accepted declaration commits.
+    /// **Hidden single-wiki test shim** — the documented boundary is
+    /// [`Self::declare_ontology_property_in`].
     #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
     pub fn declare_ontology_property(
         &self,
         entity: crate::ontology::OntologyEntity,
@@ -699,11 +700,9 @@ impl PortStore {
             .map_err(store_error)
     }
 
-    /// O4 — declare a custom `unique`/`exists`/`key` constraint
-    /// (`POST /ontology/constraints`, spec §5). Content-identical repeat is a
-    /// no-op; a same-name/same-key different declaration is `409 conflict`; an
-    /// undeclared/reserved type or property, a list property under `unique`/
-    /// `key`, and a §5.6 existing-data violation are `400 validation_error`.
+    /// **Hidden single-wiki test shim** — the documented boundary is
+    /// [`Self::declare_ontology_constraint_in`].
+    #[doc(hidden)]
     pub fn declare_ontology_constraint(
         &self,
         entity: crate::ontology::OntologyEntity,
@@ -716,9 +715,10 @@ impl PortStore {
             .map_err(store_error)
     }
 
-    /// O3 — the one instance-write boundary (`POST /ontology/instances`). Each
-    /// successful call is its own commit with its own token; a refusal writes
-    /// nothing and returns no token.
+    /// **Hidden single-wiki test shim** — the documented boundary is
+    /// [`Self::assign_ontology_instance_scoped`]; this derives the wiki from the
+    /// document, exactly as the wire does.
+    #[doc(hidden)]
     pub fn assign_ontology_instance(
         &self,
         entity: crate::ontology::OntologyEntity,
@@ -731,8 +731,10 @@ impl PortStore {
             .map_err(store_error)
     }
 
-    /// O3 — the paged instance read (`GET /ontology/instances`).
+    /// **Hidden single-wiki test shim** — the documented boundary is
+    /// [`Self::list_ontology_instances_scoped`].
     #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
     pub fn list_ontology_instances(
         &self,
         type_name: &str,

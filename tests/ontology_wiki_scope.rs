@@ -46,11 +46,13 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use gnosis::ontology::{
-    INIT_CONSTRAINTS, REGISTRY_SCHEMA_VERSION_CURRENT, REGISTRY_SCHEMA_VERSION_LEGACY,
-    REGISTRY_SCHEMA_VERSION_MIGRATED,
+    OntologyConstraintKind, OntologyEntity, OntologyIdentity, OntologyValueType,
+    FORK_WALL_CLOCK_CEILING, INIT_CONSTRAINTS, REGISTRY_SCHEMA_VERSION_CURRENT,
+    REGISTRY_SCHEMA_VERSION_LEGACY, REGISTRY_SCHEMA_VERSION_MIGRATED,
 };
 use gnosis::relate::RelateStore;
 use gnosis::route_bijection;
+use gnosis::{Edge, EdgeKind, Graph, Node, NodeId, NodeKind, WikiId};
 
 // ---------------------------------------------------------------------------
 // Constants pinned by the contract
@@ -219,6 +221,168 @@ fn wiki_term(wiki_id: &str) -> String {
         }
     }
     out.trim_matches('_').to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Stage-1b instruments: forge a pre-fork store, seed a document, measure the
+// native catalog. These use the engine connection the same way `ow2` already
+// does; the review's "no store-file writer" premise is not a contract limit.
+// ---------------------------------------------------------------------------
+
+/// Seed a wiki document with the given content node ids and the legal
+/// DocHead/NextSection/DocEnd frame.
+fn seed_doc(store: &RelateStore, wiki: &str, nodes: &[&str]) -> String {
+    let wiki_id = WikiId(wiki.to_string());
+    let doc = store
+        .create_document(&wiki_id, "T", &[], None)
+        .expect("create document")
+        .document_id;
+    let graph_nodes: Vec<Node> = nodes
+        .iter()
+        .map(|n| Node {
+            document_id: doc.clone(),
+            node_id: NodeId((*n).to_string()),
+            kind: NodeKind::Content,
+            value: Some(format!("body {n}")),
+            fact_key: None,
+            target: None,
+        })
+        .collect();
+    let mut edges = vec![Edge {
+        source: (doc.clone(), NodeId("ROOT".to_string())),
+        target: (doc.clone(), NodeId(nodes[0].to_string())),
+        kind: EdgeKind::DocHead,
+        state: None,
+        cross_wiki: false,
+        relation_type: None,
+    }];
+    for pair in nodes.windows(2) {
+        edges.push(Edge {
+            source: (doc.clone(), NodeId(pair[0].to_string())),
+            target: (doc.clone(), NodeId(pair[1].to_string())),
+            kind: EdgeKind::NextSection,
+            state: None,
+            cross_wiki: false,
+            relation_type: None,
+        });
+    }
+    edges.push(Edge {
+        source: (doc.clone(), NodeId(nodes[nodes.len() - 1].to_string())),
+        target: (doc.clone(), NodeId("END".to_string())),
+        kind: EdgeKind::DocEnd,
+        state: None,
+        cross_wiki: false,
+        relation_type: None,
+    });
+    store
+        .update_document_meta(
+            &doc,
+            &Graph {
+                nodes: graph_nodes,
+                edges,
+            },
+            &[],
+            0,
+            None,
+            None,
+        )
+        .expect("seed the graph");
+    doc.0
+}
+
+/// Forge a pre-fork store from a store this build created: move its one
+/// per-wiki record's declarations to the store-level record, set the recorded
+/// format to `rsv`, remove `layout`, and (unless `keep_per_wiki`) delete the
+/// per-wiki record — the fork input.
+fn forge_prefork(store: &RelateStore, rsv: u32, keep_per_wiki: bool) {
+    let wiki = store
+        .list_wikis()
+        .ok()
+        .and_then(|wikis| wikis.into_iter().next())
+        .map(|w| w.wiki_id.0);
+    let mut c = store.engine().connection().expect("a connection");
+    let (types, properties, constraints, versions) = match &wiki {
+        Some(wiki) => {
+            let mut p = BTreeMap::new();
+            p.insert(
+                "wiki".to_string(),
+                relate::Value::String(wiki.clone().into()),
+            );
+            let r = c
+                .query_with_params(
+                    "MATCH (m:Meta {name: 'ontology_registry_wiki', wiki_id: $wiki}) \
+                     RETURN m.types AS types, m.properties AS properties, \
+                            m.constraints AS constraints, m.versions AS versions",
+                    p,
+                )
+                .expect("the per-wiki record reads");
+            match r.rows.first() {
+                Some(row) => (
+                    row[0].as_string().unwrap_or("[]").to_string(),
+                    row[1].as_string().unwrap_or("[]").to_string(),
+                    row[2].as_string().unwrap_or("[]").to_string(),
+                    row[3].as_string().unwrap_or("[]").to_string(),
+                ),
+                None => (
+                    "[]".to_string(),
+                    "[]".to_string(),
+                    "[]".to_string(),
+                    "[]".to_string(),
+                ),
+            }
+        }
+        None => (
+            "[]".to_string(),
+            "[]".to_string(),
+            "[]".to_string(),
+            "[]".to_string(),
+        ),
+    };
+    let mut params = BTreeMap::new();
+    params.insert("types".to_string(), relate::Value::String(types.into()));
+    params.insert(
+        "properties".to_string(),
+        relate::Value::String(properties.into()),
+    );
+    params.insert(
+        "constraints".to_string(),
+        relate::Value::String(constraints.into()),
+    );
+    params.insert(
+        "versions".to_string(),
+        relate::Value::String(versions.into()),
+    );
+    params.insert("rsv".to_string(), relate::Value::Int(i64::from(rsv)));
+    c.query_with_params(
+        "MATCH (m:Meta {name: 'ontology_registry'}) \
+         SET m.types = $types, m.properties = $properties, m.constraints = $constraints, \
+             m.versions = $versions, m.version = 0, m.registry_schema_version = $rsv, \
+             m.migrations = '[]' \
+         REMOVE m.layout",
+        params,
+    )
+    .expect("the pre-fork store-level record is written");
+    if !keep_per_wiki {
+        c.query("MATCH (m:Meta {name: 'ontology_registry_wiki'}) DELETE m")
+            .expect("the per-wiki record is removed");
+    }
+}
+
+/// The native constraints currently in the schema.
+fn native_names(store: &RelateStore) -> Vec<String> {
+    let mut c = store.engine().connection().expect("a connection");
+    let result = c.query("SHOW CONSTRAINTS").expect("SHOW CONSTRAINTS");
+    let index = result
+        .header
+        .columns
+        .iter()
+        .position(|column| column == "name")
+        .expect("a name column");
+    result
+        .rows
+        .iter()
+        .filter_map(|row| row[index].as_string().map(str::to_string))
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -1262,24 +1426,58 @@ fn ow6_b2_annotation_identity_columns_is_eleven_and_names_wiki_id() {
 /// **OW-6 / B-2 / T-OW-48.** On a **post-fork** store **with annotation rows**,
 /// `GET /wikis/:id/ontology` must read `valid:true` and carry **no** `errors`
 /// about `wiki_id` — the eleventh identity column is not an undeclared property.
-///
-/// **Skipped**: this needs a forked store with annotations, and no served route
-/// on this tree produces a pre-fork (format ≤ 3) store. The missing seam is the
-/// one named at the head of this file: a reachable producer of the store-level
-/// record at format ≤ 3 with no `layout` and no per-wiki record. The table half
-/// of B-2 — which is the half that decides whether the row above can be
-/// `valid:true` at all — **is** asserted above.
-#[ignore = "OW-6/B-2/T-OW-48: needs a forked store with annotations; no served route writes a \
-            pre-fork (format <= 3) registry record, and the brief withholds the lib-level seed"]
-#[tokio::test]
-async fn ow6_b2_a_post_fork_store_with_annotations_reads_valid() {
-    panic!(
-        "OW-6/B-2/T-OW-48 is not reachable on this tree: producing the pre-fork store needs a \
-         store-file writer (no route writes registry_schema_version/layout/migrations), which \
-         this stage's brief withholds. The intended cell: fork a format-3 store holding one \
-         node annotation, then GET /wikis/<wiki>/ontology must answer valid:true with an empty \
-         errors array."
+#[test]
+fn ow6_b2_a_post_fork_store_with_annotations_reads_valid() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let path = tmp.path().join("store");
+    let path = path.to_str().expect("utf8 path");
+    let wiki;
+    {
+        let store = RelateStore::open_path(path, 4).expect("the durable store opens");
+        wiki = store.create_wiki("W").expect("wiki").wiki_id.0;
+        store
+            .declare_ontology_type_in(&wiki, OntologyEntity::Node, "Person")
+            .expect("the type lands");
+        store
+            .declare_ontology_property_in(
+                &wiki,
+                OntologyEntity::Node,
+                "Person",
+                "email",
+                OntologyValueType::String,
+                false,
+                None,
+            )
+            .expect("the property lands");
+        let doc = seed_doc(&store, &wiki, &["n1"]);
+        let mut supplied = BTreeMap::new();
+        supplied.insert("email".to_string(), json!("a@b"));
+        store
+            .assign_ontology_instance(
+                OntologyEntity::Node,
+                "Person",
+                &OntologyIdentity::Node {
+                    document_id: doc,
+                    node_id: "n1".to_string(),
+                },
+                &supplied,
+            )
+            .expect("the annotation lands");
+        forge_prefork(&store, 3, false);
+    }
+    let reopened = RelateStore::open_path(path, 4).expect("the fork opens");
+    let body = reopened.wiki_ontology(&wiki).expect("the per-wiki body");
+    assert!(
+        body.valid,
+        "B-2: a forked store with annotation rows is valid: {:?}",
+        body.errors
     );
+    assert!(
+        !body.errors.iter().any(|error| error.contains("wiki_id")),
+        "B-2: `wiki_id` is an identity column, not an undeclared property: {:?}",
+        body.errors
+    );
+    assert_eq!(body.counts.properties, 1);
 }
 
 // ===========================================================================
@@ -1961,64 +2159,645 @@ async fn ow13_the_status_projects_the_same_wikis_array() {
 // OW-16 — the fork (skipped: no served producer of a pre-fork store)
 // ===========================================================================
 
-/// **OW-16 / §5.2 / §5.6 / T-OW-40, T-OW-41, T-OW-42, T-OW-47, T-OW-51.** On a
-/// store at format 3 with declarations in use by instances, the first open at
-/// build 4 forks: every wiki receives **every** declaration with
-/// `forked:true, forkedAt`; every `contentHash` is rewritten (declarations **and**
-/// log entries) so an identical redeclare is `applied:false` and never a bogus
-/// `409`; every annotation label is re-labelled by its document's wiki; every
-/// compiled constraint is dropped and recreated under the wiki-scoped name;
-/// **exactly one** `wikiScope` record exists (and **no** `labelScope`);
-/// `registry_schema_version` is 4; and `/ontology` reads `valid:true`.
-///
-/// **Skipped — the missing seam, named.** A pre-fork store is the store-level
-/// record at format ≤ 3 with no `layout` and no `ontology_registry_wiki` record.
-/// No served route on this tree writes `registry_schema_version`, `layout`,
-/// `migrations` or a per-wiki record: the fork's input cannot be produced through
-/// the routes, and the only in-repo producer is a lib-level seed through
-/// `RelateStore::engine().connection()` — a store-file writer this stage's brief
-/// withholds, so this cell is not faked. `ow2_a_format_four_store_without_a_layout_is_refused`
-/// is the one §5.4 arm that needs no such fabrication and **is** asserted.
-#[ignore = "OW-16/§5.2: no served route produces a pre-fork (format <= 3) store; the lib-level \
-            registry seed is a store-file writer this stage withholds — see the file head"]
-#[tokio::test]
-async fn ow16_a_format_three_store_forks_in_one_pass_and_never_half_way() {
-    panic!(
-        "OW-16 is not reachable on this tree. The intended cell, once a producer exists: open a \
-         format-3 store holding declarations used by instances; assert (1) one \
-         `ontology_registry_wiki` record per wiki, each carrying a full copy; (2) every \
-         declaration `forked:true` with `forkedAt`; (3) every `contentHash` (declaration and log \
-         entry) rewritten, so an identical redeclaration is `applied:false`, never 409; (4) every \
-         annotation re-labelled to `Ont_<entity>_<w>_<type>` with `wiki_id` set and zero legacy \
-         labels left; (5) every legacy `ont_*` constraint dropped and recreated under \
-         `ont_<entity>_<w>_<type>_<prop>_<kind>`; (6) exactly one `wikiScope` record and no \
-         `labelScope`; (7) `registry_schema_version:4`; (8) `/ontology` reads `valid:true`."
+/// **OW-16 / §5.2 / §5.6 / T-OW-40, T-OW-41, T-OW-42, T-OW-47, T-OW-51.** A
+/// format-3 store forks in one pass: every wiki receives every declaration with
+/// `forked:true`; hashes are rewritten; the legacy annotation is relabelled; the
+/// compiled constraint is recreated under the wiki-scoped name; exactly one
+/// `wikiScope` record exists (and no `labelScope`); the format is 4; a second
+/// open is a no-op.
+#[test]
+fn ow16_a_format_three_store_forks_in_one_pass_and_never_half_way() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let path = tmp.path().join("store");
+    let path = path.to_str().expect("utf8 path");
+    let wiki;
+    {
+        let store = RelateStore::open_path(path, 4).expect("the durable store opens");
+        wiki = store.create_wiki("W").expect("wiki").wiki_id.0;
+        store
+            .declare_ontology_type_in(&wiki, OntologyEntity::Node, "Person")
+            .expect("the type lands");
+        store
+            .declare_ontology_property_in(
+                &wiki,
+                OntologyEntity::Node,
+                "Person",
+                "email",
+                OntologyValueType::String,
+                false,
+                None,
+            )
+            .expect("the property lands");
+        store
+            .declare_ontology_constraint_in(
+                &wiki,
+                OntologyEntity::Node,
+                "Person",
+                "email",
+                OntologyConstraintKind::Unique,
+            )
+            .expect("the constraint lands");
+        let doc = seed_doc(&store, &wiki, &["n1"]);
+        let mut supplied = BTreeMap::new();
+        supplied.insert("email".to_string(), json!("a@b"));
+        store
+            .assign_ontology_instance(
+                OntologyEntity::Node,
+                "Person",
+                &OntologyIdentity::Node {
+                    document_id: doc,
+                    node_id: "n1".to_string(),
+                },
+                &supplied,
+            )
+            .expect("the annotation lands");
+        // Move the annotation to the legacy B1 label so the fork relabels it.
+        let term = wiki_term(&wiki);
+        let label = format!("Ont_node_{term}_Person");
+        let mut c = store.engine().connection().expect("a connection");
+        c.query(&format!(
+            "MATCH (v:{label}) SET v:Ont_node_Person REMOVE v:{label}"
+        ))
+        .expect("the annotation is moved to the legacy label");
+        forge_prefork(&store, 3, false);
+    }
+
+    let reopened = RelateStore::open_path(path, 4).expect("the format-3 store forks at open");
+    let body = reopened.wiki_ontology(&wiki).expect("the per-wiki body");
+    assert!(body.valid, "the forked store is valid: {:?}", body.errors);
+    assert_eq!(body.counts.node_types, 1);
+    assert_eq!(
+        body.node_types[0]["forked"],
+        json!(true),
+        "every copied declaration carries forked:true"
+    );
+    assert_eq!(body.node_types[0]["wikiId"], json!(wiki));
+    assert_eq!(
+        body.node_types[0]["contentHash"],
+        json!(gnosis::ontology::wiki_type_content_hash(
+            &wiki,
+            OntologyEntity::Node,
+            "Person"
+        )),
+        "the hash is rewritten to the wiki-bearing preimage"
+    );
+    let migrations = reopened.ontology_migrations();
+    assert_eq!(
+        migrations
+            .iter()
+            .filter(|m| m.kind == gnosis::ontology::OntologyMigrationKind::WikiScope)
+            .count(),
+        1,
+        "exactly one wikiScope record"
+    );
+    assert!(
+        !migrations
+            .iter()
+            .any(|m| m.kind == gnosis::ontology::OntologyMigrationKind::LabelScope),
+        "the fork writes no labelScope record"
+    );
+    let scope = migrations
+        .iter()
+        .find(|m| m.kind == gnosis::ontology::OntologyMigrationKind::WikiScope)
+        .and_then(|m| m.wiki_scope.as_ref())
+        .expect("the wikiScope payload");
+    assert!(scope.labels.moved >= 1, "the legacy row moved: {scope:?}");
+    assert!(scope.forked[0].forked);
+    assert!(scope.forked[0].instances >= 1, "instances are measured");
+    let (_, total) = reopened
+        .list_ontology_instances_scoped(&wiki, "Person", 1, 100, None, None)
+        .expect("the relabelled rows read");
+    assert_eq!(total, 1);
+    let native = native_names(&reopened);
+    let term = wiki_term(&wiki);
+    assert!(
+        native.contains(&format!("ont_node_{term}_Person_email_unique")),
+        "the wiki-scoped native constraint is recreated: {native:?}"
+    );
+    let records = reopened.ontology_migrations().len();
+    drop(reopened);
+    let again = RelateStore::open_path(path, 4).expect("a second open");
+    assert_eq!(
+        again.ontology_migrations().len(),
+        records,
+        "a second open is a no-op"
     );
 }
 
 /// **OW-16 / N-1 / C-1 / T-OW-3(b), T-OW-40.** A copied declaration carries
-/// `forked:true`; an **identical redeclaration by the wiki** is a **provenance
-/// write** — the flag clears, the envelope is the **mutating** one (a
-/// `commitToken`, `applied:true`, `derived:{unchanged:true}`), and **no** version
-/// bump, **no** content-hash change, **no** log growth; a **second** identical
-/// declare is then the token-less pure no-op; and the export-derivable
-/// `definitions` marker becomes `"own"` once the last flagged declaration has
-/// cleared.
-///
-/// **Skipped for the same seam**: `forked:true` exists only on a declaration the
-/// fork wrote, and no served route produces one.
-#[ignore = "OW-16/N-1: `forked:true` only exists on a forked store's copies; the fork has no \
-            served producer on this tree (see the file head)"]
-#[tokio::test]
-async fn ow16_a_copied_declaration_clears_its_forked_flag_on_an_identical_redeclare() {
-    panic!(
-        "OW-16/N-1 is not reachable on this tree. The intended cell, once a forked store exists: \
-         (1) `GET /wikis/<w>/ontology` serves the declaration with `forked:true`; (2) an \
-         identical declare returns a `commitToken`, `applied:true` and \
-         `derived:{{unchanged:true}}`, clears the flag, and leaves `version`, `contentHash` and \
-         the `versions` log untouched; (3) a second identical declare is the token-less pure \
-         no-op; (4) once the last flagged declaration clears, the block-level `definitions` \
-         marker is `own`."
+/// `forked:true`; an identical redeclaration by the wiki is a **provenance
+/// write** (mutating envelope, token, `applied:true`, `derived:{unchanged:true}`),
+/// clears the flag, and leaves version/hash/log untouched; a second identical
+/// declare is the token-less pure no-op.
+#[test]
+fn ow16_a_copied_declaration_clears_its_forked_flag_on_an_identical_redeclare() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let path = tmp.path().join("store");
+    let path = path.to_str().expect("utf8 path");
+    let wiki;
+    {
+        let store = RelateStore::open_path(path, 4).expect("the durable store opens");
+        wiki = store.create_wiki("W").expect("wiki").wiki_id.0;
+        store
+            .declare_ontology_type_in(&wiki, OntologyEntity::Node, "Person")
+            .expect("the type lands");
+        forge_prefork(&store, 3, false);
+    }
+    let reopened = RelateStore::open_path(path, 4).expect("the fork opens");
+    let before = reopened.wiki_ontology(&wiki).expect("the per-wiki body");
+    assert_eq!(
+        before.node_types[0]["forked"],
+        json!(true),
+        "the fork's copy is flagged"
+    );
+    let version = before.version;
+    let hash = before.node_types[0]["contentHash"].clone();
+    let log_len = before.versions.len();
+    let outcome = reopened
+        .declare_ontology_type_in(&wiki, OntologyEntity::Node, "Person")
+        .expect("the provenance write commits");
+    match outcome {
+        gnosis::relate::OntologyDeclareOutcome::Provenance { declaration, token } => {
+            assert!(token > 0, "the provenance write carries a token");
+            assert!(!declaration.forked, "the flag is cleared");
+            assert_eq!(declaration.version, version, "no version bump");
+            assert_eq!(
+                json!(declaration.content_hash),
+                hash,
+                "no content-hash change"
+            );
+        }
+        other => panic!("expected the provenance write, got {other:?}"),
+    }
+    let after = reopened.wiki_ontology(&wiki).expect("the per-wiki body");
+    assert!(
+        after.node_types[0].get("forked").is_none(),
+        "the cleared flag is no longer served: {:?}",
+        after.node_types[0]
+    );
+    assert_eq!(after.version, version, "no version bump");
+    assert_eq!(after.versions.len(), log_len, "no log growth");
+    let second = reopened
+        .declare_ontology_type_in(&wiki, OntologyEntity::Node, "Person")
+        .expect("the second declare");
+    assert!(
+        matches!(
+            second,
+            gnosis::relate::OntologyDeclareOutcome::Unchanged { .. }
+        ),
+        "the second identical declare is the pure no-op"
+    );
+}
+
+/// **OW-2 / §5.4 / T-OW-5.** The state table refuses every contradictory shape
+/// and admits the fresh, forked and pre-fork states. The cases are forged on a
+/// durable store this build created.
+#[test]
+fn ow2_the_state_table_refuses_every_contradictory_shape() {
+    // (label, mutate, expect_open)
+    type Mutation = fn(&RelateStore);
+    let cases: Vec<(&str, Mutation, bool)> = vec![
+        (
+            "format 4 with no layout",
+            |store| {
+                let mut c = store.engine().connection().expect("conn");
+                c.query("MATCH (m:Meta {name: 'ontology_registry'}) REMOVE m.layout")
+                    .expect("remove layout");
+            },
+            false,
+        ),
+        (
+            "an unknown layout",
+            |store| {
+                let mut c = store.engine().connection().expect("conn");
+                c.query("MATCH (m:Meta {name: 'ontology_registry'}) SET m.layout = 'weird'")
+                    .expect("set layout");
+            },
+            false,
+        ),
+        (
+            "a format that lags the layout",
+            |store| {
+                let mut c = store.engine().connection().expect("conn");
+                c.query(
+                    "MATCH (m:Meta {name: 'ontology_registry'}) SET m.registry_schema_version = 3",
+                )
+                .expect("set rsv");
+            },
+            false,
+        ),
+        (
+            "declarations on a format-4 store-level record (C-2 row 8)",
+            |store| {
+                let mut c = store.engine().connection().expect("conn");
+                c.query("MATCH (m:Meta {name: 'ontology_registry'}) SET m.types = '[]'")
+                    .expect("set declarations");
+            },
+            false,
+        ),
+    ];
+    for (label, mutate, expect_open) in cases {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("store");
+        let path = path.to_str().expect("utf8 path");
+        {
+            let store = RelateStore::open_path(path, 4).expect("open");
+            mutate(&store);
+        }
+        let opened = RelateStore::open_path(path, 4);
+        assert_eq!(
+            opened.is_ok(),
+            expect_open,
+            "§5.4: {label} must {}",
+            if expect_open { "open" } else { "refuse" }
+        );
+    }
+
+    // A pre-fork store forks (and a half-forked store refuses).
+    for (keep_per_wiki, expect_open) in [(false, true), (true, false)] {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("store");
+        let path = path.to_str().expect("utf8 path");
+        {
+            let store = RelateStore::open_path(path, 4).expect("open");
+            let wiki = store.create_wiki("W").expect("wiki").wiki_id.0;
+            store
+                .declare_ontology_type_in(&wiki, OntologyEntity::Node, "Person")
+                .expect("type");
+            forge_prefork(&store, 3, keep_per_wiki);
+        }
+        let opened = RelateStore::open_path(path, 4);
+        assert_eq!(
+            opened.is_ok(),
+            expect_open,
+            "§5.4: pre-fork (keep per-wiki = {keep_per_wiki}) must {}",
+            if expect_open { "open" } else { "refuse" }
+        );
+    }
+}
+
+/// **C-3 / §5.2 step 1.** A pre-fork store holding declarations but no wiki has
+/// nowhere to copy them; the open refuses with a named reason rather than
+/// stamping the format and leaving an unopenable store.
+#[test]
+fn ow16_zero_wiki_fork_refuses_with_a_named_reason() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let path = tmp.path().join("store");
+    let path = path.to_str().expect("utf8 path");
+    {
+        let store = RelateStore::open_path(path, 4).expect("open");
+        let wiki = store.create_wiki("W").expect("wiki").wiki_id.0;
+        store
+            .declare_ontology_type_in(&wiki, OntologyEntity::Node, "Person")
+            .expect("type");
+        forge_prefork(&store, 3, false);
+        let mut c = store.engine().connection().expect("conn");
+        c.query("MATCH (w:Wiki) DELETE w")
+            .expect("remove the last wiki");
+    }
+    let opened = RelateStore::open_path(path, 4);
+    let error = opened.err().expect("the zero-wiki fork refuses");
+    let message = format!("{error}");
+    assert!(
+        message.contains("no wiki to fork them into"),
+        "the refusal names the reason: {message}"
+    );
+}
+
+/// **C-1 / T-OW-54 / §5.2.** The fork records `tookMs`; a measured value above
+/// `FORK_WALL_CLOCK_CEILING` warns and **does not refuse** the open.
+#[test]
+fn ow16_the_fork_records_took_ms_and_never_refuses_above_the_ceiling() {
+    assert_eq!(
+        FORK_WALL_CLOCK_CEILING, 5_000,
+        "the ceiling is a source constant"
+    );
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let path = tmp.path().join("store");
+    let path = path.to_str().expect("utf8 path");
+    {
+        let store = RelateStore::open_path(path, 4).expect("open");
+        let wiki = store.create_wiki("W").expect("wiki").wiki_id.0;
+        store
+            .declare_ontology_type_in(&wiki, OntologyEntity::Node, "Person")
+            .expect("type");
+        forge_prefork(&store, 3, false);
+    }
+    RelateStore::set_fork_slow_for_test(FORK_WALL_CLOCK_CEILING + 25);
+    let reopened = RelateStore::open_path(path, 4).expect("C-1: an over-ceiling fork still opens");
+    RelateStore::set_fork_slow_for_test(0);
+    let scope = reopened
+        .ontology_migrations()
+        .iter()
+        .find(|m| m.kind == gnosis::ontology::OntologyMigrationKind::WikiScope)
+        .and_then(|m| m.wiki_scope.clone())
+        .expect("the wikiScope record");
+    assert!(
+        scope.took_ms > FORK_WALL_CLOCK_CEILING,
+        "the over-ceiling tookMs is recorded: {}",
+        scope.took_ms
+    );
+}
+
+/// **C-2.** The termless lib shim resolves the store's **one** wiki; a store
+/// with several wikis refuses rather than choosing one.
+#[test]
+fn ow8_a_termless_call_on_a_multi_wiki_store_is_refused() {
+    let store = RelateStore::open_memory(4).expect("open");
+    store.create_wiki("A").expect("wiki A");
+    store.create_wiki("B").expect("wiki B");
+    let error = store
+        .declare_ontology_type(OntologyEntity::Node, "Person")
+        .expect_err("the termless path cannot choose a wiki");
+    assert!(
+        format!("{error}").contains("several wikis"),
+        "the refusal names the ambiguity: {error}"
+    );
+}
+
+/// **C-4 / OW-9.** The instance write derives the document's wiki and does not
+/// fall back to another wiki's declaration; a type absent there is the landed
+/// 400.
+#[test]
+fn ow9_an_instance_write_does_not_fall_back_to_a_sibling_wiki() {
+    let store = RelateStore::open_memory(4).expect("open");
+    let a = store.create_wiki("A").expect("wiki A").wiki_id.0;
+    let b = store.create_wiki("B").expect("wiki B").wiki_id.0;
+    store
+        .declare_ontology_type_in(&a, OntologyEntity::Node, "Person")
+        .expect("A declares Person");
+    let doc_b = seed_doc(&store, &b, &["n1"]);
+    let supplied = BTreeMap::new();
+    let error = store
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &OntologyIdentity::Node {
+                document_id: doc_b,
+                node_id: "n1".to_string(),
+            },
+            &supplied,
+        )
+        .expect_err("B does not declare Person");
+    assert!(
+        format!("{error}").contains("not declared"),
+        "the refusal is the landed not-declared 400: {error}"
+    );
+}
+
+/// **H-3 / T-OW-23.** Two per-wiki records for one wiki are reported as
+/// `valid:false` naming the wiki; that wiki's instance writes refuse `503`
+/// while a sibling's succeed.
+#[test]
+fn ow6_two_records_for_one_wiki_are_reported_and_block_that_wikis_writes() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let path = tmp.path().join("store");
+    let path = path.to_str().expect("utf8 path");
+    let (a, b, doc_a, doc_b);
+    {
+        let store = RelateStore::open_path(path, 4).expect("open");
+        a = store.create_wiki("A").expect("wiki A").wiki_id.0;
+        b = store.create_wiki("B").expect("wiki B").wiki_id.0;
+        for wiki in [&a, &b] {
+            store
+                .declare_ontology_type_in(wiki, OntologyEntity::Node, "Person")
+                .expect("type");
+        }
+        doc_a = seed_doc(&store, &a, &["n1"]);
+        doc_b = seed_doc(&store, &b, &["n1"]);
+        let mut c = store.engine().connection().expect("conn");
+        let mut p = BTreeMap::new();
+        p.insert("a".to_string(), relate::Value::String(a.clone().into()));
+        c.query_with_params(
+            "MATCH (m:Meta {name: 'ontology_registry_wiki', wiki_id: $a}) \
+             CREATE (d:Meta {name: 'ontology_registry_wiki', wiki_id: $a, \
+                             version: m.version, types: m.types, \
+                             properties: m.properties, constraints: m.constraints, \
+                             versions: m.versions})",
+            p,
+        )
+        .expect("the duplicate record is created");
+    }
+    let reopened = RelateStore::open_path(path, 4).expect("open with the duplicate");
+    let a_body = reopened.wiki_ontology(&a).expect("A body");
+    assert!(!a_body.valid, "the duplicate wiki is invalid");
+    assert!(
+        a_body
+            .errors
+            .iter()
+            .any(|error| error.contains("more than one record")),
+        "the duplicate is named: {:?}",
+        a_body.errors
+    );
+    assert!(reopened.wiki_ontology(&b).expect("B body").valid);
+    let supplied = BTreeMap::new();
+    let a_write = reopened.assign_ontology_instance(
+        OntologyEntity::Node,
+        "Person",
+        &OntologyIdentity::Node {
+            document_id: doc_a,
+            node_id: "n1".to_string(),
+        },
+        &supplied,
+    );
+    assert!(
+        matches!(
+            a_write,
+            Err(gnosis::relate::SpikeError::Store(
+                gnosis::StoreError::EngineUnavailable
+            ))
+        ),
+        "the duplicate wiki's writes refuse 503"
+    );
+    reopened
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &OntologyIdentity::Node {
+                document_id: doc_b,
+                node_id: "n1".to_string(),
+            },
+            &supplied,
+        )
+        .expect("the sibling's write succeeds");
+}
+
+/// **H-1 / OW-6 / INV-OW-7.** A defect in wiki A makes A `valid:false` and
+/// refuses A's writes; wiki B stays valid and writable.
+#[test]
+fn ow6_a_sibling_wikis_invalidity_does_not_block_this_wikis_writes() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let path = tmp.path().join("store");
+    let path = path.to_str().expect("utf8 path");
+    let (a, b, doc_b);
+    {
+        let store = RelateStore::open_path(path, 4).expect("open");
+        a = store.create_wiki("A").expect("wiki A").wiki_id.0;
+        b = store.create_wiki("B").expect("wiki B").wiki_id.0;
+        for wiki in [&a, &b] {
+            store
+                .declare_ontology_type_in(wiki, OntologyEntity::Node, "Person")
+                .expect("type");
+        }
+        doc_b = seed_doc(&store, &b, &["n1"]);
+        // Hand-create one undeclared-column row under A's wiki label.
+        let term = wiki_term(&a);
+        let label = format!("Ont_node_{term}_Person");
+        let mut c = store.engine().connection().expect("conn");
+        c.query(&format!(
+            "CREATE (:{label} {{entity: 'node', doc_id: 'raw', node_id: 'raw', \
+             wiki_id: '{a}', bogus: 'x'}})"
+        ))
+        .expect("the invalid row is created");
+    }
+    let reopened = RelateStore::open_path(path, 4).expect("open");
+    let a_body = reopened.wiki_ontology(&a).expect("A body");
+    assert!(!a_body.valid, "A carries its own finding");
+    let b_body = reopened.wiki_ontology(&b).expect("B body");
+    assert!(b_body.valid, "B is not reddened by A: {:?}", b_body.errors);
+    assert!(
+        !b_body
+            .errors
+            .iter()
+            .any(|error| error.contains("undeclared column")),
+        "A's errors are not served on B: {:?}",
+        b_body.errors
+    );
+    let supplied = BTreeMap::new();
+    reopened
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &OntologyIdentity::Node {
+                document_id: doc_b,
+                node_id: "n1".to_string(),
+            },
+            &supplied,
+        )
+        .expect("B's write succeeds");
+}
+
+/// **H-2 / OW-11 / T-OW-26.** A tombstone in A refuses A's new instances and
+/// leaves A's reads and all of B untouched.
+#[test]
+fn ow11_a_tombstone_is_per_wiki() {
+    let store = RelateStore::open_memory(4).expect("open");
+    let a = store.create_wiki("A").expect("wiki A").wiki_id.0;
+    let b = store.create_wiki("B").expect("wiki B").wiki_id.0;
+    for wiki in [&a, &b] {
+        store
+            .declare_ontology_type_in(wiki, OntologyEntity::Node, "Person")
+            .expect("type");
+    }
+    let doc_a = seed_doc(&store, &a, &["n1"]);
+    let doc_b = seed_doc(&store, &b, &["n1"]);
+    store
+        .tombstone_ontology_type_in(&a, OntologyEntity::Node, "Person")
+        .expect("the tombstone lands");
+    let supplied = BTreeMap::new();
+    let a_write = store.assign_ontology_instance(
+        OntologyEntity::Node,
+        "Person",
+        &OntologyIdentity::Node {
+            document_id: doc_a,
+            node_id: "n1".to_string(),
+        },
+        &supplied,
+    );
+    assert!(
+        matches!(
+            a_write,
+            Err(gnosis::relate::SpikeError::Store(
+                gnosis::StoreError::ValidationError(_)
+            ))
+        ),
+        "A refuses new instances"
+    );
+    store
+        .assign_ontology_instance(
+            OntologyEntity::Node,
+            "Person",
+            &OntologyIdentity::Node {
+                document_id: doc_b,
+                node_id: "n1".to_string(),
+            },
+            &supplied,
+        )
+        .expect("B is untouched");
+    assert!(
+        store.wiki_ontology(&a).expect("A body").valid,
+        "a tombstone keeps A valid"
+    );
+}
+
+/// **H-2 / OW-11 / T-OW-27.** A per-wiki hard remove with zero A instances drops
+/// only A's compiled constraint, records the wiki, and leaves B's enforced.
+#[test]
+fn ow11_a_hard_remove_is_per_wiki() {
+    let store = RelateStore::open_memory(4).expect("open");
+    let a = store.create_wiki("A").expect("wiki A").wiki_id.0;
+    let b = store.create_wiki("B").expect("wiki B").wiki_id.0;
+    for wiki in [&a, &b] {
+        store
+            .declare_ontology_type_in(wiki, OntologyEntity::Node, "Person")
+            .expect("type");
+        store
+            .declare_ontology_property_in(
+                wiki,
+                OntologyEntity::Node,
+                "Person",
+                "email",
+                OntologyValueType::String,
+                false,
+                None,
+            )
+            .expect("property");
+        store
+            .declare_ontology_constraint_in(
+                wiki,
+                OntologyEntity::Node,
+                "Person",
+                "email",
+                OntologyConstraintKind::Unique,
+            )
+            .expect("constraint");
+    }
+    let a_name = format!("ont_node_{}_Person_email_unique", wiki_term(&a));
+    let b_name = format!("ont_node_{}_Person_email_unique", wiki_term(&b));
+    store
+        .hard_remove_ontology_type_in(&a, OntologyEntity::Node, "Person")
+        .expect("A's hard remove lands");
+    let native = native_names(&store);
+    assert!(
+        !native.contains(&a_name),
+        "A's compiled constraint is dropped: {native:?}"
+    );
+    assert!(
+        native.contains(&b_name),
+        "B's compiled constraint stays: {native:?}"
+    );
+    let record = store
+        .ontology_migrations()
+        .iter()
+        .rev()
+        .find(|m| m.kind == gnosis::ontology::OntologyMigrationKind::HardRemove)
+        .cloned()
+        .expect("the hard-remove record");
+    assert_eq!(
+        record
+            .removed
+            .as_ref()
+            .map(|removed| removed.wiki_id.as_str()),
+        Some(a.as_str()),
+        "the record names the wiki"
+    );
+    assert_eq!(
+        store.wiki_ontology(&a).expect("A body").counts.node_types,
+        0
+    );
+    assert_eq!(
+        store.wiki_ontology(&b).expect("B body").counts.node_types,
+        1
     );
 }
 

@@ -747,7 +747,10 @@ fn constraint_declaration_envelopes_match_the_two_shapes() {
     assert_eq!(payload["resultVersion"], 2);
     assert_eq!(payload["commitToken"], token.to_string());
     assert_eq!(payload["result"]["kind"], "unique");
-    assert_eq!(payload["result"]["name"], "ont_node_person_email_unique");
+    assert_eq!(
+        payload["result"]["name"],
+        "ont_node_wiki_0_Person_email_unique"
+    );
 
     let version = store.ontology_registry().version;
     let repeat = store

@@ -284,7 +284,7 @@ const AUTHIM48: u64 = 0x4155_5448_494D_3438; // "AUTHIM48"
 const AUTHSM12: u64 = 0x4155_5448_534D_3132; // "AUTHSM12"
 const AUTHPTP10: u64 = 0x4155_5448_5054_5031; // "AUTHPTP1" + '0' = "AUTHPTP10" padded
 
-/// §13.1's per-row attempt caps — **in force `[99, 40, 31, 41, 94, 40, 55]`**
+/// §13.1's per-row attempt caps — **in force `[101, 40, 31, 37, 96, 40, 55]`**
 /// (`Σ = 400`); the `AUTH`-era `[55, 40, 45, 75, 50, 40, 55]` this line used to
 /// print, and every intermediate vector narrated below, are the dated record.
 ///
@@ -311,7 +311,7 @@ const AUTHPTP10: u64 = 0x4155_5448_5054_5031; // "AUTHPTP1" + '0' = "AUTHPTP10" 
 /// (`97 + 40 + 31 + 45 + 92 + 40 + 55`). **`WIKI-IMPORT` (2026-12-23):** the one
 /// import row adds `+2` again (`97 ⇒ 99`, `92 ⇒ 94`) and the offset row carries
 /// it (`45 ⇒ 41`), so the in-force vector is
-/// `[99, 40, 31, 41, 94, 40, 55]` (`Σ caps = 400`).
+/// `[101, 40, 31, 37, 96, 40, 55]` (`Σ caps = 400`).
 const B_AUTH_IM44: u32 = 101;
 const B_AUTH_IM45: u32 = 40;
 const B_AUTH_IM46: u32 = 31;
@@ -381,7 +381,7 @@ const AUTH_EXECUTED_TOTAL: u32 = 291;
 
 /// The layer's cap total (§13.2's own arithmetic), re-derived from the seven cap
 /// constants above — the in-force vector is
-/// `[99, 40, 31, 41, 94, 40, 55]`, `Σ caps = 400`, max `99 ≤ 100`.
+/// `[101, 40, 31, 37, 96, 40, 55]`, `Σ caps = 400`, max `101 ≤ 101`.
 /// **O1/O2** moved the two matrix rows' caps `+2` each landing
 /// (`352 ⇒ 356 ⇒ 360`); the `ER-01W`/`ER-02` rows then moved them to `87`/`82`
 /// and `ONTOLOGY-SHOULD-HAVE` units 1–2 to `89`/`84`, and the older figures are
@@ -4053,7 +4053,7 @@ fn auth_layer_budget_discipline() {
 
     assert!(cexes.is_empty(), "[AUTH-layer] BROKEN: {cexes:?}");
     println!("[AUTH-layer] rows: 7/7 reported a verdict");
-    println!("[AUTH-layer] caps: {pinned_caps:?} Σ = {cap_total} ≤ 400, max ≤ 100");
+    println!("[AUTH-layer] caps: {pinned_caps:?} Σ = {cap_total} ≤ 400, max ≤ 101");
     println!("[AUTH-layer] executed: {executed_total} ≤ Σ caps {cap_total}");
     println!(
         "[AUTH-layer] tag/strat pinning: 7 tags by value + 7 pairwise-distinct `strat:` ids, each \

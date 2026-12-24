@@ -1802,6 +1802,18 @@ missing from §7.2 has found a gap in **this** record.
 | **INV-OW-4** | **Reserved means reserved, in every wiki.** The 4/9 kinds, the field set, the 7 constraints, the 22 reserved routes and 22 reserved codes are identical in every wiki's reading; no wiki shadows, redefines or drops one. | OW-1, §2.3, `ontology-surface-spec.md` §5.5 |
 | **INV-OW-5** | **The format is one number.** Every per-wiki body and the store-level body serve the same `registrySchemaVersion`; no wiki invents a format; a value above the readable range is `valid:false`, never a silent accept. | OW-2, §5.1 |
 | **INV-OW-6** | **Idempotency survives the fork.** For every type, property and constraint that existed pre-fork, an identical redeclaration post-fork is `200 applied:false` — never a `409` — because the hash preimage moved **with** the rewrite, on the declarations **and** on the log. | OW-3, OW-4, OW-5, §5.2 step 4 |
+
+> **ERRATA 2026-12-24 — INV-OW-6 and T-OW-7 versus N-1's provenance write.**
+> The first identical redeclaration of a **forked** declaration is **not**
+> `applied:false`: it is the provenance write (OW-8's second arm / OW-16), which
+> **commits**, returns a token with `applied:true` and
+> `derived:{unchanged:true}`, clears `forked`, and leaves the hash, version and
+> log untouched. Only the **second** identical declare is the pure no-op and
+> reads `applied:false`. INV-OW-6's "an identical redeclaration post-fork is
+> `200 applied:false`" is therefore **narrowed** to "… is either the provenance
+> write (first) or `applied:false` (second)", and T-OW-7 asserts the second
+> declare. The 409 claim is unchanged: a stale hash would still be a bogus
+> `409`.
 | **INV-OW-7** | **`valid` is per wiki, and `Degraded` is store-level.** A wiki's `valid:false` never refuses a sibling's instance write; the engine still reads `Degraded` while any wiki is invalid. | OW-6, OW-13 |
 | **INV-OW-8** | **The wire is unmoved except where named.** No new §11 code, `StoreError` variant, `/changes` kind, `ENGINE_ENDPOINTS` row or batch method; the six landed ontology routes keep their rows, paths, methods and handler names. | §6 |
 | **INV-OW-9** | **The artifact is the wiki's, and its provenance is visible.** An export of wiki W contains W's declarations (each flagged `forked` or not), W's instances and no *other* wiki's authored vocabulary — **except** the flagged pre-fork copies C-1 permits; a re-export after a successful import reproduces the same canonical declaration block. | OW-14, OW-15, C-1 |

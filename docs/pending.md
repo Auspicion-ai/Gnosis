@@ -367,8 +367,10 @@ trigger:** the export unit's go-ahead; then import's own gate-1 review.
 **LANDED — stage 1 (2026-12-24).** The registry split, the store-level record,
 the fork, the two reads, the required declaration and instance-read `wikiId`, the
 identity-column move and the per-wiki `should` resolution are implemented.
-`tests/ontology_wiki_scope.rs` is **17 passed / 0 failed / 3 ignored** (the three
-ignored cells need a served pre-fork producer and are unchanged);
+`tests/ontology_wiki_scope.rs` is **29 passed / 0 failed / 0 ignored** (the three
+formerly-ignored cells are real forged-pre-fork cells, and nine cells were added
+for the state table, C-1/C-3/C-4, per-wiki validity, duplicates, tombstone and
+hard remove);
 `engine-wire-contract.md` **§14.16** is the consumer appendix. Census in force:
 rows **47**, distinct paths **40**, live `router()` **41**, non-exempt AUTH **46**,
 executed **291**, caps `[101, 40, 31, 37, 96, 40, 55]` summing **400**, the

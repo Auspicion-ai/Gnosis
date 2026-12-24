@@ -36,11 +36,11 @@ use std::sync::{Arc, Barrier};
 use serde_json::{json, Value};
 
 use gnosis::ontology::{
-    constraint_name, is_reserved_type_name, legacy_constraint_name, node_kind_tokens,
-    parse_annotation_label, validate_property_name, validate_type_name, OntologyBuiltins,
-    OntologyConstraintKind, OntologyEntity, OntologyIdentity, OntologyMigrationKind,
-    OntologyValueType, MAX_VERSION_ENTRIES, REGISTRY_SCHEMA_VERSION_CURRENT,
-    REGISTRY_SCHEMA_VERSION_LEGACY, REGISTRY_SCHEMA_VERSION_MIGRATED,
+    is_reserved_type_name, legacy_constraint_name, node_kind_tokens, parse_annotation_label,
+    validate_property_name, validate_type_name, OntologyBuiltins, OntologyConstraintKind,
+    OntologyEntity, OntologyIdentity, OntologyMigrationKind, OntologyValueType,
+    MAX_VERSION_ENTRIES, REGISTRY_SCHEMA_VERSION_CURRENT, REGISTRY_SCHEMA_VERSION_LEGACY,
+    REGISTRY_SCHEMA_VERSION_MIGRATED,
 };
 use gnosis::relate::{
     OntologyConstraintDeclareOutcome, OntologyDeclareOutcome, OntologyInstanceWriteOutcome,
@@ -158,7 +158,11 @@ fn graph_with_nodes(doc: &DocumentId, names: &[&str]) -> Graph {
 }
 
 fn seeded_wiki(store: &RelateStore, name: &str) -> (WikiId, DocumentId) {
-    let wiki = store.create_wiki(name).expect("create wiki").wiki_id;
+    let wiki = store
+        .list_wikis()
+        .ok()
+        .and_then(|wikis| wikis.into_iter().next().map(|w| w.wiki_id))
+        .unwrap_or_else(|| store.create_wiki(name).expect("create wiki").wiki_id);
     let doc = store
         .create_document(&wiki, "home", &[], None)
         .expect("create document");
@@ -2249,6 +2253,8 @@ fn p_ont_im59_constraint_semantics() {
     let mut cex: Vec<String> = Vec::new();
 
     let (_, doc) = seeded_wiki(&store, "constraints");
+    let wiki = store.list_wikis().expect("wikis")[0].wiki_id.0.clone();
+    let term = gnosis::ontology::wiki_term(&wiki).expect("a wiki term");
     let names: Vec<String> = (0..40).map(|i| format!("c{i}")).collect();
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
     let current = store.get_document(&doc).expect("read").expect("present");
@@ -2290,7 +2296,8 @@ fn p_ont_im59_constraint_semantics() {
                     OntologyConstraintKind::Unique,
                 )
                 .expect("unique on a scalar");
-                let expected = constraint_name(
+                let expected = gnosis::ontology::wiki_constraint_name(
+                    &term,
                     OntologyEntity::Node,
                     &t,
                     "v",
@@ -2601,13 +2608,15 @@ fn p_ont_im59_constraint_semantics() {
                     OntologyConstraintKind::Unique,
                 )
                 .expect("rel unique");
-                let node_native = constraint_name(
+                let node_native = gnosis::ontology::wiki_constraint_name(
+                    &term,
                     OntologyEntity::Node,
                     &tn,
                     "v",
                     OntologyConstraintKind::Unique,
                 );
-                let rel_native = constraint_name(
+                let rel_native = gnosis::ontology::wiki_constraint_name(
+                    &term,
                     OntologyEntity::Relationship,
                     &tn,
                     "v",
@@ -2677,15 +2686,18 @@ fn p_ont_im59_leg_pre_a1_durable_reconciliation() {
     let dir = tempfile::tempdir().expect("temp store dir");
     let path = dir.path().to_str().expect("utf-8 path").to_string();
     let legacy = legacy_constraint_name("Legacy", "code", OntologyConstraintKind::Unique);
-    let scoped = constraint_name(
-        OntologyEntity::Node,
-        "Legacy",
-        "code",
-        OntologyConstraintKind::Unique,
-    );
     {
         let store = RelateStore::open_path(&path, 4).expect("open the durable store");
         store.create_wiki("W").expect("a wiki at fork time");
+        let wiki_id = store.list_wikis().expect("wikis")[0].wiki_id.0.clone();
+        let term = gnosis::ontology::wiki_term(&wiki_id).expect("a wiki term");
+        let scoped = gnosis::ontology::wiki_constraint_name(
+            &term,
+            OntologyEntity::Node,
+            "Legacy",
+            "code",
+            OntologyConstraintKind::Unique,
+        );
         d_type(&store, OntologyEntity::Node, "Legacy").expect("Legacy");
         d_prop(
             &store,
@@ -2726,7 +2738,36 @@ fn p_ont_im59_leg_pre_a1_durable_reconciliation() {
                  REQUIRE v.code IS UNIQUE"
             ))
             .expect("the legacy-name constraint is created");
+            // Move the per-wiki declarations to the store-level record (the
+            // fork input) and delete the per-wiki record, so the reopen is a
+            // genuine pre-fork store.
+            let wiki = store.list_wikis().expect("wikis")[0].wiki_id.0.clone();
+            let mut wp = BTreeMap::new();
+            wp.insert(
+                "wiki".to_string(),
+                relate::Value::String(wiki.clone().into()),
+            );
+            let r = c
+                .query_with_params(
+                    "MATCH (m:Meta {name: 'ontology_registry_wiki', wiki_id: $wiki}) \
+                     RETURN m.types AS types, m.properties AS properties",
+                    wp,
+                )
+                .expect("the per-wiki record reads");
+            let types_json = r.rows[0][0].as_string().expect("types JSON").to_string();
+            let properties_json = r.rows[0][1]
+                .as_string()
+                .expect("properties JSON")
+                .to_string();
             let mut params = BTreeMap::new();
+            params.insert(
+                "types".to_string(),
+                relate::Value::String(types_json.into()),
+            );
+            params.insert(
+                "properties".to_string(),
+                relate::Value::String(properties_json.into()),
+            );
             params.insert(
                 "constraints".to_string(),
                 relate::Value::String(
@@ -2747,11 +2788,15 @@ fn p_ont_im59_leg_pre_a1_durable_reconciliation() {
             );
             c.query_with_params(
                 "MATCH (m:Meta {name: 'ontology_registry'}) \
-                 SET m.constraints = $constraints, m.registry_schema_version = 1 \
+                 SET m.types = $types, m.properties = $properties, \
+                     m.constraints = $constraints, m.versions = '[]', m.version = 0, \
+                     m.registry_schema_version = 1, m.migrations = '[]' \
                  REMOVE m.layout",
                 params,
             )
             .expect("the legacy declaration is persisted");
+            c.query("MATCH (m:Meta {name: 'ontology_registry_wiki'}) DELETE m")
+                .expect("the per-wiki record is removed for the pre-fork fixture");
         }
     }
 
