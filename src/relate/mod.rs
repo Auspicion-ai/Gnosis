@@ -34,9 +34,11 @@ mod store;
 mod wire;
 
 pub use export::{
-    parse_export_cursor, parse_export_query, ExportCounts, ExportCursor, ExportItem,
-    ExportOntology, ExportOntologyCounts, ExportPage, ExportQuery, EXPORT_FORMAT,
-    EXPORT_FORMAT_VERSION, EXPORT_LIMIT_DEFAULT, EXPORT_LIMIT_MAX, EXPORT_SNAPSHOT_ATTEMPTS,
+    parse_export_cursor, parse_export_query, ExportConstraintDeclaration, ExportCounts,
+    ExportCursor, ExportItem, ExportOntology, ExportOntologyCounts, ExportPage,
+    ExportPropertyDeclaration, ExportQuery, ExportTypeDeclaration, ExportVersionEntry,
+    EXPORT_FORMAT, EXPORT_FORMAT_VERSION, EXPORT_LIMIT_DEFAULT, EXPORT_LIMIT_MAX,
+    EXPORT_SNAPSHOT_ATTEMPTS,
 };
 pub use import::{
     check_scheme_id, decode_import_request, ImportArtifact, ImportCitation, ImportFact,

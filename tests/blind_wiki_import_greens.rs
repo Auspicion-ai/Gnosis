@@ -823,7 +823,7 @@ async fn template(s: &Server) -> Tpl {
 /// (WI-12's required cross-check), minus nothing. Paging members are kept on purpose — WI-12
 /// says they are accepted and ignored.
 fn artifact(wiki: &str, name: &str, watermark: &str, docs: Vec<Value>, facts: Vec<Value>) -> Value {
-    let counts = json!({ "documents": docs.len(), "facts": facts.len() });
+    let counts = json!({ "documents": docs.len(), "facts": facts.len(), "instances": 0 });
     let mut items: Vec<Value> = docs
         .into_iter()
         .map(|d| json!({ "kind": "document", "document": d }))
@@ -1299,7 +1299,7 @@ async fn wi2_an_existing_wiki_or_document_id_is_a_conflict_naming_it() {
     );
     assert_eq!(
         untouched.json()["counts"],
-        json!({ "documents": 0, "facts": 0 }),
+        json!({ "documents": 0, "facts": 0, "instances": 0 }),
         "WI-2: the refused import wrote nothing into the pre-existing wiki: {}",
         untouched.body
     );
@@ -1564,7 +1564,7 @@ async fn wi5_10_1_the_round_trip_differs_only_on_the_volatile_members() {
     }
     assert_eq!(
         re["counts"], a["counts"],
-        "§10.1: the counts (`documents`, `facts`) round-trip: {re}"
+        "§10.1: the counts (`documents`, `facts`, `instances`) round-trip: {re}"
     );
 }
 

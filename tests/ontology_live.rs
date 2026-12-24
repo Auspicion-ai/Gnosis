@@ -1205,7 +1205,9 @@ async fn live_ontology_roundtrip() {
     assert_eq!(page["items"][0]["identity"]["nodeId"], "n1");
     assert_eq!(page["items"][0]["properties"]["email"], "a@b");
 
-    // The registry read: three declarations, version 3, valid.
+    // The registry read: three declarations **and** the one annotation write bump
+    // the wiki's registry version (OW-14/T-OW-49 makes the version the export's
+    // second token); the `versions` log stays the declaration log.
     let registry: Value = authed
         .get(format!("{base}/ontology"))
         .send()
@@ -1214,7 +1216,15 @@ async fn live_ontology_roundtrip() {
         .json()
         .await
         .expect("the registry body");
-    assert_eq!(registry["version"], 3, "one bump per accepted declaration");
+    assert_eq!(
+        registry["version"], 4,
+        "three accepted declarations plus one annotation write"
+    );
+    assert_eq!(
+        registry["versions"].as_array().map(Vec::len),
+        Some(3),
+        "the `versions` log stays the declaration log"
+    );
     assert_eq!(registry["valid"], true);
     assert_eq!(registry["counts"]["nodeTypes"], 1);
     assert_eq!(registry["counts"]["relationshipTypes"], 0);
@@ -1232,7 +1242,7 @@ async fn live_ontology_roundtrip() {
     assert_eq!(
         status["ontology"],
         serde_json::json!({
-            "version": 3,
+            "version": 4,
             "valid": true,
             "counts": {
                 "nodeTypes": 1,
@@ -1242,7 +1252,7 @@ async fn live_ontology_roundtrip() {
             },
             "wikis": [{
                 "wikiId": wiki_id,
-                "version": 3,
+                "version": 4,
                 "valid": true,
                 "term": gnosis::ontology::wiki_term(&wiki_id).expect("a wiki term"),
                 "counts": {

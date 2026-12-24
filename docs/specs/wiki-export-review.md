@@ -6,6 +6,57 @@ APPROVED 2026-12-22** (REVISION 3, §0): §3–§6 are the **contract**, §8 rec
 user's rulings, and **no implementation is authorised by this document** — the
 export unit needs its own go-ahead, and **import is the next unit** after it.)*
 
+## REVISION 6 — THE `ONTOLOGY-WIKI-SCOPED` STAGE-2 AMENDMENT (2026-12-24)
+
+**What this revision is.** The ruling `ONTOLOGY-WIKI-SCOPED` (2026-12-23) reopened
+this record's **`D-EX-5`**, **`D-EX-6`**, **`INV-EX-9`**, **`WX-3`** and
+**`WX-11(b)`/`WX-11(d)`** on the store-global assumption in terms
+(`ontology-wiki-scoped-review.md` §5.7). **Stage 1** landed the per-wiki
+registry, the fork and the two reads; **stage 2** (this revision) lands the
+export amendment and the `instance` item kind; **stage 3** (the import restore)
+is the next unit and is **not** in force here.
+
+**What moves, and what does not.**
+
+| item | was | now (in force) |
+| --- | --- | --- |
+| **`D-EX-5`** | store-level summary: `version` + `registry_schema_version` + four counts only | **REOPENED → RESOLVED (superseded by OW-14):** the `ontology` block is **this wiki's** registry — `version`, `registry_schema_version`, `wiki_id`, `wiki_term`, `definitions`, `valid`, `errors`, the four declaration arrays and the four **custom** counts. **`versions` is carried** (bounded at 256), because OW-15 restores *the artifact's* log; omitting it would lose the op/`at`/content-hash history and make a post-import re-export differ in a field the contract says is restored. |
+| **`D-EX-6`** | instances **out** of v1 | **REOPENED → RESOLVED (superseded by OW-14/OW-15):** the `instance` item kind is **in**. Each item is `{kind:"instance", entity, type, identity:{documentId,nodeId}\|{edgeKey}, properties, wikiId}` — the landed `GET /ontology/instances` item shape plus the row's `entity` and its wiki. It is ordered by `(entity, type, documentId, nodeId\|edgeKey)` after the document and fact families, in the **same** ordinal space. `counts` gains **`instances`**. |
+| **`INV-EX-9`** | the block is **store-scoped metadata**, not a claim about this wiki's rows | **RESTATED:** the block is **this wiki's registry**, and its `version`/`counts` **are** a claim about this wiki's declarations (OW-14/INV-OW-9). It is still **not** a claim about the *enforced* schema (a constraint may be inert, §5.7) and is still served by the **non-revalidating** read. |
+| **`WX-3`** | the pin is **one** committed token | **EXTENDED:** the pin is the **pair `(watermark, ontology_version)`**. `watermark` keeps its exact type and meaning; `ontology_version` is the wiki's registry version, a **number**, and the two are **equal inside one page** (the block's `version`). Two pages may be concatenated only if **both** match the first page's; **either** moving means **discard and restart**. |
+| **`WX-11(b)`** | a page whose `watermark` differs means discard and restart | **EXTENDED to the pair** — the obligation is the check on **both** tokens. **The engine does not restart on `ontology_version` alone:** an annotation write moves no committed head, so the server cannot rewind a cursor on the version; the check is the **consumer's** (OW-14's chosen reading). |
+| **`WX-11(d)`** | `counts` describes the wiki, and the ontology block is **outside** that claim | **CHANGED:** the block **joins** the claim (it is the wiki's), and `counts` gains `instances`. |
+| **kind census** | 2 (`document`, `fact`) | **3** (`document`, `fact`, `instance`). `route_bijection()` stays **47** rows and the export stays **row 45** — **no route moves**. |
+| **`valid`/`errors`** | absent (the summary had none) | carried from the **non-mutating** `validity_snapshot(wiki)`: the §6.4 sweep runs into a local value and **neither clears the dirty flag nor overwrites the cached list** (H-9/T-OW-50). |
+| **spellings** | snake_case head, camelCase only inside embedded bodies | unchanged in principle; the block is snake_case **all the way down** — a property's **`value_type`**, not `valueType` — and the `instance` item keeps the read's camelCase island (`identity.documentId`, `wikiId`). |
+
+**The second-token mechanism, stated because the contract left it implicit.** An
+annotation write emits no `:Change` row and moves no head (`WX-3`'s N-1
+narrowing), so the committed watermark cannot detect an annotation landing
+between two pages. For the pair to work at all, the **per-wiki registry version
+must move on an annotation write**. Stage 2 therefore advances the wiki record's
+`version` by one on every applied annotation write, inside the same
+transaction, **without appending a `versions` entry** (that log stays the
+declaration log) and without changing a content hash. A declared version is
+still bumped once per accepted declaration. The two facts a reader must not
+conflate: **`version` is a content token over the wiki's ontology** (declarations
+*and* annotations); **`versions` is the declaration history**. This is the one
+place this amendment extends landed behaviour rather than only re-spelling it;
+it is recorded here so `props_ontology`'s old "an instance write moved the
+registry version" invariant is not rediscovered as a regression.
+
+**What does not travel (unchanged in spirit).** Another wiki's *authored*
+vocabulary (copies may travel with `forked:true` — C-1), the store-level
+migration log, built-ins, `distinct`/`wikis` (they are `GET /ontology`'s body),
+rules/waivers, the feed, cursors, derived artifacts, durable bytes, history and
+host state. The artifact remains a **portable copy**, not a restore, until
+stage 3 lands.
+
+**Census.** `route_bijection()` **47** rows unmoved; the export stays row **45**;
+`/changes` kinds **21** unmoved (an annotation still writes no feed row); the
+export's **item** kinds move **2 → 3**. The §11 code table, `StoreError`,
+`ENGINE_ENDPOINTS` and `registrySchemaVersion` (4) are unmoved.
+
 ## REVISION 2 — the independent review's findings, applied
 
 **What this revision is.** Revision 1 (`bb633cd`) went to an independent
@@ -440,6 +491,16 @@ GET /wikis/:id/export?limit=<1..=100>&cursor=<opaque>      (route_bijection() ro
 
 ---
 
+**Dated restatement (REVISION 6, 2026-12-24) — `WX-3`, `WX-5`, `WX-11`.**
+`WX-3`'s pin is now the **pair** `(watermark, ontology_version)` (both required,
+either moving ⇒ discard and restart; the engine does **not** restart on the
+version alone — the check is the consumer's). `WX-5(v)` is now **this wiki's**
+registry, not the store summary; `WX-5(iv)` counts gain `instances`;
+`WX-5`'s item stream gains the `instance` kind (2 ⇒ 3). `WX-11(b)` extends the
+discard-and-restart check to the pair; `WX-11(d)` puts the block inside the
+wiki's claim. The full record is **REVISION 6** at the head of this document;
+`D-EX-5`/`D-EX-6` and `INV-EX-9` carry their own dated markers in §6/§8.1.
+
 ## 4. The wire surface (the owner's four questions, answered)
 
 ### 4.1 The exact route, and why a method family is a real cost
@@ -490,14 +551,15 @@ and inside the graph `fact_key`/`target` — snake_case,
 `src/facts/mod.rs:77-87`). **The one divergence is the ontology projection:**
 `GET /ontology`'s body is **camelCase** (`#[serde(rename_all = "camelCase")]`,
 `src/ontology.rs:419-438`), and the export **does not embed that body** (WX-5/v) —
-it carries its own four-field **snake_case** summary, so nothing in the head is
-camelCase. A consumer must not expect `GET /ontology`'s field names here, and
-that is deliberate: embedding that body would import F-5's disclosure and its
-revalidation with it.
+it carries its own **snake_case** block. A consumer must not expect
+`GET /ontology`'s field names here, and that is deliberate: embedding that body
+would import F-5's disclosure and its revalidation with it.
 
-**`counts` has exactly two members** — `documents`, `facts` — and **no
-`instances`** (F-6: instances are out of v1, so there is nothing to count and
-nothing to promise).
+**REVISION 6 (2026-12-24).** The block is now **this wiki's registry** (OW-14),
+still snake_case all the way down — a declaration's property spells
+**`value_type`**, not `valueType` — and the `instance` item is the one camelCase
+island (the landed read's `identity.documentId`, `wikiId`). **`counts` now has
+three members** — `documents`, `facts`, **`instances`** — one per item family.
 
 **The item stream is open by `kind` (a close-out requirement, 2026-12-22).**
 `items[i].kind` is a **discriminator, not a closed set**: a consumer **must
@@ -744,7 +806,16 @@ untouched and no new vector is owed.
 | **INV-EX-6** | **Wiki isolation, with cross-wiki references marked but never followed.** Only the named wiki's documents and facts are items; a citation into another wiki carries its `wiki_id`/`cross_wiki` marking (the E1 projection) and the other wiki's content is **not** inlined. **The `ontology` summary is store-scoped, not wiki-scoped**, and discloses only counts, never a name or a row (INV-EX-9). | §4.1.2, §4.2.2 (`crosslink`); ER-01 §13; T-EX-11, **T-EX-16** |
 | **INV-EX-7** | **No second source of truth.** The export is a **projection**; nothing derived from it is written back, and no engine path reads it. A mirror that diverges is a **consumer defect**, and the engine's copy remains the authority. | §4.2.7.2; WX-11; §7.1 R-EX-4 |
 | **INV-EX-8** | **Provenance sufficiency.** What a consumer needs to trust the artifact and detect drift is **in the body**: `format`, `format_version`, `wiki_id`, `watermark`, and a `revision` per document — plus the registry's `version` for the store-vocabulary part (G5/F-7). Nothing requires a side channel, a header or an out-of-band note. | §2.1 G4; WX-4; T-EX-2 |
-| **INV-EX-9** | **The ontology summary is metadata, not a claim (F-5, NEW).** The `ontology` block is a **store-level** summary — version, registry format, four custom-entry counts — and **never**: a per-wiki claim, a validity claim, a list of names, a built-in definition, a migration history, or a statement about which types this wiki's rows use. It is **outside** the page's state claim (INV-EX-2 covers the wiki's rows), and the export path **must not revalidate** the registry to produce it. | WX-5/v, WX-6; `src/ontology.rs:359-372, 419-438`; `store.rs:4225`; T-EX-16; §4.2's casing note |
+| **INV-EX-9** | **The ontology block is this wiki's registry, not metadata (F-5 as REVISED by REVISION 6, 2026-12-24; OW-14/INV-OW-9).** The block is **the named wiki's** registry — `version`, `registry_schema_version`, `wiki_id`, `wiki_term`, `definitions`, that wiki's `valid`/`errors` snapshot, its declarations and the four custom counts — so its `version`/`counts` **are** a claim about this wiki's declarations. It is still **not** a claim about the *enforced* schema (a constraint may be inert, §5.7), **not** the store's `distinct`/`wikis`, and the export path **must not revalidate** the registry to produce it (`validity_snapshot` computes into a local value and clears nothing). **REVISION 6's dated marker:** the pre-amendment sentence ("store-level summary … never a per-wiki claim, a validity claim, a list of names") is the **superseded record**, kept here as the dated record OW-14 replaces. | WX-5/v (REVISION 6), OW-14, `ontology-wiki-scoped-review.md` §5.7; `store.rs`'s `validity_snapshot`; T-EX-16; T-OW-50 |
+
+**Dated restatement (REVISION 6, 2026-12-24) — `INV-EX-2`/`INV-EX-3`/`INV-EX-6`.**
+`INV-EX-2`'s single token is now the **pair** `(watermark, ontology_version)`:
+`watermark` still claims the items and `counts`, while the wiki's registry
+version claims the ontology block (including the instance set). `INV-EX-3`'s
+byte-identity scope now includes the wiki block and `ontology_version`.
+`INV-EX-6`'s "the `ontology` summary is store-scoped" is superseded: the block is
+the wiki's, and only a sibling's *authored* vocabulary is excluded (C-1's flagged
+copies may travel).
 
 ---
 
@@ -809,6 +880,14 @@ contract built on them. Two alternatives are **rejected** (a rejection is not
 reversible without a new gate-1 review, because it changes the artifact's
 shape); four are recorded as **future speculative features** (§8.3) because they
 are **additive** to this contract.
+
+**REVISION 6's dated marker (2026-12-24): `D-EX-5` and `D-EX-6` are
+REOPENED → RESOLVED by the `ONTOLOGY-WIKI-SCOPED` ruling (OW-14/OW-15, C-5).**
+The rows below are the **dated record** of the store-global rulings, not the
+in-force contract: the block is now **this wiki's** registry, with `definitions`,
+`valid`/`errors`, the declarations and the carried (bounded) `versions` log, and
+the `instance` item kind is **in**. The full amendment is **REVISION 6** at the
+head of this document.
 
 | # | question | **RULED (2026-12-22)** | the alternative, and its disposition |
 | --- | --- | --- | --- |

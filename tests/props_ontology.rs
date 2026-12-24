@@ -1432,12 +1432,12 @@ fn p_ont_im57_value_types() {
     )
     .expect("Req2.q required and default-less");
 
-    let registry_version = version(&store);
     let mut budget = 0u64;
     while budget < ROW_IM57_BUDGET && cex.len() < 5 {
         let case = budget;
         budget += 1;
         let ctx = format!("case {case}");
+        let version_before = version(&store);
         let index = rng.pick(VALUE_PROPS.len());
         let (name, kind) = VALUE_PROPS[index];
         let valid_node = format!("v{}", 2 * case);
@@ -1502,6 +1502,21 @@ fn p_ont_im57_value_types() {
             ),
         }
 
+        // **OW-14/T-OW-49** — an *applied* annotation write is an ontology
+        // mutation: it bumps this wiki's registry version (the export's second
+        // token). The refused write below must not.
+        if version(&store) != version_before + 1 {
+            record(
+                &mut cex,
+                format!(
+                    "{ctx}: an applied instance write did not bump the registry version by one \
+                     ({} -> {})",
+                    version_before,
+                    version(&store)
+                ),
+            );
+        }
+
         // A shape that is wrong for *this* kind is refused and writes nothing.
         let ill = match kind {
             OntologyValueType::String
@@ -1531,10 +1546,11 @@ fn p_ont_im57_value_types() {
             );
         }
 
-        if version(&store) != registry_version {
+        // The refused write above wrote nothing, so it did not move the version.
+        if version(&store) != version_before + 1 {
             record(
                 &mut cex,
-                format!("{ctx}: an instance write moved the registry version"),
+                format!("{ctx}: a refused instance write moved the registry version"),
             );
             break;
         }
@@ -2058,7 +2074,6 @@ fn p_ont_sm18_lifecycle_cascade() {
     )
     .expect("annotate b");
 
-    let registry_version = version(&store);
     let all: Vec<&str> = vec!["a1", "a2", "a3", "a4"];
 
     let mut budget = 0u64;
@@ -2097,6 +2112,11 @@ fn p_ont_sm18_lifecycle_cascade() {
             1 => vec![],
             _ => all.iter().copied().filter(|_| rng.below(2) == 1).collect(),
         };
+        // **OW-14/T-OW-49** — the restore's four re-annotations bumped the
+        // registry version (each applied annotation write does). The rewrite
+        // below is a *cascade*, not an annotation write, so it must leave the
+        // version where the restore put it.
+        let version_before_rewrite = version(&store);
         let graph_kept: Vec<&str> = if kept.is_empty() {
             vec!["solo"]
         } else {
@@ -2144,7 +2164,7 @@ fn p_ont_sm18_lifecycle_cascade() {
             );
         }
         let b = body(&store);
-        if b["valid"] != json!(true) || b["version"].as_u64() != Some(registry_version) {
+        if b["valid"] != json!(true) || b["version"].as_u64() != Some(version_before_rewrite) {
             record(
                 &mut cex,
                 format!("{ctx}: the rewrite moved validity/version"),
