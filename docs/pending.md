@@ -5,23 +5,28 @@ constraints owned by the Auspicion Suite top-level architecture repo that Gnosis
 must respect; (b) DEFERRED — lower-value gaps parked until a use case surfaces;
 (c) SPECULATIVE — future features with their revisit conditions.
 
-## `ONTOLOGY-WIKI-SCOPED` — **PROPOSED AT GATE 1 (REVISION 2) — NOT AUTHORISED, NOT IMPLEMENTED** (2026-12-23)
+## `ONTOLOGY-WIKI-SCOPED` — **APPROVED AT GATE 1 (SIX `C` ITEMS DECIDED 2026-12-23) — IMPLEMENTATION PENDING AUTHORISATION**
 
-**What this row is.** A **proposal** for the ruling of **2026-12-23** — *"Ontologies should
-be wiki-specific anyway"* — recorded in `docs/decisions.md` as **`ONTOLOGY-WIKI-SCOPED`,
-PROPOSED AT GATE 1, NOT AUTHORISED**. The contract is
-`docs/specs/ontology-wiki-scoped-review.md`, now at **revision 3**, which applied an
+**What this row is.** The ruling of **2026-12-23** — *"Ontologies should be wiki-specific
+anyway"* — together with its **gate-1 contract, approved the same day**, recorded in
+`docs/decisions.md` as **`ONTOLOGY-WIKI-SCOPED` — APPROVED AT GATE 1 (six `C` items
+decided), IMPLEMENTATION PENDING AUTHORISATION**. The contract is
+`docs/specs/ontology-wiki-scoped-review.md`, at **revision 3**, which applied an
 independent review's **2 Blocker / 9 High / 10 Medium / 5 Low** and then the confirmation
-pass's **N-1 / N-2 / N-3**; the two Blockers are
-worth naming because both were fatal: **a fresh store would not have opened** (the
-store-level record's creation state was outside the state machine) and **every annotation
-row would have read as an "undeclared column"** (a new identity column missing from
-`ANNOTATION_IDENTITY_COLUMNS`). **No code is authorised and none exists**: there is no
-per-wiki registry record, no `wikiScope` migration kind, no `GET /wikis/:id/ontology`, no
-test, and no `src/` byte on any branch. **The in-force reading is unchanged** —
-`ontology-surface-spec.md` §9.1 **Q2** (one global registry per engine store) — until the
-six decisions are ruled **and** the spec gate's reviewer loop returns `EMPTY` **and** a
-unit is authorised.
+pass's **N-1 / N-2 / N-3**; the two Blockers were both fatal and are worth naming: **a
+fresh store would not have opened** (the store-level record's creation state was outside
+the state machine) and **every annotation row would have read as an "undeclared column"**
+(a new identity column missing from `ANNOTATION_IDENTITY_COLUMNS`). **The six decisions
+were ruled as recommended: `C-1` provenance + filter (`forked` flag, `definitions`
+marker, "declared here" ∪ explicitly inherited) · `C-2` a required `wikiId` on the instance
+read, no census movement · `C-3` the fixed `FORK_WALL_CLOCK_CEILING`, not configurable,
+bench as acceptance, `tookMs` recorded · `C-4` `INIT_CONSTRAINTS` stays 7 · `C-5`
+definitions *and* instances in v1 · `C-6` `counts` as per-wiki copies with `distinct`
+beside it. **NO CODE IS AUTHORISED BY THAT APPROVAL**: the unit needs its own go-ahead, and
+none exists — there is no per-wiki registry record, no `wikiScope` migration kind, no
+`GET /wikis/:id/ontology`, no test, and no `src/` byte on any branch. **The in-force
+behaviour is unchanged** — `ontology-surface-spec.md` §9.1 **Q2** (one global registry per
+engine store) — until a unit lands.
 
 **The proposed contract, in one sentence.** One registry record **per wiki**
 (`:Meta{name:'ontology_registry_wiki', wiki_id}`) carrying `version`, `types`,
@@ -51,20 +56,19 @@ the **pair** `(watermark, ontology_version)` — because an annotation write mov
 head — with `valid`/`errors` from a **non-mutating** `validity_snapshot(wiki)`. **The round
 trip is a projection, not byte-identity**: a constraint may be `inert` on one side.
 
-**The six decisions are the user's** (`C-1`…`C-6`, §10 of the proposal; the nine `D-OW-n`
-questions of revision 1 are **settled** in its §10.2): **(C-1)** may a per-wiki artifact
-carry the pre-fork **global** vocabulary — recommended **yes**, with a per-declaration
-`forked` flag and a `definitions:"own"|"inherited"` marker a consumer can filter, because
-the alternative strands `should`-rule targets; **(C-2)** does the instance read get a wiki
-term — recommended **one required `wikiId` argument**, zero census movement, versus one
-route at +1 row / +4 executed; **(C-3)** may the fork take the store offline for as long as
-it takes — recommended **yes, with a ≤5 s per 10 000 annotations budget and a refusal above
-it**; **(C-4)** may `INIT_CONSTRAINTS` grow **7 ⇒ 8** for a native unique on the registry —
-recommended **no** (the `MERGE` + `ontology_lock` + single-writer lease guarantee, with a
-duplicate reported per wiki), versus a reserved-set change across four records; **(C-5)**
-definitions **and** instances in v1, or definitions now and instances later — recommended
-**both**; **(C-6)** may `GET /ontology`'s `counts` change meaning to the **sum of per-wiki
-copies** — recommended **yes**, with `distinct` carrying the by-key count beside it.
+**The six decisions were ruled as recommended on 2026-12-23** (`C-1`…`C-6`, §10 and §10.3 of
+the contract; the nine `D-OW-n` questions of revision 1 are **settled** in its §10.2):
+**(C-1)** a per-wiki artifact **may** carry the pre-fork global vocabulary, with a
+per-declaration `forked` flag, a `definitions:"own"|"inherited"` marker and a filter to
+*declared here* ∪ *explicitly inherited*; **(C-2)** the instance read takes **one required
+`wikiId` argument**, zero census movement (the per-wiki route stays the priced alternative);
+**(C-3)** the fork's budget is the fixed **`FORK_WALL_CLOCK_CEILING`**, not configurable,
+with the bench as the acceptance criterion and `tookMs` recorded; **(C-4)**
+`INIT_CONSTRAINTS` **stays 7** (`MERGE` + `ontology_lock` + the single-writer lease, with a
+duplicate reported per wiki); **(C-5)** definitions **and** instances in v1; **(C-6)**
+`GET /ontology`'s `counts` counts **per-wiki copies**, with `distinct` carrying the by-key
+count beside it. **The alternatives that were not taken stay in the contract's §10 as the
+priced record.**
 
 **What is reopened, and dated.** `wiki-export-review.md`'s **`D-EX-5`**, **`D-EX-6`**,
 **`INV-EX-9`**, **`WX-11(b)`**, **`WX-11(d)`** and **`WX-3`**, and
@@ -105,16 +109,20 @@ this branch** — `tests/wiki_export.rs` (the `ontology` key set pinned to exact
 `{counts, registry_schema_version, version}`) and `tests/blind_wiki_export_greens.rs`
 (`registry_schema_version == 3`).
 
-**Status:** **gate 1 OPEN — PROPOSED, NOT AUTHORISED.** The next actions, in order: the
-user's rulings on `C-1`…`C-6`; the spec gate's reviewer loop (validity ∥ critique →
-architecture → change-analysis) against the proposal; then, if it returns `EMPTY`, the four
-authorised units in the proposal's fixed order (registry split + read routes + the
-instance-read argument; then the identity/hash term + the wiki-scoped physical scheme + the
-`forked` flag + the `wikiScope` migration + the eleventh identity column; then the
-`should`-have resolution + the status key + `distinct`; then the per-wiki instance accessor
-+ the export/import delta + the two-token pin). **Revisit trigger:** the first ruling, or any
-evidence that the store-global registry must stay (which would be a decision conflict
-against the ruling, not a defect in this record).
+**Status:** **gate 1 CLOSED — APPROVED (2026-12-23); IMPLEMENTATION PENDING
+AUTHORISATION.** The spec gate's reviewer loop returned `EMPTY` and the six `C` items were
+ruled as recommended, so the contract is in force **as a specification**; **the approval
+authorises no code**, and the unit needs its own go-ahead. **Sequencing:** this unit lands
+**after** the import unit (being implemented on `feat/wiki-import-unit`), so its route is
+**row 47** at the post-import base. **`C-5` fixes the order inside the unit:** (1) the
+registry split + the store-level record + the fork + the routes (the per-wiki read, the
+declaration `wikiId`, the instance-read `wikiId`, the `forked` flag, the `wikiScope`
+migration, the eleventh identity column); (2) the export's ontology block + the `instance`
+item kind + the two-token pin, with the export record's dated supersessions; (3) the
+import's restore of both, with the import record's dated supersessions. **Revisit
+trigger:** the user's go-ahead for the unit; then step (1). Any evidence that the
+store-global registry must stay would be a decision conflict against the ruling, not a
+defect in this record.
 
 ## `WIKI-EXPORT` — **APPROVED AT GATE 1 — IMPLEMENTATION PENDING AUTHORISATION; import owed as the next unit for backup** (closed 2026-12-22)
 

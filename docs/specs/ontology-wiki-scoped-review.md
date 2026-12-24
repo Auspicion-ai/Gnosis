@@ -1,13 +1,13 @@
 # Per-wiki ontology registries — gate-1 proposal review (docs-only)
 
 *(Gate-1 proposal review (`AGENTS.md` §Process gates 1–2). **No code, no `src/`, no
-`tests/`, no implementation commit.** **Gate 1 is OPEN** — this document proposes a
-contract and asks the user for **six rulings** (§10). **Nothing here is in force, nothing
-is implemented, and no unit is authorised.** The in-force ontology contract remains
-`docs/specs/ontology-surface-spec.md` **§9.1 Q2 — "one global registry per engine store"**
-— until a ruling says otherwise. This branch lands **this file**, one `docs/decisions.md`
-row marked **PROPOSED AT GATE 1 — NOT AUTHORISED** and one `docs/pending.md` section, and
-nothing else.)*
+`tests/`, no implementation commit.** **GATE 1 IS CLOSED — APPROVED 2026-12-23**: the six
+decisions were ruled as recommended (the decision record below, §10, §10.3), so §3–§6 are
+the **contract**. **The approval authorises no code** — the unit needs its own go-ahead
+(§12). The in-force **behaviour** is still `docs/specs/ontology-surface-spec.md` **§9.1
+Q2** ("one global registry per engine store") until a unit lands. This branch lands **this
+file**, one `docs/decisions.md` row marked **APPROVED AT GATE 1 — IMPLEMENTATION PENDING
+AUTHORISATION** and one `docs/pending.md` section, and nothing else.)*
 
 ## REVISION 2 — the independent review's findings, applied
 
@@ -77,7 +77,42 @@ the cell set grows `53 → 54`.
 
 **What did *not* change:** every clause id and its count (17), the registry key shape, the
 fork rule and its three reasons, the route, the instance-read argument, the two-token pin,
-the six open decisions and their prices, the nine invariants, and the five property rows.
+the six decisions (then open) and their prices, the nine invariants, and the five property
+rows.
+
+## DECISION RECORD — the six `C` items, ruled 2026-12-23
+
+**The user ruled all six as recommended on 2026-12-23.** The contract above is unchanged
+by the ruling — it decided the six questions in favour of the recommendations it already
+carried — so **no clause, no cell, no invariant, no census figure and no decision id
+moved** when the rulings were recorded. What the ruling changes is the **status** (§0,
+§12) and the fact that the unit may now be sequenced; **it authorises no code** (see
+§12). The alternatives that were not taken stay in §10 as the **priced record of what was
+not taken**.
+
+| # | ruled | in one line |
+| --- | --- | --- |
+| **C-1** | **DECIDED 2026-12-23 — provenance + filter** | each copied declaration carries **`forked:true`** (and `forkedAt`); a **provenance write** clears it (OW-16/N-1); the export derives **`definitions:"own"\|"inherited"`** and **filters to *declared here* ∪ *explicitly inherited***; the artifact **labels which** each declaration is |
+| **C-2** | **DECIDED 2026-12-23 — a required `wikiId` on the instance read** | `GET /ontology/instances?wikiId=…&type=…`; absent ⇒ **400 naming `wikiId`**; **no census movement** (the per-wiki-route alternative remains in §10 as the priced alternative) |
+| **C-3** | **DECIDED 2026-12-23 — the fixed `FORK_WALL_CLOCK_CEILING`** | a compile-time constant, **not configurable**; the **bench is the acceptance criterion**; **`tookMs`** is recorded in the `wikiScope` record and the open diagnostic |
+| **C-4** | **DECIDED 2026-12-23 — `INIT_CONSTRAINTS` stays 7** | `MERGE` + `ontology_lock` + the single-writer lease carry the one-record-per-wiki rule; duplicates are **reported per wiki**, never prevented by DDL |
+| **C-5** | **DECIDED 2026-12-23 — definitions *and* instances in v1** | `D-EX-5`/`D-EX-6`/`WI-9`/`INV-EX-9`/`WX-11(d)` become **dated records**; the export gains the wiki-scoped ontology block **and** the `instance` item kind; the import **restores both** |
+| **C-6** | **DECIDED 2026-12-23 — `counts` as per-wiki copies, with `distinct` beside it** | `counts` counts **declaration copies** (N × M after copy-all); `distinct` carries the **by-key** count; both are derived per read |
+
+**Two consequences the ruling adds, and nothing else:**
+
+1. **This unit lands *after* the import unit** — which is being implemented now on
+   `feat/wiki-import-unit` — so its route is **row 47** at the **post-import base**, and
+   §7.1's census table stands exactly as printed (§6.1, §0). The figures are a
+   **projection** over an unmerged tree; the unit re-derives them at red time against the
+   tree it actually lands on.
+2. **C-5 puts the export/import amendments inside *this* unit's scope**, in this order:
+   **(i) the registry split + the store-level record + the fork + the routes** (the
+   per-wiki read, the declaration `wikiId`, the instance-read argument, the `forked`
+   flag, the `wikiScope` migration, the eleventh identity column); **(ii) the export's
+   ontology block + the `instance` item kind + the two-token pin**; **(iii) the import's
+   restore of both.** The export and import records' own supersessions (§5.7) land in the
+   same pass as (ii) and (iii), never before them.
 
 ---
 
@@ -86,7 +121,8 @@ the six open decisions and their prices, the nine invariants, and the five prope
 | field | value |
 | --- | --- |
 | document | gate-1 proposal review — *per-wiki ontology registries, identities, constraints, annotations, migration and artifact* |
-| **status** | **PROPOSED — GATE 1 OPEN.** **Six** decisions are the user's (§10: `C-1`…`C-6`). **No implementation is authorised, and none exists**: there is no per-wiki registry record, no `wiki_id` term in any compiled name, no `wikiScope` migration, no `GET /wikis/:id/ontology` row and no test, on any branch. |
+| **status** | **APPROVED AT GATE 1 — IMPLEMENTATION PENDING AUTHORISATION.** All six decisions (§10: `C-1`…`C-6`) were **ruled as recommended on 2026-12-23**, and the contract of §3–§6 is the contract. **No code is authorised by this approval**: the unit needs its own go-ahead, and nothing exists yet — no per-wiki registry record, no `wiki_id` term in any compiled name, no `wikiScope` migration, no `GET /wikis/:id/ontology` row and no test, on any branch. |
+| ruling | **2026-12-23** — the six `C` items decided, all as recommended (the table at the top of this file, §10 and §10.3). **No clause, cell, invariant, census figure or decision id moved when the rulings were recorded**: the ruling decided the questions in favour of the contract it already carried. |
 | revision | **3** — revision 1 was `574a110`; revision 2 was `f535494`, which applied an independent review's **2 Blocker / 9 High / 10 Medium / 5 Low**; revision 3 applies the confirmation pass's **N-1 (High — blocks `C-1`) / N-2 (Medium) / N-3 (Low)**, tabulated at the top of this file |
 | branch | `spec/ontology-wiki-scoped`, off `main` @ `44e4857` |
 | **base for the census (primary)** | **the post-import base** — the figures the import unit owes on the export unit's tree (`spec/wiki-import`; `docs/specs/wiki-import-review.md` @ `b3b05f0` §0): `route_bijection()` **46** rows / **39** distinct paths / **7** two-verb paths; live `router()` **40** `.route(` calls; non-exempt AUTH rows **45**; AUTH executed **287**; AUTH caps **400** as the **seven** pinned terms `[97, 40, 31, 45, 92, 40, 55]`. **That tree is not merged**, so these are the import's *owed* figures, not a measured tree this branch carries; every literal is re-derived at red time (§7.3). Settings (44), export (45) and import (46) all land before this route (§6.1). |
@@ -99,7 +135,7 @@ the six open decisions and their prices, the nine invariants, and the five prope
 | contract cross-refs | `docs/specs/ontology-surface-spec.md` **§1.4** (the seven init constraints), **§1.6** (reserved means immutable), **§3.1** (rows 23–28 and the body), **§3.3** (transport-only auth), **§3.4** (idempotency and content hashing), **§3.5** (validation matrix), **§3.6** (no new §11 row), **§4.1–§4.6** (properties), **§5.1–§5.6** (constraints, **A1** and **B1**), **§6.1** (the three format constants and the readable range), **§6.3** (tombstone / hard remove / rename / **labelScope**, the migration-record kind set), **§6.4** (boot validation), **§6.5** (the status key), **§9.1 Q1–Q6**, **§12.1–§12.3** (M1/M2/A1 landed records), **§11** (UNVERIFIED discipline); `docs/specs/gnosis.md` **§4.2.1–§4.2.4** (the closed graph model), **§4.2.8** (manual override), **§4.9.2** (rules are wiki-scoped records), **§4.9.4** (the incomplete set is derived on read), **§4.9.6** (the wire appendix); `docs/specs/engine-wire-contract.md` **§14.7** (the ontology appendix, clauses 1–5), **§14.11** (clause 3 `appliesTo`, clause 7 the refusal nesting), **§14.11.1** (clauses 1/2, the item shape and `typeResolvable`), **§14.8 clause 1** and **§14.9's B2** marker (the foreign-wiki home rule — the claim pattern this proposal generalises to the ontology); `docs/specs/wiki-import-review.md` @ `b3b05f0` (**WI-4**, **WI-9**, **WI-12**, **§10.1**); `docs/specs/wiki-export-review.md` (**WX-3**, **WX-5**, **WX-6**, **WX-11(b)/(d)**, **INV-EX-9**, **D-EX-5**, **D-EX-6**, **D-EX-7**); `docs/specs/wiki-compilation-settings-review.md` (identity `(wikiId, settingKey)`, **WCS-4**, **INV-1**); `docs/specs/durable-store-spec.md` **§2.5** (open = recover-or-refuse). |
 | authority for the **dated 41-base** figures (and for the constants) | `src/server.rs::route_bijection` (41 tuples, counted on this branch), `src/bin/gnosis_server.rs`'s `fn router` (36 `.route(`), `src/wire/error.rs`'s `code_table()` (24), `tests/auth_transport_conformance.rs` (`TOTAL_ROWS`, `NON_EXEMPT_ROWS`, `ROUTER_ROUTE_CALLS`, `DISTINCT_PATHS`, `TWO_VERB_PATHS`), `tests/props_auth.rs` (`AUTH_EXECUTED_TOTAL` 267, `AUTH_CAP_TOTAL` 400, the seven `pinned_caps` at `:3807`), `src/ontology.rs` (`INIT_CONSTRAINTS` 7, `REGISTRY_SCHEMA_VERSION_CURRENT` 3, `RESERVED_ROUTE_COUNT` 22, `RESERVED_WIRE_CODE_COUNT` 22), `src/relate/store.rs` (`ANNOTATION_IDENTITY_COLUMNS` **10**, the registry load/write sites), `src/relate/mod.rs` (`init_schema`'s creation statement). |
 | census **in this branch** | **nothing moves** — this branch is docs-only. |
-| **census owed by the unit, if authorised** | at the post-import base: rows **46 ⇒ 47**; distinct paths **39 ⇒ 40**; live `router()` **40 ⇒ 41**; non-exempt AUTH **45 ⇒ 46**; AUTH executed **287 ⇒ 291**, caps held at **400**; **`registrySchemaVersion` 3 ⇒ 4** (the only pinned *value* that moves); `ANNOTATION_IDENTITY_COLUMNS` **10 ⇒ 11**; `INIT_CONSTRAINTS` **7** (8 only under `C-4(b)`); `RESERVED_ROUTE_COUNT` **22**, `RESERVED_WIRE_CODE_COUNT` **22**, §11 **24**, `StoreError` **24**, closed `kind` set **21**, `ENGINE_ENDPOINTS` **11**, `BATCH_METHODS` **8** — all **unmoved**. |
+| **census owed by the unit, if authorised** | at the post-import base: rows **46 ⇒ 47**; distinct paths **39 ⇒ 40**; live `router()` **40 ⇒ 41**; non-exempt AUTH **45 ⇒ 46**; AUTH executed **287 ⇒ 291**, caps held at **400**; **`registrySchemaVersion` 3 ⇒ 4** (the only pinned *value* that moves); `ANNOTATION_IDENTITY_COLUMNS` **10 ⇒ 11**; `INIT_CONSTRAINTS` **7** (**kept at 7 by `C-4`, decided 2026-12-23**); `RESERVED_ROUTE_COUNT` **22**, `RESERVED_WIRE_CODE_COUNT` **22**, §11 **24**, `StoreError` **24**, closed `kind` set **21**, `ENGINE_ENDPOINTS` **11**, `BATCH_METHODS` **8** — all **unmoved**. **The rulings moved none of these numbers** (the decision record at the top of this file). |
 
 **One-sentence summary (the proposed contract).** The ontology registry stops being
 *the store's* and becomes *each wiki's*: a per-wiki declaration record keyed by
@@ -1801,14 +1837,19 @@ missing from §7.2 has found a gap in **this** record.
 
 ---
 
-## 10. The six decisions the user must rule
+## 10. The six decisions — **DECIDED 2026-12-23, all as recommended**
 
-**Six.** Each: **recommendation first**, then the alternative and **what it costs**.
-Nothing below is in force. **No code is authorised by this document, and none may be until
-these are ruled.** The nine `D-OW-n` questions of revision 1 are **settled** (§10.2) —
-they are now the contract above, not questions.
+**Ruled.** The user decided all six on **2026-12-23**, each as recommended; the decision
+record at the top of this file is the one-line version and this section is the priced one.
+**The "recommended" column is the ruling**; the alternative column is **retained verbatim
+as the dated record of what was not taken** — it is no longer a live option, and a later
+unit that wants one of those alternatives needs a **new gate-1 review**, not a quotation of
+this table. **No code is authorised by the ruling**: the unit needs its own go-ahead (§12).
 
-| # | question | **recommended** | the alternative, and its cost |
+The nine `D-OW-n` questions of revision 1 are **settled** (§10.2) — they are the contract
+above, not questions.
+
+| # | question | **DECIDED 2026-12-23 — as recommended** | the alternative as priced, retained as the dated record |
 | --- | --- | --- | --- |
 | **C-1** | **May a per-wiki artifact carry the pre-fork *global* vocabulary?** Under copy-all, wiki A's registry holds flagged copies of declarations **wiki B authored**, and OW-14 ships them. This is F-5's class (the artifact leaves the installation), created by the only migration rule that loses nothing. | **Yes, with provenance and a filter**: every copied declaration carries `forked:true` + `forkedAt`, the artifact carries the flags and a derived block-level `definitions:"own"\|"inherited"`, and a consumer may filter to `"own"`. The store **records** the disclosure (`wikiScope.forked[]`), and `GET /wikis/:id/ontology` shows each declaration's flag. **Cost:** an extra field on every declaration, a redeclaration clears it, and a consumer that ignores the marker sees inherited vocabulary as the wiki's own. | **(a) Accept with a new, named F-5 exception** and no flags: cheapest, and the artifact can no longer distinguish "A declared this" from "A inherited this" — the disclosure is then **unbounded in time**, because nothing changes when B later hard-removes its copy. **(b) Fork-per-use** (A-OW-3): no disclosure at all, and a `should` rule's zero-instance target becomes unresolvable — a live rule's `resolvable` flips and the incomplete view silently reports less. **(c) `definitions` marker only** (no per-declaration flag): one bit for the whole block, so a wiki with one inherited type is marked "inherited" forever, including for the vocabulary it authored. |
 | **C-2** | **Does the instance read get a wiki term, and in which form?** After copy-all every type name is in every wiki, so `GET /ontology/instances?type=…` is ambiguous on **every** multi-wiki store, and revision 1's "require `documentId` when ambiguous" made "all `Person` instances in this wiki" a permanent `400`. | **One required argument**: `GET /ontology/instances?wikiId=…&type=…`, absent ⇒ 400 naming `wikiId`. **Census: nothing moves** (no new row). The accessor `list_ontology_instances(wiki, …)` is its implementation and is no longer lib-only. **Cost:** a breaking argument change for the shell (the same class as the declaration `wikiId` requirement), and the route family is split — reads take the wiki as an argument while the new registry read takes it as a path segment. | **(a) One route** `GET /wikis/:id/ontology/instances`: +1 row (47 ⇒ 48 if the registry route lands first), +1 path, +1 registration, +1 AUTH row, +4 executed; and the family becomes symmetric with the registry read. **(b) Keep `documentId` required when ambiguous** (revision 1): zero census, and the engine cannot answer the question the surface exists for — refused. **(c) Serve `type` unqualified across all wikis** (a union, with each item's `wikiId`): one route, and it re-introduces a cross-wiki read on a per-wiki surface — refused. |
@@ -1824,7 +1865,10 @@ contract is fixed, and each is priced so the cost of the alternative is visible.
 
 ### 10.1 What each answer changes, mechanically
 
-| decision | if taken as recommended | if the alternative is taken instead |
+**As ruled.** The middle column is what **is** in force from 2026-12-23; the right column
+is what a later gate-1 review would have to re-open.
+
+| decision | **as ruled 2026-12-23** | if the alternative were taken instead (**not in force**) |
 | --- | --- | --- |
 | **C-1** | OW-16 step 3 keeps `forked`, OW-14 keeps `definitions`; **no census movement** | (a) delete the flag and the marker — OW-16/OW-14 lose a field, no census movement; (b) **rewrite OW-16 step 3 and §5.2's three reasons**, re-open A-OW-3, and accept `resolvable` flips; (c) keep the block marker only |
 | **C-2** | OW-9 as written; **no census movement** | (a) **+1 route** (row 47 ⇒ 48, paths 40 ⇒ 41, router 41 ⇒ 42, AUTH 46 ⇒ 47, executed 291 ⇒ 295) and OW-9's argument becomes a path segment |
@@ -1850,6 +1894,37 @@ revision 2.
 | **D-OW-7** export/import in v1 | definitions **and** instances | OW-14, OW-15 | the pin is now **two tokens** (H-2); the validity read is **non-mutating** (H-9); the round trip is a **projection** (§5.7); the choice is re-put as **C-5** |
 | **D-OW-8** `should`-have resolution | the rule's own wiki | OW-10 | T-OW-24 rewritten because it was unreachable (M-5) |
 | **D-OW-9** settings namespace | stay separate | OW-17 | the **artifact asymmetry** is now stated: the ontology travels and the `schemaId` does not (M-9) |
+
+### 10.3 The rulings, recorded (2026-12-23)
+
+**The six are decided, all as recommended, and the record is exact:**
+
+- **Nothing moved.** No clause id (`OW-1`…`OW-17`), no invariant (`INV-OW-1`…`INV-OW-9`), no
+  cell (`T-OW-1`…`T-OW-54`), no census figure (§0, §6.1, §7.1, §7.3), no migration kind and
+  no record format changed when the rulings were written down. The ruling decided the
+  questions **in favour of the contract this file already carried**, which is why recording
+  it is a status change and not an amendment.
+- **`C-4` closes the eighth-constraint question in the negative**, so `INIT_CONSTRAINTS`
+  stays **7**, `reserved_set_matches_the_tree` and the `ontology-surface-spec.md` §1.4
+  table stay byte-identical, and no open-time DDL step is added. The per-wiki registry's
+  uniqueness rests on `MERGE` + `ontology_lock` + relate's single-writer lease, with a
+  duplicate reported per wiki (R-OW-4) — a stated residual, not a gap.
+- **`C-2` keeps the census still**: the instance read gains a **required** `wikiId`
+  argument and no route, so the `C-2` alternative's `+1 row / +4 executed` does **not**
+  apply. This is the only decision whose alternative would have moved a census figure, and
+  it was not taken.
+- **`C-5` widens the unit, not the contract**: the export/import amendments are inside this
+  unit's scope, in the order fixed by the decision record (registry + fork + routes → export
+  block + `instance` kind → import restore of both), and the export/import records' own
+  supersessions land with those steps (§5.7).
+- **Sequencing:** the import unit is being implemented now on `feat/wiki-import-unit`, so
+  this unit lands **after** it, at **row 47** on the **post-import base**; §7.1's table is
+  the projection to re-derive at red time, and the **41-base** figures remain the dated
+  record of revision 1.
+
+**What the ruling does not do:** it does not authorise code (§12), it does not land any
+`§5.7` supersession (those land with the export/import steps), and it does not change the
+`gnosis.md` amendment owed under `GNOSIS-OWNS-ITS-CONTRACT`.
 
 ---
 
@@ -1968,9 +2043,10 @@ are stated here so a later "the layer is thin" claim has a number to argue with.
 - **The wire appendix** (`engine-wire-contract.md` §14.7) gains **one clause** for the new
   route and the `wikis[]`/`distinct` keys, in the same unit as the route, per the F2
   additive-goldens rule. This branch does not edit it.
-- **`docs/decisions.md`'s `ONTOLOGY-WIKI-SCOPED` row** moves from **PROPOSED AT GATE 1**
-  to **ACTIVE** only at the unit's close-out — never at this gate, and never at the
-  reviewer loop's `EMPTY` (Appendix A keeps it PROPOSED).
+- **`docs/decisions.md`'s `ONTOLOGY-WIKI-SCOPED` row** is **APPROVED AT GATE 1 —
+  IMPLEMENTATION PENDING AUTHORISATION** (six `C` items decided, 2026-12-23) and moves to
+  **ACTIVE** only at the unit's close-out — never at the ruling, and never at the reviewer
+  loop's `EMPTY` (Appendix A records it as approved, not as landed).
 - **The five dated supersessions of §5.7** land in the export/import records in the same
   pass that lands the change, never as silent edits.
 
@@ -2009,58 +2085,76 @@ are stated here so a later "the layer is thin" claim has a number to argue with.
 
 ## 12. Gate state
 
-**`PROPOSED — GATE 1 OPEN.`** This record proposes a contract; it does not approve one.
+**`APPROVED AT GATE 1 — IMPLEMENTATION PENDING AUTHORISATION.`** The six decisions were
+ruled as recommended on **2026-12-23** (§10, §10.3), so §3–§6 **are the contract**. **No
+code is authorised by that approval**: the implementation needs its own go-ahead, and
+nothing exists yet — not the registry split, not the hash term, not the label term, not the
+route, not the migration, not the export/import delta. There is no per-wiki record, no
+`wikiScope` kind, no `GET /wikis/:id/ontology`, no test.
 
-- **No code is authorised.** Not the registry split, not the hash term, not the label
-  term, not the route, not the migration, not the export/import delta. Nothing exists:
-  no per-wiki record, no `wikiScope` kind, no `GET /wikis/:id/ontology`, no test.
-- **The six decisions are the user's** (§10). Until they are ruled, the in-force contract
-  is still `ontology-surface-spec.md` §9.1 **Q2** ("one global registry per engine store"),
-  and every consumer may rely on it.
+- **The contract is in force for consumers as a specification, not as a shipped surface.**
+  A consumer may now implement against it (the route, the required `wikiId` on the
+  instance read, the `wikis[]`/`distinct` keys, the two-token export pin), but the
+  engine does **not** serve any of it until a unit lands, and the in-force **behaviour**
+  is still `ontology-surface-spec.md` §9.1 **Q2** (one global registry per engine store)
+  with `engine-wire-contract.md` §14.7's five clauses as they stand.
+- **Sequencing (decided by the ruling).** The **import unit** is being implemented now on
+  `feat/wiki-import-unit`; this unit lands **after** it, so its route is **row 47** and the
+  census base is the **post-import tree** (46 / 39 / 40 / 45 / 287; caps 400 as the seven
+  terms). §7.1's table is that **projection**; the unit re-derives every literal at red
+  time against the tree it lands on, and the **41-base** figures stay as revision 1's dated
+  record (H-1).
+- **`C-5` fixes the order inside this unit**, and the export/import amendments are **in its
+  scope**:
+  1. **the registry split + the store-level record + the fork + the routes** — the per-wiki
+     read (`GET /wikis/:id/ontology`), the declaration `wikiId`, the instance-read `wikiId`,
+     the `forked` flag and its provenance write, the `wikiScope` migration, the eleventh
+     identity column, and the goldens that move with them;
+  2. **the export's ontology block + the `instance` item kind + the two-token pin** — plus
+     the export record's dated supersessions (`D-EX-5`, `D-EX-6`, `INV-EX-9`,
+     `WX-11(b)/(d)`, `WX-3`);
+  3. **the import's restore of both** — plus the import record's dated supersessions
+     (`WI-9`, §10.1).
 - **This is a contract change with a migration, not a parameter.** It moves a key, a hash
   preimage, a compiled name, an annotation label, an identity-column table, a record
   format, a route, an instance-read argument, two landed export decisions, one landed
-  import clause, and **four of their invariants/consumer obligations** (§5.7) — for data
-  that already exists. It therefore owes: a gate-1 reviewer loop (validity ∥ critique →
-  architecture → change-analysis) over **this file**; a canonical `gnosis.md` amendment
-  (§4.2's closed model is **not** touched, but §4.9's rules and a new per-wiki ontology
-  paragraph are — §4.9.2 already says rules are wiki-scoped, so the amendment is an
-  **ontology** paragraph beside it); and, **for the reopened export/import clauses**, the
-  five dated supersessions of §5.7, not silent edits.
-- **What the next action is.** The spec gate's reviewer loop against this file. If it
-  returns `EMPTY` **and** the user has ruled `C-1`…`C-6` **and** the user has authorised the
-  unit, the units run in this order: **(1) the registry split + the store-level record +
-  the read routes + the instance-read argument** (the routes and the bodies move together,
-  with their goldens); **(2) the identity/hash term + the wiki-scoped label and compiled
-  name + the `forked` flag + the `wikiScope` migration + the eleventh identity column**
-  (one unit, because the format bump and the physical migration cannot be split without a
-  store that serves format 4 with format-3 labels, and because B-2's table is what the
-  fork's own relabel is validated against); **(3) the `should`-have resolution + the status
-  key + `distinct`**; **(4) the per-wiki instance accessor + the export/import delta + the
-  two-token pin**. Each is delegable only after its own contract exists and its reviewer
-  loop returns empty (`AGENTS.md` §Process gates 2–3).
+  import clause, **four of their invariants/consumer obligations** (§5.7) and **one sentence
+  of the ontology contract itself** (`ontology-surface-spec.md` §3.4, narrowed by N-1) —
+  for data that already exists. It therefore owes: the spec gate's reviewer loop (validity
+  ∥ critique → architecture → change-analysis) over **this file**; a canonical `gnosis.md`
+  amendment (§4.2's closed model is **not** touched, but §4.9's rules and a new per-wiki
+  ontology paragraph are — §4.9.2 already says rules are wiki-scoped, so the amendment is
+  an **ontology** paragraph beside it); and, **for the reopened clauses**, the dated
+  supersessions of §5.7, never silent edits.
+- **What the next action is.** The user's go-ahead for the unit, then step 1 above. Each
+  step is delegable only after its own contract exists and its reviewer loop returns empty
+  (`AGENTS.md` §Process gates 2–3). **The gate-1 reviewer loop has returned `EMPTY`** —
+  that is what the approval records — but an `EMPTY` loop plus a ruling is still not an
+  authorisation of code.
 
 ---
 
-## Appendix A — `docs/decisions.md`: the `ONTOLOGY-WIKI-SCOPED` row (PROPOSED AT GATE 1 — NOT AUTHORISED)
+## Appendix A — `docs/decisions.md`: the `ONTOLOGY-WIKI-SCOPED` row (APPROVED AT GATE 1 — IMPLEMENTATION PENDING AUTHORISATION)
 
 The row that lands with this document. It **creates the decision-table record** for the
 ruling — `docs/decisions.md` did not carry one before (the ruling lived in the import
-pass's record and tracker section) — and marks it **PROPOSED AT GATE 1 — NOT
-AUTHORISED**. It does **not** make it ACTIVE, which is the unit's close-out.
+pass's record and tracker section) — and marks it **APPROVED AT GATE 1 — IMPLEMENTATION
+PENDING AUTHORISATION**, with the six `C` items recorded as decided. It does **not** make
+it ACTIVE, which is the unit's close-out.
 
 | Decision | Date | What it pins |
 | --- | --- | --- |
-| **`ONTOLOGY-WIKI-SCOPED` — PROPOSED AT GATE 1, NOT AUTHORISED** | 2026-12-23 (ruling); proposal at gate 1, revision 3 | **The ruling (verbatim, 2026-12-23, during the import review): *"Ontologies should be wiki-specific anyway."*** It **supersedes `ontology-surface-spec.md` §9.1 Q2** (*one global registry per engine store*) and, by consequence, §3.4's *"the ontology is global (Q2)"*, §3.1's store-wide body, and `engine-wire-contract.md` §14.7 clause 5; it **reopens** `wiki-export-review.md` **D-EX-5**/**D-EX-6**/**INV-EX-9**/**WX-11(b)/(d)**/**WX-3** and `wiki-import-review.md`'s **WI-9**/**§10.1**, all of which were decided **on the store-global assumption in terms** (§5.7 of the proposal). **The proposal is `docs/specs/ontology-wiki-scoped-review.md`** (**REVISION 3**: 17 clauses OW-1…OW-17, 9 invariants, 54 red-first cells, a 5-row property layer, and **six open decisions, C-1…C-6**; the nine `D-OW-n` questions of revision 1 are **settled** in its §10.2). **Status: PROPOSED — GATE 1 OPEN. No code is authorised and none exists**; the in-force reading is still Q2 until the user rules §10 and the spec gate's reviewer loop returns `EMPTY`. **This is a contract change with a migration** (registry key, content-hash preimage, compiled constraint name, annotation label, **the identity-column table 10 ⇒ 11**, record format 3 ⇒ 4, one appended route, a required argument on the instance read, two reopened export decisions, one reopened import clause and **four reopened invariants/obligations**), **not a parameter**. |
+| **`ONTOLOGY-WIKI-SCOPED` — APPROVED AT GATE 1, IMPLEMENTATION PENDING AUTHORISATION** | 2026-12-23 (ruling and gate-1 approval, six `C` items decided); proposal at gate 1, revision 3 | **The ruling (verbatim, 2026-12-23, during the import review): *"Ontologies should be wiki-specific anyway."*** It **supersedes `ontology-surface-spec.md` §9.1 Q2** (*one global registry per engine store*) and, by consequence, §3.4's *"the ontology is global (Q2)"*, §3.1's store-wide body, and `engine-wire-contract.md` §14.7 clause 5; it **reopens** `wiki-export-review.md` **D-EX-5**/**D-EX-6**/**INV-EX-9**/**WX-11(b)/(d)**/**WX-3** and `wiki-import-review.md`'s **WI-9**/**§10.1**, all of which were decided **on the store-global assumption in terms** (§5.7 of the proposal). **The proposal is `docs/specs/ontology-wiki-scoped-review.md`** (**REVISION 3**: 17 clauses OW-1…OW-17, 9 invariants, 54 red-first cells, a 5-row property layer, and **six decisions, C-1…C-6, all ruled as recommended on 2026-12-23**; the nine `D-OW-n` questions of revision 1 are **settled** in its §10.2). **Status: APPROVED AT GATE 1 — IMPLEMENTATION PENDING AUTHORISATION. The approval authorises no code** and none exists; the in-force **behaviour** is still Q2 until a unit lands, and the unit needs its own go-ahead (§12). **This is a contract change with a migration** (registry key, content-hash preimage, compiled constraint name, annotation label, **the identity-column table 10 ⇒ 11**, record format 3 ⇒ 4, one appended route, a required argument on the instance read, two reopened export decisions, one reopened import clause and **four reopened invariants/obligations**), **not a parameter**. |
 
 ## Appendix B — `docs/pending.md`: the `ONTOLOGY-WIKI-SCOPED` section
 
 The section that lands with this document, above the `WIKI-EXPORT` section, in the
-tracker's own voice: the ruling, the proposal's one-sentence contract, the **six** open
-decisions, **the plain statement that no code is authorised**, the census the unit would
-owe at the **post-import base** (rows `46 ⇒ 47`, paths `39 ⇒ 40`, registrations
-`40 ⇒ 41`, AUTH `45 ⇒ 46`, executed `287 ⇒ 291`, caps `400` as the seven pinned terms,
-**`registrySchemaVersion` `3 ⇒ 4`**, `ANNOTATION_IDENTITY_COLUMNS` `10 ⇒ 11`, everything
-else unmoved), the reopening of `D-EX-5`/`D-EX-6`/`INV-EX-9`/`WX-11`/`WI-9` with a dated
-supersession pointer, and the revisit trigger ("the user's rulings on `C-1`…`C-6`; then
-the spec gate's reviewer loop").
+tracker's own voice: the ruling, the one-sentence contract, the **six decisions ruled as
+recommended on 2026-12-23**, **the plain statement that no code is authorised** by the
+approval, the census the unit owes at the **post-import base** (rows `46 ⇒ 47`, paths
+`39 ⇒ 40`, registrations `40 ⇒ 41`, AUTH `45 ⇒ 46`, executed `287 ⇒ 291`, caps `400` as the
+seven pinned terms, **`registrySchemaVersion` `3 ⇒ 4`**, `ANNOTATION_IDENTITY_COLUMNS`
+`10 ⇒ 11`, everything else unmoved), the reopening of
+`D-EX-5`/`D-EX-6`/`INV-EX-9`/`WX-11`/`WI-9` with a dated supersession pointer, the
+**sequencing** (after the import unit, row 47), and the revisit trigger ("the user's
+go-ahead for the unit; then step 1 of §12").
