@@ -15,7 +15,13 @@
 //! every fixture below is declared through the landed routes or assembled from a body the
 //! export route itself produced.
 //!
-//! **Cells: 22.** Each name carries the clause id(s) it derives from; each body repeats them.
+//! **Cells: 23.** Each name carries the clause id(s) it derives from; each body repeats them.
+//!
+//! **Cross-unit widening (OW-S2c, from the delta review).** One cell now asserts **export**
+//! behaviour on a genuine stage-2 artifact — `counts.instances`, the `instance` item and
+//! `ontology.counts` — a deliberate widening of this import set into the producer's half, so
+//! the `dropped.instances` string is exercised against an artifact that really carries rows
+//! rather than a hand-built one.
 //!
 //! **Hermetic.** In-memory boot store only (`GNOSIS_SERVER_STORE_PATH` removed from the child's
 //! explicit environment), loopback only, no ambient provider, every spawned child reaped by

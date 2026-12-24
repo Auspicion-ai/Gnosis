@@ -23,7 +23,7 @@ is the next unit and is **not** in force here.
 | **`D-EX-5`** | store-level summary: `version` + `registry_schema_version` + four counts only | **REOPENED → RESOLVED (superseded by OW-14):** the `ontology` block is **this wiki's** registry — `version`, `registry_schema_version`, `wiki_id`, `wiki_term`, `definitions`, `valid`, `errors`, the four declaration arrays and the four **custom** counts. **`versions` is carried** (bounded at 256), because OW-15 restores *the artifact's* log; omitting it would lose the op/`at`/content-hash history and make a post-import re-export differ in a field the contract says is restored. |
 | **`D-EX-6`** | instances **out** of v1 | **REOPENED → RESOLVED (superseded by OW-14/OW-15):** the `instance` item kind is **in**. Each item is `{kind:"instance", entity, type, identity:{documentId,nodeId}\|{edgeKey}, properties, wikiId}` — the landed `GET /ontology/instances` item shape plus the row's `entity` and its wiki. It is ordered by `(entity, type, documentId, nodeId\|edgeKey)` after the document and fact families, in the **same** ordinal space. `counts` gains **`instances`**. |
 | **`INV-EX-9`** | the block is **store-scoped metadata**, not a claim about this wiki's rows | **RESTATED:** the block is **this wiki's registry**, and its `version`/`counts` **are** a claim about this wiki's declarations (OW-14/INV-OW-9). It is still **not** a claim about the *enforced* schema (a constraint may be inert, §5.7) and is still served by the **non-revalidating** read. |
-| **`WX-3`** | the pin is **one** committed token | **EXTENDED:** the pin is the **pair `(watermark, ontology_version)`**. `watermark` keeps its exact type and meaning; `ontology_version` is the wiki's registry version, a **number**, and the two are **equal inside one page** (the block's `version`). Two pages may be concatenated only if **both** match the first page's; **either** moving means **discard and restart**. |
+| **`WX-3`** | the pin is **one** committed token | **EXTENDED:** the pin is the **pair `(watermark, ontology_version)`**. `watermark` keeps its exact type and meaning; `ontology_version` is the wiki's registry version, a **number**, and the two are **equal inside one page** (the block's `version`). Two pages may be concatenated only if **both** match the first page's; **either** moving means **discard and restart**. **One named exception (OW-S2c/AR2-07):** the provenance write clears `forked`/`forked_at` (and may flip `definitions` `"inherited"`→`"own"`) with no version bump — the one block-visible write outside the token; see §6. |
 | **`WX-11(b)`** | a page whose `watermark` differs means discard and restart | **EXTENDED to the pair** — the obligation is the check on **both** tokens. **The engine does not restart on `ontology_version` alone:** an annotation write moves no committed head, so the server cannot rewind a cursor on the version; the check is the **consumer's** (OW-14's chosen reading). |
 | **`WX-11(d)`** | `counts` describes the wiki, and the ontology block is **outside** that claim | **CHANGED:** the block **joins** the claim (it is the wiki's), and `counts` gains `instances`. |
 | **kind census** | 2 (`document`, `fact`) | **3** (`document`, `fact`, `instance`). `route_bijection()` stays **47** rows and the export stays **row 45** — **no route moves**. |
@@ -865,6 +865,14 @@ byte-identity scope now includes the wiki block and `ontology_version`.
 `INV-EX-6`'s "the `ontology` summary is store-scoped" is superseded: the block is
 the wiki's, and only a sibling's *authored* vocabulary is excluded (C-1's flagged
 copies may travel).
+
+**One named exception to the content token's scope (OW-S2c/AR2-07).** The
+**provenance write** — a declare that clears `forked`/`forked_at` on an inherited
+declaration (§8.1 C-1/N-1; `engine-wire-contract.md` §14.16 clause 8) — can flip
+the block's `definitions` from `"inherited"` to `"own"` with **no** version bump,
+hash change or log entry. It is the **one** block-visible write **outside** the
+content token: no served route produces the pre-fork state it applies to (errata
+E6), and a consumer must not treat a `definitions` flip as a version change.
 
 ---
 
