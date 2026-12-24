@@ -80,6 +80,52 @@ fork rule and its three reasons, the route, the instance-read argument, the two-
 the six decisions (then open) and their prices, the nine invariants, and the five property
 rows.
 
+## ERRATA E6 — the blind set's six readings (2026-12-24)
+
+**What this is.** The independent blind set (`tests/blind_ontology_wiki_scope_greens.rs`,
+17 cells) was authored from the contract alone and passed **17/17**. Six of its readings
+are pinned here so a later reader does not mistake a deliberate contract reading for a
+test gap. **No clause id, cell id, invariant or census figure moves**; each item carries
+an **(E6)** marker.
+
+1. **(E6) `layout` is not a wire key.** The fresh record's `layout:'per-wiki'` is a
+   store-level field, not a served member; the blind set asserts it through
+   `registrySchemaVersion: 4` and `wikis[]` (and the store-level read), never as a body
+   key (OW-2/OW-7).
+2. **(E6) A changed-redeclare `409` is driven on a property, not a type.** A type's
+   content-hash preimage is its natural key alone (`wiki \x1f entity \x1f name`), so a
+   re-typed type *name* is a new name, not a conflict; the changed-definition `409` is
+   reachable only on a property/constraint definition (OW-3/OW-4/OW-5).
+3. **(E6) The storage labels tested are `Doc` and `N`.** The blind set probes two of
+   §1.3's physical labels as declaration names; the full reserved set (kinds, the seven
+   constraint names, the labels, the indexes) is refused in every wiki (OW-1/OW-5).
+4. **(E6) `wikis[].term` vs the wiki body's `wikiTerm`.** The store-level `wikis[]` entry
+   spells the normalised term `term`; the per-wiki body spells the same value `wikiTerm`.
+   They are two spellings of one derived value, asserted separately (OW-5/OW-7).
+5. **(E6) The no-op envelope.** The pure no-op is `applied:false`, carries no token and no
+   `resultVersion`, and is version-free; the blind set does not pin the exact key set (the
+   landed `encode_ontology_noop` is the read shape) (OW-8).
+6. **(E6) No store-level read shape for an unknown wiki.** An unknown wiki is a `404` on
+   the per-wiki route and on the declaration routes; `GET /ontology` is the store-level
+   read and has no "unknown wiki" shape. The blind set asserts the 404 on the per-wiki
+   route and the declaration, not a store-level refusal (OW-7/OW-8).
+
+**Disclosure (process note).** A `grep` of the authoring environment surfaced **three
+lines** of `engine-wire-contract.md` §14.16 (the appendix written from the
+implementation); **no cell rests on those lines**, and every assertion is traceable to
+the contract above. The disclosure is recorded so the blind set's independence is
+auditable, not merely claimed.
+
+**What the blind set could not reach, and why.** Every fork cell (T-OW-29, T-OW-30,
+T-OW-40, T-OW-42, T-OW-47, T-OW-51, T-OW-52, T-OW-54) and the N-1 provenance write are
+unreachable from the wire: a pre-fork store is produced only by opening a store-level
+record at format ≤ 3 with no `layout` and no per-wiki record, and no served route writes
+the format/layout; a store-file writer is forbidden by the blind brief. The
+**invalid-wiki state** (per-wiki `valid:false` + `503`), the **wiki-term collision** (two
+wikis normalising to one term) and the **durable-reopen arm** are likewise not reached
+from the wire. They are covered by the implementation cells (`tests/ontology_wiki_scope.rs`)
+and named in §14.16's residuals; the blind set does not fake them.
+
 ## DECISION RECORD — the six `C` items, ruled 2026-12-23
 
 **The user ruled all six as recommended on 2026-12-23.** The contract above is unchanged

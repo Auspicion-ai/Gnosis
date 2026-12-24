@@ -132,7 +132,7 @@ The other close-out items are **done, not owed**: the trackers (`docs/next-steps
 `docs/decisions.md`'s dated LANDED line, this section and `docs/HANDOFF.md`'s consumer notice),
 the `P-1` correction, and the §14.15 appendix.
 
-## `ONTOLOGY-WIKI-SCOPED` — **DECIDED IN PRINCIPLE — ITS OWN GATE-1 PROPOSAL IS REQUIRED; NOTHING IS IMPLEMENTED** (2026-12-23)
+## `ONTOLOGY-WIKI-SCOPED` — **SUPERSEDED 2026-12-24 — see the STAGE 1 LANDED section below** (dated record of the in-principle ruling, 2026-12-23)
 
 > **The ruling.** *"Ontologies should be wiki-specific anyway."* **One engine store may
 > hold many wikis, and each wiki owns its own ontology** — declarations, tombstones, version
@@ -187,7 +187,9 @@ marker, "declared here" ∪ explicitly inherited) · `C-2` a required `wikiId` o
 read, no census movement · `C-3` the fixed `FORK_WALL_CLOCK_CEILING`, not configurable,
 bench as acceptance, `tookMs` recorded · `C-4` `INIT_CONSTRAINTS` stays 7 · `C-5`
 definitions *and* instances in v1 · `C-6` `counts` as per-wiki copies with `distinct`
-beside it. **NO CODE IS AUTHORISED BY THAT APPROVAL**: the unit needs its own go-ahead, and
+beside it. ***(SUPERSEDED IN FACT 2026-12-24 — see the `LANDED — stage 1` block at the
+foot of this section: the unit's go-ahead was given and stage 1 landed. The sentences
+from here to that block are the dated gate-1 record, kept verbatim.)*** **NO CODE IS AUTHORISED BY THAT APPROVAL**: the unit needs its own go-ahead, and
 none exists — there is no per-wiki registry record, no `wikiScope` migration kind, no
 `GET /wikis/:id/ontology`, no test, and no `src/` byte on any branch. **The in-force
 behaviour is unchanged** — `ontology-surface-spec.md` §9.1 **Q2** (one global registry per
@@ -370,7 +372,15 @@ identity-column move and the per-wiki `should` resolution are implemented.
 `tests/ontology_wiki_scope.rs` is **30 passed / 0 failed / 0 ignored** (the three
 formerly-ignored cells are real forged-pre-fork cells, and nine cells were added
 for the state table, C-1/C-3/C-4, per-wiki validity, duplicates, tombstone and
-hard remove);
+hard remove); the independent blind set `tests/blind_ontology_wiki_scope_greens.rs`
+is **17/17**. The FAIL → rework history is in one sentence: the first review found
+4 CRITICAL / 4 HIGH, S1b cleared them (the fork never refuses above the bench
+ceiling, the legacy/global scope is gone, the zero-wiki fork refuses with a named
+reason, the instance write has no sibling fallback, validity/tombstone/hard
+remove/duplicate detection are per-wiki), and S1c fixed the delta review's
+CRITICAL (the zero-count fork stamp left the legacy declaration fields and
+self-bricked the next open) and MEDIUM (the hidden shims no longer create a wiki
+from a read).
 `engine-wire-contract.md` **§14.16** is the consumer appendix. Census in force:
 rows **47**, distinct paths **40**, live `router()` **41**, non-exempt AUTH **46**,
 executed **291**, caps `[101, 40, 31, 37, 96, 40, 55]` summing **400**, the
@@ -379,7 +389,13 @@ readable range **1..=4**, the migration kind set **4**, `ANNOTATION_IDENTITY_COL
 **11**, `INIT_CONSTRAINTS` **7**. **Stage 2** (the export's ontology block + the
 `instance` item kind + the two-token pin) and **stage 3** (the import's restore of
 both) remain **pending**; §14.14/§14.15 carry the dated "reopened, stage 2/3"
-notes.
+notes. **Named conditions owed to the close-out (not dropped):** **T-OW-28**
+(the rename's wiki-scoped label move is new code with no dedicated cell);
+**T-OW-29** (fork atomicity beyond the file-level kill); **T-OW-52** (the
+file-level SIGKILL cell); and **the hidden single-wiki shim signature
+migration** (the 332 landed call sites still use the `#[doc(hidden)]` shims; the
+wire boundary is the `_in`/`_scoped` five). These are recorded in §14.16
+residual (d)/(f), not silently closed.
 
 ## BATCHED WRITES — C1–C6 LANDED AND MERGED (2026-12-19)
 
