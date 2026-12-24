@@ -23,7 +23,11 @@
 //! **Hermetic.** In-memory boot store only (`GNOSIS_SERVER_STORE_PATH` removed from the child's
 //! environment), loopback only, no ambient provider, every spawned child reaped by `Drop`.
 //!
-//! **Cells: 14.** Each name carries the clause id(s) it derives from; each body repeats them.
+//! **Cells: 19** — the stage-3 fourteen plus the five the unit review's fix pass
+//! (`OW-S3b`, 2026-12-24) added: the duplicate instance identity (H-1), the block from
+//! another wiki (H-2), the recomputed `valid`/`errors` (M-1/M-2), the validated
+//! declaration log and its kept hash (M-3), and the refusal inside the transaction
+//! (M-5). Each name carries the clause id(s) it derives from; each body repeats them.
 //!
 //! ## Readings this set had to choose (each is marked on its cell; the report names the other)
 //!
@@ -36,10 +40,12 @@
 //! * **`dropped.annotations` / `dropped.instances` after a successful restore (cell 3).** The
 //!   contract pins the *retirement* ("replace the `"skipped-not-restored"` string with a real
 //!   restoration", OW-S2b / §14.15 clause 9) but **not the replacement literal**. This set
-//!   asserts (i) the old literal is gone, (ii) a numeric form is the **count of rows that could
-//!   not be restored** and is therefore **0**, and (iii) an absent/`null` form is accepted. A
-//!   string that is merely a synonym for "restored" cannot be told from a string that is merely
-//!   *different*; the cell says so and the report records the gap.
+//!   asserts (i) the old literal is gone and (ii) the member is the **count of rows that could
+//!   not be restored**, a **numeric `0`** — required, with absent, `null` and any string a
+//!   failure (**OW-S3b/M-4**: the field is always carried, so tolerating its absence would let a
+//!   regression hide in a missing member). A string that is merely a synonym for "restored"
+//!   cannot be told from a string that is merely *different*; the cell says so and the report
+//!   records the gap.
 //! * **`skipped.kinds` no longer lists `instance`** — with a genuine stage-2 artifact the whole
 //!   `skipped` object is `{items: 0, kinds: []}` (cell 3).
 //! * **The round trip's projection includes the ontology block and the instance rows** (§5.7's
@@ -1017,25 +1023,17 @@ fn assert_dropped_retired(p: &Value) {
         Some(&json!(0)),
         "WI-10: this artifact binds nothing, so no attestation binding was dropped: {p}"
     );
+    // **OW-S3b/M-4** — the contract's shape is now *asserted*, not tolerated: this
+    // build always carries both members as numbers, so absent, `null` and any string
+    // (the retired stage-2 literals included) are failures.
     for member in ["annotations", "instances"] {
-        match dropped.get(member) {
-            None | Some(Value::Null) => {}
-            Some(Value::Number(n)) => assert_eq!(
-                n.as_u64(),
-                Some(0),
-                "OW-S2b/§14.15 clause 9: `dropped.{member}` is the count of rows the import \
-                 could not restore — a clean restore is 0; payload: {p}"
-            ),
-            Some(Value::String(s)) => assert_ne!(
-                s, "skipped-not-restored",
-                "OW-S2b/§14.15 clause 9: the stage-2 literal `dropped.{member} = \
-                 \"skipped-not-restored\"` is retired by stage 3; payload: {p}"
-            ),
-            Some(other) => panic!(
-                "OW-S2b: `dropped.{member}` is a count, the old string, or absent — never \
-                 {other}; payload: {p}"
-            ),
-        }
+        assert_eq!(
+            dropped.get(member),
+            Some(&json!(0)),
+            "OW-15/§14.15 clause 9 (OW-S3b/M-4): `dropped.{member}` is the count of rows the \
+             import could not restore — this build always carries a numeric 0 on a clean \
+             restore, never absent, null or a string; payload: {p}"
+        );
     }
 }
 
@@ -1595,8 +1593,9 @@ async fn ow15_instance_rows_are_restored_in_the_pinned_order_and_the_instance_co
 /// A genuine stage-2 artifact carries its annotations as `instance` items. After the stage-3
 /// restore, the import did not drop them: `dropped.annotations`/`dropped.instances` are no longer
 /// the retired `"skipped-not-restored"` literal (the reading this set asserts is a **count of
-/// rows that could not be restored — 0**; absent/`null` is accepted; see the header), and
-/// `skipped.kinds` no longer names `instance` (with this artifact nothing is skipped at all).
+/// rows that could not be restored — a numeric `0`**, required: absent, `null` and any string
+/// are failures — OW-S3b/M-4; see the header), and `skipped.kinds` no longer names `instance`
+/// (with this artifact nothing is skipped at all).
 #[tokio::test]
 async fn ow14_ow15_the_dropped_retirement_and_the_skipped_kinds() {
     let source = full_source().await;
@@ -2265,5 +2264,461 @@ async fn wi4_a_refused_import_writes_nothing_and_the_retry_is_a_clean_attempt() 
         plain_json(&target.instances(&source.wiki, "Person").await, 200)["total"],
         json!(2),
         "OW-15: and its two annotations"
+    );
+}
+
+// =============================================================================================
+// OW-S3b — the stage-3 review's conditions (2026-12-24)
+//
+// These five cells are the review's additions, not the TestWriter's original set; each names
+// the condition it clears. Every reading they assert is now in force in
+// `wiki-import-review.md` REVISION 5 and `engine-wire-contract.md` §14.15 clause 9/10.
+// =============================================================================================
+
+/// **OW-S3b / H-1 / WI-12.** Two `instance` items carrying one `(entity, type, identity)` are
+/// a malformed artifact: `400 validation_error` naming **all three**, nothing written. The
+/// document and fact families have had this refusal from the start (`document_id`;
+/// `(wiki_id, fact_key)`); the annotation family did not, and the restore's `MERGE` quietly
+/// restored **one** row where the artifact carried two — with `dropped.instances` reporting
+/// `0`, i.e. claiming a clean restore of rows it had collapsed.
+///
+/// Both spellings are refused, and by the **identity** rule rather than by the counts rule:
+/// (a) `counts.instances` bumped to the **item** count (so a count check cannot be what
+/// refuses), (b) `counts.instances` left at the **distinct** count. Before the fix, (a)
+/// collapsed the two rows and (b) refused with the truncated-artifact message instead.
+#[tokio::test]
+async fn ow_s3b_a_duplicate_instance_identity_inside_the_artifact_is_refused() {
+    let source = full_source().await;
+    let duplicate = source
+        .page
+        .get("items")
+        .and_then(Value::as_array)
+        .expect("items")
+        .iter()
+        .find(|item| kind_of(item) == "instance")
+        .cloned()
+        .expect("the artifact carries an instance item");
+    let identity = duplicate["identity"].clone();
+    let document_id = identity["documentId"]
+        .as_str()
+        .expect("a node identity's documentId")
+        .to_string();
+    let node_id = identity["nodeId"]
+        .as_str()
+        .expect("a node identity")
+        .to_string();
+    assert_eq!(
+        (document_id.as_str(), node_id.as_str()),
+        (source.docs[0].as_str(), "n1"),
+        "the fixture's first instance item annotates the first document's `n1`: {identity}"
+    );
+
+    // A *different* property value on the second copy, so a silent collapse would be visible
+    // as a value chosen by item order rather than by the artifact.
+    let mut second = duplicate.clone();
+    second["properties"] = json!({ "email": "second@example" });
+
+    // (a) item-consistent counts: three items, two identities.
+    let mut item_consistent = source.page.clone();
+    item_consistent["items"]
+        .as_array_mut()
+        .expect("items")
+        .push(second.clone());
+    item_consistent["counts"]["instances"] = json!(3);
+    let target = Server::spawn().await;
+    let (head_before, _) = target.changes().await;
+    let (code, message) = nested_error(&target.import(&source.wiki, &item_consistent).await, 400);
+    assert_eq!(
+        code, "validation_error",
+        "H-1: a repeated instance identity is a malformed artifact, never the store's 409"
+    );
+    for named in ["node", "Person", document_id.as_str(), node_id.as_str()] {
+        assert!(
+            message.contains(named),
+            "H-1/WI-12: the refusal names the entity, the type and the identity ({named:?}); \
+             message: {message:?}"
+        );
+    }
+    assert_nothing_written(&target, &source.wiki, &source.docs, head_before).await;
+
+    // (b) distinct-identity counts: the same refusal, not the truncated-artifact message.
+    let mut distinct_consistent = source.page.clone();
+    distinct_consistent["items"]
+        .as_array_mut()
+        .expect("items")
+        .push(second);
+    assert_eq!(
+        distinct_consistent["counts"]["instances"],
+        json!(2),
+        "the fixture's `counts.instances` is the distinct identity count"
+    );
+    let target = Server::spawn().await;
+    let (head_before, _) = target.changes().await;
+    let (code, message) = nested_error(
+        &target.import(&source.wiki, &distinct_consistent).await,
+        400,
+    );
+    assert_eq!(code, "validation_error");
+    assert!(
+        message.contains(&node_id) && !message.contains("counts.instances` declares"),
+        "H-1: the identity rule fires, not the counts rule; message: {message:?}"
+    );
+    assert_nothing_written(&target, &source.wiki, &source.docs, head_before).await;
+}
+
+/// **OW-S3b / H-2 / OW-14.** The block is **this wiki's** registry, and the two identity
+/// members are **recomputed and required to agree**: `wiki_id` must equal the path's wiki and
+/// `wiki_term` the term derived from it. A block lifted from another wiki is `400
+/// validation_error` naming **both**, nothing written.
+///
+/// Before the fix the block was taken as provenance and silently re-based onto the path wiki —
+/// which then broke the projection, because §10.1 now **includes** `wiki_id`/`wiki_term`.
+#[tokio::test]
+async fn ow_s3b_a_block_from_another_wiki_is_refused_not_re_based() {
+    let source = full_source().await;
+    let target_wiki = "wiki-777";
+    // The head, the record, the documents, the instance rows **and the block** are rebranded to
+    // the target (the artifact is rebranded whole — H-2 makes the block part of the artifact);
+    // each case below then puts one identity member back to the source's, which is exactly a
+    // block lifted from another wiki.
+    let art = rebrand(&source.page, target_wiki, "a block from elsewhere");
+    let carried_docs: Vec<String> = items_of(&art)
+        .iter()
+        .filter(|item| kind_of(item) == "document")
+        .map(|item| {
+            item["document"]["document_id"]
+                .as_str()
+                .expect("a document id")
+                .to_string()
+        })
+        .collect();
+
+    // (a) `wiki_id` disagrees with the path.
+    let mut wrong_id = art.clone();
+    wrong_id["ontology"]["wiki_id"] = json!(source.wiki);
+    let source_term = normalise_term(&source.wiki);
+    assert_ne!(
+        wrong_id["ontology"]["wiki_id"],
+        json!(target_wiki),
+        "the fixture's block names a different wiki"
+    );
+    let target = Server::spawn().await;
+    let (head_before, _) = target.changes().await;
+    let (code, message) = nested_error(&target.import(target_wiki, &wrong_id).await, 400);
+    assert_eq!(
+        code, "validation_error",
+        "H-2: a block from another wiki is a validation refusal, not a re-base"
+    );
+    for named in [source.wiki.as_str(), target_wiki] {
+        assert!(
+            message.contains(named),
+            "H-2: the refusal names both wikis ({named:?}); message: {message:?}"
+        );
+    }
+    assert_nothing_written(&target, target_wiki, &carried_docs, head_before).await;
+
+    // (b) `wiki_id` agrees and `wiki_term` does not: the term is a derived value, so the
+    // comparison is against the derivation, and a foreign term is the same refusal.
+    let mut wrong_term = art.clone();
+    wrong_term["ontology"]["wiki_id"] = json!(target_wiki);
+    wrong_term["ontology"]["wiki_term"] = json!(source_term);
+    assert_ne!(
+        source_term,
+        normalise_term(target_wiki),
+        "the fixture's two id spellings normalise to different terms"
+    );
+    let target = Server::spawn().await;
+    let (head_before, _) = target.changes().await;
+    let (code, message) = nested_error(&target.import(target_wiki, &wrong_term).await, 400);
+    assert_eq!(code, "validation_error", "H-2: the same refusal");
+    for named in [source_term.as_str(), normalise_term(target_wiki).as_str()] {
+        assert!(
+            message.contains(named),
+            "H-2: the refusal names both terms ({named:?}); message: {message:?}"
+        );
+    }
+    assert_nothing_written(&target, target_wiki, &carried_docs, head_before).await;
+
+    // (c) control: the same rebranded artifact with the block agreeing imports cleanly, and
+    // its block is the target wiki's — the projection includes both members.
+    let mut agreeing = art;
+    agreeing["ontology"]["wiki_id"] = json!(target_wiki);
+    agreeing["ontology"]["wiki_term"] = json!(normalise_term(target_wiki));
+    let target = Server::spawn().await;
+    let p = import_ok(&target.import(target_wiki, &agreeing).await);
+    assert_dropped_retired(&p);
+    let read = plain_json(&target.wiki_ontology(target_wiki).await, 200);
+    assert_eq!(
+        read["wikiId"],
+        json!(target_wiki),
+        "H-2: the restored read names the path's wiki: {read}"
+    );
+    assert_eq!(
+        read["wikiTerm"],
+        json!(normalise_term(target_wiki)),
+        "H-2: and the recomputed term: {read}"
+    );
+}
+
+/// **OW-S3b / M-1 / M-2.** The block's **`valid`/`errors` are not trusted**: the restore
+/// recomputes validity from the restored rows (OW-15's "the canonical declaration set
+/// reproduces" is a claim about the rows, not about the source's verdict). A hand-assembled
+/// block claiming `valid:false` with an error string over a self-consistent instance set is
+/// therefore accepted, and **both** the response's `valid` (M-1: the post-state verdict, read
+/// from the same per-wiki finding set the read serves) and the restored wiki's read answer
+/// `true` / `[]`.
+///
+/// The source finding is **dropped by rule**: an artifact's `valid:false` names a state the
+/// artifact's own rows cannot reproduce, and a restore that copied it would assert a finding
+/// about rows this store does not hold. If a consumer needs the source's finding preserved,
+/// that is a **contract ruling** (a new response member), not an implementation choice.
+#[tokio::test]
+async fn ow_s3b_the_blocks_valid_and_errors_are_recomputed_not_trusted() {
+    let source = full_source().await;
+    let mut art = source.page.clone();
+    art["ontology"]["valid"] = json!(false);
+    art["ontology"]["errors"] =
+        json!(["annotation in \"Ont_node_wiki_1_Person\" at node doc-1/n1 is orphaned: the node no longer exists"]);
+
+    let target = Server::spawn().await;
+    let p = import_ok(&target.import(&source.wiki, &art).await);
+    assert_eq!(
+        p["valid"],
+        json!(true),
+        "M-1: the response's `valid` is the post-state verdict the sweep wrote, not a \
+         constant and not the artifact's claim: {p}"
+    );
+    assert_eq!(
+        p["applied"],
+        json!(true),
+        "M-1: the graph landed, so the import is applied: {p}"
+    );
+    assert!(
+        p["failed"].is_null(),
+        "M-1: no post-commit effect failed, so `failed` is absent: {p}"
+    );
+
+    let read = plain_json(&target.wiki_ontology(&source.wiki).await, 200);
+    assert_eq!(
+        read["valid"],
+        json!(true),
+        "M-2: the restored, self-consistent wiki reads valid — the artifact's `valid:false` is \
+         not copied: {read}"
+    );
+    assert_eq!(
+        read["errors"],
+        json!([]),
+        "M-2: and its `errors` are the swept findings, not the artifact's: {read}"
+    );
+}
+
+/// **OW-S3b / M-3.** The declaration log is **validated**, and an entry that names nothing
+/// restorable **keeps the artifact's content hash**.
+///
+/// (a) Two entries that name nothing restorable restore verbatim, each with its **own**
+/// hash — a `tombstone` for a type the block no longer carries, and an `add` for a property
+/// of a declared type that the block does not declare. The second entry is the
+/// discriminating one: before the fix the hash fallback (`property_hash(…).or_else(||
+/// type_hash(…))`) gave it the **declaring type's** hash, a content identity fabricated for
+/// a declaration the log names and the block does not. (b) An `op` outside §6.1's closed
+/// `add`/`tombstone` pair is `400` naming the entry. (c) An entry at a `version` above the
+/// block's own `version` is the same refusal — the log cannot post-date the wiki's content
+/// token.
+#[tokio::test]
+async fn ow_s3b_the_version_log_is_validated_and_an_unrestorable_entry_keeps_its_hash() {
+    let source = full_source().await;
+    let kept_hash = "0123456789abcdef";
+    let property_hash = "fedcba9876543210";
+
+    // (a) entries that name nothing restorable keep the artifact's hashes.
+    let mut art = source.page.clone();
+    art["ontology"]["versions"]
+        .as_array_mut()
+        .expect("versions")
+        .push(json!({
+            "version": 5,
+            "op": "tombstone",
+            "entity": "node",
+            "name": "Retired",
+            "type": "Retired",
+            "at": "2026-01-01T00:00:00Z",
+            "content_hash": kept_hash,
+            "wiki_id": source.wiki,
+        }));
+    art["ontology"]["versions"]
+        .as_array_mut()
+        .expect("versions")
+        .push(json!({
+            "version": 5,
+            "op": "add",
+            "entity": "node",
+            "name": "nickname",
+            "type": "Person",
+            "at": "2026-01-01T00:00:00Z",
+            "content_hash": property_hash,
+            "wiki_id": source.wiki,
+        }));
+    let target = Server::spawn().await;
+    import_ok(&target.import(&source.wiki, &art).await);
+    let read = plain_json(&target.wiki_ontology(&source.wiki).await, 200);
+    let entry = read["versions"]
+        .as_array()
+        .expect("the restored log")
+        .iter()
+        .find(|entry| entry["name"] == json!("Retired"))
+        .unwrap_or_else(|| panic!("the artifact's tombstone entry is restored: {read}"))
+        .clone();
+    assert_eq!(
+        entry["contentHash"],
+        json!(kept_hash),
+        "M-3: an entry that names nothing restorable keeps the artifact's hash — it is \
+         provenance, and no other declaration's hash may be borrowed: {entry}"
+    );
+    assert_eq!(
+        entry["op"],
+        json!("tombstone"),
+        "M-3: the entry's op travels: {entry}"
+    );
+    assert_eq!(entry["version"], json!(5), "M-3: and its version: {entry}");
+
+    let undeclared_property = read["versions"]
+        .as_array()
+        .expect("the restored log")
+        .iter()
+        .find(|entry| entry["name"] == json!("nickname"))
+        .unwrap_or_else(|| panic!("the artifact's property entry is restored: {read}"))
+        .clone();
+    assert_eq!(
+        undeclared_property["contentHash"],
+        json!(property_hash),
+        "M-3: an `add` entry for a property the block does not declare keeps the artifact's \
+         hash too — the removed fallback gave it its declaring type's, a fabricated identity: \
+         {undeclared_property}"
+    );
+    let type_hashes: Vec<&Value> = read["nodeTypes"]
+        .as_array()
+        .expect("the restored declarations")
+        .iter()
+        .map(|declaration| &declaration["contentHash"])
+        .collect();
+    assert!(
+        !type_hashes.contains(&&undeclared_property["contentHash"]),
+        "M-3: the kept hash is not any declaration's, so nothing was borrowed: \
+         {undeclared_property} vs {type_hashes:?}"
+    );
+
+    // (b) an op outside the closed set.
+    let mut bad_op = source.page.clone();
+    bad_op["ontology"]["versions"][0]["op"] = json!("remove");
+    let target = Server::spawn().await;
+    let (head_before, _) = target.changes().await;
+    let (code, message) = nested_error(&target.import(&source.wiki, &bad_op).await, 400);
+    assert_eq!(
+        code, "validation_error",
+        "M-3: the log's `op` vocabulary is closed"
+    );
+    assert!(
+        message.contains("remove") && message.contains("tombstone"),
+        "M-3: the refusal names the entry's op and the closed set; message: {message:?}"
+    );
+    assert_nothing_written(&target, &source.wiki, &source.docs, head_before).await;
+
+    // (c) an entry above the block's own version.
+    let mut bad_version = source.page.clone();
+    let above = art["ontology"]["versions"]
+        .as_array()
+        .expect("versions")
+        .len();
+    let block_version = source.page["ontology"]["version"]
+        .as_u64()
+        .expect("the block's version");
+    bad_version["ontology"]["versions"][0]["version"] = json!(block_version + 1);
+    assert!(
+        above >= 1,
+        "the fixture's log is not empty, so an entry can be re-versioned"
+    );
+    let target = Server::spawn().await;
+    let (head_before, _) = target.changes().await;
+    let (code, message) = nested_error(&target.import(&source.wiki, &bad_version).await, 400);
+    assert_eq!(
+        code, "validation_error",
+        "M-3: a log entry cannot post-date the block's `version`"
+    );
+    assert!(
+        message.contains(&(block_version + 1).to_string())
+            && message.contains(&block_version.to_string()),
+        "M-3: the refusal names the entry's version and the block's; message: {message:?}"
+    );
+    assert_nothing_written(&target, &source.wiki, &source.docs, head_before).await;
+}
+
+/// **OW-S3b / M-5.** A refusal fires **inside** the import's transaction, after the wiki row,
+/// the documents and every declaration have been written: an `instance` whose property value
+/// violates its declared `value_type` (here `email` is declared `string` and the artifact
+/// carries a number) is `400 validation_error`, naming the property, with **nothing** written.
+///
+/// What "nothing" covers, as the wire can see it: no wiki, no document, no `:Change` row, no
+/// counter move, and **no per-wiki registry record** — `GET /ontology`'s `wikis[]` and copy
+/// counts are the pre-request ones, so the record that names the custom constraint is gone.
+/// The native `CREATE CONSTRAINT` shares that one transaction (the `hard_remove` precedent
+/// measured the rollback), so its absence is the record's absence; the clean retry then
+/// creates it, which is the positive half of the same claim.
+#[tokio::test]
+async fn ow_s3b_a_bad_property_value_refuses_inside_the_transaction_with_nothing_written() {
+    let source = full_source().await;
+    let mut art = source.page.clone();
+    let offending = art["items"]
+        .as_array_mut()
+        .expect("items")
+        .iter_mut()
+        .find(|item| kind_of(item) == "instance")
+        .expect("the artifact carries an instance item");
+    offending["properties"] = json!({ "email": 42 });
+
+    let target = Server::spawn().await;
+    let (head_before, _) = target.changes().await;
+    let (code, message) = nested_error(&target.import(&source.wiki, &art).await, 400);
+    assert_eq!(
+        code, "validation_error",
+        "M-5: a value that violates the declared `value_type` is the ordinary instance write's \
+         400, refused inside the transaction"
+    );
+    assert!(
+        message.contains("email") && message.contains("string"),
+        "M-5: the refusal names the property and the declared type; message: {message:?}"
+    );
+    assert_nothing_written(&target, &source.wiki, &source.docs, head_before).await;
+
+    // The rollback reached the registry: no per-wiki record, no store-level copy.
+    let store = plain_json(&target.get("/ontology").await, 200);
+    assert_eq!(
+        store["wikis"],
+        json!([]),
+        "M-5: the refused attempt left no per-wiki registry record behind: {store}"
+    );
+    assert_eq!(
+        store["counts"],
+        json!({ "nodeTypes": 0, "relationshipTypes": 0, "properties": 0, "constraints": 0 }),
+        "M-5: and the store-level copy counts are the pre-request ones: {store}"
+    );
+
+    // The retry is a clean first attempt, and it creates the custom constraint.
+    let p = import_ok(&target.import(&source.wiki, &source.page).await);
+    assert_eq!(
+        p["rows"],
+        json!(4),
+        "M-5/WI-14: the clean retry lands the whole wiki: {p}"
+    );
+    let read = plain_json(&target.wiki_ontology(&source.wiki).await, 200);
+    assert_eq!(
+        read["counts"]["constraints"],
+        json!(1),
+        "M-5: the custom constraint is created by the clean attempt — nothing from the refused \
+         one survived to block or duplicate it: {read}"
+    );
+    assert_eq!(
+        read["valid"],
+        json!(true),
+        "M-5: and the restored wiki reads valid: {read}"
     );
 }

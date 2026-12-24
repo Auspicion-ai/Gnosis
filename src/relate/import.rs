@@ -167,8 +167,17 @@ pub struct ImportInstance {
     pub type_name: String,
     pub identity: OntologyIdentity,
     /// The supplied property values, with the read's `null` (the absent column's
-    /// projection) removed: a present `null` is not a value (§4.1/§4.3), and the
-    /// ordinary instance write refuses one.
+    /// projection) removed.
+    ///
+    /// **OW-S3b/L-8 — a stated divergence.** The instance **write route** refuses a
+    /// *present* `null` ("omit it to mean absent", §4.1/§4.3), but the **export**
+    /// always emits a key for every declared property, `null` when the column is
+    /// absent, so an artifact's `properties` map cannot distinguish "absent" from
+    /// "present null" without a second source. The import therefore **normalises a
+    /// present `null` to absent** — the only reading the artifact's own producer
+    /// supports — and the ordinary write then materialises defaults or removes the
+    /// column exactly as it would for an omitted key. This is a rule about the
+    /// *artifact*, not a relaxation for callers.
     pub properties: BTreeMap<String, Value>,
 }
 
@@ -375,8 +384,21 @@ fn request_decode_message(error: &DecodeError) -> String {
 /// reserved-name check, the in-artifact duplicate check and the
 /// type-before-property/constraint rule — so an artifact the declaration surface
 /// would refuse is refused here, before anything is written.
+///
+/// **The block's two identity members are required to agree (OW-S3b/H-2).** The
+/// block is *this wiki's registry* (OW-14), so a block lifted from another wiki is
+/// not provenance to re-base: `wiki_id` must equal the path's wiki and
+/// `wiki_term` must equal the term **recomputed** from it, and a disagreement is
+/// `400 validation_error` naming both. (The term is a derived value, so the
+/// comparison is against the derivation, never against a caller's claim; a
+/// mismatch means the declaration set belongs to a different wiki.)
+///
+/// **Members outside OW-14's closed 13 are accepted and ignored**, symmetrically
+/// with the item stream's open-`kind` rule (WI-12): a member a later producer adds
+/// is not a refusal, and a *known* member of the wrong JSON type is.
 fn decode_ontology_block(
     value: Option<&Value>,
+    path_wiki: &str,
 ) -> Result<Option<ImportOntology>, ImportRequestError> {
     let Some(value) = value.filter(|value| !value.is_null()) else {
         return Ok(None);
@@ -384,6 +406,44 @@ fn decode_ontology_block(
     let object = value
         .as_object()
         .ok_or_else(|| artifact("`ontology` must be a JSON object (the export's block)"))?;
+    // **OW-S3b/H-2** — the block is this wiki's, and the path is authoritative.
+    let block_wiki = object
+        .get("wiki_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            artifact(format!(
+                "the artifact's `ontology` block requires a string `wiki_id` equal to the \
+                 imported wiki {path_wiki:?}"
+            ))
+        })?;
+    let block_term = object
+        .get("wiki_term")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            artifact(format!(
+                "the artifact's `ontology` block requires a string `wiki_term` equal to the term \
+                 {path_wiki:?} normalises to"
+            ))
+        })?;
+    if block_wiki != path_wiki {
+        return Err(artifact(format!(
+            "the artifact's `ontology.wiki_id` is {block_wiki:?}, not the imported wiki \
+             {path_wiki:?}: the block is one wiki's registry and may not be re-based onto \
+             another"
+        )));
+    }
+    let derived_term = crate::ontology::wiki_term(path_wiki).ok_or_else(|| {
+        artifact(format!(
+            "the imported wiki {path_wiki:?} normalises to an empty ontology term"
+        ))
+    })?;
+    if block_term != derived_term {
+        return Err(artifact(format!(
+            "the artifact's `ontology.wiki_term` is {block_term:?}, but {path_wiki:?} normalises \
+             to {derived_term:?}: the block is one wiki's registry and may not be re-based onto \
+             another"
+        )));
+    }
     // `version` is the one member the restore cannot do without: it is the wiki's
     // content token, taken from the block and never recomputed (OW-S2b/AR2-11).
     let version = object
@@ -573,7 +633,69 @@ fn validate_ontology_block(block: &ImportOntology) -> Result<(), ImportRequestEr
             )));
         }
     }
+    // **OW-S3b/M-3 — the declaration log is validated, not carried.** Its `op` is
+    // §6.1's closed `add`/`tombstone` pair, and its entries record the wiki's
+    // declaration history, so no entry's `version` can sit above the block's own
+    // content token.
+    for entry in &block.versions {
+        if !crate::ontology::ONTOLOGY_VERSION_OPS.contains(&entry.op.as_str()) {
+            return Err(artifact(format!(
+                "the artifact's `ontology.versions` carries the entry at version {} with the op \
+                 {:?}; the log's closed vocabulary is {:?}",
+                entry.version,
+                entry.op,
+                crate::ontology::ONTOLOGY_VERSION_OPS
+            )));
+        }
+        if entry.version > block.version {
+            return Err(artifact(format!(
+                "the artifact's `ontology.versions` carries the entry at version {}, above the \
+                 block's own `version` {}: the log is the wiki's declaration history and cannot \
+                 post-date its content token",
+                entry.version, block.version
+            )));
+        }
+    }
     Ok(())
+}
+
+/// **OW-S3b/H-1 — one `instance` row's natural key as the artifact states it:
+/// `(entity, type, identity)`.**
+///
+/// The document and fact families key their in-artifact duplicate refusals the same
+/// way (`document_id`; `(wiki_id, fact_key)`), and this is the third: `entity` and
+/// `type` are wire tokens that cannot contain the `\u{1f}` separator, a node's
+/// identity is its `(documentId, nodeId)` pair, and an edge's is its canonical
+/// six-term `edgeKey` — a single-line JSON array (`EdgeIdRef::encode`) that is
+/// always parseable and never delimiter-ambiguous. So the key is the row's
+/// identity, not a re-derivation of it.
+fn instance_identity_key(instance: &ImportInstance) -> String {
+    let identity = match &instance.identity {
+        OntologyIdentity::Node {
+            document_id,
+            node_id,
+        } => format!("{document_id}\u{1f}{node_id}"),
+        OntologyIdentity::Relationship(edge) => edge.encode(),
+    };
+    format!(
+        "{}\u{1f}{}\u{1f}{identity}",
+        instance.entity.as_str(),
+        instance.type_name
+    )
+}
+
+/// **OW-S3b/H-1** — an instance identity as a refusal message spells it: a node
+/// as `(documentId, nodeId)` and an edge as its canonical six-term `edgeKey` (the
+/// export's own spelling), so a reader can find the duplicated row in the
+/// artifact without decoding a JSON fragment out of prose.
+fn describe_instance_identity(identity: &OntologyIdentity) -> String {
+    match identity {
+        OntologyIdentity::Node {
+            document_id,
+            node_id,
+        } => format!("({document_id}, {node_id})"),
+        OntologyIdentity::Relationship(edge) => format!("edgeKey[{}]", edge.encode()),
+    }
 }
 
 /// **OW-14/OW-15 (stage 3) — decode one `instance` item.**
@@ -799,7 +921,7 @@ pub fn decode_import_request(
 
     // **OW-15 (stage 3)** — the block is decoded before the items, because an
     // `instance` item's `type` must be one the block declares.
-    let ontology_block = decode_ontology_block(payload.get("ontology"))?;
+    let ontology_block = decode_ontology_block(payload.get("ontology"), path_wiki)?;
 
     let items = payload
         .get("items")
@@ -808,6 +930,12 @@ pub fn decode_import_request(
     let mut documents: Vec<Document> = Vec::new();
     let mut facts: Vec<ImportFact> = Vec::new();
     let mut instances: Vec<ImportInstance> = Vec::new();
+    // **OW-S3b/H-1** — the annotation family's in-artifact duplicate guard, the
+    // third of the three `seen_*` sets (WI-12 for documents, WI-7 for facts). A
+    // repeated `(entity, type, identity)` would be `MERGE`d twice by the restore and
+    // the second row's values would silently replace the first's, so it is a
+    // malformed artifact — never a store conflict, and never a collapse.
+    let mut seen_instances: HashSet<String> = HashSet::new();
     let mut skipped_items = 0u64;
     let mut skipped_kinds: Vec<String> = Vec::new();
     let mut unknown_kinds: HashSet<String> = HashSet::new();
@@ -829,7 +957,20 @@ pub fn decode_import_request(
             }
             // **OW-14/OW-15 (stage 3)** — the third known kind. An annotation
             // travels as an `instance` item; the import restores it.
-            "instance" => instances.push(decode_instance_item(item, path_wiki)?),
+            "instance" => {
+                let instance = decode_instance_item(item, path_wiki)?;
+                if !seen_instances.insert(instance_identity_key(&instance)) {
+                    return Err(artifact(format!(
+                        "the artifact carries the {} instance {} of the type {:?} more than \
+                         once: an annotation row is identified by (entity, type, identity), and a \
+                         repeated identity would restore one row where the artifact carried two",
+                        instance.entity.as_str(),
+                        describe_instance_identity(&instance.identity),
+                        instance.type_name
+                    )));
+                }
+                instances.push(instance);
+            }
             // WI-12 — the item stream is open by `kind`: an unknown one is skipped
             // and named, never a refusal (the additive-family seam).
             other => {
@@ -848,12 +989,15 @@ pub fn decode_import_request(
             facts.len()
         )));
     }
+    // **OW-S3b/H-1** — `counts.instances` is checked against the **distinct**
+    // identities, which (the duplicate guard above having run) is the item count:
+    // the two spellings agree only because a repeat is a refusal.
     if let Some(declared_instances) = declared_instances {
-        if declared_instances != instances.len() as u64 {
+        let distinct_instances = seen_instances.len() as u64;
+        if declared_instances != distinct_instances {
             return Err(artifact(format!(
                 "`counts.instances` declares {declared_instances} instance rows, but the \
-                 artifact's items carry {}",
-                instances.len()
+                 artifact's items carry {distinct_instances} distinct instance identities"
             )));
         }
     }

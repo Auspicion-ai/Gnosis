@@ -1169,7 +1169,10 @@ names the whole reopened set.)*
   `400 validation_error`, nothing written (a re-point has no contract target and
   travel-and-flag would need a new field). The dated supersessions are
   `wiki-import-review.md` **REVISION 5** and `engine-wire-contract.md` **§14.15
-  clause 9**; the cells are `tests/ontology_import.rs` (**14**).
+  clause 9**; the cells are `tests/ontology_import.rs` (**14** at the stage-3
+  close-out; **19** after `OW-S3b`'s fix pass of the same day, which added the
+  duplicate-instance-identity and block-identity refusals, the recomputed
+  `valid`/`errors` and the validated declaration log).
 
 *Home:* this clause; `wiki-export-review.md` WX-3/WX-5/WX-6/WX-11(b), T-EX-18.
 *Cells:* T-OW-33, T-OW-34, T-OW-35, T-OW-46, T-OW-49, T-OW-50.
@@ -1199,6 +1202,16 @@ import §10.1's projection.)*
     imported), ⇒ 400 with nothing written;
   - an `instance` item whose `wikiId` disagrees with the imported wiki ⇒ 400 (it is a
     foreign annotation, and OW-6 says it cannot be expressed).
+- **Two refusals added by the unit's review (`OW-S3b`, 2026-12-24), same code, same
+  nothing-written rule:**
+  - a **repeated `(entity, type, identity)` among the `instance` items** ⇒ 400 naming
+    **all three**, because the restore's `MERGE` by identity would otherwise write one
+    row where the artifact carried two and `dropped.instances` would report `0`
+    (H-1). `counts.instances` is verified against the **distinct** identities.
+  - the block's **`wiki_id`/`wiki_term` disagreeing with the path wiki** ⇒ 400 naming
+    **both**, because the block is this wiki's registry and not provenance to re-base,
+    and the projection includes both members (H-2). The term is compared against the
+    **recomputed** term, never a caller's claim.
 - **It does not re-derive, re-hash or re-version silently:** the restored
   `ontologyVersion` is the artifact's `version`, the restored `versions` log is the
   artifact's (bounded at 256), and the **content hashes are recomputed** from the

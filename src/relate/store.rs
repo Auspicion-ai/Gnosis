@@ -10162,6 +10162,9 @@ impl RelateStore {
                 state_report,
                 rows,
                 cursor: Some(next_seq.to_string()),
+                // The graph's own post-state answer; **overwritten after the commit**
+                // with the restored wiki's ontology verdict when the artifact carried
+                // a block (OW-S3b/M-1).
                 valid: true,
                 applied: true,
                 failed: None,
@@ -10218,10 +10221,26 @@ impl RelateStore {
         // names the effect, the lexical rule's own posture (M-6); the boot load is
         // the backstop. Skipped when the artifact carried no block (nothing was
         // written).
+        //
+        // **OW-S3b/M-1 — `payload.valid` is the post-state verdict, not a
+        // constant.** After the sweep, `valid` is read from the same per-wiki
+        // finding set the per-wiki read serves (`ontology_error_messages_for(wiki)`:
+        // the store-level record errors, this wiki's §6.4 findings and the
+        // duplicate-record marker), so the response cannot claim a validity the
+        // read would contradict. A reload that failed leaves `valid: false` beside
+        // `failed: "ontology"` — the one state in which the engine must not claim a
+        // verdict it could not compute. With no block there is no ontology claim to
+        // make and `valid` keeps the graph post-state's answer (`true`).
         if artifact.ontology_block.is_some() {
             match self.load_ontology_registry() {
-                Ok(()) => self.refresh_ontology_validation(),
-                Err(_) => report.failed = Some("ontology".to_string()),
+                Ok(()) => {
+                    self.refresh_ontology_validation();
+                    report.valid = self.ontology_error_messages_for(wiki).is_empty();
+                }
+                Err(_) => {
+                    report.failed = Some("ontology".to_string());
+                    report.valid = false;
+                }
             }
         }
 
@@ -10464,7 +10483,13 @@ impl RelateStore {
                 .and_then(OntologyConstraintKind::from_wire);
             // A type entry names the type (`name == type`, both the `add` and the
             // `tombstone` op); a property entry names the property and carries the
-            // owning type in `type`. The hash is the declaration's, recomputed.
+            // owning type in `type`. The hash is the declaration's, recomputed —
+            // and **only** the declaration's: an entry that names nothing restorable
+            // (a tombstone for a type the block no longer carries, a property of an
+            // absent type) keeps **the artifact's** hash as provenance rather than
+            // borrowing some other declaration's (OW-S3b/M-3: a fallback would
+            // fabricate a hash for a declaration the log names and the block does
+            // not).
             let declared_type = entry.type_name.as_deref().unwrap_or(entry.name.as_str());
             let (name, content_hash) = match (entry.property.as_deref(), kind) {
                 (Some(property), Some(kind)) => (
@@ -10476,8 +10501,7 @@ impl RelateStore {
                 }
                 _ => (
                     entry.name.clone(),
-                    property_hash(entry.entity, declared_type, entry.name.as_str())
-                        .or_else(|| type_hash(entry.entity, declared_type)),
+                    property_hash(entry.entity, declared_type, entry.name.as_str()),
                 ),
             };
             versions.push(OntologyVersionEntry {

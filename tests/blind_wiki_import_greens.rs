@@ -2425,9 +2425,10 @@ async fn wi13_the_outcome_set_is_the_documented_six_and_the_rows_use_only_landed
 ///
 /// *(The pre-stage-3 cell asserted the gap — no instance rows, a byte-identical `GET /ontology`,
 /// an empty restored registry. This cell is that dated record's replacement; the blind set keeps
-/// its cell count.)*
+/// its cell count. **OW-S3b/M-6:** renamed from
+/// `wi9_a_restored_wiki_carries_no_instance_rows_and_the_registry_is_untouched`.)*
 #[tokio::test]
-async fn wi9_a_restored_wiki_carries_no_instance_rows_and_the_registry_is_untouched() {
+async fn wi9_a_restored_wiki_carries_its_instance_rows_and_no_other_wikis_registry_moves() {
     let source = Server::spawn().await;
     let target = Server::spawn().await;
 
@@ -2518,9 +2519,10 @@ async fn wi9_a_restored_wiki_carries_no_instance_rows_and_the_registry_is_untouc
 ///
 /// *(The pre-stage-3 cell asserted `skipped.kinds: ["instance"]` and the literal
 /// `"skipped-not-restored"`. The string is retired by stage 3; the cell is amended, not
-/// removed.)*
+/// removed. **OW-S3b/M-6:** renamed from
+/// `wi9_a_genuine_stage2_artifact_carries_instances_and_the_import_states_the_skip`.)*
 #[tokio::test]
-async fn wi9_a_genuine_stage2_artifact_carries_instances_and_the_import_states_the_skip() {
+async fn wi9_a_genuine_stage2_artifact_carries_instances_and_the_import_restores_them() {
     let source = Server::spawn().await;
     let _burn = source.create_wiki("burn").await;
     let w = source.create_wiki("annotated").await;

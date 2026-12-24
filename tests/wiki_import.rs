@@ -1172,6 +1172,50 @@ fn rewrite_wiki_id(artifact: &mut Value, new: &str) {
         .expect("the artifact carries its head wiki_id")
         .to_string();
     rewrite_id(artifact, &old, new, &["wiki_id", "attests_wiki"]);
+    // **OW-S3b/H-2** — rebranding the artifact rebrands its registry too. The block is
+    // **this wiki's** registry, and the import requires its `wiki_id`/`wiki_term` to be
+    // the path wiki's and the term **recomputed** from it; a block still naming the old
+    // wiki is a block from another wiki and is refused `400` naming both. The `wiki_id`
+    // members above are rewritten by the walk (the key is `wiki_id`); the term is not an
+    // id, so it is re-derived here.
+    if artifact
+        .get("ontology")
+        .map(|block| !block.is_null())
+        .unwrap_or(false)
+    {
+        artifact["ontology"]["wiki_id"] = json!(new);
+        artifact["ontology"]["wiki_term"] = json!(term_of(new));
+    }
+}
+
+/// **OW-S3b/H-2** — the ontology term a wiki id normalises to, as the export's block
+/// spells it (a test copy of `src/ontology.rs::wiki_term`: no cell may call engine
+/// internals for a value the wire publishes, and the target wiki does not exist yet at
+/// fixture-assembly time).
+fn term_of(wiki_id: &str) -> String {
+    let lowered = wiki_id.to_ascii_lowercase();
+    let already = !lowered.is_empty()
+        && lowered
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        && !lowered.starts_with('_')
+        && !lowered.ends_with('_')
+        && !lowered.contains("__");
+    if already {
+        return lowered;
+    }
+    let mut out = String::new();
+    let mut last_underscore = false;
+    for ch in lowered.chars() {
+        if ch.is_ascii_lowercase() || ch.is_ascii_digit() {
+            out.push(ch);
+            last_underscore = false;
+        } else if !last_underscore {
+            out.push('_');
+            last_underscore = true;
+        }
+    }
+    out.trim_matches('_').to_string()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3014,9 +3058,11 @@ async fn wi8_a_wrong_wiki_citation_is_refused_naming_both_wikis() {
 ///
 /// *(The pre-stage-3 cell asserted the gap — no instance rows, a byte-identical store-level
 /// registry, a vacuously satisfied constraint. That assertion set is the dated record this
-/// cell replaces; it is the one cell the stage-3 amendment had to change.)*
+/// cell replaces; it is the one cell the stage-3 amendment had to change. **OW-S3b/M-6:** the
+/// cell was renamed from `wi9_no_annotation_instance_rows_travel_and_a_custom_constraint_is_vacuous`,
+/// which named the negation of what it now asserts.)*
 #[tokio::test]
-async fn wi9_no_annotation_instance_rows_travel_and_a_custom_constraint_is_vacuous() {
+async fn wi9_the_annotations_and_the_declarations_travel_and_the_constraint_is_created() {
     // The source wiki is typed: a node type, a property, a constraint, and one instance.
     let src = Server::spawn().await;
     let _burn = src.create_wiki("burn").await;

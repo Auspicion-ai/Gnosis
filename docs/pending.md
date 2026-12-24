@@ -413,6 +413,9 @@ order; the head's `counts` gains **`instances`**; the block carries the bounded
 sampled once, after the content — was cleared by the **`o1` → instance content →
 `o2`** sandwich; the two **HIGHs** are cleared (`dropped.*` is
 `"skipped-not-restored"`, AR2-02; the `version`/`versions` split is tested, AR2-03).
+***(SUPERSEDED IN FACT 2026-12-24 by stage 3 — `dropped.annotations`/`instances` are
+numeric counts (`0` on a clean restore) and the stage-2 string is retired; the sentence
+above is the stage-2-time record. Dated marker filed by `OW-S3b`/L-6.)***
 The provenance write is the **one** named block-visible exception outside the token
 (AR2-07, `engine-wire-contract.md` §14.16 clause 8 and `wiki-export-review.md`
 REVISION 6). The consumer appendix is `engine-wire-contract.md` **§14.14**
@@ -429,15 +432,26 @@ items (the ordinary instance write, the pinned order), taking `ontology.version`
 are retired — and the orphan arm is **refuse** (`400`, nothing written). The dated
 supersessions are `docs/specs/wiki-import-review.md` **REVISION 5** (`WI-9`,
 `INV-WI-7`, `INV-WI-4`'s last clause, `N-WI-5`, §10.1) and `engine-wire-contract.md`
-**§14.15 clause 9**. Stage 3's cells are `tests/ontology_import.rs` (**14**).
+**§14.15 clause 9**. Stage 3's cells are `tests/ontology_import.rs` (**19** — the
+close-out's 14 plus the five the **`OW-S3b`** fix pass added on 2026-12-24, which cleared
+the unit review's **2 HIGH / 6 MEDIUM / 8 LOW**: a repeated `(entity, type, identity)`
+inside the artifact is now `400` naming all three (H-1), the block's `wiki_id`/
+`wiki_term` are required to agree with the path wiki and the **recomputed** term (H-2),
+the block's `valid`/`errors` are recomputed and `payload.valid` is the post-state verdict
+(M-1/M-2), the declaration log is validated at decode and an unrestorable entry keeps the
+artifact's hash (M-3), `dropped.*` is asserted as a numeric `0` (M-4), a value-type
+violation is proven to refuse inside the transaction (M-5), and the three amended cells
+whose names asserted their negation were renamed (M-6)). **`OW-S3b`'s one item recorded
+rather than fixed:** `docs/defects.md::IMPORT-VALIDITY-WHOLE-STORE-SWEEP-UNDER-LOCKS`.
 **Recorded stage-2 residuals (not dropped):**
 `docs/defects.md::EXPORT-INSTANCE-FAMILY-O-ANNOTATIONS` and
 `docs/defects.md::EXPORT-VALIDITY-WHOLE-STORE-SWEEP`; the four **stage-1** conditions
 (T-OW-28, T-OW-29, T-OW-52, the hidden-shim signature migration) remain open.
 **Census:** rows **47** (no route moved; the export stays row 45), export **item**
-kinds **3**, no new `/changes` kind, no new §11 code; full suite **1675 / 0 / 4 over
+kinds **3**, no new `/changes` kind, no new §11 code; full suite **1680 / 0 / 4 over
 92 result lines** (5 unittests + 86 integration binaries + 1 doctest; the stage-3
-test file is the 86th binary, one more result line than stage 2's 91).
+test file is the 86th binary, one more result line than stage 2's 91 — `OW-S3b` adds
+cells to that same binary, so the line count is unmoved).
 
 ## BATCHED WRITES — C1–C6 LANDED AND MERGED (2026-12-19)
 
