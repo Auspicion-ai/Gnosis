@@ -688,7 +688,7 @@ fn scoped_test_files() -> Vec<PathBuf> {
     // falsifiability — a *second* such site appearing inside a pre-`A2` file still
     // fails it — is untouched. `AUTH` asserts the same two invariants in its own
     // register (`P-IM-44`'s route-table check, `P-TP-10`'s closed-set limb).
-    const EXCLUDED: [&str; 12] = [
+    const EXCLUDED: [&str; 13] = [
         "a2_override_routes_conformance.rs",
         "props_a2.rs",
         "blind_a2_override_routes_greens.rs",
@@ -774,6 +774,19 @@ fn scoped_test_files() -> Vec<PathBuf> {
         // inside a pre-`A2` file still fails this probe. The import's own census home is the
         // unit's contract (`docs/specs/wiki-import-review.md` §5.1/§5.2) and its cells.
         "wiki_import.rs",
+        // **`WIKI-IMPORT` I1c (2026-12-24) — the import's BLIND target joins the exclusion by
+        // NAME, and the pinned `11 = 4 + 7` does NOT move.** `tests/blind_wiki_import_greens.rs`
+        // is a **new** file (the gate-5 blind writer's set; it does not exist on `main`, on the
+        // export unit's tree, or on the pre-`A2` corpus), so it is a post-`A2` file rather than a
+        // member of the set this census documents. It carries exactly **ONE** countable site:
+        // the **class-1** `table.len() - paths.len(), 7` in
+        // `wi1_route_bijection_carries_the_import_as_row_46_on_one_new_path` — the two-verb
+        // count, a route-derived literal the row's own `ROW_COUNT` assertion does not carry in
+        // digit form. Unregistered the sweep reads `12 = 5 + 7`. Registering it is the
+        // `AUTH`/O1/U5/R8a/C6/WIKI-EXPORT/`wiki_import` precedent and **weakens nothing**: no
+        // count over the pre-`A2` set moves, and a *second* such site inside a pre-`A2` file
+        // still fails this probe. The blind set's own census home is its WI-1 cell.
+        "blind_wiki_import_greens.rs",
     ];
     let dir = repo_root().join("tests");
     let mut files: Vec<PathBuf> = fs::read_dir(&dir)

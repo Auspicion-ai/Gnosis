@@ -16,14 +16,16 @@
 //! `tests/wiki_export.rs` and `tests/blind_wiki_export_greens.rs`; **no assertion is copied from
 //! any suite**. Fixtures are declared through the landed routes only.
 //!
-//! **Cells: 39** — the **29** the unit landed plus the **10** the independent review's I1b pass
-//! added (0 CRITICAL / 3 HIGH / 10 MEDIUM / 9 LOW returned as PASS-WITH-CONDITIONS): C1's
+//! **Cells: 41** — the **29** the unit landed, the **10** the independent review's I1b pass
+//! added (0 CRITICAL / 3 HIGH / 10 MEDIUM / 9 LOW returned as PASS-WITH-CONDITIONS), and the
+//! **2** the I1c pass added for the blind set's finding (the virtual `fact-<key>` home is
+//! accepted; an arbitrary absent home is still refused). The I1b ten: C1's
 //! document-less counter cell, C2's named-vs-found citation cell, C3's in-transaction rollback
 //! cell, M-1's `|D| > 1` and unnamed-binding cells, M-10's later-listed-citation, exact-boundary,
 //! refused-`dryRun` and feed-`since` cells, and M-6's frame-code cell. Every cell is named for the
 //! clause it derives from; WI-1 carries three, WI-2 two, WI-3 four, WI-4 two, WI-5 two, WI-6 two,
-//! WI-7 one, WI-8 three, WI-9 one, WI-10 five, WI-11 one, WI-12 four, WI-13 five, WI-14 two, WI-15
-//! one.
+//! WI-7 three, WI-8 three, WI-9 one, WI-10 five, WI-11 one, WI-12 four, WI-13 five, WI-14 two,
+//! WI-15 one.
 //!
 //! **Cells this set does NOT write, and both readings of each** (so the absence is not read as
 //! coverage):
@@ -78,6 +80,12 @@
 //! (a wrong frame header is this route's own `invalid_envelope`), M-10 (the later-listed citation,
 //! the exact body bound, the refused `dryRun`, and the feed's two `since` limbs) and L-6 (a
 //! duplicate `node_id` is a `400` naming the field, never a constraint `502`).
+//!
+//! **I1c (2026-12-24) — the blind set's finding.** `wi7_a_real_export_that_carries_a_fact_is_
+//! importable` posts a **real export body** for a wiki with one fact and asserts the fact lands
+//! and the §10.1 projection round-trips; its companion
+//! `wi7_an_absent_non_virtual_home_is_still_a_400` pins that the allowance is exactly the
+//! engine's virtual `fact-<key>` home and nothing wider.
 //!
 //! **Hermetic.** In-memory boot store only (`GNOSIS_SERVER_STORE_PATH` removed from every child's
 //! environment), loopback only, no ambient provider, every spawned child reaped by `Drop`.
@@ -4961,5 +4969,142 @@ async fn wi13_a_wrong_frame_header_is_this_routes_own_invalid_envelope() {
         dst.wiki_status(&wiki).await,
         404,
         "INV-WI-1: a frame refusal writes nothing"
+    );
+}
+
+// =============================================================================================
+// I1c — the blind set's finding: import must accept exactly what the engine creates
+// =============================================================================================
+
+/// **WI-7 / T-WI-25 / I1c.** A **real export body that carries a fact** is importable. `createFact`
+/// with no explicit home mints the virtual coordinate `fact-<fact_key>` on the fact's own
+/// document, and that coordinate is **not** a node of the document's graph — so the export
+/// produces a fact whose home the artifact's graph cannot contain. The import's home rule must
+/// accept exactly that shape (and only that shape); otherwise every fact-bearing wiki fails to
+/// restore, which is the primary use case of the whole feature.
+#[tokio::test]
+async fn wi7_a_real_export_that_carries_a_fact_is_importable() {
+    let src = Server::spawn().await;
+    let wiki = src.create_wiki("Field notes").await;
+    let doc = src.create_document(&wiki, "Home").await;
+    src.set_graph(&doc, graph(&doc, &["n1"]), 0).await;
+    // No `nodeId`: the engine mints the virtual `fact-grounded` home.
+    let body = envelope(
+        "createFact",
+        json!({
+            "caller": "user:alice",
+            "authorship": authorship(),
+            "wikiId": wiki,
+            "documentId": doc,
+            "factKey": "grounded",
+            "value": "value",
+            "citations": [{ "documentId": doc, "nodeId": "n1" }],
+        }),
+    );
+    let r = src.post("/graph/facts", &body).await;
+    assert_eq!(r.status, 200, "fixture createFact refused: {}", r.body);
+    let created = r.json()["payload"]["result"].clone();
+    assert_eq!(
+        created["node_id"],
+        json!("fact-grounded"),
+        "invariant of the fixture: `createFact` with no home mints the virtual `fact-<key>` \
+         coordinate: {created}"
+    );
+
+    let artifact = src.export(&wiki).await;
+    let fact_item = items(&artifact)
+        .iter()
+        .find(|item| item["kind"] == json!("fact"))
+        .cloned()
+        .expect("the artifact carries the fact item");
+    assert_eq!(
+        fact_item["fact"]["node_id"],
+        json!("fact-grounded"),
+        "the real artifact carries the virtual home: {fact_item}"
+    );
+    assert!(
+        !document_item(&artifact, &doc)["document"]["graph"]["nodes"]
+            .as_array()
+            .expect("nodes")
+            .iter()
+            .any(|node| node["node_id"] == json!("fact-grounded")),
+        "the artifact's document graph does not (and cannot) carry the virtual home: {artifact}"
+    );
+
+    let dst = Server::spawn().await;
+    let payload = expect_import_200(
+        &dst.import(&wiki, &artifact, "user:alice").await,
+        "I1c: the export route's own fact-bearing body is the import's payload",
+    );
+    assert_eq!(
+        payload["imported"]["facts"],
+        json!(1),
+        "I1c: the fact landed: {payload}"
+    );
+    let read = dst.fact_view(&wiki, "grounded").await;
+    assert_eq!(
+        read["value"],
+        json!("value"),
+        "I1c: the value is the artifact's"
+    );
+    assert_eq!(
+        read["document_id"],
+        json!(doc),
+        "I1c: the fact's home document is the artifact's"
+    );
+    assert_eq!(
+        read["node_id"],
+        json!("fact-grounded"),
+        "I1c: the virtual home is restored verbatim"
+    );
+
+    // The round-trip projection is equal, so the restore is the artifact's content.
+    let reexport = dst.export(&wiki).await;
+    assert_eq!(
+        content_projection(&reexport),
+        content_projection(&artifact),
+        "I1c/§10.1: the fact-bearing artifact round-trips on the content projection"
+    );
+}
+
+/// **WI-7 / I1c — the negative half.** The virtual-home allowance is **not** a general
+/// "any absent node" rule: a fact homed at an arbitrary absent coordinate is still a
+/// `400 validation_error` naming the fact and the node.
+#[tokio::test]
+async fn wi7_an_absent_non_virtual_home_is_still_a_400() {
+    let src = Server::spawn().await;
+    let wiki = src.create_wiki("Field notes").await;
+    let doc = src.create_document(&wiki, "Home").await;
+    src.set_graph(&doc, graph(&doc, &["n1"]), 0).await;
+    src.create_fact(
+        &wiki,
+        &doc,
+        "n1",
+        "grounded",
+        "value",
+        &[(&doc, "n1")],
+        authorship(),
+    )
+    .await;
+    let mut artifact = src.export(&wiki).await;
+    // A coordinate that is neither a graph node nor this fact's `fact-<key>` home.
+    fact_item_mut(&mut artifact, "grounded")["fact"]["node_id"] = json!("fact-some-other-key");
+
+    let dst = Server::spawn().await;
+    let (code, message) = nested_refusal(&dst.import(&wiki, &artifact, "user:alice").await, 400);
+    assert_eq!(
+        code, "validation_error",
+        "I1c: an arbitrary absent home is still a validation refusal"
+    );
+    assert_mentions(&message, "grounded", "I1c: the refusal names the fact");
+    assert_mentions(
+        &message,
+        "fact-some-other-key",
+        "I1c: the refusal names the absent coordinate",
+    );
+    assert_eq!(
+        dst.wiki_status(&wiki).await,
+        404,
+        "INV-WI-1: the refusal wrote nothing"
     );
 }

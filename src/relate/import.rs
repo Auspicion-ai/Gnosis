@@ -528,15 +528,26 @@ pub fn decode_import_request(
                     fact.fact_key, fact.document_id
                 ))
             })?;
-        if !home
+        // **I1c — the virtual fact home is legal.** `createFact` with no explicit home
+        // mints the coordinate `fact-<fact_key>` on the fact's own document, and that
+        // coordinate is **not** a node in the document's graph (the artifact carries the
+        // fact, not that node). The engine therefore exports facts whose home the graph
+        // cannot contain, so the import must accept exactly the shape the engine creates:
+        // the home resolves iff the graph carries the node **or** it is this fact's own
+        // virtual coordinate. This is deliberately **not** a general "any absent node"
+        // allowance — an ordinary citation, a document node and any other absent
+        // coordinate stay refusals.
+        let carried = home
             .graph
             .nodes
             .iter()
-            .any(|node| node.node_id.0 == fact.node_id)
-        {
+            .any(|node| node.node_id.0 == fact.node_id);
+        let virtual_home = fact.node_id == format!("fact-{}", fact.fact_key);
+        if !carried && !virtual_home {
             return Err(artifact(format!(
-                "the fact {:?} is homed at the node {:?} of the document {:?}, which the \
-                 artifact's graph does not carry",
+                "the fact {:?} is homed at the node {:?} of the document {:?}, which is \
+                 neither a node of the artifact's graph nor the fact's virtual `fact-<key>` \
+                 home",
                 fact.fact_key, fact.node_id, fact.document_id
             )));
         }
