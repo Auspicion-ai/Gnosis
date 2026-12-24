@@ -38,7 +38,9 @@
 //! **Read-only.** Nothing here writes: no `:Change` row, no cursor advance, no
 //! revision bump, no ontology revalidation (WX-2/INV-EX-1). The page's content
 //! is read in `src/relate/store.rs::export_wiki_page`, which is where WX-3's
-//! **token → content → token** sandwich over the committed change head lives.
+//! **token → content → token** sandwich over the committed change head lives —
+//! and, since `OW-S2b`/AR2-01, the second token's **`o1` → instance content →
+//! `o2`** sandwich (a moved ontology window retries, never tears the page).
 
 use std::collections::{BTreeMap, HashMap};
 

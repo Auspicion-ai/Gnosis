@@ -1412,30 +1412,28 @@ async fn wx5_the_head_carries_the_pinned_snapshot_token_set() {
         .unwrap_or_else(|| panic!("WX-5(v): `ontology` is an object; got {page}"));
     // **OW-14** — the block is the wiki's registry, not the old store-wide summary. The exact
     // declaration shapes are `tests/ontology_export.rs`'s cells; this cell pins the head's
-    // two-token invariant and the block's own snake_case key set.
-    for member in [
-        "version",
-        "registry_schema_version",
-        "wiki_id",
-        "wiki_term",
-        "definitions",
-        "valid",
-        "errors",
-        "node_types",
-        "relationship_types",
-        "properties",
-        "constraints",
-        "counts",
-    ] {
-        assert!(
-            ontology.contains_key(member),
-            "OW-14: the block carries `{member}`; got {page}"
-        );
-    }
-    assert!(
-        !ontology.contains_key("registrySchemaVersion") && !ontology.contains_key("nodeTypes"),
-        "WX-5(v)/OW-14: the block is the export's own snake_case projection, never \
-         `GET /ontology`'s camelCase body; got {page}"
+    // two-token invariant and the block's own **exact** snake_case key set.
+    let mut okeys: Vec<&str> = ontology.keys().map(|key| key.as_str()).collect();
+    okeys.sort_unstable();
+    assert_eq!(
+        okeys,
+        vec![
+            "constraints",
+            "counts",
+            "definitions",
+            "errors",
+            "node_types",
+            "properties",
+            "registry_schema_version",
+            "relationship_types",
+            "valid",
+            "version",
+            "versions",
+            "wiki_id",
+            "wiki_term",
+        ],
+        "OW-14: the block's key set is the contract's — no extra member, no camelCase island \
+         — and it carries the bounded `versions` log; got {page}"
     );
     assert!(
         page["ontology"]["version"].is_u64(),

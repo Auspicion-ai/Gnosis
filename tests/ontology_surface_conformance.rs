@@ -3084,7 +3084,8 @@ fn version_bumps_once_per_new_declaration() {
     assert_eq!(
         body.versions.last().expect("a non-empty log")["version"],
         body.version,
-        "the tail entry names the current version"
+        "the tail entry names the last declaration version (in a declaration-only store that \
+         is the current version; an annotation write would advance `version` past it)"
     );
 }
 

@@ -1697,13 +1697,15 @@ async fn wi1_the_success_body_is_the_f2_envelope_with_the_report_members() {
 
     assert_eq!(
         payload["dropped"]["annotations"],
-        json!("not-exported"),
-        "WI-9/§4.2: `dropped.annotations` is the fixed string `not-exported`"
+        json!("skipped-not-restored"),
+        "WI-9/§4.2 (OW-S2b/AR2-02): the artifact carries annotations as `instance` items and \
+         the stage-3 import skips them, so the field states the loss"
     );
     assert_eq!(
         payload["dropped"]["instances"],
-        json!("not-exported"),
-        "WI-9/§4.2: `dropped.instances` is the fixed string `not-exported`"
+        json!("skipped-not-restored"),
+        "WI-9/§4.2 (OW-S2b/AR2-02): the artifact carries instances and the stage-3 import \
+         skips them, so the field states the loss"
     );
     assert_eq!(
         payload["dropped"]["attestation_bindings"],
@@ -3073,8 +3075,9 @@ async fn wi9_no_annotation_instance_rows_travel_and_a_custom_constraint_is_vacuo
     );
     assert_eq!(
         payload["dropped"]["instances"],
-        json!("not-exported"),
-        "WI-9 (stage 2, the gap): the report's fixed string is stage 3's to replace: {payload}"
+        json!("skipped-not-restored"),
+        "WI-9 (OW-S2b/AR2-02): the artifact carried the instance and the import skipped it — \
+         the field states the loss; stage 3 restores it: {payload}"
     );
 
     // 1. No ontology instance row exists for the restored wiki's nodes.

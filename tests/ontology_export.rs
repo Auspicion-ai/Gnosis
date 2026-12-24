@@ -65,12 +65,13 @@
 //!   the dirty flag (H-9); nothing served exposes that flag, and a source census is out of a
 //!   TestWriter's brief. Cell 1 asserts the observable half only (the wiki read is unchanged
 //!   across an export) and the report names the residual.
-//! * **The `versions` log is NOT asserted either way.** OW-14's literal block omits it, while
-//!   OW-15 says *"the restored `versions` log is the artifact's (bounded at 256)"*. The two
-//!   readings are named in the report; no cell pins the member's presence or absence, because
-//!   picking one would be inventing a rule the contract leaves open.
+//! * **The `versions` log is carried (reading 1, resolved by OW-S2b).** OW-14's literal
+//!   block omits it, while OW-15 says *"the restored `versions` log is the artifact's
+//!   (bounded at 256)"*. It **is carried**, bounded at 256: a cell asserts three declaration
+//!   entries on an annotated wiki, every entry naming the wiki, and the 256-entry window;
+//!   omitting it would lose the declaration history a restore takes from the artifact.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
 use std::process::{Child, Command, Stdio};
@@ -78,6 +79,10 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use serde_json::{json, Value};
+
+use gnosis::ontology::{OntologyEntity, OntologyIdentity, MAX_VERSION_ENTRIES};
+use gnosis::relate::{ExportItem, ExportQuery, RelateStore};
+use gnosis::{DocumentId, Edge, EdgeKind, Graph, Node, NodeId, NodeKind};
 
 // ---------------------------------------------------------------------------------------------
 // Constants pinned by the record
@@ -1965,6 +1970,36 @@ async fn ow15_the_artifact_carries_what_a_restore_needs() {
          (T-OW-49), and `ontology_version_of` requires this value to equal \
          `ontology_version`; block: {block}"
     );
+    // **OW-S2b (AR2-04)** — the `versions` log is carried, not magic:
+    // three declaration entries, all this wiki's, and the same number the per-wiki read serves.
+    let versions = block["versions"]
+        .as_array()
+        .unwrap_or_else(|| panic!("OW-14/OW-15: the block carries its `versions` log: {block}"));
+    assert_eq!(
+        versions.len(),
+        3,
+        "OW-15: the `versions` log is the declaration history — three entries, not five; \
+         block: {block}"
+    );
+    for entry in versions {
+        assert_eq!(
+            entry["wiki_id"],
+            json!(a),
+            "OW-14: every carried version entry names the wiki; entry: {entry}"
+        );
+    }
+    let wiki_read = s.wiki_ontology(&a).await.json();
+    assert_eq!(
+        block["version"], wiki_read["version"],
+        "OW-14: the block's version is the per-wiki read's version; block: {block}, read: \
+         {wiki_read}"
+    );
+    assert_eq!(
+        versions.len(),
+        wiki_read["versions"].as_array().map(Vec::len).unwrap_or(0),
+        "OW-14: the block carries the same declaration log the per-wiki read serves; block: \
+         {block}, read: {wiki_read}"
+    );
 
     // -- the annotations ------------------------------------------------------------------
     let instances: Vec<Value> = items_of(&page)
@@ -2178,5 +2213,347 @@ async fn wx5_the_block_is_snake_case_and_carries_no_store_body_key() {
         item.pointer("/identity/documentId").is_some(),
         "OW-14/§3.7: the instance item's identity is camelCase `{{documentId,nodeId}}`; \
          item: {item}"
+    );
+}
+
+// =============================================================================================
+// OW-S2b — the second-token sandwich (AR2-01)
+// =============================================================================================
+
+fn nid(name: &str) -> NodeId {
+    NodeId(name.to_string())
+}
+
+fn content_node(doc: &DocumentId, name: &str) -> Node {
+    Node {
+        document_id: doc.clone(),
+        node_id: nid(name),
+        kind: NodeKind::Content,
+        value: Some(format!("content of {name}")),
+        fact_key: None,
+        target: None,
+    }
+}
+
+fn relation_edge(
+    kind: EdgeKind,
+    source: (DocumentId, NodeId),
+    target: (DocumentId, NodeId),
+) -> Edge {
+    Edge {
+        source,
+        target,
+        kind,
+        state: None,
+        cross_wiki: false,
+        relation_type: None,
+    }
+}
+
+/// One content node `n1` with its `DocHead`/`DocEnd`, the smallest graph an annotation
+/// can address.
+fn node_graph(doc: &DocumentId) -> Graph {
+    Graph {
+        nodes: vec![content_node(doc, "n1")],
+        edges: vec![
+            relation_edge(
+                EdgeKind::DocHead,
+                (doc.clone(), nid("ROOT")),
+                (doc.clone(), nid("n1")),
+            ),
+            relation_edge(
+                EdgeKind::DocEnd,
+                (doc.clone(), nid("n1")),
+                (doc.clone(), nid("END")),
+            ),
+        ],
+    }
+}
+
+/// A store, one wiki, a `Person` type and one annotated node.
+fn annotated_store() -> (RelateStore, gnosis::WikiId, DocumentId) {
+    let store = RelateStore::open_memory(4).expect("the in-memory adapter opens");
+    let wiki = store.create_wiki("sandwich").expect("create wiki").wiki_id;
+    store
+        .declare_ontology_type_in(&wiki.0, OntologyEntity::Node, "Person")
+        .expect("declare Person");
+    let doc = store
+        .create_document(&wiki, "home", &[], None)
+        .expect("create document");
+    store
+        .update_document_meta(
+            &doc.document_id,
+            &node_graph(&doc.document_id),
+            &[],
+            0,
+            None,
+            None,
+        )
+        .expect("seed node n1");
+    store
+        .assign_ontology_instance_scoped(
+            OntologyEntity::Node,
+            "Person",
+            &OntologyIdentity::Node {
+                document_id: doc.document_id.0.clone(),
+                node_id: "n1".to_string(),
+            },
+            &BTreeMap::new(),
+        )
+        .expect("annotate n1");
+    (store, wiki, doc.document_id)
+}
+
+fn whole_page(limit: u64) -> ExportQuery {
+    ExportQuery {
+        limit,
+        cursor: None,
+    }
+}
+
+/// **OW-14 / OW-S2b (AR2-01).** The `ontology_version` token is **sandwiched**: it is read
+/// before the instance content and again at the tail, and either reading moving means the
+/// page retries. The seam stands where an annotation (or declaration) committing after the
+/// instance read would: the second reading is one higher. The page must **restart**, never
+/// serve the stale `items` under the new token — the exact tear the consumer's cross-page
+/// pair check cannot see.
+#[test]
+fn ow14_the_second_token_is_sandwiched_before_and_after_the_instance_content() {
+    let (store, wiki, _doc) = annotated_store();
+    let settled = store
+        .export_wiki_page(&wiki, &whole_page(100))
+        .expect("a still store serves the page");
+    assert!(!settled.retry, "the control page is served");
+    assert!(
+        settled
+            .items
+            .iter()
+            .any(|item| matches!(item, ExportItem::Instance { .. })),
+        "the fixture's annotation is in the page under test: {settled:?}"
+    );
+    assert_eq!(
+        settled.ontology_version, settled.ontology.version,
+        "OW-14: the token and the block's version agree inside one page"
+    );
+    let token = settled.ontology_version;
+
+    store.force_export_ontology_move_for_test(gnosis::relate::EXPORT_SNAPSHOT_ATTEMPTS);
+    let restarted = store
+        .export_wiki_page(&wiki, &whole_page(100))
+        .expect("the moved-ontology outcome is a 200-shaped retry page");
+    assert!(
+        restarted.retry,
+        "AR2-01: an ontology write inside the build is a moved window, so the page retries"
+    );
+    assert!(
+        restarted.items.is_empty(),
+        "AR2-01: a retry page serves NOTHING — it never pairs the old items with the new token"
+    );
+    assert!(!restarted.complete, "a retry is never progress");
+    assert_eq!(
+        restarted.ontology_version, token,
+        "the retry page's block/token pair is still the first reading's, advisory only"
+    );
+    assert_eq!(
+        store.export_page_attempts_for_test(),
+        gnosis::relate::EXPORT_SNAPSHOT_ATTEMPTS,
+        "AR2-01: the bounded retry loop is the only exit — {} attempts ran",
+        gnosis::relate::EXPORT_SNAPSHOT_ATTEMPTS
+    );
+}
+
+// =============================================================================================
+// OW-S2b — an idempotent annotation re-assign is still a write (AR2-06)
+// =============================================================================================
+
+/// **OW-14 / OW-S2b (AR2-06) — the decision, recorded.** An instance write that finds the
+/// row unchanged is still a write: it commits, and the wiki's registry version advances by
+/// one. The contract's token-less no-op belongs to **declarations** (`T-OW-3`); an annotation
+/// re-assign is not declared idempotent anywhere. §14.14 clause 4 states this, so a consumer
+/// that re-applies an annotation restarts rather than assuming stillness.
+#[tokio::test]
+async fn ow14_an_idempotent_annotation_re_assign_still_moves_the_version() {
+    let s = Server::spawn().await;
+    let a = s.create_wiki("alpha").await;
+    applied(&s.declare_type(&a, "node", "Person").await);
+    applied(
+        &s.declare_property(&a, "node", "Person", "email", "string")
+            .await,
+    );
+    let doc = s.create_document(&a, "notes").await;
+    s.with_node(&doc).await;
+    applied(
+        &s.assign_instance(&doc, "n1", "Person", json!({ "email": "a@b" }))
+            .await,
+    );
+    let before = s.wiki_ontology(&a).await.json()["version"]
+        .as_u64()
+        .expect("a version");
+
+    // The identical re-assign — same identity, same properties.
+    applied(
+        &s.assign_instance(&doc, "n1", "Person", json!({ "email": "a@b" }))
+            .await,
+    );
+    let after = s.wiki_ontology(&a).await.json()["version"]
+        .as_u64()
+        .expect("a version");
+    assert_eq!(
+        after,
+        before + 1,
+        "AR2-06: an instance write is a write even when the row is unchanged; before {before}, \
+         after {after}"
+    );
+}
+
+// =============================================================================================
+// OW-S2b — the version counts annotations while `versions` stays the declaration log (AR2-03)
+// =============================================================================================
+
+/// **OW-14 / OW-S2b (AR2-03).** Three declarations and two applied annotation writes put the
+/// wiki at **version 5**, while its `versions` log carries **three** entries whose tail is
+/// declaration version **3**. The two facts a consumer must not conflate: `version` is a
+/// content token (declarations **and** annotations); `versions` is the declaration history.
+#[tokio::test]
+async fn ow14_the_version_counts_annotations_while_versions_stays_the_declaration_log() {
+    let s = Server::spawn().await;
+    let a = s.create_wiki("alpha").await;
+    applied(&s.declare_type(&a, "node", "Person").await); // 1
+    applied(
+        &s.declare_property(&a, "node", "Person", "email", "string")
+            .await,
+    ); // 2
+    applied(&s.declare_type(&a, "node", "Other").await); // 3
+                                                         // The annotations must come **after** the last declaration for the tail to
+                                                         // precede the token. A declaration after an annotation takes the then-current
+                                                         // content version, so the tail would tie again; the separation the contract
+                                                         // pins is "version = content token, versions = declaration history", and this
+                                                         // is its observable form.
+    let docs = seed_documents(&s, &a, 2).await;
+    applied(&s.assign_instance(&docs[0], "n1", "Person", json!({})).await); // 4
+    applied(&s.assign_instance(&docs[1], "n1", "Person", json!({})).await); // 5
+
+    let body = s.wiki_ontology(&a).await.json();
+    let version = body["version"].as_u64().expect("a version");
+    let versions = body["versions"].as_array().expect("the versions log");
+    assert_eq!(
+        version, 5,
+        "three declarations + two annotation writes; body: {body}"
+    );
+    assert_eq!(
+        versions.len(),
+        3,
+        "the log stays the declaration log; body: {body}"
+    );
+    let tail = versions
+        .last()
+        .and_then(|entry| entry["version"].as_u64())
+        .expect("a tail version");
+    assert!(
+        tail < version,
+        "the tail entry names the last declaration version ({tail}), which precedes the two \
+         annotation bumps ({version}); body: {body}"
+    );
+}
+
+// =============================================================================================
+// OW-S2b — the block's `versions` log is carried and bounded (AR2-04)
+// =============================================================================================
+
+/// **OW-14/OW-15 / OW-S2b (AR2-04).** The block carries the wiki's `versions` log — a restore
+/// takes it from the artifact — bounded at `MAX_VERSION_ENTRIES` (256). After 260 accepted
+/// declarations the window holds declaration versions **5..=260**, and the served `version`
+/// still reads 260 (no annotation bumped it here).
+#[tokio::test]
+async fn ow14_the_block_versions_log_is_carried_and_bounded_to_256() {
+    let s = Server::spawn().await;
+    let a = s.create_wiki("alpha").await;
+    for i in 0..260 {
+        applied(&s.declare_type(&a, "node", &format!("Bulk{i}")).await);
+    }
+    let block = ontology_block(&s.export_page(&a, "").await).clone();
+    let versions = block["versions"]
+        .as_array()
+        .unwrap_or_else(|| panic!("OW-14: the block carries `versions`; block: {block}"));
+    assert_eq!(
+        versions.len(),
+        MAX_VERSION_ENTRIES,
+        "OW-15: the log is bounded to the most recent {MAX_VERSION_ENTRIES} entries; block: {block}"
+    );
+    assert_eq!(
+        versions.first().and_then(|entry| entry["version"].as_u64()),
+        Some(5),
+        "the window starts at the 5th-newest declaration; block: {block}"
+    );
+    assert_eq!(
+        versions.last().and_then(|entry| entry["version"].as_u64()),
+        Some(260),
+        "the tail is the last declaration; block: {block}"
+    );
+    assert_eq!(
+        block["version"],
+        json!(260),
+        "no annotation write bumped this wiki; block: {block}"
+    );
+    for entry in versions {
+        assert_eq!(
+            entry["wiki_id"],
+            json!(a),
+            "OW-14: every carried log entry names the wiki; entry: {entry}"
+        );
+    }
+}
+
+// =============================================================================================
+// OW-S2b — orphan annotations travel and the block says so (AR2-08)
+// =============================================================================================
+
+/// **OW-15 / OW-S2b (AR2-08) — the orphan decision, recorded.** An annotation whose identity
+/// no longer exists (a hand-edited out-of-band node delete) is still a row under the type's
+/// label, so it **travels** in the artifact as an `instance` item; the block's non-mutating
+/// §6.4 snapshot reports the wiki **`valid:false`** with the orphan finding. It is never
+/// silently dropped: the restore (stage 3) will refuse or re-point it against the target,
+/// and until then the artifact states the inconsistency.
+#[test]
+fn ow15_an_orphan_annotation_travels_and_the_block_is_invalid() {
+    let (store, wiki, doc) = annotated_store();
+    {
+        let mut c = store.engine().connection().expect("a connection");
+        c.query(&format!(
+            "MATCH (n:N {{doc_id: '{}', node_id: 'n1'}}) DELETE n",
+            doc.0
+        ))
+        .expect("the hand-edit removes the node behind the annotation");
+    }
+    // A committed declaration dirties the registry, so the export's non-mutating snapshot
+    // runs the §6.4 sweep and sees the orphan.
+    store
+        .declare_ontology_type_in(&wiki.0, OntologyEntity::Node, "Probe")
+        .expect("declare Probe");
+
+    let page = store
+        .export_wiki_page(&wiki, &whole_page(100))
+        .expect("the export serves the page");
+    let instances: Vec<&ExportItem> = page
+        .items
+        .iter()
+        .filter(|item| matches!(item, ExportItem::Instance { .. }))
+        .collect();
+    assert_eq!(
+        instances.len(),
+        1,
+        "AR2-08: the orphan annotation still travels — it is not silently dropped: {page:?}"
+    );
+    assert_eq!(
+        page.counts.instances, 1,
+        "AR2-08: the wiki's instance count includes the orphan: {page:?}"
+    );
+    assert!(
+        !page.ontology.valid,
+        "AR2-08: the block's snapshot reports the orphaned identity: {page:?}"
+    );
+    assert!(
+        !page.ontology.errors.is_empty(),
+        "AR2-08: the block carries the orphan finding: {page:?}"
     );
 }

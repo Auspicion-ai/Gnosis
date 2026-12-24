@@ -45,6 +45,55 @@ place this amendment extends landed behaviour rather than only re-spelling it;
 it is recorded here so `props_ontology`'s old "an instance write moved the
 registry version" invariant is not rediscovered as a regression.
 
+**The fix pass (`OW-S2b`, 2026-12-24) — the review's findings, applied.** The
+independent review of stage 2 found one CRITICAL, two HIGH, eight MEDIUM and six
+LOW; the code-facing ones are cleared here and the rest are recorded.
+
+- **AR2-01 (CRITICAL) — the second token is now sandwiched.** The page reads
+  `o1` **before** the instance content and `o2` **at the tail**, and
+  `retry = w1 != w2 || o1 != o2 || torn` (bounded by
+  `EXPORT_SNAPSHOT_ATTEMPTS`). An annotation (or declaration) committing inside
+  the build moves `o2`; the page restarts rather than pairing stale `items` with
+  the new token. The seam `force_export_ontology_move_for_test` stands where such
+  a commit would; the cell `ow14_the_second_token_is_sandwiched…` asserts the
+  retry, not a torn page. The engine still does **not** restart a cursor on the
+  version alone.
+- **AR2-06 (MEDIUM) — an instance write is a write even when unchanged.** The
+  token-less no-op is a **declaration** rule (`T-OW-3`); an annotation re-assign
+  commits and advances `version`. §14.14 clause 4 states it, and
+  `ow14_an_idempotent_annotation_re_assign_still_moves_the_version` pins it.
+- **AR2-08 (MEDIUM) — orphan annotations travel.** A row whose identity no
+  longer exists is exported as an `instance` item; the block's non-mutating
+  snapshot reports the wiki `valid:false` with the finding. The cell
+  `ow15_an_orphan_annotation_travels_and_the_block_is_invalid` pins it; stage 3
+  must refuse or re-point the row on the target.
+- **AR2-03/AR2-04 (HIGH/MEDIUM) — the version/log split is now tested.** A cell
+  declares three times, then writes two annotations, and asserts
+  `version == 5`, `versions.len() == 3` and the tail (3) precedes the token; the
+  block's `versions` is asserted to be the per-wiki read's, every entry to name
+  the wiki, and a 260-declaration cell pins the 256 window. `wiki_export::wx5`
+  restores the **exact** block key set (13 members, including `versions`).
+- **AR2-09/AR2-10 (MEDIUM) — the costs are recorded, not hidden.** The instance
+  family is materialised in full per page and the dirty validity sweep is
+  whole-store; both are `docs/defects.md` rows (`EXPORT-INSTANCE-FAMILY-O-ANNOTATIONS`,
+  `EXPORT-VALIDITY-WHOLE-STORE-SWEEP`) with owners and triggers.
+- **AR2-12/AR2-15 (LOW) — recorded as stated properties.** The store-level
+  `version` is the **max** of the per-wiki versions (OW-13), so a non-max wiki's
+  annotation bump need not move it; and the store-level record errors are merged
+  into every wiki's block exactly as `GET /wikis/:id/ontology` merges them. Both
+  are §14.16 residuals, not defects.
+- **AR2-14/AR2-16 (LOW) — fixed.** A poisoned cache lock now serves its inner
+  value (never a fabricated `version:0`), an empty term is a 400 (the landed
+  per-wiki read's rule), and the instance items are **re-sorted in Rust** by the
+  pinned tuple rather than trusting the engine's `ORDER BY`.
+- **AR2-11/AR2-13 (package/foundation) — recorded, not fixed in this unit.** The
+  producer contract's `ont-surface-spec` §3.4/§6.1 and this document's OW-14 now
+  carry the dated amendment (`version` = content token over declarations and
+  annotations; `versions` = declaration history; a restore takes `version` from
+  the block). The fork's `max(versions[].version)` derivation is
+  `docs/defects.md::FORK-REWINDS-CONTENT-VERSION` (no live path; a future
+  re-fork would rewind annotation bumps).
+
 **What does not travel (unchanged in spirit).** Another wiki's *authored*
 vocabulary (copies may travel with `forked:true` — C-1), the store-level
 migration log, built-ins, `distinct`/`wikis` (they are `GET /ontology`'s body),

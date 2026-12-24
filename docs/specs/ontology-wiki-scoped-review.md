@@ -1077,6 +1077,35 @@ names the whole reopened set.)*
   still a **portable copy, not a restore** until the import lands (D-EX-7's sentence,
   unchanged).
 
+**OW-S2b amendments (2026-12-24 — the stage-2 implementation's dated record).**
+
+- **`version` is a content token (AR2-11).** `ontology.version` advances by one
+  on every applied ontology mutation — an accepted declaration **and an applied
+  annotation (instance) write**, even when the instance row is unchanged (an
+  instance write is a write; `T-OW-3`'s token-less no-op is a **declaration**
+  rule). The `versions` log remains the **declaration** history: an annotation
+  appends no entry. A restore takes `version` from the artifact's block and
+  **never** recomputes it from `versions`. The producer contract's same-dated
+  marker is in `ontology-surface-spec.md` §3.4/§6.1.
+- **The second token is sandwiched (AR2-01).** The export reads
+  `ontology_version` **before** the instance content (`o1`) and again at the tail
+  (`o2`), and `retry |= o1 != o2` (bounded by `EXPORT_SNAPSHOT_ATTEMPTS`). A
+  declaration or annotation landing between the two readings is a *moved window*
+  and the page restarts; it never pairs stale `items` with the new token. The
+  engine still does **not** restart a **cursor** on the version alone — the
+  cross-page pair check is the consumer's.
+- **Orphan annotations travel (AR2-08).** An annotation whose identity no longer
+  exists (a hand-edited out-of-band node/edge delete) is still a row under the
+  type's label, so it is exported as an `instance` item and the block's
+  non-mutating §6.4 snapshot reports the wiki **`valid:false`** with the finding.
+  It is not silently dropped; stage 3 must refuse or re-point it against the
+  target (see `wiki-import-review.md`'s stage-2 marker).
+- **Stage 3's obligation is named.** The import (stage 3, not landed) must
+  restore the block's declarations and the `instance` items and replace the
+  `dropped.instances`/`dropped.annotations` `"skipped-not-restored"` string with
+  a real restoration (see `engine-wire-contract.md` §14.15 clause 9 and
+  `wiki-import-review.md` WI-9/INV-WI-7).
+
 *Home:* this clause; `wiki-export-review.md` WX-3/WX-5/WX-6/WX-11(b), T-EX-18.
 *Cells:* T-OW-33, T-OW-34, T-OW-35, T-OW-46, T-OW-49, T-OW-50.
 

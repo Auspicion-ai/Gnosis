@@ -7,6 +7,17 @@ is fixed here.
 
 ## OPEN
 
+**From the `OW-S2b` fix pass (2026-12-24, `feat/ontology-export`).** The stage-2
+export review's cost and fork findings, recorded rather than fixed. None is a
+wrong behaviour; each is a bound or a semantic edge the next unit owns.
+
+| row | surface | disposition |
+| --- | --- | --- |
+| **`EXPORT-INSTANCE-FAMILY-O-ANNOTATIONS`** | `src/relate/store.rs::export_wiki_instances_on` — the export materialises the wiki's **whole** annotation family (every row, every declared property) once per attempt, unlike documents/facts (ordered id lists only, bodies read for the window). The ordinal space needs the ordered ids either way; the property bodies beyond the page do not. | **OPEN (filed 2026-12-24 by `OW-S2b`/AR2-09; recorded, not fixed — the id-list + window-body refactor is not small).** A wiki with O(10^4) annotations pays O(10^4) row/property materialisation per page. **Owner:** a later export/catalog unit. **Trigger:** the first wiki whose instance page cost is measured above the document/fact page cost, or a page-latency budget that names this route. **Remedy, named:** scan ids `(entity, type, doc, node\|edge)` only, slice the window, then read the window's properties — the documents/facts shape. |
+| **`EXPORT-VALIDITY-WHOLE-STORE-SWEEP`** | `src/relate/store.rs::validity_snapshot_on` — when the registry is dirty, the per-wiki export runs the **whole-store** §6.4 annotation sweep (`collect_ontology_validation_errors_on` scans every `Ont_*` label in every wiki) and selects this wiki's findings. | **OPEN (filed 2026-12-24 by `OW-S2b`/AR2-10; recorded, not fixed — a per-wiki sweep is new validation code and the sweep is the landed read's own).** The export is correct; the cost is O(store annotations) on a dirty per-wiki page, not O(this wiki). **Owner:** a later ontology/performance unit (the same sweep the per-wiki read uses). **Trigger:** a multi-wiki store with a dirty registry whose per-wiki export latency is budgeted, or the first measurement that blames this call. **Remedy, named:** a wiki-scoped sweep (filter labels by the wiki term) used by both the per-wiki read and the export. |
+| **`FORK-REWINDS-CONTENT-VERSION`** | `src/relate/store.rs::fork_ontology_if_needed` (the copied record's `version` is derived from `max(versions[].version)`), versus every other writer's `version + 1` (`declare_ontology_*`, hard remove, rename, and the annotation bump in `assign_ontology_instance_tx`). | **OPEN (filed 2026-12-24 by `OW-S2b`/AR2-13 — package/foundation, recorded not fixed).** The fork is a **field rewrite, not a re-declaration** (OW-16/M-6), so it copies the log's max as the record version. A **future re-fork** of a forked store (which the state table refuses today) would re-derive the version from the declaration log and **rewind** the annotation bumps the export's second token carries. No live path reaches it: a forked store is a no-op and a contradictory store refuses the open. **Owner:** the next fork/migration revision; **trigger:** any change to the fork's idempotence or the state table, or the first re-fork. **Remedy, named:** carry the record's `version` through the fork (do not recompute it from `versions`). |
+
+
 > **RECONCILED OPEN INVENTORY (2026-09-27, supervisor's close-out of the `SSE-RESPONSE-SURFACE` unit).** The rows below
 > are the live defect list, and this table is **NOT** a queue of unowned work: every row carries its own **owner** and its own
 > **trigger**, and the two `SSE-RESPONSE-SURFACE`-scope rows are now CLOSED. Read the table this way:

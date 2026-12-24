@@ -1128,13 +1128,15 @@ async fn wi1_a_success_is_the_write_envelope_with_the_difference_report() {
     );
     assert_eq!(
         p["dropped"]["annotations"],
-        json!("not-exported"),
-        "WI-9: annotations are `not-exported`, not `lost`: {p}"
+        json!("skipped-not-restored"),
+        "WI-9 (OW-S2b/AR2-02): the artifact carries annotations as `instance` items and the \
+         stage-3 import skips them; the field states the loss: {p}"
     );
     assert_eq!(
         p["dropped"]["instances"],
-        json!("not-exported"),
-        "WI-9: instances are `not-exported`, not `lost`: {p}"
+        json!("skipped-not-restored"),
+        "WI-9 (OW-S2b/AR2-02): the artifact carries instances and the stage-3 import skips \
+         them; the field states the loss: {p}"
     );
     assert_eq!(
         p["skipped"]["items"],
@@ -2473,5 +2475,84 @@ async fn wi9_a_restored_wiki_carries_no_instance_rows_and_the_registry_is_untouc
         restored["counts"]["nodeTypes"],
         json!(0),
         "WI-9/OW-7: the restored wiki carries no ontology definitions: {restored}"
+    );
+}
+
+/// **WI-9 / INV-WI-7 / OW-S2b (AR2-02) — the genuine stage-2 artifact.** A real export of a
+/// wiki that holds one annotation carries `counts.instances: 1`, an `instance` item and the
+/// wiki's definitions. The stage-3 import does not know the kind: it **skips** it and the
+/// report says `dropped.instances: "skipped-not-restored"` — the artifact carried the row and
+/// the import dropped it, which the old `"not-exported"` string denied.
+#[tokio::test]
+async fn wi9_a_genuine_stage2_artifact_carries_instances_and_the_import_states_the_skip() {
+    let source = Server::spawn().await;
+    let _burn = source.create_wiki("burn").await;
+    let w = source.create_wiki("annotated").await;
+    assert_eq!(
+        source.declare_node_type(&w, "Topic").await.status,
+        200,
+        "fixture: declare a node type in the source wiki"
+    );
+    let d = source.create_document(&w, "annotated document").await;
+    assert_eq!(
+        source
+            .update_document(&d, "annotated document")
+            .await
+            .status,
+        200,
+        "fixture updateDocument"
+    );
+    assert_eq!(
+        source.assign_instance(&d, "n1", "Topic").await.status,
+        200,
+        "fixture: annotate the source node"
+    );
+    let body = source.export_body(&w).await;
+    assert_eq!(
+        body["counts"]["instances"],
+        json!(1),
+        "AR2-02: the genuine stage-2 artifact carries the instance: {body}"
+    );
+    assert!(
+        body["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .any(|item| item["kind"] == json!("instance")),
+        "AR2-02: the artifact carries an `instance` item: {body}"
+    );
+    assert_eq!(
+        body["ontology"]["counts"]["node_types"],
+        json!(1),
+        "OW-14: the artifact carries the wiki's definitions: {body}"
+    );
+
+    let target = Server::spawn().await;
+    let p = import_ok(&target.import(&w, &body).await);
+    assert_eq!(
+        p["skipped"]["kinds"],
+        json!(["instance"]),
+        "AR2-02: the stage-3 import does not know the kind and names it: {p}"
+    );
+    assert_eq!(
+        p["dropped"]["instances"],
+        json!("skipped-not-restored"),
+        "AR2-02: the field states the loss — the artifact carried the row and the import \
+         skipped it: {p}"
+    );
+
+    let restored = target.export_body(&w).await;
+    assert_eq!(
+        restored["counts"]["instances"],
+        json!(0),
+        "AR2-02/stage 3 pending: the restored wiki carries no instance row: {restored}"
+    );
+    assert!(
+        !restored["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .any(|item| item["kind"] == json!("instance")),
+        "AR2-02: the re-export proves the row was not restored: {restored}"
     );
 }

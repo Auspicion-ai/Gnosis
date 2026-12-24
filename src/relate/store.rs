@@ -156,6 +156,14 @@ pub struct RelateStore {
     /// is reachable deterministically instead of by racing a writer. Production
     /// never sets it.
     export_window_move_attempts: std::sync::atomic::AtomicU32,
+    /// **`WIKI-EXPORT` OW-S2b (AR2-01)** — the second-token seam: the next `n`
+    /// export attempts (`0` disables) have their **second** ontology-version read
+    /// answered one higher than the first, standing where an annotation write
+    /// would commit after the instance content was read. The page must retry
+    /// (bounded by [`EXPORT_SNAPSHOT_ATTEMPTS`]), never pair the stale `items`
+    /// with the new token. The bump is a *reading*, not a commit; production
+    /// never sets it.
+    export_ontology_move_attempts: std::sync::atomic::AtomicU32,
     /// **`WIKI-EXPORT` E1b (H-1/H-3)** — the in-window-delete seam: the next `n`
     /// export attempts (`0` disables) find the first item of their window
     /// **absent**, exactly the shape a served delete leaves between the ordered
@@ -1091,6 +1099,7 @@ impl RelateStore {
             force_empty_citation_wikis: std::sync::atomic::AtomicBool::new(false),
             lexical_fail_at: std::sync::atomic::AtomicUsize::new(0),
             export_window_move_attempts: std::sync::atomic::AtomicU32::new(0),
+            export_ontology_move_attempts: std::sync::atomic::AtomicU32::new(0),
             export_row_vanish_attempts: std::sync::atomic::AtomicU32::new(0),
             export_page_attempts: std::sync::atomic::AtomicU32::new(0),
             status_degraded: std::sync::atomic::AtomicBool::new(false),
@@ -1137,6 +1146,7 @@ impl RelateStore {
             force_empty_citation_wikis: std::sync::atomic::AtomicBool::new(false),
             lexical_fail_at: std::sync::atomic::AtomicUsize::new(0),
             export_window_move_attempts: std::sync::atomic::AtomicU32::new(0),
+            export_ontology_move_attempts: std::sync::atomic::AtomicU32::new(0),
             export_row_vanish_attempts: std::sync::atomic::AtomicU32::new(0),
             export_page_attempts: std::sync::atomic::AtomicU32::new(0),
             status_degraded: std::sync::atomic::AtomicBool::new(false),
@@ -2414,18 +2424,36 @@ impl RelateStore {
         Ok(())
     }
 
+    /// **`WIKI-EXPORT` OW-14 — the page's second token, read on the served cache.**
+    /// It is the wiki's registry version; the export reads it **before** the
+    /// instance content and again at the tail, so a declaration or an annotation
+    /// committing inside the build is a *moved window* (retry), never a page whose
+    /// `items` and `ontology_version` disagree.
+    fn export_ontology_version(&self, wiki: &str) -> u64 {
+        match self.ontology_wiki_versions.lock() {
+            Ok(guard) => guard.get(wiki).copied().unwrap_or(0),
+            Err(poisoned) => poisoned.into_inner().get(wiki).copied().unwrap_or(0),
+        }
+    }
+
     /// **`WIKI-EXPORT` OW-14/INV-OW-9** — **this wiki's** registry as the
-    /// export's `ontology` block. It is deliberately **not**
+    /// export's `ontology` block, at the caller's `version` (the page's `o1`, the
+    /// value the content was read under). It is deliberately **not**
     /// [`Self::ontology_registry`] (nor [`Self::ontology_status`]): both
     /// revalidate and answer the store's questions. This reads the same
     /// in-memory caches, filters them to the wiki, and projects the block's own
     /// snake_case shape (the caller passes the `validity_snapshot` pair).
+    ///
+    /// A wiki whose id normalises to no term is a request-shape refusal (the
+    /// landed `GET /wikis/:id/ontology` rule), never a 200 with `wiki_term: ""`;
+    /// a poisoned cache lock serves its inner value, never a fabricated `0`/`""`.
     pub fn export_ontology_for(
         &self,
         wiki: &str,
+        version: u64,
         valid: bool,
         errors: Vec<String>,
-    ) -> ExportOntology {
+    ) -> SpikeResult<ExportOntology> {
         let types: Vec<OntologyTypeDeclaration> = self
             .ontology_types()
             .into_iter()
@@ -2448,13 +2476,12 @@ impl RelateStore {
         .into_iter()
         .filter(|v| v.wiki_id == wiki)
         .collect();
-        let version = self
-            .ontology_wiki_versions
-            .lock()
-            .map(|guard| guard.get(wiki).copied().unwrap_or(0))
-            .unwrap_or(0);
-        let term = wiki_term(wiki).unwrap_or_default();
-        ExportOntology::from_wiki(
+        let term = wiki_term(wiki).ok_or_else(|| {
+            SpikeError::Store(StoreError::ValidationError(format!(
+                "wiki {wiki:?} normalises to an empty ontology term"
+            )))
+        })?;
+        Ok(ExportOntology::from_wiki(
             wiki,
             &term,
             version,
@@ -2466,7 +2493,7 @@ impl RelateStore {
             &properties,
             &constraints,
             &versions,
-        )
+        ))
     }
 
     /// The merged `valid:false` explanation: record-level errors first, then the
@@ -5971,6 +5998,18 @@ impl RelateStore {
     #[doc(hidden)]
     pub fn force_export_window_move_for_test(&self, n: u32) {
         self.export_window_move_attempts
+            .store(n, std::sync::atomic::Ordering::Release);
+    }
+
+    /// **`WIKI-EXPORT` OW-S2b (AR2-01)** — the second-token seam: the next `n`
+    /// export attempts (`n = 0` disables) have their **second** ontology-version
+    /// read answered one higher than the first, standing where a declaration or
+    /// annotation write would commit after the instance content was read. The
+    /// page must treat that as "the ontology moved under this page" and retry,
+    /// never serve `items` read under one version with the other's token.
+    #[doc(hidden)]
+    pub fn force_export_ontology_move_for_test(&self, n: u32) {
+        self.export_ontology_move_attempts
             .store(n, std::sync::atomic::Ordering::Release);
     }
 
@@ -9967,8 +10006,13 @@ impl RelateStore {
                 },
                 dropped: ImportDropped {
                     attestation_bindings: dropped_bindings,
-                    annotations: "not-exported",
-                    instances: "not-exported",
+                    // **OW-S2b (AR2-02)** — stage 2's export carries the wiki's
+                    // annotations as `instance` items, so "the artifact never
+                    // carried them" is no longer true. The import (stage 3 not
+                    // landed) skips the kind and restores nothing; the field
+                    // states the loss instead of denying the carriage.
+                    annotations: "skipped-not-restored",
+                    instances: "skipped-not-restored",
                 },
                 source: ImportSource {
                     watermark: artifact.watermark.clone(),
@@ -13353,7 +13397,7 @@ impl RelateStore {
             .collect();
         pairs.sort();
         pairs.dedup();
-        let mut items: Vec<ExportItem> = Vec::new();
+        let mut keyed: Vec<(String, ExportItem)> = Vec::new();
         for (entity, type_name) in pairs {
             let mut declarations: Vec<OntologyPropertyDeclaration> = self
                 .ontology_properties()
@@ -13389,19 +13433,47 @@ impl RelateStore {
             );
             let rows = self.engine.write(c, &query, params)?;
             for row in &rows.rows {
+                let doc = as_str(&row[1]).unwrap_or_default();
+                let node = as_str(&row[2]).unwrap_or_default();
+                // **OW-14 / OW-S2b (AR2-16)** — re-sort in Rust by the pinned
+                // `(entity, type, documentId, nodeId|edgeKey)` tuple, exactly as
+                // the document and fact families re-sort their id lists. The
+                // engine's `ORDER BY` is the same order, but the export does not
+                // trust it: the cursor's addressing depends on it.
+                let mut key = format!("{}\u{0}{type_name}\u{0}", entity.as_str());
                 let identity = match entity {
-                    OntologyEntity::Node => OntologyIdentity::Node {
-                        document_id: as_str(&row[1]).unwrap_or_default(),
-                        node_id: as_str(&row[2]).unwrap_or_default(),
-                    },
-                    OntologyEntity::Relationship => OntologyIdentity::Relationship(EdgeIdRef {
-                        source_document_id: DocumentId(as_str(&row[3]).unwrap_or_default()),
-                        source_node_id: NodeId(as_str(&row[4]).unwrap_or_default()),
-                        target_document_id: DocumentId(as_str(&row[5]).unwrap_or_default()),
-                        target_node_id: NodeId(as_str(&row[6]).unwrap_or_default()),
-                        kind: parse_edge_kind(&as_str(&row[7]).unwrap_or_default()),
-                        relation_type: as_str(&row[8]),
-                    }),
+                    OntologyEntity::Node => {
+                        key.push_str(&doc);
+                        key.push('\u{0}');
+                        key.push_str(&node);
+                        OntologyIdentity::Node {
+                            document_id: doc,
+                            node_id: node,
+                        }
+                    }
+                    OntologyEntity::Relationship => {
+                        let edge = EdgeIdRef {
+                            source_document_id: DocumentId(doc),
+                            source_node_id: NodeId(node),
+                            target_document_id: DocumentId(as_str(&row[5]).unwrap_or_default()),
+                            target_node_id: NodeId(as_str(&row[6]).unwrap_or_default()),
+                            kind: parse_edge_kind(&as_str(&row[7]).unwrap_or_default()),
+                            relation_type: as_str(&row[8]),
+                        };
+                        for term in [
+                            &edge.source_document_id.0,
+                            &edge.source_node_id.0,
+                            &edge.target_document_id.0,
+                            &edge.target_node_id.0,
+                        ] {
+                            key.push_str(term);
+                            key.push('\u{0}');
+                        }
+                        key.push_str(edge_kind_str(edge.kind));
+                        key.push('\u{0}');
+                        key.push_str(edge.relation_type.as_deref().unwrap_or(""));
+                        OntologyIdentity::Relationship(edge)
+                    }
                 };
                 let mut properties = BTreeMap::new();
                 for declaration in &declarations {
@@ -13414,16 +13486,21 @@ impl RelateStore {
                         stored_value_to_json(&row[9 + index]),
                     );
                 }
-                items.push(ExportItem::Instance {
-                    entity,
-                    type_name: type_name.clone(),
-                    identity: identity.to_wire(),
-                    properties,
-                    wiki_id: wiki.to_string(),
-                });
+                keyed.push((
+                    key,
+                    ExportItem::Instance {
+                        entity,
+                        type_name: type_name.clone(),
+                        identity: identity.to_wire(),
+                        properties,
+                        wiki_id: wiki.to_string(),
+                    },
+                ));
             }
         }
-        Ok(items)
+        // The pinned order, enforced here rather than assumed from the engine.
+        keyed.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(keyed.into_iter().map(|(_, item)| item).collect())
     }
 
     /// **WX-3/WX-7 — one page of the per-wiki export.**
@@ -13488,6 +13565,11 @@ impl RelateStore {
 
         // --- token (WX-3) ---------------------------------------------------
         let w1 = self.export_watermark_on(&mut c)?;
+        // **OW-14/OW-S2b (AR2-01) — the second token is read BEFORE the content.**
+        // An annotation (or declaration) landing between this read and the tail
+        // changes `o2`, and the page retries; it can never serve `items` read at
+        // one version with another version's token.
+        let o1 = self.export_ontology_version(&wiki_id.0);
         // E1b/H-3: the seam makes the store "move" for this attempt. It is a
         // *reading* only — the next attempt reads the real head again.
         let window_moves = self
@@ -13658,10 +13740,10 @@ impl RelateStore {
         // The snapshot runs the §6.4 sweep into a local value when the registry is
         // dirty and **never** clears the flag or overwrites the cached list
         // (T-OW-50). The block is this wiki's registry, in the block's own
-        // snake_case spelling; `ontology_version` is its `version`, the page's
-        // second token (the two are equal by construction).
+        // snake_case spelling, built at `o1` — the version the content was read
+        // under. `ontology_version` is its `version`, the page's second token.
         let (valid, errors) = self.validity_snapshot_on(&mut c, &wiki_id.0)?;
-        let ontology = self.export_ontology_for(&wiki_id.0, valid, errors);
+        let ontology = self.export_ontology_for(&wiki_id.0, o1, valid, errors)?;
         let ontology_version = ontology.version;
 
         // --- token again (WX-3) ---------------------------------------------
@@ -13673,6 +13755,14 @@ impl RelateStore {
         } else {
             w2
         };
+        // **OW-14/OW-S2b (AR2-01) — the second token's tail read.** An annotation
+        // (or declaration) committing inside the build moves `o2` while `w2` may
+        // equal `w1`; that is the *ontology* window moving, so the page retries
+        // rather than pairing stale `items` with the new token.
+        let mut o2 = self.export_ontology_version(&wiki_id.0);
+        if self.take_export_ontology_move_for_test() {
+            o2 = o2.saturating_add(1);
+        }
 
         let counts = ExportCounts {
             documents: documents_total as u64,
@@ -13680,7 +13770,7 @@ impl RelateStore {
             instances: instances_total as u64,
         };
 
-        let retry = w1 != w2 || torn;
+        let retry = w1 != w2 || o1 != o2 || torn;
         let cursor = if !retry && end < total {
             Some(format!("{w1}:{end}"))
         } else {
@@ -13722,6 +13812,18 @@ impl RelateStore {
     /// this attempt must treat the window as moved.
     fn take_export_row_vanish_for_test(&self) -> bool {
         self.export_row_vanish_attempts
+            .try_update(
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+                |left| left.checked_sub(1),
+            )
+            .is_ok()
+    }
+
+    /// One attempt of [`Self::force_export_ontology_move_for_test`]'s seam: `true`
+    /// when this attempt's second ontology-version read must stand one higher.
+    fn take_export_ontology_move_for_test(&self) -> bool {
+        self.export_ontology_move_attempts
             .try_update(
                 std::sync::atomic::Ordering::AcqRel,
                 std::sync::atomic::Ordering::Acquire,
@@ -17486,9 +17588,10 @@ mod stage2_export_tests {
 
     /// **OW-14 / H-9 / T-OW-50.** `validity_snapshot(wiki)` computes the §6.4
     /// findings into a local value and **neither clears the dirty flag nor
-    /// rewrites the cached error list**. The wire cannot expose the flag, so
-    /// this unit is where the non-mutation is asserted directly; the export cell
-    /// asserts the observable half (the wiki read is unchanged across exports).
+    /// rewrites the cached error list**. The cache half is made **non-vacuous**
+    /// by seeding a sentinel finding: a fresh store's caches are both empty, so
+    /// writing an empty map back would otherwise pass. The snapshot must return
+    /// the **fresh** pair (no sentinel) while the sentinel survives in the cache.
     #[test]
     fn a_validity_snapshot_does_not_clear_the_dirty_flag_or_rewrite_the_cache() {
         let store = RelateStore::open_memory(4).expect("the in-memory adapter opens");
@@ -17497,6 +17600,13 @@ mod stage2_export_tests {
             .expect("create wiki")
             .wiki_id
             .0;
+        {
+            let mut slot = match store.ontology_validation_errors.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            slot.insert(wiki.clone(), vec!["sentinel-finding".to_string()]);
+        }
         store.mark_ontology_dirty();
         assert!(
             store
@@ -17504,15 +17614,19 @@ mod stage2_export_tests {
                 .load(std::sync::atomic::Ordering::Acquire),
             "precondition: the registry is dirty"
         );
-        let cached_before = match store.ontology_validation_errors.lock() {
-            Ok(guard) => guard.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
-        };
 
-        let _ = store
+        let (valid, errors) = store
             .validity_snapshot(&wiki)
             .expect("the snapshot computes");
 
+        assert!(
+            valid,
+            "the fresh sweep has no finding, so the returned pair is the fresh one: {errors:?}"
+        );
+        assert!(
+            !errors.iter().any(|error| error.contains("sentinel")),
+            "T-OW-50: the returned pair must be the FRESH sweep, not the cached sentinel: {errors:?}"
+        );
         assert!(
             store
                 .ontology_dirty
@@ -17524,7 +17638,8 @@ mod stage2_export_tests {
             Err(poisoned) => poisoned.into_inner().clone(),
         };
         assert_eq!(
-            cached_before, cached_after,
+            cached_after.get(&wiki),
+            Some(&vec!["sentinel-finding".to_string()]),
             "T-OW-50: `validity_snapshot` must not overwrite the cached error list"
         );
     }
