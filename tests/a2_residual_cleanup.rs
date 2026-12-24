@@ -549,6 +549,7 @@ fn a_legacy_format_store_migrates_to_the_current_format_with_one_record() {
         let path = path.to_str().expect("utf8 path");
         {
             let store = RelateStore::open_path(path, 4).expect("the durable store opens");
+            store.create_wiki("W").expect("the fixture wiki");
             store
                 .declare_ontology_type(OntologyEntity::Node, "Person")
                 .expect("the declaration lands");

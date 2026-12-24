@@ -73,6 +73,19 @@ impl PortStore {
         self.inner.create_wiki(name).map_err(store_error)
     }
 
+    /// **Test fixture only** — the sync form of [`Self::create_wiki`], so a
+    /// synchronous lib test can create its wiki before a pre-OW-8 declaration.
+    #[doc(hidden)]
+    pub fn create_wiki_sync_for_test(&self, name: &str) -> Result<Wiki, StoreError> {
+        self.inner.create_wiki(name).map_err(store_error)
+    }
+
+    /// **Test fixture only** — the sync form of the wiki list.
+    #[doc(hidden)]
+    pub fn list_wikis_sync_for_test(&self) -> Result<Vec<Wiki>, StoreError> {
+        self.inner.list_wikis().map_err(store_error)
+    }
+
     pub async fn create_document(
         &self,
         wiki_id: &WikiId,

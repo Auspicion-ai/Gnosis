@@ -2464,6 +2464,67 @@ fn ow16_zero_wiki_fork_refuses_with_a_named_reason() {
     );
 }
 
+/// **N-1 / OW-16 / §5.4.** A zero-count, zero-wiki legacy record (the oldest
+/// upgrade path: declaration fields present as `'[]'`, no wiki) forks and then
+/// opens **twice**. The zero-count branch must retire the legacy declaration
+/// fields, or the just-stamped format-4 record reads `layout + declarations` and
+/// the post-commit reload (and every later open) refuses.
+#[test]
+fn ow16_a_zero_count_zero_wiki_legacy_store_forks_and_reopens_twice() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let path = tmp.path().join("store");
+    let path = path.to_str().expect("utf8 path");
+    {
+        let store = RelateStore::open_path(path, 4).expect("the durable store opens");
+        // No wiki and no declarations: forge the legacy `'[]'` declaration
+        // fields and the older format.
+        forge_prefork(&store, 3, false);
+    }
+    let first = RelateStore::open_path(path, 4).expect("N-1: the first open succeeds");
+    let migrations = first.ontology_migrations();
+    assert_eq!(migrations.len(), 1, "one zero-count wikiScope record");
+    let scope = migrations
+        .iter()
+        .find(|m| m.kind == gnosis::ontology::OntologyMigrationKind::WikiScope)
+        .and_then(|m| m.wiki_scope.as_ref())
+        .expect("the wikiScope payload");
+    assert!(
+        scope.forked.is_empty(),
+        "the zero-count fork copies nothing"
+    );
+    {
+        let mut c = first.engine().connection().expect("a connection");
+        let r = c
+            .query(
+                "MATCH (m:Meta {name: 'ontology_registry'}) \
+                 RETURN m.types AS types, m.properties AS properties, \
+                        m.constraints AS constraints, m.versions AS versions, \
+                        m.version AS version",
+            )
+            .expect("the store-level record reads");
+        let row = &r.rows[0];
+        for (index, field) in [
+            (0usize, "types"),
+            (1, "properties"),
+            (2, "constraints"),
+            (3, "versions"),
+            (4, "version"),
+        ] {
+            assert!(
+                matches!(row[index], relate::Value::Null),
+                "N-1: the zero-count fork retires the legacy {field:?} field"
+            );
+        }
+    }
+    drop(first);
+    let second = RelateStore::open_path(path, 4).expect("N-1: the second open succeeds");
+    assert_eq!(
+        second.ontology_migrations().len(),
+        1,
+        "N-1: the second open is a no-op"
+    );
+}
+
 /// **C-1 / T-OW-54 / §5.2.** The fork records `tookMs`; a measured value above
 /// `FORK_WALL_CLOCK_CEILING` warns and **does not refuse** the open.
 #[test]

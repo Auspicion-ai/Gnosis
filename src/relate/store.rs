@@ -1058,14 +1058,15 @@ impl RelateStore {
         let wikis = self.list_wikis()?;
         match wikis.as_slice() {
             [only] => Ok(only.wiki_id.0.clone()),
-            // The landed lib tests call before creating a wiki. This
-            // compatibility shim creates the one wiki the call then lands in;
-            // every write still goes to a per-wiki record (there is no
-            // store-level declaration path). Wire callers never take this path.
-            [] => {
-                let wiki = self.create_wiki("W")?;
-                Ok(wiki.wiki_id.0)
-            }
+            // **N-2** — never create a wiki from a shim (a read such as
+            // `list_ontology_instances` must not commit a `:Wiki` row, and the
+            // sole `:Wiki` row is the wrong key when documents exist in a wiki
+            // id with no `:Wiki` row). An empty store is the landed 400.
+            [] => Err(SpikeError::Store(StoreError::ValidationError(
+                "this ontology call predates the required `wikiId` and the store has no wiki; \
+                 pass an explicit wiki"
+                    .into(),
+            ))),
             _ => Err(SpikeError::Store(StoreError::ValidationError(
                 "this ontology call predates the required `wikiId` and the store has several \
                  wikis; pass an explicit wiki"
@@ -1590,7 +1591,9 @@ impl RelateStore {
                     || !versions.is_empty()
                 {
                     return Err(SpikeError::Relate(relate::Error::Semantic(
-                        "the store holds ontology declarations but no wiki to fork them into;                          create a wiki before upgrading (ONTOLOGY-WIKI-SCOPED §5.2 step 1                          requires at least one wiki for a non-empty fork)"
+                        "the store holds ontology declarations but no wiki to fork them into; \
+                         create a wiki before upgrading (ONTOLOGY-WIKI-SCOPED §5.2 step 1 \
+                         requires at least one wiki for a non-empty fork)"
                             .into(),
                     )));
                 }
@@ -1636,11 +1639,18 @@ impl RelateStore {
                     Value::Int(i64::from(REGISTRY_SCHEMA_VERSION_MIGRATED)),
                 );
                 w.insert("layout".to_string(), Value::String("per-wiki".into()));
+                // **N-1** — the zero-count branch must retire the legacy
+                // declaration fields exactly as the non-empty branch does;
+                // otherwise the just-stamped format-4 record reads
+                // `layout + declarations` and the post-commit reload (and every
+                // later open) refuses. The fields are present as `'[]'` on the
+                // oldest upgrade path.
                 self.engine.write(
                     &mut c,
                     "MATCH (m:Meta {name: $name}) \
                      SET m.layout = $layout, m.registry_schema_version = $registry_schema_version, \
-                         m.migrations = $migrations",
+                         m.migrations = $migrations \
+                     REMOVE m.version, m.types, m.properties, m.constraints, m.versions",
                     w,
                 )?;
                 return Ok(true);

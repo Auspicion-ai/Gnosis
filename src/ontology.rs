@@ -970,8 +970,9 @@ pub struct OntologyWikiScopeHashes {
 #[serde(rename_all = "camelCase")]
 pub struct OntologyWikiScopeLabels {
     pub moved: u64,
-    /// **M-13** — annotation rows whose document could not be resolved. They are
-    /// reported, never deleted (the §6.4 orphan rule).
+    /// **M-13** — annotation **identities** (distinct `(entity, document)` pairs,
+    /// not raw rows) whose document could not be resolved. They are reported,
+    /// never deleted (the §6.4 orphan rule).
     #[serde(default)]
     pub orphans: u64,
     pub legacy_labels: Vec<String>,

@@ -414,6 +414,7 @@ fn type_names(body: &OntologyBody, entity: OntologyEntity) -> Vec<String> {
 #[test]
 fn declare_node_type_is_additive() {
     let store = Store::open_memory(4).expect("the in-memory adapter opens");
+    ensure_port_wiki(&store);
     let before = store.ontology_registry();
     assert_eq!(before.version, 0);
 
@@ -480,6 +481,7 @@ fn declare_node_type_is_additive() {
 #[test]
 fn declare_relationship_type_is_additive() {
     let store = Store::open_memory(4).expect("the in-memory adapter opens");
+    ensure_port_wiki(&store);
     let outcome = store
         .declare_ontology_type(OntologyEntity::Relationship, "Employment")
         .expect("a valid new relationship type is accepted");
@@ -503,6 +505,7 @@ fn declare_relationship_type_is_additive() {
 #[test]
 fn identical_redeclaration_is_a_no_op() {
     let store = Store::open_memory(4).expect("the in-memory adapter opens");
+    ensure_port_wiki(&store);
     let first = store
         .declare_ontology_type(OntologyEntity::Node, "Person")
         .expect("the first declaration lands");
@@ -618,6 +621,7 @@ fn reserved_kind_name_is_refused() {
 #[test]
 fn duplicate_type_different_definition_is_409() {
     let store = Store::open_memory(4).expect("the in-memory adapter opens");
+    ensure_port_wiki(&store);
     // Seed a declaration whose stored content hash is not the canonical one: the
     // seed stands in for a hand-edited/legacy record, so the conflict branch is
     // reachable without adding a definition term to the wire (§3.4).
@@ -719,6 +723,7 @@ fn builtin_kind_tokens_are_byte_identical() {
     // A custom declaration never writes n.kind/e.kind: the tokens above are the
     // only structural vocabulary the surface can produce (C-3).
     let store = Store::open_memory(4).expect("the in-memory adapter opens");
+    ensure_port_wiki(&store);
     let _ = store
         .declare_ontology_type(OntologyEntity::Node, "Person")
         .expect("a custom type is a registry entry");
@@ -739,6 +744,7 @@ fn declared_type_survives_reopen() {
 
     let (hash, body_before) = {
         let store = Store::open_path(path, 4).expect("the durable store opens");
+        ensure_port_wiki(&store);
         let outcome = store
             .declare_ontology_type(OntologyEntity::Relationship, "Employment")
             .expect("the declaration lands durably");
@@ -849,6 +855,31 @@ fn fixture(nodes: &[&str]) -> (RelateStore, WikiId, DocumentId) {
     (store, wiki, doc)
 }
 
+/// Ensure the store has one wiki (the pre-OW-8 lib calls land in it). The
+/// wire requires an explicit wiki; this is the test fixture's setup.
+fn ensure_wiki(store: &RelateStore) {
+    if store
+        .list_wikis()
+        .map(|wikis| wikis.is_empty())
+        .unwrap_or(true)
+    {
+        store.create_wiki("W").expect("the fixture wiki");
+    }
+}
+
+/// The `PortStore` twin of [`ensure_wiki`].
+fn ensure_port_wiki(store: &Store) {
+    if store
+        .list_wikis_sync_for_test()
+        .map(|wikis| wikis.is_empty())
+        .unwrap_or(true)
+    {
+        store
+            .create_wiki_sync_for_test("W")
+            .expect("the fixture wiki");
+    }
+}
+
 fn declare_type_property(
     store: &RelateStore,
     name: &str,
@@ -856,6 +887,7 @@ fn declare_type_property(
     required: bool,
     default: Option<serde_json::Value>,
 ) {
+    ensure_wiki(store);
     store
         .declare_ontology_type(OntologyEntity::Node, "Person")
         .expect("the Person type is declared");
@@ -1706,6 +1738,7 @@ fn relationship_instance_round_trips_six_term_identity() {
 #[test]
 fn property_declaration_is_idempotent_and_conflicts() {
     let store = Store::open_memory(4).expect("the in-memory adapter opens");
+    ensure_port_wiki(&store);
     store
         .declare_ontology_type(OntologyEntity::Node, "Person")
         .expect("type");
@@ -1873,6 +1906,7 @@ fn orphan_annotation_is_reported_without_error() {
 // ---------------------------------------------------------------------------
 
 fn declare_person_email(store: &RelateStore) {
+    ensure_wiki(store);
     store
         .declare_ontology_type(OntologyEntity::Node, "Person")
         .expect("the Person type is declared");
@@ -2068,6 +2102,7 @@ fn exists_constraint_rejects_missing_value() {
 #[test]
 fn reserved_constraint_name_is_refused() {
     let store = RelateStore::open_memory(4).expect("the in-memory adapter opens");
+    ensure_wiki(&store);
     store
         .declare_ontology_type(OntologyEntity::Node, "Person")
         .unwrap();
@@ -2272,6 +2307,7 @@ fn fixture_with_two_links() -> (RelateStore, DocumentId, Edge, Edge) {
 
 /// Declare `Person.email` on both entity kinds.
 fn declare_person_email_both(store: &RelateStore) {
+    ensure_wiki(store);
     for entity in [OntologyEntity::Node, OntologyEntity::Relationship] {
         store
             .declare_ontology_type(entity, "Person")
@@ -2967,6 +3003,7 @@ fn constraint_survives_reopen() {
 #[test]
 fn version_bumps_once_per_new_declaration() {
     let store = Store::open_memory(4).expect("the in-memory adapter opens");
+    ensure_port_wiki(&store);
     assert_eq!(store.ontology_registry().version, 0);
 
     store
@@ -3057,6 +3094,7 @@ fn version_bumps_once_per_new_declaration() {
 #[test]
 fn identical_redeclaration_does_not_bump_version() {
     let store = Store::open_memory(4).expect("the in-memory adapter opens");
+    ensure_port_wiki(&store);
     store
         .declare_ontology_type(OntologyEntity::Node, "Person")
         .expect("the first declaration lands");
@@ -3718,6 +3756,7 @@ fn boot_detects_orphaned_annotation_and_reads_degraded() {
 #[test]
 fn status_reports_ontology_version_and_counts() {
     let store = RelateStore::open_memory(4).expect("the in-memory adapter opens");
+    ensure_wiki(&store);
     assert_eq!(
         store.ontology_status(),
         OntologyStatus::empty(),

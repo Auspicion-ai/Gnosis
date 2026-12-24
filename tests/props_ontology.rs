@@ -240,11 +240,23 @@ fn native_names(store: &RelateStore) -> Vec<String> {
         .collect()
 }
 
+/// Ensure the store has one wiki (the pre-OW-8 lib calls land in it).
+fn ensure_wiki(store: &RelateStore) {
+    if store
+        .list_wikis()
+        .map(|wikis| wikis.is_empty())
+        .unwrap_or(true)
+    {
+        store.create_wiki("W").expect("the fixture wiki");
+    }
+}
+
 fn d_type(
     store: &RelateStore,
     entity: OntologyEntity,
     name: &str,
 ) -> Result<OntologyDeclareOutcome, StoreError> {
+    ensure_wiki(store);
     store.declare_ontology_type(entity, name).map_err(store_err)
 }
 
@@ -257,6 +269,7 @@ fn d_prop(
     required: bool,
     default: Option<Value>,
 ) -> Result<OntologyPropertyDeclareOutcome, StoreError> {
+    ensure_wiki(store);
     store
         .declare_ontology_property(entity, type_name, name, value_type, required, default)
         .map_err(store_err)
@@ -269,6 +282,7 @@ fn d_constraint(
     property: &str,
     kind: OntologyConstraintKind,
 ) -> Result<OntologyConstraintDeclareOutcome, StoreError> {
+    ensure_wiki(store);
     store
         .declare_ontology_constraint(entity, type_name, property, kind)
         .map_err(store_err)
