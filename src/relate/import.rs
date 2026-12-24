@@ -21,8 +21,8 @@
 //!
 //! **The frame's own decode failure is not an artifact defect** (WI-13): a missing
 //! `schemaVersion`/`idFormat`/`payload`, a missing or malformed `caller`/
-//! `authorship` and a non-boolean `dryRun` are the **bare, top-level**
-//! `400 invalid_envelope`. Everything the artifact itself gets wrong is
+//! `authorship` and a `dryRun` that is neither a boolean nor `null` are the **bare,
+//! top-level** `400 invalid_envelope`. Everything the artifact itself gets wrong is
 //! `400 validation_error` (or `502 engine_error` for an item body that cannot be
 //! decoded) **nested at `payload.error`**.
 
@@ -39,10 +39,16 @@ use crate::{Authorship, Document, StoreError};
 pub const IMPORT_FORMAT: &str = crate::relate::EXPORT_FORMAT;
 pub const IMPORT_FORMAT_VERSION: u64 = crate::relate::EXPORT_FORMAT_VERSION;
 
-/// WI-3/H-1 — the largest representable scheme suffix. `m.next` is a relate
-/// `Int` and the written value is `N + 1`, so `N ≤ i64::MAX − 1 = 2^63 − 2`.
-/// `0` is **inside** the bound: the allocator's first id is `doc-0`.
-pub const ID_SUFFIX_MAX: u64 = (i64::MAX as u64) - 1;
+/// WI-3/H-1 — the largest representable scheme suffix.
+///
+/// **The off-by-one (I1b/M-2).** The allocator is
+/// `MERGE (m:Meta {name:'id'}) … SET m.next = m.next + 1 RETURN m.next − 1`, so
+/// `m.next` is the next suffix to issue and the *next* allocation adds one to it.
+/// A stored `m.next = i64::MAX` therefore overflows on the **following** call, so
+/// the highest value the counter may hold is `i64::MAX − 1`, and the highest
+/// suffix this route may write is **`i64::MAX − 2 = 2^63 − 3`**. (`0` is inside
+/// the bound: the allocator's first id is `doc-0`.)
+pub const ID_SUFFIX_MAX: u64 = (i64::MAX as u64) - 2;
 
 /// D-WI-9 = A — the route's own body bound, on `POST /wikis/:id/import` **only**.
 /// 64 MiB; an over-limit body is the route's classified `413 payload_too_large`.
@@ -325,9 +331,11 @@ pub fn decode_import_request(
                 .map_err(|_| envelope("`authorship` must be {source, authority}"))
         })?;
     let dry_run = match payload.get("dryRun") {
-        None => false,
+        // L-8 (I1b): `dryRun: null` is the *absent* flag (a JSON client that
+        // serialises an unset optional emits `null`), never a malformed one.
+        None | Some(Value::Null) => false,
         Some(Value::Bool(flag)) => *flag,
-        Some(_) => return Err(envelope("`dryRun` must be a boolean")),
+        Some(_) => return Err(envelope("`dryRun` must be a boolean or null")),
     };
 
     // WI-12 — the format pair. There is no `unsupported_format_version` code.
@@ -562,7 +570,7 @@ pub fn decode_import_request(
 /// WI-3/H-1 — an id that matches the scheme (`doc-`/`wiki-` + 1..=19 ASCII digits)
 /// must be a **canonical** decimal inside `0 ≤ N ≤ ID_SUFFIX_MAX`. An id that does
 /// not match the scheme at all is legal and needs no counter move (the allocator can
-/// never produce it).
+/// never produce it; a 20-digit body is likewise "not a scheme id").
 pub fn check_scheme_id(id: &str) -> Result<Option<u64>, ImportRequestError> {
     let Some(rest) = id.strip_prefix("doc-").or_else(|| id.strip_prefix("wiki-")) else {
         return Ok(None);
@@ -578,9 +586,32 @@ pub fn check_scheme_id(id: &str) -> Result<Option<u64>, ImportRequestError> {
     match rest.parse::<u64>() {
         Ok(n) if n <= ID_SUFFIX_MAX => Ok(Some(n)),
         _ => Err(artifact(format!(
-            "the id {id:?} has a suffix outside 0..={ID_SUFFIX_MAX} (2^63 − 2)"
+            "the id {id:?} has a suffix outside 0..={ID_SUFFIX_MAX} (2^63 − 3: the written \
+             counter value is N + 1 and the allocator's own increment must still fit)"
         ))),
     }
+}
+
+/// **The counter's own input (I1b/C1 + M-2).** The suffix an id contributes to
+/// `m.next`, or `None` for an id that cannot be a scheme id.
+///
+/// This is deliberately the **same** `≤ 19`-digit canonical test
+/// [`check_scheme_id`] applies, so the writer can never parse a 20-digit body the
+/// validator called "not a scheme id" and clamp it to an `i64` that overflows on
+/// the next allocation. **Both halves of the scheme** (`doc-` and `wiki-`) count:
+/// the allocator is one counter, so a later `createWiki` could otherwise re-mint an
+/// imported `wiki-N` (C1).
+pub fn counter_suffix(id: &str) -> Option<u64> {
+    let rest = id
+        .strip_prefix("doc-")
+        .or_else(|| id.strip_prefix("wiki-"))?;
+    if rest.is_empty() || rest.len() > 19 || !rest.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    if rest.len() > 1 && rest.starts_with('0') {
+        return None;
+    }
+    rest.parse::<u64>().ok().filter(|n| *n <= ID_SUFFIX_MAX)
 }
 
 #[cfg(test)]
@@ -589,18 +620,33 @@ mod tests {
 
     #[test]
     fn the_suffix_bound_is_canonical_decimal_and_inclusive_of_zero() {
+        // I1b/M-2: the bound is `i64::MAX − 2` (`2^63 − 3`), because the *next*
+        // allocation adds one to the stored value and must still fit an `i64`.
+        assert_eq!(ID_SUFFIX_MAX, 9_223_372_036_854_775_805);
         assert_eq!(check_scheme_id("doc-0").unwrap(), Some(0));
         assert_eq!(check_scheme_id("wiki-12").unwrap(), Some(12));
         assert_eq!(
-            check_scheme_id("doc-9223372036854775806").unwrap(),
+            check_scheme_id("doc-9223372036854775805").unwrap(),
             Some(ID_SUFFIX_MAX)
         );
-        // Not scheme-matching at all: legal, no counter move.
-        assert_eq!(check_scheme_id("doc-abc").unwrap(), None);
-        assert_eq!(check_scheme_id("wiki-other").unwrap(), None);
-        assert_eq!(check_scheme_id("page-1").unwrap(), None);
+        // Not scheme-matching at all: legal, no counter move. A 20-digit body is
+        // "not a scheme id" (the validator), and the counter's own reader agrees
+        // (it must never clamp such a value into `m.next`).
+        for not_scheme in [
+            "doc-abc",
+            "wiki-other",
+            "page-1",
+            "doc-18446744073709551615",
+        ] {
+            assert_eq!(check_scheme_id(not_scheme).unwrap(), None);
+            assert_eq!(counter_suffix(not_scheme), None);
+        }
         // Scheme-matching but non-canonical / out of bound.
-        for refused in ["doc-007", "doc-9223372036854775807"] {
+        for refused in [
+            "doc-007",
+            "doc-9223372036854775806",
+            "doc-9223372036854775807",
+        ] {
             match check_scheme_id(refused) {
                 Err(ImportRequestError::Artifact(StoreError::ValidationError(message))) => {
                     assert!(message.contains(refused), "{refused:?} → {message}")
@@ -608,5 +654,9 @@ mod tests {
                 other => panic!("{refused:?} must be refused, got {other:?}"),
             }
         }
+        // The counter folds both halves and only canonical in-bound suffixes.
+        assert_eq!(counter_suffix("wiki-88"), Some(88));
+        assert_eq!(counter_suffix("doc-10"), Some(10));
+        assert_eq!(counter_suffix("doc-0"), Some(0));
     }
 }

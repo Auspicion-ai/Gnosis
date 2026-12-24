@@ -16,9 +16,14 @@
 //! `tests/wiki_export.rs` and `tests/blind_wiki_export_greens.rs`; **no assertion is copied from
 //! any suite**. Fixtures are declared through the landed routes only.
 //!
-//! **Cells: 29**, named for the clause each derives from. WI-1 carries three (the route table and
-//! its wrong verb, the path-authority triple check, and the success envelope), WI-2 two, WI-3
-//! three, WI-5 two, WI-6 two, WI-8 two, WI-10 three, WI-12 three, WI-13 three; the rest carry one.
+//! **Cells: 39** — the **29** the unit landed plus the **10** the independent review's I1b pass
+//! added (0 CRITICAL / 3 HIGH / 10 MEDIUM / 9 LOW returned as PASS-WITH-CONDITIONS): C1's
+//! document-less counter cell, C2's named-vs-found citation cell, C3's in-transaction rollback
+//! cell, M-1's `|D| > 1` and unnamed-binding cells, M-10's later-listed-citation, exact-boundary,
+//! refused-`dryRun` and feed-`since` cells, and M-6's frame-code cell. Every cell is named for the
+//! clause it derives from; WI-1 carries three, WI-2 two, WI-3 four, WI-4 two, WI-5 two, WI-6 two,
+//! WI-7 one, WI-8 three, WI-9 one, WI-10 five, WI-11 one, WI-12 four, WI-13 five, WI-14 two, WI-15
+//! one.
 //!
 //! **Cells this set does NOT write, and both readings of each** (so the absence is not read as
 //! coverage):
@@ -34,10 +39,6 @@
 //!   a seam that fails the sidecar write after the commit, asserting `applied: true` + `failed`;
 //!   reading B: no wire path exists to break the sidecar, so the cell cannot be written before
 //!   the seam is named by the Implementer.
-//! * **WI-14 (ii)/(iii), `since` above the floor is ignored and below it is `400 resync_required`.**
-//!   Both need a retention floor above 0, i.e. more writes than the retention window before the
-//!   import. Reading A: 257 wire writes (expensive, and the floor's exact trim is the store's own
-//!   rule, not the import's); reading B: an in-process `RelateStore` seed (store-level fixture).
 //! * **WI-13's `503 persistence_unavailable`.** Not reachable from a healthy handler without a
 //!   fenced-handle seam; the cell asserts the documented §11 mapping (`server_status`) and the
 //!   observed set's exclusion instead. Reading A: a seam that fences the handle mid-import;
@@ -63,9 +64,20 @@
 //!   `GET /wikis/:id/edges` (the two candidate later readers), and the durable trace is the
 //!   edges route (T-WI-28).
 //! * **`applied` on a `dryRun`** is not stated in the wire block (§3 says `cursor: null,
-//!   valid: true`); the cell does not assert it.
-//! * **The 64 MiB fixture is built**, but only in one cell, and only after the route has proved
-//!   it accepts a 3 MiB body — so the red set never uploads 64 MiB to a path that does not exist.
+//!   valid: true`); the cell does not assert it. **I1b/L-5** records the choice in §14.15
+//!   (`applied: false` on a preview) without pinning it here.
+//! * **The 64 MiB fixtures are built** in two cells (the over-2-MiB probe and the exact-boundary
+//!   pair), each only after the route has proved it accepts a 3 MiB body — so the red set never
+//!   uploads 64 MiB to a path that does not exist.
+//!
+//! **I1b (2026-12-23) — the review's conditions are cells, not prose.** C1 (a document-less
+//! artifact still moves the wiki half of the counter), C2 (a citation's **named** wiki is the
+//! resolved document's **actual** wiki), C3 (a refusal **inside** the transaction, after the wiki
+//! row and one document, rolls the whole observable set back), M-1 (`|D| > 1` and an unnamed
+//! binding are counted and reported), M-2 (a 20-digit body is not clamped into the counter), M-6
+//! (a wrong frame header is this route's own `invalid_envelope`), M-10 (the later-listed citation,
+//! the exact body bound, the refused `dryRun`, and the feed's two `since` limbs) and L-6 (a
+//! duplicate `node_id` is a `400` naming the field, never a constraint `502`).
 //!
 //! **Hermetic.** In-memory boot store only (`GNOSIS_SERVER_STORE_PATH` removed from every child's
 //! environment), loopback only, no ambient provider, every spawned child reaped by `Drop`.
@@ -113,8 +125,9 @@ const TWO_VERB_PATHS: [&str; 7] = [
     "/wikis/:id/waivers",
 ];
 
-/// WI-3/H-1: `ID_SUFFIX_MAX = 2^63 − 2` — the written value is `N+1` and `m.next` is an `Int`.
-const ID_SUFFIX_MAX: u64 = (i64::MAX as u64) - 1;
+/// WI-3/H-1, corrected by I1b/M-2: `ID_SUFFIX_MAX = 2^63 − 3` — the written value is
+/// `N+1 ≤ i64::MAX − 1`, and the allocator's **own next** `m.next + 1` must still fit an `Int`.
+const ID_SUFFIX_MAX: u64 = (i64::MAX as u64) - 2;
 
 /// D-WI-9 = A: the route's own bound, on this path only.
 const IMPORT_BODY_MAX_BYTES: usize = 67_108_864;
@@ -885,9 +898,14 @@ impl Server {
     /// `GET /changes?since=0` → `(head, framed rows)`. The feed is a subscription that never
     /// ends, so the retained tail is read until its `cursor` frame arrives.
     async fn feed(&self) -> (u64, Vec<(u64, String)>) {
+        self.feed_since(0).await
+    }
+
+    /// [`Self::feed`] at an explicit `since` — the resync-guard probes (I1b/M-10).
+    async fn feed_since(&self, since: u64) -> (u64, Vec<(u64, String)>) {
         let resp = self
             .client
-            .get(format!("{}/changes?since=0", self.base))
+            .get(format!("{}/changes?since={since}", self.base))
             .send()
             .await
             .expect("GET /changes");
@@ -911,7 +929,34 @@ impl Server {
 }
 
 /// `(head, framed rows)` from the accumulated SSE text, once a `cursor` frame is present.
+impl Server {
+    /// The pre-stream refusal probe: `GET /changes?since=<below the floor>` answers a
+    /// one-shot JSON `400 resync_required` (never an SSE stream), so its body is safe to read.
+    async fn feed_refusal(&self, since: u64) -> (u16, String) {
+        let resp = self
+            .client
+            .get(format!("{}/changes?since={since}", self.base))
+            .send()
+            .await
+            .expect("GET /changes");
+        let status = resp.status().as_u16();
+        let text = resp.text().await.unwrap_or_default();
+        let code = serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|value| value["code"].as_str().map(str::to_string))
+            .unwrap_or_default();
+        (status, code)
+    }
+}
+
 fn parse_feed(text: &str) -> Option<(u64, Vec<(u64, String)>)> {
+    // A stream chunk may end inside a frame, so the accumulated text is parsed only at a
+    // **complete** frame boundary (a trailing blank line). Partial text is `None` and the
+    // caller keeps reading — otherwise a 256-frame replay split across TCP chunks would
+    // parse a truncated `data:` line.
+    if !text.ends_with("\n\n") {
+        return None;
+    }
     let mut head: Option<u64> = None;
     let mut rows = Vec::new();
     for block in text.split("\n\n") {
@@ -931,7 +976,9 @@ fn parse_feed(text: &str) -> Option<(u64, Vec<(u64, String)>)> {
         if data.is_empty() {
             continue;
         }
-        let frame: Value = serde_json::from_str(data).expect("a frame is JSON");
+        let Ok(frame) = serde_json::from_str::<Value>(data) else {
+            return None;
+        };
         let cursor: u64 = frame["cursor"]
             .as_str()
             .expect("the cursor is a decimal string")
@@ -2013,6 +2060,9 @@ async fn wi3_the_counter_is_a_monotone_max_and_is_never_lowered() {
 
     // And an import into a store whose counter is *below* the artifact's max raises it above
     // every imported id: the same fixture, with the artifact's documents renamed to doc-9/10.
+    // **I1b/C1:** the artifact's wiki is `wiki-88`, and the allocator is ONE counter for both
+    // halves of the scheme, so the maximum folds the wiki suffix too — the next document is
+    // `doc-89` (not `doc-11`) and the next wiki is `wiki-90` (never a re-minted `wiki-88`).
     let dst2 = Server::spawn().await;
     let bootstrap2 = dst2.create_wiki("Bootstrap").await;
     for i in 0..3 {
@@ -2036,8 +2086,19 @@ async fn wi3_the_counter_is_a_monotone_max_and_is_never_lowered() {
     );
     assert_eq!(
         dst2.create_document("wiki-88", "After").await,
-        "doc-11",
-        "INV-WI-2: the next allocation is above every imported id (max(3, 10+1) = 11)"
+        "doc-89",
+        "INV-WI-2/I1b-C1: the next allocation is above every imported suffix — the wiki's \
+         88 is folded in, so max(3, 10, 88) + 1 = 89"
+    );
+    let next_wiki = dst2.create_wiki("After the import").await;
+    assert_eq!(
+        next_wiki, "wiki-90",
+        "I1b/C1: the imported `wiki-88` cannot be re-minted — the counter moved past it"
+    );
+    assert_ne!(
+        next_wiki, "wiki-88",
+        "I1b/C1: a later `createWiki` must never mint the imported wiki id (a `Wiki.wiki_id` \
+         unique violation would surface as a spurious 502)"
     );
 }
 
@@ -2053,8 +2114,9 @@ async fn wi3_an_id_suffix_outside_the_bound_is_400_naming_the_id() {
 
     const TOO_LARGE: &str = "doc-9223372036854775807";
     assert!(
-        (i64::MAX as u64) > ID_SUFFIX_MAX,
-        "the contract's bound is `2^63 − 2`, one below the relate Int's maximum"
+        (i64::MAX as u64) > ID_SUFFIX_MAX + 1,
+        "the contract's bound is `2^63 − 3`: the written value is N+1 and the allocator's own \
+         next increment must still fit the relate Int"
     );
     rewrite_document_id(&mut artifact, &doc, TOO_LARGE);
 
@@ -2079,6 +2141,33 @@ async fn wi3_an_id_suffix_outside_the_bound_is_400_naming_the_id() {
         dst.document_status(TOO_LARGE).await,
         404,
         "INV-WI-1: no document with the refused id exists"
+    );
+
+    // **I1b/M-2** — a 20-digit body is *not* a scheme id (the validator says so), and the
+    // counter's own reader must agree: it must never be parsed and clamped into `m.next`
+    // (which would overflow on the allocator's next increment). The id lands as an opaque
+    // string and the counter is untouched, so the next allocation is the store's first.
+    const TWENTY_DIGITS: &str = "doc-18446744073709551615";
+    let mut opaque = src.export(&wiki).await;
+    rewrite_document_id(&mut opaque, &doc, TWENTY_DIGITS);
+    let dst_opaque = Server::spawn().await;
+    expect_import_200(
+        &dst_opaque.import(&wiki, &opaque, "user:alice").await,
+        "I1b/M-2: a 20-digit body is not a scheme id and lands as an opaque id",
+    );
+    assert_eq!(
+        dst_opaque.document_status(TWENTY_DIGITS).await,
+        200,
+        "I1b/M-2: the 20-digit id is stored verbatim"
+    );
+    let next = dst_opaque.create_document(&wiki, "After").await;
+    assert!(
+        suffix(&next) < 1_000,
+        "I1b/M-2: the counter was never clamped from the 20-digit body; got {next}"
+    );
+    assert_ne!(
+        next, TWENTY_DIGITS,
+        "I1b/M-2: the opaque id is not re-issued"
     );
 }
 
@@ -2982,7 +3071,7 @@ async fn wi9_no_annotation_instance_rows_travel_and_a_custom_constraint_is_vacuo
 // ---------------------------------------------------------------------------------------------
 
 /// **WI-10 / `D-WI-RECONSTRUCT` / INV-WI-6 / T-WI-10 (i)/(iii).** With **exactly one** cited
-/// document binding this wiki and this fact key, the eleven `attests_*` fields are restored
+/// document binding this wiki and this fact key, the ten `attests_*` fields are restored
 /// **verbatim**, and the fact's read carries the **same** `attestation` block; the predicate is
 /// the artifact's alone.
 #[tokio::test]
@@ -3045,7 +3134,7 @@ async fn wi10_the_approval_is_reconstructed_verbatim_when_the_artifact_is_self_c
     );
     let artifact = src.export(&wiki).await;
 
-    // The artifact carries the binding on a real document (WX-5(ii)): the eleven fields.
+    // The artifact carries the binding on a real document (WX-5(ii)): the ten fields.
     let artifact_document = document_item(&artifact, &attestation_doc)["document"].clone();
     let artifact_binding: serde_json::Map<String, Value> = artifact_document
         .as_object()
@@ -4239,5 +4328,638 @@ async fn wi15_the_caller_is_required_echoed_and_stored_in_no_row() {
     assert_eq!(
         code, "unauthenticated",
         "WI-15: the boot Bearer token is required; the engine decides no policy"
+    );
+}
+
+// =============================================================================================
+// I1b — the independent review's conditions (C1–C3, M-1/M-2/M-6/M-10, L-6/L-8)
+//
+// Every cell below is a **new** clause-derived case; no earlier cell is weakened. The fixtures
+// are built through the landed routes only, exactly like the rest of this set.
+// =============================================================================================
+
+/// Give one artifact document a fiat binding for `(wiki, fact_key)` — the ten fields
+/// `approveFact` writes on the attestation document, so the reconstruction predicate can see
+/// them. (I1b/L-1: the record has **ten** `attests_*` fields, not eleven.)
+fn bind_attestation(artifact: &mut Value, document_id: &str, wiki: &str, fact_key: &str) {
+    let document = &mut document_item_mut(artifact, document_id)["document"];
+    document["attests_wiki"] = json!(wiki);
+    document["attests_fact"] = json!(fact_key);
+    document["attests_caller"] = json!("user:alice");
+    document["attests_authorship_source"] = json!("Human");
+    document["attests_authorship_authority"] = json!("HumanSenior");
+    document["attests_replaced_document"] = json!("doc-404");
+    document["attests_replaced_node"] = json!("n1");
+    document["attests_prior_source"] = json!("Agent");
+    document["attests_prior_authority"] = json!("Agent");
+    document["attests_reason"] = json!("accepted by fiat");
+}
+
+/// No stored `attests_*` field is set on this document (the "binding not written" half).
+fn assert_no_binding(stored: &Value, what: &str) {
+    for (key, value) in stored.as_object().expect("a stored document object") {
+        if key.starts_with("attests_") {
+            assert!(
+                value.is_null(),
+                "{what}: with no binding written `{key}` is not set; stored: {stored}"
+            );
+        }
+    }
+}
+
+/// **WI-3 / INV-WI-2 / I1b-C1.** A **document-less** artifact still raises the counter: the
+/// allocator is **one** counter for both halves of the scheme, so importing `wiki-0` (the
+/// allocator's own first id, legal per T-WI-21) must make the next `createWiki` `wiki-1` — never
+/// a re-minted `wiki-0`, which would be a `Wiki.wiki_id` unique violation (a spurious 502).
+#[tokio::test]
+async fn wi3_a_documentless_artifact_still_raises_the_wiki_half_of_the_counter() {
+    let src = Server::spawn().await;
+    let wiki = src.create_wiki("Empty").await;
+    assert_eq!(
+        wiki, "wiki-0",
+        "invariant of the fixture: the source store's first allocation is wiki-0"
+    );
+    let artifact = src.export(&wiki).await;
+    assert_eq!(
+        artifact["items"],
+        json!([]),
+        "invariant of the fixture: the artifact is document-less: {artifact}"
+    );
+
+    let dst = Server::spawn().await;
+    expect_import_200(
+        &dst.import(&wiki, &artifact, "user:alice").await,
+        "I1b/C1: a document-less artifact restores",
+    );
+    assert_eq!(
+        dst.wiki_status(&wiki).await,
+        200,
+        "I1b/C1: the wiki record was created"
+    );
+    let after = dst.create_wiki("After the import").await;
+    assert_eq!(
+        after, "wiki-1",
+        "I1b/C1: the document-less import moved the counter past `wiki-0`; got {after}"
+    );
+    assert_ne!(
+        after, wiki,
+        "I1b/C1: the next `createWiki` must never mint the imported wiki id"
+    );
+}
+
+/// **WI-8 / M-5 / I1b-C2.** A citation's **named** wiki is compared with the **resolved
+/// document's actual** wiki in both branches. A `wiki-C`-named citation onto a document stored in
+/// `wiki-A` must be `400` naming the citation, the named wiki and the found one — never accepted
+/// and silently re-labelled by the next export (`:Fact.citations` stores only the pair).
+#[tokio::test]
+async fn wi8_a_citation_named_wiki_must_be_the_resolved_documents_wiki() {
+    let src = Server::spawn().await;
+    let wiki_a = src.create_wiki("A").await;
+    let doc_a = src.create_document(&wiki_a, "A doc").await;
+    src.set_graph(&doc_a, graph(&doc_a, &["n1"]), 0).await;
+    let artifact_a = src.export(&wiki_a).await;
+
+    let wiki_b = src.create_wiki("B").await;
+    let home_b = src.create_document(&wiki_b, "B home").await;
+    src.set_graph(&home_b, graph(&home_b, &["n1"]), 0).await;
+    src.create_fact(
+        &wiki_b,
+        &home_b,
+        "n1",
+        "claim",
+        "v",
+        &[(&home_b, "n1")],
+        authorship(),
+    )
+    .await;
+    let mut artifact_b = src.export(&wiki_b).await;
+    // The named cell is a *third* wiki: the document resolves, but into `wiki_a`.
+    fact_item_mut(&mut artifact_b, "claim")["fact"]["citations"] = json!([{
+        "document_id": doc_a,
+        "node_id": "n1",
+        "wiki_id": "wiki-C",
+        "cross_wiki": true,
+    }]);
+
+    let dst = Server::spawn().await;
+    expect_import_200(
+        &dst.import(&wiki_a, &artifact_a, "user:alice").await,
+        "I1b/C2: the cited wiki restores first",
+    );
+    let r = dst.import(&wiki_b, &artifact_b, "user:alice").await;
+    let (code, message) = nested_refusal(&r, 400);
+    assert_eq!(
+        code, "validation_error",
+        "I1b/C2: the named wiki and the found wiki disagree, so the citation is refused"
+    );
+    assert_mentions(&message, &doc_a, "I1b/C2: the refusal names the citation");
+    assert_mentions(
+        &message,
+        "wiki-C",
+        "I1b/C2: the refusal names the wiki the citation **named**",
+    );
+    assert_mentions(
+        &message,
+        &wiki_a,
+        "I1b/C2: the refusal names the wiki the document is **found** in",
+    );
+    assert_eq!(
+        dst.wiki_status(&wiki_b).await,
+        404,
+        "INV-WI-1: the wrong-wiki citation wrote nothing"
+    );
+}
+
+/// **WI-4 / INV-WI-1 / I1b-C3.** The refusal happens **inside** the transaction, after the wiki
+/// row and at least one document are written: the second document carries two `:N` rows with the
+/// same `node_id`. The observable set — no wiki, no document, no fact, no counter move, no feed
+/// head/length move — must be bit-identical to the pre-request state. (L-6: it is a `400` naming
+/// the field, not the `N.key` constraint's `502`.)
+#[tokio::test]
+async fn wi4_a_refusal_after_the_wiki_and_a_document_were_written_rolls_everything_back() {
+    let src = Server::spawn().await;
+    let wiki = src.create_wiki("Field notes").await;
+    let a = src.create_document(&wiki, "A").await;
+    src.set_graph(&a, graph(&a, &["n1"]), 0).await;
+    let b = src.create_document(&wiki, "B").await;
+    src.set_graph(&b, graph(&b, &["n1"]), 0).await;
+    src.create_fact(&wiki, &a, "n1", "one", "1", &[(&a, "n1")], authorship())
+        .await;
+    let mut artifact = src.export(&wiki).await;
+    rewrite_wiki_id(&mut artifact, "wiki-77");
+
+    // The **second** document is malformed: a duplicate `node_id` inside one graph.
+    let docs = document_ids(&artifact);
+    let second = docs
+        .get(1)
+        .expect("the fixture carries two documents")
+        .clone();
+    let duplicate = node(&second, "n1", "the second row for the same node id");
+    document_item_mut(&mut artifact, &second)["document"]["graph"]["nodes"]
+        .as_array_mut()
+        .expect("nodes")
+        .push(duplicate);
+
+    let dst = Server::spawn().await;
+    let bootstrap = dst.create_wiki("Bootstrap").await;
+    let burned = dst.create_document(&bootstrap, "Burn").await;
+    assert_eq!(dst.delete_document(&burned).await.status, 200);
+    let burned_suffix = suffix(&burned);
+    let (head_before, rows_before) = dst.feed().await;
+
+    let r = dst.import("wiki-77", &artifact, "user:alice").await;
+    let (code, message) = nested_refusal(&r, 400);
+    assert_eq!(
+        code, "validation_error",
+        "I1b/L-6: a duplicate `node_id` is a `400` naming the field, never the N.key 502"
+    );
+    assert_mentions(
+        &message,
+        "n1",
+        "I1b/L-6: the refusal names the duplicated node id",
+    );
+
+    assert_eq!(
+        dst.wiki_status("wiki-77").await,
+        404,
+        "INV-WI-1/I1b-C3: the wiki row written before the failure was rolled back"
+    );
+    for doc in &docs {
+        assert_eq!(
+            dst.document_status(doc).await,
+            404,
+            "INV-WI-1/I1b-C3: no document of the refused artifact exists (`{doc}`), the \
+             already-written first one included"
+        );
+    }
+    assert_eq!(
+        dst.fact_probe("wiki-77", "one").await.status,
+        404,
+        "INV-WI-1: no fact of the refused artifact exists"
+    );
+    let (head_after, rows_after) = dst.feed().await;
+    assert_eq!(
+        head_after, head_before,
+        "INV-WI-1/I1b-C3: the in-transaction refusal wrote no `/changes` row and moved no head"
+    );
+    assert_eq!(
+        rows_after.len(),
+        rows_before.len(),
+        "INV-WI-1/I1b-C3: the `/changes` length is unchanged"
+    );
+    let after_refusal = dst.create_document(&bootstrap, "After").await;
+    assert_eq!(
+        suffix(&after_refusal),
+        burned_suffix + 1,
+        "INV-WI-1/I1b-C3: a refusal after the wiki row performed no counter move"
+    );
+}
+
+/// **WI-10 / D-WI-RECONSTRUCT / I1b-M-1.** `|D| > 1`: two named documents both bind this wiki and
+/// this fact key, so **no** binding is written, both unwritten bindings are counted, and the fact
+/// is reported once.
+#[tokio::test]
+async fn wi10_two_candidate_bindings_are_not_reconstructed_and_both_are_counted() {
+    let src = Server::spawn().await;
+    let wiki = src.create_wiki("Field notes").await;
+    let home = src.create_document(&wiki, "Home").await;
+    src.set_graph(&home, graph(&home, &["h", "n2"]), 0).await;
+    let cited = src.create_document(&wiki, "Cited").await;
+    src.set_graph(&cited, graph(&cited, &["n1"]), 0).await;
+    src.create_fact(
+        &wiki,
+        &home,
+        "n2",
+        "license",
+        "MIT",
+        &[(&cited, "n1"), (&home, "n2")],
+        authorship(),
+    )
+    .await;
+    let mut artifact = src.export(&wiki).await;
+    // Both named documents carry the binding for the same (wiki, fact key).
+    bind_attestation(&mut artifact, &home, &wiki, "license");
+    bind_attestation(&mut artifact, &cited, &wiki, "license");
+
+    let dst = Server::spawn().await;
+    let payload = expect_import_200(
+        &dst.import(&wiki, &artifact, "user:alice").await,
+        "I1b/M-1: |D| > 1 still restores the wiki (the binding is simply not written)",
+    );
+    assert_eq!(
+        payload["dropped"]["attestation_bindings"],
+        json!(2),
+        "I1b/M-1: both unwritten bindings are counted: {}",
+        payload["dropped"]
+    );
+    let not_bound = report_rows_not_bound(&payload);
+    assert_eq!(
+        not_bound.len(),
+        1,
+        "I1b/M-1: the fact is reported **once** with `attestation: \"not-bound\"`; report: {}",
+        payload["state_report"]
+    );
+    assert!(
+        not_bound[0].to_string().contains("license"),
+        "I1b/M-1: the row names the fact key; row: {}",
+        not_bound[0]
+    );
+    for id in [&home, &cited] {
+        assert_no_binding(
+            &dst.document_result(id).await,
+            "I1b/M-1: |D| > 1 writes no binding",
+        );
+    }
+    assert!(
+        dst.fact_view(&wiki, "license")
+            .await
+            .get("attestation")
+            .map(Value::is_null)
+            .unwrap_or(true),
+        "I1b/M-1: the fact reads without an `attestation` block"
+    );
+}
+
+/// **WI-10 / I1b-M-1.** A document bound to `(wiki, fact)` that **no** fact names is still an
+/// approval the restore did not reproduce: it is counted in `dropped.attestation_bindings` and the
+/// fact key it names is reported `not-bound` (the earlier code dropped it silently).
+#[tokio::test]
+async fn wi10_a_binding_named_by_no_fact_is_reported_and_counted() {
+    let src = Server::spawn().await;
+    let wiki = src.create_wiki("Field notes").await;
+    let home = src.create_document(&wiki, "Home").await;
+    src.set_graph(&home, graph(&home, &["n1"]), 0).await;
+    let cited = src.create_document(&wiki, "Cited").await;
+    src.set_graph(&cited, graph(&cited, &["c1"]), 0).await;
+    let attestor = src.create_document(&wiki, "Unnamed attestation").await;
+    src.set_graph(&attestor, graph(&attestor, &["a1"]), 0).await;
+    src.create_fact(
+        &wiki,
+        &home,
+        "n1",
+        "license",
+        "MIT",
+        &[(&cited, "c1")],
+        authorship(),
+    )
+    .await;
+    let mut artifact = src.export(&wiki).await;
+    // The binding document is named by **no** fact (not its home, not a citation).
+    bind_attestation(&mut artifact, &attestor, &wiki, "license");
+
+    let dst = Server::spawn().await;
+    let payload = expect_import_200(
+        &dst.import(&wiki, &artifact, "user:alice").await,
+        "I1b/M-1: an unnamed binding still restores the wiki",
+    );
+    assert_eq!(
+        payload["dropped"]["attestation_bindings"],
+        json!(1),
+        "I1b/M-1: the unnamed binding is counted: {}",
+        payload["dropped"]
+    );
+    let not_bound = report_rows_not_bound(&payload);
+    assert_eq!(
+        not_bound.len(),
+        1,
+        "I1b/M-1: the fact the binding names is reported; report: {}",
+        payload["state_report"]
+    );
+    assert!(
+        not_bound[0].to_string().contains("license"),
+        "I1b/M-1: the row names the bound fact key; row: {}",
+        not_bound[0]
+    );
+    assert_no_binding(
+        &dst.document_result(&attestor).await,
+        "I1b/M-1: the unnamed binding document lands ordinary",
+    );
+    assert!(
+        dst.fact_view(&wiki, "license")
+            .await
+            .get("attestation")
+            .map(Value::is_null)
+            .unwrap_or(true),
+        "I1b/M-1: the fact's read carries no block (its binding was not written)"
+    );
+}
+
+/// **WI-12 / M-9 / I1b-M-10.** A fact that cites a document **listed later in `items`** still
+/// resolves: documents are written before facts whatever the array order, and every citation is
+/// resolved against the artifact's own document set.
+#[tokio::test]
+async fn wi12_a_fact_citing_a_document_listed_later_still_resolves() {
+    let src = Server::spawn().await;
+    let wiki = src.create_wiki("Field notes").await;
+    let home = src.create_document(&wiki, "Home").await;
+    src.set_graph(&home, graph(&home, &["n1"]), 0).await;
+    let target = src.create_document(&wiki, "Target").await;
+    src.set_graph(&target, graph(&target, &["t1"]), 0).await;
+    src.create_fact(
+        &wiki,
+        &home,
+        "n1",
+        "license",
+        "MIT",
+        &[(&target, "t1")],
+        authorship(),
+    )
+    .await;
+    let artifact = src.export(&wiki).await;
+
+    let pick = |kind: &str, id: &str| -> Value {
+        items(&artifact)
+            .iter()
+            .find(|item| {
+                item["kind"] == json!(kind)
+                    && if kind == "document" {
+                        item["document"]["document_id"] == json!(id)
+                    } else {
+                        item["fact"]["fact_key"] == json!(id)
+                    }
+            })
+            .cloned()
+            .unwrap_or_else(|| panic!("artifact item {kind} {id}"))
+    };
+    let mut shuffled = artifact.clone();
+    *items_mut(&mut shuffled) = vec![
+        pick("fact", "license"),
+        pick("document", &home),
+        pick("document", &target),
+    ];
+
+    let dst = Server::spawn().await;
+    expect_import_200(
+        &dst.import(&wiki, &shuffled, "user:alice").await,
+        "I1b/M-10: the citation target listed after the fact still resolves",
+    );
+    let read = dst.fact_view(&wiki, "license").await;
+    let citation = read["citations"]
+        .as_array()
+        .expect("citations")
+        .iter()
+        .find(|citation| citation["document_id"] == json!(target))
+        .unwrap_or_else(|| panic!("the citation to the later-listed document: {read}"));
+    assert_eq!(
+        citation["wiki_id"],
+        json!(wiki),
+        "I1b/M-10: the later-listed target resolves into the artifact's wiki"
+    );
+    assert_eq!(
+        citation["cross_wiki"],
+        json!(false),
+        "I1b/M-10: an intra-wiki citation stays intra-wiki"
+    );
+}
+
+/// **WI-13 / D-WI-9 = A / I1b-M-10.** The route's bound is exact: a body **one byte under**
+/// `IMPORT_BODY_MAX_BYTES` is admitted (`200`), and the same body **one byte over** is the
+/// route's classified `413 payload_too_large` before any parsing.
+#[tokio::test]
+async fn wi13_one_byte_under_the_route_bound_is_admitted_and_one_byte_over_is_413() {
+    let src = Server::spawn().await;
+    let wiki = src.create_wiki("Field notes").await;
+    let doc = src.create_document(&wiki, "Big").await;
+    src.set_graph(&doc, graph(&doc, &["n1"]), 0).await;
+    let mut artifact = src.export(&wiki).await;
+
+    // The empty-value serialisation gives the exact per-byte delta: a string value of
+    // `n` `x`s adds exactly `n` bytes (no escaping).
+    document_item_mut(&mut artifact, &doc)["document"]["graph"]["nodes"][0]["value"] = json!("");
+    let base = serde_json::to_string(&import_request(&artifact, "user:alice", authorship(), None))
+        .expect("the request serialises");
+    let pad = (IMPORT_BODY_MAX_BYTES - 1)
+        .checked_sub(base.len())
+        .expect("the fixture's request is far below the cap");
+    document_item_mut(&mut artifact, &doc)["document"]["graph"]["nodes"][0]["value"] =
+        json!("x".repeat(pad));
+    let under = serde_json::to_string(&import_request(&artifact, "user:alice", authorship(), None))
+        .expect("the request serialises");
+    assert_eq!(
+        under.len(),
+        IMPORT_BODY_MAX_BYTES - 1,
+        "invariant of the fixture: the request is one byte under the route's bound"
+    );
+    let dst = Server::spawn().await;
+    expect_import_200(
+        &dst.post_raw(&format!("/wikis/{wiki}/import"), under).await,
+        "I1b/M-10: a body one byte under `IMPORT_BODY_MAX_BYTES` is admitted",
+    );
+
+    let mut over_artifact = artifact.clone();
+    document_item_mut(&mut over_artifact, &doc)["document"]["graph"]["nodes"][0]["value"] =
+        json!("x".repeat(pad + 2));
+    let over = serde_json::to_string(&import_request(
+        &over_artifact,
+        "user:alice",
+        authorship(),
+        None,
+    ))
+    .expect("the request serialises");
+    assert_eq!(
+        over.len(),
+        IMPORT_BODY_MAX_BYTES + 1,
+        "invariant of the fixture: the request is one byte over the route's bound"
+    );
+    let dst2 = Server::spawn().await;
+    let (code, _) = transport_refusal(
+        &dst2.post_raw(&format!("/wikis/{wiki}/import"), over).await,
+        413,
+    );
+    assert_eq!(
+        code, "payload_too_large",
+        "I1b/M-10: one byte over the bound is the route's classified transport refusal"
+    );
+}
+
+/// **WI-13 / S-WI-7 / I1b-M-10 + L-8.** A **refused** `dryRun` rolls back and writes nothing, and
+/// `dryRun: null` is the **absent** flag: with a malformed artifact it still earns the artifact's
+/// nested `validation_error`, never the frame's `invalid_envelope`.
+#[tokio::test]
+async fn wi13_a_refused_dry_run_writes_nothing_and_null_is_the_absent_flag() {
+    let src = Server::spawn().await;
+    let wiki = src.create_wiki("Field notes").await;
+    let doc = src.create_document(&wiki, "One").await;
+    src.set_graph(&doc, graph(&doc, &["n1"]), 0).await;
+    src.create_fact(
+        &wiki,
+        &doc,
+        "n1",
+        "license",
+        "MIT",
+        &[(&doc, "n1")],
+        authorship(),
+    )
+    .await;
+    let artifact = src.export(&wiki).await;
+    let mut bad = src.export(&wiki).await;
+    bad["counts"]["facts"] = json!(9);
+
+    let dst = Server::spawn().await;
+    // `dryRun: null` ≡ absent: the artifact is validated, and its refusal is the nested one.
+    let mut null_body = import_request(&bad, "user:alice", authorship(), None);
+    payload_mut(&mut null_body).insert("dryRun".to_string(), Value::Null);
+    let (code, _) = nested_refusal(
+        &dst.post(&format!("/wikis/{wiki}/import"), &null_body).await,
+        400,
+    );
+    assert_eq!(
+        code, "validation_error",
+        "I1b/L-8: `dryRun: null` is the absent flag, so the refusal is the artifact's nested \
+         `validation_error`, not `invalid_envelope`"
+    );
+
+    // `dryRun: true` on the same malformed artifact refuses the same way and rolls back.
+    let (code, _) = nested_refusal(&dst.import_dry(&wiki, &bad, "user:alice").await, 400);
+    assert_eq!(code, "validation_error", "I1b/M-10: a refused preview");
+    assert_eq!(
+        dst.wiki_status(&wiki).await,
+        404,
+        "I1b/M-10: a refused dry run writes no wiki"
+    );
+    assert_eq!(
+        dst.document_status(&doc).await,
+        404,
+        "I1b/M-10: a refused dry run writes no document"
+    );
+    assert_eq!(
+        dst.fact_probe(&wiki, "license").await.status,
+        404,
+        "I1b/M-10: a refused dry run writes no fact"
+    );
+
+    // The corrected artifact still lands: the refusal was not sticky.
+    expect_import_200(
+        &dst.import(&wiki, &artifact, "user:alice").await,
+        "I1b/M-10: the corrected real import after a refused preview",
+    );
+}
+
+/// **WI-14 / H-6 / I1b-M-10.** The two missing feed limbs: a `since` **at or above** the retention
+/// floor is ignored (the body still starts at the floor), while a `since` **below** a non-zero
+/// floor is the one-shot `400 resync_required` — there is no delta selector.
+#[tokio::test]
+async fn wi14_the_feed_replays_from_the_floor_and_since_is_only_a_resync_guard() {
+    // 257 commits over a retention window of 256: the first row is trimmed past.
+    let dst = Server::spawn().await;
+    for i in 0..257 {
+        dst.create_wiki(&format!("w{i}")).await;
+    }
+    let head = 257u64;
+    let floor = 1u64;
+    let (head_at_floor, rows) = dst.feed_since(floor).await;
+    assert_eq!(
+        head_at_floor, head,
+        "the feed's header is the committed head"
+    );
+    assert_eq!(
+        rows.len(),
+        256,
+        "the retention window keeps exactly 256 rows: {:?}",
+        rows.first()
+    );
+    assert_eq!(
+        rows.first().map(|row| row.0),
+        Some(floor + 1),
+        "the replay starts at the floor (the first retained row is floor+1)"
+    );
+
+    // (i) a `since` at/above the floor is IGNORED: the body still starts at the floor.
+    for since in [floor, head, head + 5] {
+        let (head_at, rows_at) = dst.feed_since(since).await;
+        assert_eq!(head_at, head, "`?since={since}` does not move the head");
+        assert_eq!(
+            rows_at.first().map(|row| row.0),
+            Some(floor + 1),
+            "§14.4/H-6: `?since={since}` is replaced by the floor — the replay starts there"
+        );
+        assert_eq!(
+            rows_at.len(),
+            256,
+            "`?since={since}` is not a delta selector: the whole retained window is replayed"
+        );
+    }
+
+    // (ii) a `since` BELOW the floor is the pre-stream `400 resync_required`.
+    let (status, code) = dst.feed_refusal(0).await;
+    assert_eq!(
+        status, 400,
+        "I1b/M-10: `?since=0` below a non-zero floor is a one-shot refusal"
+    );
+    assert_eq!(
+        code, "resync_required",
+        "I1b/M-10: the refusal is the transport `resync_required`, not a stream"
+    );
+}
+
+/// **WI-13 / M-6 / I1b-M-6.** A wrong `schemaVersion`/`idFormat` is **this route's own**
+/// `400 invalid_envelope` (the closed outcome set's one decode code), not another family's
+/// `unsupported_schema_version`/`unknown_id_format` — the divergence is recorded in §14.15.
+#[tokio::test]
+async fn wi13_a_wrong_frame_header_is_this_routes_own_invalid_envelope() {
+    let src = Server::spawn().await;
+    let wiki = src.create_wiki("Field notes").await;
+    let doc = src.create_document(&wiki, "One").await;
+    src.set_graph(&doc, graph(&doc, &["n1"]), 0).await;
+    let artifact = src.export(&wiki).await;
+    let dst = Server::spawn().await;
+
+    for (schema, id_format) in [(99u64, ID_FORMAT), (SCHEMA_VERSION as u64, "other")] {
+        let mut body = import_request(&artifact, "user:alice", authorship(), None);
+        body["schemaVersion"] = json!(schema);
+        body["idFormat"] = json!(id_format);
+        let (code, _) = transport_refusal(
+            &dst.post(&format!("/wikis/{wiki}/import"), &body).await,
+            400,
+        );
+        assert_eq!(
+            code, "invalid_envelope",
+            "I1b/M-6: schemaVersion={schema}, idFormat={id_format:?} is the one decode code"
+        );
+    }
+    assert_eq!(
+        dst.wiki_status(&wiki).await,
+        404,
+        "INV-WI-1: a frame refusal writes nothing"
     );
 }

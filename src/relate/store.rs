@@ -60,8 +60,8 @@ use crate::relate::export::{
     EXPORT_FORMAT, EXPORT_FORMAT_VERSION, EXPORT_SNAPSHOT_ATTEMPTS,
 };
 use crate::relate::import::{
-    ImportDerived, ImportDropped, ImportProvenance, ImportRefusal, ImportReport, ImportRequest,
-    ImportSkipped, ImportSource, ImportedRecord, ImportedWiki,
+    counter_suffix, ImportDerived, ImportDropped, ImportProvenance, ImportRefusal, ImportReport,
+    ImportRequest, ImportSkipped, ImportSource, ImportedRecord, ImportedWiki,
 };
 
 /// The serde JSON value the store's record columns carry (`params`,
@@ -8291,7 +8291,7 @@ impl RelateStore {
     /// `Resolved` rather than `Broken`. The artifact's own `state` is dropped.
     ///
     /// **The approval is reconstructed, not re-run** (WI-10/`D-WI-RECONSTRUCT`): the
-    /// eleven `attests_*` fields are written verbatim **iff** exactly one document
+    /// ten `attests_*` fields are written verbatim **iff** exactly one document
     /// that the fact names (its citation set or its home) carries
     /// `attests_wiki == this wiki` and `attests_fact == this fact key`; `|D| == 0`
     /// and `|D| > 1` write no binding and report the fact.
@@ -8403,6 +8403,19 @@ impl RelateStore {
                              is absent from this store. Restore that wiki first"
                         )));
                     };
+                    // **I1b/C2** — the citation must resolve **into the wiki it
+                    // names**, and the comparison is `named == the resolved
+                    // document's actual wiki` in **both** branches. `:Fact.citations`
+                    // stores only the `(doc, node)` pair, so a mismatch the import
+                    // accepted would be silently re-labelled to the found wiki by the
+                    // next export — the read cannot represent the disagreement.
+                    if named != actual_wiki {
+                        return Err(ImportRefusal::validation(format!(
+                            "the citation {pair} names the wiki {named:?} but the cited \
+                             document is stored in the wiki {actual_wiki:?}; a citation must \
+                             resolve into the wiki it names"
+                        )));
+                    }
                     if citation.cross_wiki {
                         if actual_wiki == artifact.wiki_id {
                             return Err(ImportRefusal::validation(format!(
@@ -8461,8 +8474,27 @@ impl RelateStore {
                     bound_documents.insert(bound[0].document_id.0.clone());
                 } else if candidates.iter().any(|document| {
                     document.attests_wiki.is_some() || document.attests_fact.is_some()
-                }) {
+                }) && !not_bound_facts.iter().any(|key| key == &fact.fact_key)
+                {
                     not_bound_facts.push(fact.fact_key.clone());
+                }
+            }
+            // **I1b/M-1** — the artifact-wide pre-pass. A document that carries any
+            // binding field and is **not** restored is an approval the import did not
+            // reproduce: it is counted, and the fact it names is reported. Without
+            // this, a binding named by no fact (or a second candidate) vanished from
+            // the response entirely.
+            let mut dropped_bindings = 0u64;
+            for document in &artifact.documents {
+                if (document.attests_wiki.is_some() || document.attests_fact.is_some())
+                    && !bound_documents.contains(&document.document_id.0)
+                {
+                    dropped_bindings += 1;
+                    if let Some(key) = document.attests_fact.as_deref() {
+                        if !not_bound_facts.iter().any(|seen| seen == key) {
+                            not_bound_facts.push(key.to_string());
+                        }
+                    }
                 }
             }
 
@@ -8495,6 +8527,21 @@ impl RelateStore {
 
             // Phase 1 — every `:Doc`, `:N` and `:Edge`, the last with `state = NULL`.
             for document in &artifact.documents {
+                // **I1b/L-6 + C3** — a duplicate `node_id` inside one document would
+                // trip the `N.key` unique constraint at write time and surface as a
+                // `502`; the contract says a malformed artifact is a `400` naming the
+                // field. The check runs **inside the transaction** at this document's
+                // write point (the wiki row and any earlier document are already
+                // written), so the refusal still proves the rollback.
+                let mut seen_nodes: HashSet<&str> = HashSet::new();
+                for node in &document.graph.nodes {
+                    if !seen_nodes.insert(node.node_id.0.as_str()) {
+                        return Err(ImportRefusal::validation(format!(
+                            "the document {:?} carries the node id {:?} more than once",
+                            document.document_id.0, node.node_id.0
+                        )));
+                    }
+                }
                 let seq = bump_seq(&mut next_seq);
                 self.import_document_rows_on(
                     &mut c,
@@ -8527,6 +8574,13 @@ impl RelateStore {
                     .map(|node| (node.node_id.clone(), (node.value.clone(), node.kind)))
                     .collect();
                 for edge in &document.graph.edges {
+                    // **I1b/M-4** — the same prune `update_document_tx` applies: a
+                    // `relation` edge whose same-document endpoint the graph does not
+                    // carry is not written, so a hand-assembled artifact cannot land a
+                    // zombie triple.
+                    if relation_edge_is_pruned(edge, &document.document_id, &document.graph.nodes) {
+                        continue;
+                    }
                     // The artifact's own `state` is dropped (A-WI-7): derivate from a
                     // `state: None` probe so only the store's rule decides.
                     let mut probe = edge.clone();
@@ -8625,21 +8679,21 @@ impl RelateStore {
 
             // --- 5. the counter, as a monotone maximum (WI-3/B-2/H-1) --------
             //
-            // `next_id_on` hands out `m.next − 1` after incrementing, so the written
-            // value is `maxSuffix + 1`. The maximum is over the **document** ids the
-            // artifact introduces (T-WI-23 pins the next document allocation at
-            // `max(burned, maxDocSuffix) + 1`); the wiki id is bound-checked but is not
-            // a document-allocation input.
-            let max_document_suffix = artifact
-                .documents
-                .iter()
-                .filter_map(|document| {
-                    let rest = document.document_id.0.strip_prefix("doc-")?;
-                    rest.parse::<u64>().ok()
-                })
-                .max();
-            if let Some(max_suffix) = max_document_suffix {
-                let wanted = max_suffix.saturating_add(1).min(i64::MAX as u64);
+            // **I1b/C1** — the allocator is ONE counter for both halves of the scheme
+            // (`doc-N` and `wiki-N`), so the maximum folds the artifact's **wiki** id
+            // and every **document** id; a **document-less** artifact still moves it
+            // (otherwise a later `createWiki` can re-mint the imported `wiki-N`).
+            // **I1b/M-2** — `counter_suffix` is the same `≤ 19`-digit canonical test
+            // the validator applies, so a 20-digit body the validator called "not a
+            // scheme id" can never be parsed and clamped into `m.next`.
+            let mut max_suffix = counter_suffix(wiki);
+            for document in &artifact.documents {
+                if let Some(suffix) = counter_suffix(&document.document_id.0) {
+                    max_suffix = Some(max_suffix.map_or(suffix, |seen| seen.max(suffix)));
+                }
+            }
+            if let Some(max_suffix) = max_suffix {
+                let wanted = max_suffix.saturating_add(1);
                 let p = BTreeMap::new();
                 self.engine.write(
                     &mut c,
@@ -8707,7 +8761,7 @@ impl RelateStore {
                     revision: 0,
                 },
                 dropped: ImportDropped {
-                    attestation_bindings: not_bound_facts.len() as u64,
+                    attestation_bindings: dropped_bindings,
                     annotations: "not-exported",
                     instances: "not-exported",
                 },
@@ -8850,7 +8904,7 @@ impl RelateStore {
         )?;
 
         if write_binding {
-            // WI-10 — the artifact's eleven binding/audit fields, verbatim.
+            // WI-10 — the artifact's ten binding/audit fields, verbatim.
             let mut pb = BTreeMap::new();
             pb.insert("doc".to_string(), Value::String(doc_id.into()));
             let fields = [
@@ -8982,54 +9036,60 @@ impl RelateStore {
         }
 
         // Edges — `state = NULL` (phase 2 derives it over the completed wiki).
-        if !document.graph.edges.is_empty() {
+        // **I1b/M-4** — the same `relation_edge_is_pruned` rule as
+        // `update_document_tx`: a `relation` edge whose same-document endpoint the
+        // graph does not carry is skipped in **both** phases, never written.
+        let edges: Vec<Value> = document
+            .graph
+            .edges
+            .iter()
+            .enumerate()
+            .filter(|(_, edge)| {
+                !relation_edge_is_pruned(edge, &document.document_id, &document.graph.nodes)
+            })
+            .map(|(ord, edge)| {
+                let mut m = BTreeMap::new();
+                m.insert("id".to_string(), Value::String(edge_id(edge).into()));
+                m.insert(
+                    "sd".to_string(),
+                    Value::String(edge.source.0 .0.as_str().into()),
+                );
+                m.insert(
+                    "sn".to_string(),
+                    Value::String(edge.source.1 .0.as_str().into()),
+                );
+                m.insert(
+                    "td".to_string(),
+                    Value::String(edge.target.0 .0.as_str().into()),
+                );
+                m.insert(
+                    "tn".to_string(),
+                    Value::String(edge.target.1 .0.as_str().into()),
+                );
+                m.insert(
+                    "kind".to_string(),
+                    Value::String(edge_kind_str(edge.kind).into()),
+                );
+                m.insert("cross".to_string(), Value::Bool(edge.cross_wiki));
+                m.insert(
+                    "rt".to_string(),
+                    match &edge.relation_type {
+                        Some(relation) => Value::String(relation.as_str().into()),
+                        None => Value::Null,
+                    },
+                );
+                m.insert("ord".to_string(), Value::Int(ord as i64));
+                m.insert(
+                    "created".to_string(),
+                    Value::String(document.created_at.as_str().into()),
+                );
+                Value::Map(m.into())
+            })
+            .collect();
+        if !edges.is_empty() {
             let mut pe = BTreeMap::new();
             pe.insert("doc".to_string(), Value::String(doc_id.into()));
             pe.insert("wiki".to_string(), Value::String(wiki.into()));
-            let edges: Vec<Value> = document
-                .graph
-                .edges
-                .iter()
-                .enumerate()
-                .map(|(ord, edge)| {
-                    let mut m = BTreeMap::new();
-                    m.insert("id".to_string(), Value::String(edge_id(edge).into()));
-                    m.insert(
-                        "sd".to_string(),
-                        Value::String(edge.source.0 .0.as_str().into()),
-                    );
-                    m.insert(
-                        "sn".to_string(),
-                        Value::String(edge.source.1 .0.as_str().into()),
-                    );
-                    m.insert(
-                        "td".to_string(),
-                        Value::String(edge.target.0 .0.as_str().into()),
-                    );
-                    m.insert(
-                        "tn".to_string(),
-                        Value::String(edge.target.1 .0.as_str().into()),
-                    );
-                    m.insert(
-                        "kind".to_string(),
-                        Value::String(edge_kind_str(edge.kind).into()),
-                    );
-                    m.insert("cross".to_string(), Value::Bool(edge.cross_wiki));
-                    m.insert(
-                        "rt".to_string(),
-                        match &edge.relation_type {
-                            Some(relation) => Value::String(relation.as_str().into()),
-                            None => Value::Null,
-                        },
-                    );
-                    m.insert("ord".to_string(), Value::Int(ord as i64));
-                    m.insert(
-                        "created".to_string(),
-                        Value::String(document.created_at.as_str().into()),
-                    );
-                    Value::Map(m.into())
-                })
-                .collect();
             pe.insert("edges".to_string(), Value::List(edges.into()));
             self.engine.write(
                 c,

@@ -1149,13 +1149,13 @@ async fn layer_covers_every_non_exempt_row_and_the_boot_order_is_five_moves() {
     assert_eq!(
         rows.len(),
         NON_EXEMPT_ROWS,
-        "§2.5: the partition is 11 + 4 + 1 + 2 + 2 + 1 + 2 + 4 + 2 + 3 + 1 + 4 + 6 + 1 = 44 \
-         non-exempt rows over the 45-row table"
+        "§2.5: the partition is 11 + 4 + 1 + 2 + 2 + 1 + 2 + 4 + 2 + 3 + 1 + 4 + 6 + 1 + 1 = 45 \
+         non-exempt rows over the 46-row table"
     );
     assert_eq!(
         route_bijection().len(),
         TOTAL_ROWS,
-        "§2.2/§15: `route_bijection()` keeps 45 rows — the layer is not a route"
+        "§2.2/§15: `route_bijection()` keeps 46 rows — the layer is not a route"
     );
     let wrapped = must_ok(
         wrap_with_transport_auth(test_router(), token),
@@ -1391,7 +1391,7 @@ async fn layer_covers_every_non_exempt_row_and_the_boot_order_is_five_moves() {
     assert_eq!(
         count_occurrences(router_region, ".route("),
         ROUTER_ROUTE_CALLS,
-        "§2.1/§2.2 (AUTH-R1 F-1): `fn router` declares 30 `.route(` calls for the 33 rows — a \
+        "§2.1/§2.2 (AUTH-R1 F-1): `fn router` declares 40 `.route(` calls for the 46 rows — a \
          needle pinned at the pre-`A2` 14 would pass on the pre-`A2` tree"
     );
     let router_lower = router_region.to_ascii_lowercase();
@@ -3219,8 +3219,9 @@ async fn auth_exempt_status_has_no_content() {
 // spelling and status, disjoint from the §11 map, and the closed sets did NOT
 // move. Terms: 1 one-site count + 1 one-site INSTRUMENT SELF-TEST (the A-1
 // positive control) + 1 + 2 + 5 + 1 + 1 + 1 = 13 ≤ cap 55, of which the two sweep
-// cases cover 138 and 161 SUB-CHECKS respectively (§13.1 note 2; the 132/154
-// forms are the AUTH-era record — D-41 grew the map to 23 rows).
+// cases cover 168 and 192 SUB-CHECKS respectively (§13.1 note 2; the 132/154
+// forms are the AUTH-era record — D-41 grew the map to 23 rows; I1b added the
+// import route's `payload_too_large` to both rosters, so 7 × 24 and 8 × 24).
 // ===========================================================================
 
 /// [`AUTH_PTP10`] — **`P-TP-10`** (§5.3/§5.5/§15: the code's one home, its bytes,
@@ -3369,25 +3370,31 @@ async fn auth_transport_code_disjoint() {
     );
     cases += 1;
 
-    // ---- SWEEP 1: the tree-wide `7 × 23 = 161`, as ONE case --------------
+    // ---- SWEEP 1: the tree-wide `8 × 24 = 192`, as ONE case -------------
     // §5.3's counting criterion is the count of transport-code SPELLINGS outside
     // the §11 map — i.e. the distinct wire-code string literals a transport
     // renderer can emit and that `StoreError::from_wire` does not resolve.
-    let family: [&str; 6] = [
+    // **I1b (L-2/L-3):** the import route's `payload_too_large` is a route-level
+    // transport code beside `resync_required`, so both rosters gain it and it is
+    // swept against the 24-row map (it is absent from it, as a transport code must
+    // be).
+    let family: [&str; 7] = [
         "invalid_json",
         "invalid_envelope",
         "unsupported_schema_version",
         "unknown_id_format",
         "unknown_method",
+        gnosis::relate::PAYLOAD_TOO_LARGE_CODE,
         TRANSPORT_AUTH_CODE,
     ];
-    let tree: [&str; 7] = [
+    let tree: [&str; 8] = [
         "invalid_json",
         "invalid_envelope",
         "unsupported_schema_version",
         "unknown_id_format",
         "unknown_method",
         "resync_required",
+        gnosis::relate::PAYLOAD_TOO_LARGE_CODE,
         TRANSPORT_AUTH_CODE,
     ];
     let map: Vec<&'static str> = code_table().iter().map(|row| row.code).collect();
@@ -3422,12 +3429,13 @@ async fn auth_transport_code_disjoint() {
         }
     }
     assert_eq!(
-        tree_checks, 168,
-        "§15: 7 × 23 = 161 tree-wide pairs at D-41's date"
+        tree_checks, 192,
+        "§15: 8 × 24 = 192 tree-wide pairs (D-41's 7 × 23 = 161 plus the import's \
+         payload_too_large)"
     );
     cases += 1;
 
-    // ---- SWEEP 2: the family sub-sweep `6 × 23 = 138`, as ONE case -------
+    // ---- SWEEP 2: the family sub-sweep `7 × 24 = 168`, as ONE case -------
     let mut family_checks: u32 = 0;
     for code in family {
         for row in &map {
@@ -3436,8 +3444,9 @@ async fn auth_transport_code_disjoint() {
         }
     }
     assert_eq!(
-        family_checks, 144,
-        "§6.2 row 14: 6 × 24 = 144 family pairs at ER-01's date"
+        family_checks, 168,
+        "§6.2 row 14: 7 × 24 = 168 family pairs at ER-01's date (the six decode codes \
+         plus the import's payload_too_large)"
     );
     // this unit's OWN new pairs, named inside the sweep
     let mut own_checks: u32 = 0;
@@ -3627,7 +3636,7 @@ async fn auth_transport_code_disjoint() {
     println!("[P-TP-10][strat:auth-code-disjoint] HELD");
     println!("[P-TP-10] generated cases: {cases} HELD=true");
     println!(
-        "[P-TP-10] sub-checks: {tree_checks} (tree-wide 7 × 24) + {family_checks} (family 6 × 24) + \
+        "[P-TP-10] sub-checks: {tree_checks} (tree-wide 8 × 24) + {family_checks} (family 7 × 24) + \
          {own_checks} (this unit's 1 × 24) pair comparisons inside the sweep cases"
     );
     assert_eq!(
