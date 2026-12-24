@@ -5,92 +5,115 @@ constraints owned by the Auspicion Suite top-level architecture repo that Gnosis
 must respect; (b) DEFERRED — lower-value gaps parked until a use case surfaces;
 (c) SPECULATIVE — future features with their revisit conditions.
 
-## `ONTOLOGY-WIKI-SCOPED` — **PROPOSED AT GATE 1 — NOT AUTHORISED, NOT IMPLEMENTED** (2026-12-23)
+## `ONTOLOGY-WIKI-SCOPED` — **PROPOSED AT GATE 1 (REVISION 2) — NOT AUTHORISED, NOT IMPLEMENTED** (2026-12-23)
 
 **What this row is.** A **proposal** for the ruling of **2026-12-23** — *"Ontologies should
 be wiki-specific anyway"* — recorded in `docs/decisions.md` as **`ONTOLOGY-WIKI-SCOPED`,
 PROPOSED AT GATE 1, NOT AUTHORISED**. The contract is
-`docs/specs/ontology-wiki-scoped-review.md` (17 clauses `OW-1`…`OW-17`). **No code is
-authorised and none exists**: there is no per-wiki registry record, no `wikiScope`
-migration kind, no `GET /wikis/:id/ontology`, no test, and no `src/` byte on any branch.
-**The in-force reading is unchanged** — `ontology-surface-spec.md` §9.1 **Q2** (one global
-registry per engine store) — until the nine decisions are ruled **and** the spec gate's
-reviewer loop returns `EMPTY` **and** a unit is authorised.
+`docs/specs/ontology-wiki-scoped-review.md`, now at **revision 2**, which applied an
+independent review's **2 Blocker / 9 High / 10 Medium / 5 Low**; the two Blockers are
+worth naming because both were fatal: **a fresh store would not have opened** (the
+store-level record's creation state was outside the state machine) and **every annotation
+row would have read as an "undeclared column"** (a new identity column missing from
+`ANNOTATION_IDENTITY_COLUMNS`). **No code is authorised and none exists**: there is no
+per-wiki registry record, no `wikiScope` migration kind, no `GET /wikis/:id/ontology`, no
+test, and no `src/` byte on any branch. **The in-force reading is unchanged** —
+`ontology-surface-spec.md` §9.1 **Q2** (one global registry per engine store) — until the
+six decisions are ruled **and** the spec gate's reviewer loop returns `EMPTY` **and** a
+unit is authorised.
 
 **The proposed contract, in one sentence.** One registry record **per wiki**
-(`:Meta{name:'ontology_registry_wiki', wiki_id}`) beside one **store-level** record
-(`:Meta{name:'ontology_registry'}`) holding only `registry_schema_version`,
-`layout:'per-wiki'` and the **single** migration log; types, properties and constraints
-keyed **and** hashed with the **wiki term first** — `(wiki, entity, name)`,
-`(wiki, entity, type, name)`, `(wiki, entity, type, property, kind)` — with
-`type_content_hash`/`property_content_hash`/`constraint_content_hash` gaining `wiki_id`
-and **every stored `contentHash` rewritten at fork** (otherwise every redeclaration of an
-existing type becomes a `409`); the annotation label `Ont_<entity>_<w>_<type>` and the
-compiled name `ont_<entity>_<w>_<type>_<prop>_<kind>` carrying a **normalised,
-collision-checked** wiki term, so **no wiki's `exists`/`key` can judge a sibling's rows**
-(the B1 lesson at the wiki axis); a `wiki_id` column on the annotation row with the wiki
-**derived** from the document (so a cross-wiki annotation **cannot be expressed**); a
-**new appended read** `GET /wikis/:id/ontology` (**row 42**) while `GET /ontology` keeps
-its path, its handler and its key set and becomes the **store-level** read (summed values
-+ one additive `wikis[]`); a **required `wikiId` arg** on the three declaration routes
-(**no new rows**) and **no** new arg on the instance routes; per-wiki `should`-have
-resolution and `typeResolvable` (the rule's own wiki), and per-wiki `valid` with a
-store-level `Degraded`; **`registrySchemaVersion` 3 ⇒ 4** with a fourth migration kind
-**`wikiScope`** and an **open-time fork** in **one transaction** that copies **every**
-declaration to **every** wiki (so no old read changes its answer and no `should` rule
-loses its type), rewrites every hash, re-labels every annotation and recreates every
-compiled constraint; and the **export/import gaining this wiki's ontology definitions and
-its instances**.
+(`:Meta{name:'ontology_registry_wiki', wiki_id}`) carrying `version`, `types`,
+`properties`, `constraints`, `versions` **only**, beside one **store-level** record
+(`:Meta{name:'ontology_registry'}`) that keeps **only** `registry_schema_version`,
+`layout:'per-wiki'` and the **single** migration log — created by `init_schema` in exactly
+that state, so a **fresh store is born valid and is not a fork candidate**; types,
+properties and constraints keyed **and** hashed with the **wiki term first**, with every
+stored `contentHash` (on declarations **and** on the `versions` log) rewritten at fork; the
+annotation label `Ont_<entity>_<w>_<type>` and the compiled name
+`ont_<entity>_<w>_<type>_<prop>_<kind>` carrying a **normalised, collision-checked** wiki
+term, so **no wiki's `exists`/`key` can judge a sibling's rows** (the B1 lesson at the wiki
+axis); a `wiki_id` column on the annotation row with **`ANNOTATION_IDENTITY_COLUMNS` 10 ⇒
+11** and **both** §6.4 sweeps moved with it, the wiki **derived** from the document on the
+instance write and **required** as a `wikiId` argument on the instance read; a **new
+appended read** `GET /wikis/:id/ontology` (**row 47** at the post-import base) while
+`GET /ontology` keeps its path, its handler and its key set and becomes the **store-level**
+read (**copy** counts, plus `distinct` and `wikis[]`); a **required `wikiId` arg** on the
+three declaration routes (**no new rows**); per-wiki `should`-have resolution and
+`typeResolvable`, and per-wiki `valid` with a store-level `Degraded`; **`registrySchemaVersion`
+3 ⇒ 4** with a fourth migration kind **`wikiScope`** and an **open-time fork** in **one
+relate transaction** that copies **every** declaration to **every** wiki **with a `forked`
+provenance flag**, rewrites every hash and served name **in place** (no `add` entry, no
+version bump), re-labels every annotation and recreates every compiled constraint; and the
+**export/import carrying this wiki's ontology definitions *and* its instances**, pinned by
+the **pair** `(watermark, ontology_version)` — because an annotation write moves no change
+head — with `valid`/`errors` from a **non-mutating** `validity_snapshot(wiki)`. **The round
+trip is a projection, not byte-identity**: a constraint may be `inert` on one side.
 
-**The nine decisions are the user's** (`D-OW-1`…`D-OW-9`, §10 of the proposal): the
-registry key shape; the identity + hash term; **the migration rule for a type held by two
-wikis — recommended: copy every declaration to every wiki, no refusal**; whether
-`GET /ontology` gains a wiki term or a per-wiki route — **recommended: the per-wiki route**;
-**whether constraints become wiki-scoped — recommended yes, which is the format 3 ⇒ 4
-bump**; the annotation scope; **whether export/import carry the ontology in v1 —
-recommended yes, definitions *and* instances**; `should`-have resolution; and the settings
-`schemaId` namespace — **recommended: stay separate, never reconciled**.
+**The six decisions are the user's** (`C-1`…`C-6`, §10 of the proposal; the nine `D-OW-n`
+questions of revision 1 are **settled** in its §10.2): **(C-1)** may a per-wiki artifact
+carry the pre-fork **global** vocabulary — recommended **yes**, with a per-declaration
+`forked` flag and a `definitions:"own"|"inherited"` marker a consumer can filter, because
+the alternative strands `should`-rule targets; **(C-2)** does the instance read get a wiki
+term — recommended **one required `wikiId` argument**, zero census movement, versus one
+route at +1 row / +4 executed; **(C-3)** may the fork take the store offline for as long as
+it takes — recommended **yes, with a ≤5 s per 10 000 annotations budget and a refusal above
+it**; **(C-4)** may `INIT_CONSTRAINTS` grow **7 ⇒ 8** for a native unique on the registry —
+recommended **no** (the `MERGE` + `ontology_lock` + single-writer lease guarantee, with a
+duplicate reported per wiki), versus a reserved-set change across four records; **(C-5)**
+definitions **and** instances in v1, or definitions now and instances later — recommended
+**both**; **(C-6)** may `GET /ontology`'s `counts` change meaning to the **sum of per-wiki
+copies** — recommended **yes**, with `distinct` carrying the by-key count beside it.
 
-**What is reopened, and dated.** `wiki-export-review.md` **`D-EX-5`** (counts-only) and
-**`D-EX-6`** (instances out) were decided **on the store-global assumption in terms**
-(`WX-6`: *"the registry's scope is a finding, not a preference … there is no 'this wiki's
-ontology'"*), and `wiki-import-review.md` **`WI-9`** ("the import writes nothing to the
-registry") on the same ground. Under this ruling all three become **dated records**; the
-export and import proposals' own gate state must be **restated as dated supersessions**,
-never silently edited, and their units re-derive their census in the unit that lands the
-change (the item stream's open-by-`kind` rule makes the new `instance` family additive).
-**Nothing here weakens `D-EX-7`**: backup is still the primary consumer, and this makes
-the backup **complete** for the part the ruling just made wiki-specific.
+**What is reopened, and dated.** `wiki-export-review.md`'s **`D-EX-5`**, **`D-EX-6`**,
+**`INV-EX-9`**, **`WX-11(b)`**, **`WX-11(d)`** and **`WX-3`**, and
+`wiki-import-review.md`'s **`WI-9`** and **§10.1** — **nine** items, each written against
+the store-global registry and each owed a **dated supersession**, never a silent edit. The
+two that matter most: `INV-EX-9` said the ontology block is *"store-scoped metadata, **not a
+state claim about this wiki's rows**"* — under this proposal it is **exactly** that claim;
+and `WX-3`'s one committed token becomes a **pair**. **Nothing here weakens `D-EX-7`**:
+backup is still the primary consumer, and this makes the backup **complete** for the part
+the ruling made wiki-specific.
 
-**Census owed by the unit, not moved here** (base `main` @ `44e4857`): `route_bijection()`
-rows **41 ⇒ 42**, distinct paths **35 ⇒ 36**, live `router()` **36 ⇒ 37**, non-exempt AUTH
-**40 ⇒ 41**, AUTH executed **267 ⇒ 271**, caps re-budgeted to stay **400** via
-`B_AUTH_IM47`; **`registrySchemaVersion` 3 ⇒ 4** (the one pinned *value* that moves), the
-readable format range `1..=3 ⇒ 1..=4`, and the migration `kind` set 3 ⇒ 4. **Unmoved:**
-`INIT_CONSTRAINTS` **7**, `RESERVED_ROUTE_COUNT` **22**, `RESERVED_WIRE_CODE_COUNT` **22**,
-the §11 code table **24**, `StoreError` **24**, the closed `/changes` `kind` set **21**,
-`ENGINE_ENDPOINTS` **11**, `BATCH_METHODS` **8**. **No new §11 code is needed** — every
-refusal is an existing class (`validation_error` 400, `wiki_not_found` 404,
-`engine_unavailable` 503, `persistence_unavailable` 503).
+**Census owed by the unit, not moved here — at the POST-IMPORT base** (`spec/wiki-import`;
+rows 46 / paths 39 / registrations 40 / non-exempt AUTH 45 / executed 287 / caps 400 as the
+**seven** pinned terms `[97,40,31,45,92,40,55]`): `route_bijection()` rows **46 ⇒ 47**,
+distinct paths **39 ⇒ 40**, live `router()` **40 ⇒ 41**, non-exempt AUTH **45 ⇒ 46**, AUTH
+executed **287 ⇒ 291**, caps re-budgeted to stay **400**; **`registrySchemaVersion` 3 ⇒ 4**
+(the one pinned *value* that moves), the readable format range `1..=3 ⇒ 1..=4`, the
+migration `kind` set 3 ⇒ 4, and **`ANNOTATION_IDENTITY_COLUMNS` 10 ⇒ 11**. **Unmoved:**
+`INIT_CONSTRAINTS` **7** (8 only under `C-4(b)`), `RESERVED_ROUTE_COUNT` **22**,
+`RESERVED_WIRE_CODE_COUNT` **22**, the §11 code table **24**, `StoreError` **24**, the
+closed `/changes` `kind` set **21**, `ENGINE_ENDPOINTS` **11**, `BATCH_METHODS` **8**. **No
+new §11 code is needed** — every refusal is an existing class (`validation_error` 400,
+`wiki_not_found` 404, `engine_unavailable` 503, `persistence_unavailable` 503). The
+**41-base** figures (41/35/36/40, executed 267) are revision 1's **dated record**, not the
+base.
 
-**The test sites that assume the global registry** are listed in the proposal's §7.2 —
-chiefly `tests/ontology_surface_conformance.rs` (**88** `.ontology_registry()` calls and
-six direct `:Meta{name:'ontology_registry'}` reads/writes), plus
+**The test sites that assume the global registry** are listed in the proposal's §7.2
+**by name** (lines are hints): `tests/ontology_surface_conformance.rs` (**88**
+`.ontology_registry()` calls and six direct `:Meta{name:'ontology_registry'}` reads/writes),
 `tests/props_ontology.rs`, `tests/a2_residual_cleanup.rs`, `tests/a2_fact_hardening.rs`,
 `tests/ontology_wire_conformance.rs`, `tests/ontology_live.rs`,
-`tests/blind_ontology_facts_greens.rs`, `tests/wire_conformance.rs` and the route/AUTH
-census sites (`tests/auth_transport_conformance.rs`, `tests/props_auth.rs`). **The site
-list is the durable artifact, not the numbers.**
+`tests/blind_ontology_facts_greens.rs`, `tests/wire_conformance.rs`, the route/AUTH census
+sites (`tests/auth_transport_conformance.rs`, `tests/props_auth.rs`,
+`tests/gnosis_server_conformance.rs`, `tests/a2_override_routes_conformance.rs`), the
+should-have view sets, `src/relate/port.rs`'s five public ontology signatures,
+`src/relate/store.rs`'s pre-write duplicate check, and — **on the export unit's tree, not
+this branch** — `tests/wiki_export.rs` (the `ontology` key set pinned to exactly
+`{counts, registry_schema_version, version}`) and `tests/blind_wiki_export_greens.rs`
+(`registry_schema_version == 3`).
 
 **Status:** **gate 1 OPEN — PROPOSED, NOT AUTHORISED.** The next actions, in order: the
-user's rulings on `D-OW-1`…`D-OW-9`; the spec gate's reviewer loop (validity ∥ critique →
-architecture → change-analysis) against the proposal; then, if it returns `EMPTY`, the
-four authorised units in the proposal's fixed order (registry split + read routes; then
-the identity/hash + wiki-scoped physical scheme + the `wikiScope` migration; then the
-`should`-have resolution + status key; then the per-wiki instance accessor + the
-export/import delta). **Revisit trigger:** the first ruling, or any evidence that the
-store-global registry must stay (which would be a decision conflict against the ruling,
-not a defect in this record).
+user's rulings on `C-1`…`C-6`; the spec gate's reviewer loop (validity ∥ critique →
+architecture → change-analysis) against the proposal; then, if it returns `EMPTY`, the four
+authorised units in the proposal's fixed order (registry split + read routes + the
+instance-read argument; then the identity/hash term + the wiki-scoped physical scheme + the
+`forked` flag + the `wikiScope` migration + the eleventh identity column; then the
+`should`-have resolution + the status key + `distinct`; then the per-wiki instance accessor
++ the export/import delta + the two-token pin). **Revisit trigger:** the first ruling, or any
+evidence that the store-global registry must stay (which would be a decision conflict
+against the ruling, not a defect in this record).
 
 ## `WIKI-EXPORT` — **APPROVED AT GATE 1 — IMPLEMENTATION PENDING AUTHORISATION; import owed as the next unit for backup** (closed 2026-12-22)
 
