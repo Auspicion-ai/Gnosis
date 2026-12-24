@@ -1371,12 +1371,12 @@ async fn autg17_every_non_exempt_row_is_behind_the_layer() {
     let pairs = row_pairs();
     assert_eq!(
         route_table_size(),
-        45,
-        "§2.2: the table carries the 45 pinned rows (the layer is not a route; O1/O2/O3/O4 append \
+        46,
+        "§2.2: the table carries the 46 pinned rows (the layer is not a route; O1/O2/O3/O4 append \
          the ontology rows, ER-01 E1 the two fact read rows, ER-01W W1 the fact write row, \
          ER-02 W3/W4 the two fact lifecycle rows, C3 the batch row, SHOULD-HAVE U1 the six \
-         record rows, U2 the view read, WIKI-COMPILATION-SETTINGS the three settings rows and \
-         WIKI-EXPORT the per-wiki export)"
+         record rows, U2 the view read, WIKI-COMPILATION-SETTINGS the three settings rows, \
+         WIKI-EXPORT the per-wiki export and WIKI-IMPORT the per-wiki import)"
     );
     let mut non_exempt = 0usize;
     let mut query_rows = 0usize;
@@ -1411,8 +1411,8 @@ async fn autg17_every_non_exempt_row_is_behind_the_layer() {
         );
     }
     assert_eq!(
-        non_exempt, 44,
-        "§2.5: `11 + 4 + 1 + 2 + 2 + 1 + 2 + 4 + 2 + 3 + 1 + 5 + 6 = 44` non-exempt rows"
+        non_exempt, 45,
+        "§2.5: `11 + 4 + 1 + 2 + 2 + 1 + 2 + 4 + 2 + 3 + 1 + 4 + 6 + 1 + 1 = 45` non-exempt rows"
     );
     assert_eq!(query_rows, 1, "§2.5 C3: the query POST is one row");
     assert_eq!(sse_rows, 2, "§2.5 C4: BOTH SSE rows are covered");
@@ -1430,11 +1430,11 @@ fn autg18_the_layer_is_not_a_route() {
     let pairs = row_pairs();
     assert_eq!(
         route_table_size(),
-        45,
-        "§2.2: the table keeps 45 rows (22 landed + O1/O2/O3/O4's ontology rows + ER-01 E1's two \
+        46,
+        "§2.2: the table keeps 46 rows (22 landed + O1/O2/O3/O4's ontology rows + ER-01 E1's two \
          fact read rows + ER-01W W1's fact write row + ER-02 W3/W4's two fact lifecycle rows + \
          C3's batch row + SHOULD-HAVE U1's six record rows + U2's view row + the three settings \
-         rows + WIKI-EXPORT's export row)"
+         rows + WIKI-EXPORT's export row + WIKI-IMPORT's import row)"
     );
     // §2.2's arithmetic, re-derived from the table rather than carried: the rows
     // sit on fewer distinct paths because six paths carry two verbs, and the
@@ -1445,21 +1445,22 @@ fn autg18_the_layer_is_not_a_route() {
     distinct_rows.dedup();
     assert_eq!(
         distinct_rows.len(),
-        45,
-        "§2.2: the 45 `(verb, path)` rows are pairwise distinct"
+        46,
+        "§2.2: the 46 `(verb, path)` rows are pairwise distinct"
     );
     let mut paths: Vec<String> = pairs.iter().map(|(_, p)| p.clone()).collect();
     paths.sort();
     paths.dedup();
     assert_eq!(
         paths.len(),
-        38,
-        "§2.2: the 45 rows sit on 38 distinct paths (`8` CRUD + the trio + `3` U4 + `4` `A2` + \
+        39,
+        "§2.2: the 46 rows sit on 39 distinct paths (`8` CRUD + the trio + `3` U4 + `4` `A2` + \
          the maintenance row + the six ontology rows + the two fact read rows + W1's fact write \
          row + ER-02's two lifecycle rows + C3's batch row + SHOULD-HAVE U1's six rows over four \
          paths + U2's view row + the settings family's three rows over two paths + WIKI-EXPORT's \
-         one export path); seven paths carry two verbs, so the path count is NOT the `.route()` \
-         call count (that is 39: the 38 paths plus `/ontology/instances` registered as two calls)"
+         one export path + WIKI-IMPORT's one import path); seven paths carry two verbs, so the \
+         path count is NOT the `.route()` call count (that is 40: the 39 paths plus \
+         `/ontology/instances` registered as two calls)"
     );
     for (verb, path) in &pairs {
         let lower = path.to_ascii_lowercase();
@@ -1473,8 +1474,8 @@ fn autg18_the_layer_is_not_a_route() {
     let region = router_region();
     assert_eq!(
         count_of(&region, ".route("),
-        39,
-        "§2.1 (F-1): `fn router`'s own region declares 39 `.route(` calls mapping to the 45 rows \
+        40,
+        "§2.1 (F-1): `fn router`'s own region declares 40 `.route(` calls mapping to the 46 rows \
          (a needle pinned at the pre-`A2` 14 would pass on a stale tree)"
     );
     for (i, line) in region.lines().filter(|l| l.contains(".route(")).enumerate() {

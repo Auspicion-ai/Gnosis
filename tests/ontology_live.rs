@@ -905,8 +905,8 @@ async fn router_registrations_match_the_bijection() {
     let region = &bin[start..end];
     assert_eq!(
         region.matches(".route(").count(),
-        39,
-        "§3.1: the live router declares 39 registrations for the 45 rows"
+        40,
+        "§3.1: the live router declares 40 registrations for the 46 rows"
     );
 
     // --- every row: wrong verb with the token is 405 (never 404), and its own
@@ -969,7 +969,7 @@ async fn router_registrations_match_the_bijection() {
         );
         checked += 1;
     }
-    assert_eq!(checked, 45, "§3.1: all 45 rows are routed");
+    assert_eq!(checked, 46, "§3.1: all 46 rows are routed");
 
     // --- the closed surface: an unpinned path is 404 with the token ----------
     for path in ["/ontology/nope", "/graph/nope"] {

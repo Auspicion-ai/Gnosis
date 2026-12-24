@@ -255,7 +255,8 @@ const IN_FORCE_ROWS: usize = LANDED_ROWS
     + SHOULD_ROW_GROWTH
     + SHOULD_VIEW_ROW_GROWTH
     + SETTINGS_ROW_GROWTH
-    + EXPORT_ROW_GROWTH; // 45
+    + EXPORT_ROW_GROWTH
+    + IMPORT_ROW_GROWTH; // 46
 
 /// The unit's appended row, in the table's own `(verb + path, handler)` spelling.
 const MAINTENANCE_ROWS: [(&str, &str); 1] =
@@ -361,6 +362,15 @@ const EXPORT_ROWS: [(&str, &str); 1] = [("GET /wikis/:id/export", "export_wiki_h
 /// with it. It is GET-only, so it is **not** an eighth two-verb path
 /// (`TWO_VERB_PATHS` stays `[&str; 7]`), and it adds no `ENGINE_ENDPOINTS` row.
 const EXPORT_ROW_GROWTH: usize = 1;
+/// **`WIKI-IMPORT` (2026-12-23):** the per-wiki import's appended row, in the
+/// table's own `(verb + path, handler)` spelling.
+const IMPORT_ROWS: [(&str, &str); 1] = [("POST /wikis/:id/import", "import_wiki_handler")];
+/// **`WIKI-IMPORT` (2026-12-23).** The per-wiki graph import appends one POST row —
+/// `POST /wikis/:id/import`, handler `import_wiki_handler` — after the export's row
+/// 45, so the in-force count moves `45 ⇒ 46` and the path roster grows with it. It
+/// is POST-only, so it is **not** an eighth two-verb path (`TWO_VERB_PATHS` stays
+/// `[&str; 7]`), and it adds no `ENGINE_ENDPOINTS` row.
+const IMPORT_ROW_GROWTH: usize = 1;
 
 /// §2.3 / §3.1: `ENGINE_ENDPOINTS` stays **11** (A2 adds no `CrudMethod`).
 const ENGINE_ENDPOINT_ROWS: usize = 11;
@@ -952,7 +962,8 @@ fn wrong_verb_expectation_is_the_three_way_split() {
         "§13.1 P-IM-38(c): the retrieval trio + the 3 U4 rows + the unit's one \
          POST-only maintenance row + the ontology rows + ER-01 E1's two fact rows \
          + ER-01W W1's one create row + ER-02's two lifecycle rows + C3's batch row \
-         (45 − 4 − 11 = 30) answer 405"
+         + WIKI-EXPORT's one export row + WIKI-IMPORT's one import row \
+         (46 − 4 − 11 = 31) answer 405"
     );
     assert_eq!(
         override_rows + crud_rows + other_rows,
@@ -1024,6 +1035,9 @@ fn route_surface_is_closed_at_the_21_pinned_rows() {
     // **`WIKI-EXPORT` (2026-12-23):** the per-wiki export appends as row 45 (one
     // GET-only path, no eighth two-verb path).
     pinned.extend(EXPORT_ROWS.iter().map(|(vp, _)| *vp));
+    // **`WIKI-IMPORT` (2026-12-23):** the per-wiki import appends as row 46 (one
+    // POST-only path, no eighth two-verb path).
+    pinned.extend(IMPORT_ROWS.iter().map(|(vp, _)| *vp));
     assert_eq!(
         pinned.len(),
         IN_FORCE_ROWS,
@@ -1035,7 +1049,7 @@ fn route_surface_is_closed_at_the_21_pinned_rows() {
     actual_sorted.sort_unstable();
     assert_eq!(
         actual_sorted, pinned_sorted,
-        "§13.1 P-IM-43: the table's path set equals the pinned 45-path set exactly \
+        "§13.1 P-IM-43: the table's path set equals the pinned 46-path set exactly \
          (no extra, no missing)"
     );
 

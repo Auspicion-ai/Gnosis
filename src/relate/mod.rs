@@ -24,6 +24,7 @@ use std::sync::Mutex;
 use relate::{Database, Value};
 
 pub mod export;
+pub mod import;
 pub mod incomplete;
 mod lexical;
 mod port;
@@ -36,6 +37,12 @@ pub use export::{
     parse_export_cursor, parse_export_query, ExportCounts, ExportCursor, ExportItem,
     ExportOntology, ExportOntologyCounts, ExportPage, ExportQuery, EXPORT_FORMAT,
     EXPORT_FORMAT_VERSION, EXPORT_LIMIT_DEFAULT, EXPORT_LIMIT_MAX, EXPORT_SNAPSHOT_ATTEMPTS,
+};
+pub use import::{
+    check_scheme_id, decode_import_request, ImportArtifact, ImportCitation, ImportFact,
+    ImportRefusal, ImportReport, ImportRequest, ImportRequestError, ID_SUFFIX_MAX,
+    IMPORT_BODY_MAX_BYTES, IMPORT_ENDPOINT, IMPORT_FORMAT, IMPORT_FORMAT_VERSION,
+    INVALID_ENVELOPE_CODE, PAYLOAD_TOO_LARGE_CODE,
 };
 pub use incomplete::{
     Candidate, CandidateKey, Components, EvaluationItem, IncompletePage, IncompleteQuery,

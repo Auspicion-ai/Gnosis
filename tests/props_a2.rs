@@ -325,10 +325,11 @@ const BATCH_ROW: &str = "POST /batch";
 /// §2.3's arithmetic.
 const LANDED_ROWS: usize = 17;
 /// **`ONTOLOGY-SHOULD-HAVE` unit 1** appended the six record rows (35–40),
-/// **unit 2** the derived view row (41) and **`WIKI-COMPILATION-SETTINGS`
-/// (2026-12-22)** its three (42–44); **`WIKI-EXPORT` (2026-12-23)** appends the
-/// per-wiki export as row **45**: the table now carries **45**.
-const IN_FORCE_ROWS: usize = 45;
+/// **unit 2** the derived view row (41), **`WIKI-COMPILATION-SETTINGS`
+/// (2026-12-22)** its three (42–44), **`WIKI-EXPORT` (2026-12-23)** the per-wiki
+/// export as row **45** and **`WIKI-IMPORT` (2026-12-23)** the per-wiki import as
+/// row **46**: the table now carries **46**.
+const IN_FORCE_ROWS: usize = 46;
 const ENGINE_ENDPOINT_ROWS: usize = 11;
 
 /// §3.3's token sets, in the §3.2 table's order.
@@ -687,7 +688,7 @@ fn scoped_test_files() -> Vec<PathBuf> {
     // falsifiability — a *second* such site appearing inside a pre-`A2` file still
     // fails it — is untouched. `AUTH` asserts the same two invariants in its own
     // register (`P-IM-44`'s route-table check, `P-TP-10`'s closed-set limb).
-    const EXCLUDED: [&str; 11] = [
+    const EXCLUDED: [&str; 12] = [
         "a2_override_routes_conformance.rs",
         "props_a2.rs",
         "blind_a2_override_routes_greens.rs",
@@ -759,6 +760,20 @@ fn scoped_test_files() -> Vec<PathBuf> {
         // fails this probe. The export's own census home is the unit's contract
         // (`docs/specs/wiki-export-review.md` §5.1/§5.2) and `tests/wiki_export.rs`.
         "blind_wiki_export_greens.rs",
+        // **`WIKI-IMPORT` (2026-12-23) — the import's own executable set joins the exclusion
+        // by NAME, and the pinned `11 = 4 + 7` does NOT move.** `tests/wiki_import.rs` is a
+        // **new** file (it does not exist on `main`, on the export unit's tree, or on the
+        // pre-`A2` corpus), so it is a post-`A2` file rather than a member of the set this
+        // census documents. It carries exactly **ONE** site: the **class-2**
+        // `ENGINE_ENDPOINTS.len(), 11` in
+        // `wi1_route_row_46_is_appended_after_the_export_and_is_post_only` (its row-count
+        // assertion reads the test's own `IN_FORCE_ROWS` constant, not a digit run, so it is
+        // not a site). Unregistered the sweep reads `12 = 4 + 8` against the pinned
+        // `11 = 4 + 7`. Registering it is the `AUTH`/O1/U5/R8a/C6/WIKI-EXPORT precedent and
+        // **weakens nothing**: no count over the pre-`A2` set moves, and a *second* such site
+        // inside a pre-`A2` file still fails this probe. The import's own census home is the
+        // unit's contract (`docs/specs/wiki-import-review.md` §5.1/§5.2) and its cells.
+        "wiki_import.rs",
     ];
     let dir = repo_root().join("tests");
     let mut files: Vec<PathBuf> = fs::read_dir(&dir)
@@ -3005,10 +3020,14 @@ fn p_im_43_route_surface_closed() {
     // row (GET-only, so it adds a path and no two-verb path), and the closure
     // stays exact.
     pinned.push("GET /wikis/:id/export");
+    // **`WIKI-IMPORT` (2026-12-23):** the per-wiki import is the appended 46th row
+    // (POST-only, so it adds a path and no two-verb path), and the closure stays
+    // exact.
+    pinned.push("POST /wikis/:id/import");
     if pinned.len() != IN_FORCE_ROWS {
         push_cex!(
             cexes,
-            "§2.3: the pinned set is 45 paths, not {}",
+            "§2.3: the pinned set is 46 paths, not {}",
             pinned.len()
         );
     }
@@ -3438,7 +3457,7 @@ fn p_tp_9_count_census_and_reservation_probe() {
     // **`U5-INDEX-AVAILABILITY` RED STAGE (2026-09-27 — coupled edit (iii)):** the two
     // runtime-built needles move with the in-force literals (`22` / `17 + 5`), and so
     // does the in-force expectation prose below. `expected_class1` is NOT lowered.
-    let row_count = needle(&["4", "5"]); // 45 — the in-force `route_bijection()` row count
+    let row_count = needle(&["4", "6"]); // 46 — the in-force `route_bijection()` row count
     let arithmetic = needle(&["1", "7", " + ", "1", "7"]); // 17 + 17
     let endpoints = needle(&["1", "1"]); // 11 — the `ENGINE_ENDPOINTS` count
 

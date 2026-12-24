@@ -79,12 +79,15 @@ const LIMIT_MIN: u64 = 1;
 const EXPORT_ROW: &str = "GET /wikis/:id/export";
 const EXPORT_ROW_INDEX: usize = 44;
 const PRE_UNIT_ROW_COUNT: usize = 44;
-const IN_FORCE_ROWS: usize = 45;
-const DISTINCT_PATHS: usize = 38;
-const LIVE_REGISTRATIONS: usize = 39;
+// WIKI-IMPORT (2026-12-23) appended row 46 after this route, so the post-unit table
+// carries 46 rows over 39 paths and the live router 40 registrations. The export's own
+// position (row 45, index 44) and its one GET-only path are unmoved.
+const IN_FORCE_ROWS: usize = 46;
+const DISTINCT_PATHS: usize = 39;
+const LIVE_REGISTRATIONS: usize = 40;
 
-/// §5.1's identity: `45 rows = 38 paths + 7` two-verb paths; the export is GET-only and is
-/// **not** an eighth (`TWO_VERB_PATHS` stays `[&str; 7]`).
+/// §5.1's identity: `46 rows = 39 paths + 7` two-verb paths; the export is GET-only and is
+/// **not** an eighth (`TWO_VERB_PATHS` stays `[&str; 7]`), and neither is the import.
 const TWO_VERB_PATH_COUNT: usize = 7;
 
 /// WX-1/§5.2: the pre-unit table (rows 1–44) at the settings base — the census site the record
@@ -1058,7 +1061,8 @@ fn wx1_route_bijection_row_45_is_the_export_appended_after_the_settings_rows() {
     assert_eq!(
         table.len(),
         IN_FORCE_ROWS,
-        "WX-1/§5.1: the table carries 45 rows (`44 + 1`) — the settings base is 44"
+        "WX-1/§5.1: the table carries 46 rows (`44 + 1 export + 1 import`) — the settings base \
+         is 44"
     );
 
     for (i, expected) in PRE_UNIT_ROWS.iter().enumerate() {
@@ -1092,7 +1096,7 @@ fn wx1_route_bijection_row_45_is_the_export_appended_after_the_settings_rows() {
         "WX-1: the row carries its own handler name"
     );
 
-    // One row, one handler: the bijection holds across all 45 rows.
+    // One row, one handler: the bijection holds across all 46 rows.
     let mut seen_paths: Vec<&str> = Vec::new();
     let mut seen_handlers: Vec<&str> = Vec::new();
     for &(vp, h) in table {
@@ -1110,7 +1114,7 @@ fn wx1_route_bijection_row_45_is_the_export_appended_after_the_settings_rows() {
 }
 
 /// **WX-1 / §5.1 / T-EX-1.** The census identity at the post-settings base:
-/// `45 rows = 38 distinct paths + 7` two-verb paths, the export is **GET-only** so it is not an
+/// `46 rows = 39 distinct paths + 7` two-verb paths, the export is **GET-only** so it is not an
 /// eighth, and the live router carries `38 + 1 = 39` registrations.
 #[test]
 fn wx1_distinct_paths_and_registrations_grow_by_exactly_one() {
@@ -1120,7 +1124,7 @@ fn wx1_distinct_paths_and_registrations_grow_by_exactly_one() {
     assert_eq!(
         distinct.len(),
         DISTINCT_PATHS,
-        "§5.1: the table carries 38 distinct paths (`37 + 1`)"
+        "§5.1: the table carries 39 distinct paths (`37 + 1 export + 1 import`)"
     );
     assert_eq!(
         two_verb.len(),
@@ -1132,7 +1136,7 @@ fn wx1_distinct_paths_and_registrations_grow_by_exactly_one() {
     assert_eq!(
         two_verb.len() + distinct.len(),
         IN_FORCE_ROWS,
-        "§5.1: the identity is `45 = 38 + 7`"
+        "§5.1: the identity is `46 = 39 + 7`"
     );
     assert!(
         !two_verb.iter().any(|p| p == "/wikis/:id/export"),
@@ -1151,7 +1155,7 @@ fn wx1_distinct_paths_and_registrations_grow_by_exactly_one() {
     assert_eq!(
         distinct.len() + 1,
         LIVE_REGISTRATIONS,
-        "§5.1: `registrations 39 = paths 38 + 1` (the one path registered twice is unmoved)"
+        "§5.1: `registrations 40 = paths 39 + 1` (the one path registered twice is unmoved)"
     );
 }
 
@@ -1160,9 +1164,9 @@ fn wx1_distinct_paths_and_registrations_grow_by_exactly_one() {
 /// spelling is the Implementer's; the count and the path are the contract's.)
 ///
 /// **E1b/L-2** — the count is taken over the `fn router` region **only** (brace-matched, the
-/// `ontology_live.rs` / `blind_auth_transport_greens.rs` idiom). Counting `.route(` over the whole
-/// file would also count a handler-local string, a doc example or a second router added for a test,
-/// and the export half would stop being falsifiable.
+/// `ontology_live.rs` / `blind_auth_transport_greens.rs` idiom). Counting the registration calls
+/// over the whole file would also count a handler-local string, a doc example or a second router
+/// added for a test, and the export half would stop being falsifiable.
 #[test]
 fn wx1_the_live_router_registers_the_export_path_once() {
     let bin = std::fs::read_to_string(
@@ -1173,7 +1177,7 @@ fn wx1_the_live_router_registers_the_export_path_once() {
     assert_eq!(
         region.matches(".route(").count(),
         LIVE_REGISTRATIONS,
-        "WX-1/§5.1: `fn router` carries 39 `.route(` registrations (`38 + 1`)"
+        "WX-1/§5.1: `fn router` carries 40 `.route(` registrations (`38 + 1 export + 1 import`)"
     );
     assert_eq!(
         region.matches("\"/wikis/:id/export\"").count(),
@@ -2380,16 +2384,30 @@ async fn wx9_the_outcome_set_is_closed_and_carries_no_export_specific_code() {
 #[tokio::test]
 async fn wx12_the_unit_adds_no_restore_route_and_no_restorability_flag() {
     let table = gnosis::route_bijection();
-    for (verb_path, _) in table {
-        let path = verb_path
-            .split_once(' ')
-            .map(|(_, p)| p)
-            .unwrap_or(verb_path);
-        assert!(
-            !path.contains("import") && !path.contains("restore"),
-            "WX-12/N-EX-1: this unit adds no import/restore route; got `{verb_path}`"
-        );
-    }
+    // **`WIKI-IMPORT` (2026-12-23) — the follow-up unit landed its row.** WX-12/R-EX-7's
+    // claim is that **this unit** adds no import/restore route and that the export never
+    // promises restorability; D-EX-7 names import as *the required follow-up unit*, and
+    // `POST /wikis/:id/import` is now that unit's **row 46**
+    // (`docs/specs/wiki-import-review.md` §3 WI-1; `engine-wire-contract.md` §14.15). The
+    // cell therefore scopes the negative to the export's **own** row and asserts the
+    // follow-up row exists under its own contract; the artifact-flag half below is
+    // unchanged, so a restorability member would still redden it.
+    let export_rows: Vec<&str> = table
+        .iter()
+        .map(|(verb_path, _)| *verb_path)
+        .filter(|verb_path| verb_path.ends_with("/wikis/:id/export"))
+        .collect();
+    assert_eq!(
+        export_rows,
+        vec!["GET /wikis/:id/export"],
+        "WX-12/N-EX-1: this unit adds no import/restore route — its own row is the export"
+    );
+    assert!(
+        table
+            .iter()
+            .any(|(verb_path, _)| *verb_path == "POST /wikis/:id/import"),
+        "D-EX-7/WI-1: the import/restore route is the follow-up unit's row 46, not this one's"
+    );
 
     // **Correction (the implementer's pass, WX-5(i) ∥ WX-12/R-EX-7).** The
     // fixture's wiki was named `export-no-restore-claim`, so the substring scan

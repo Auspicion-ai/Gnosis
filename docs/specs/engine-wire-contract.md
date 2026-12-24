@@ -2645,10 +2645,11 @@ one exemption; the view is a new plain-JSON read, so the AUTH class sums
 `INIT_CONSTRAINTS` **7** and `registrySchemaVersion` **3**.
 
 > **The census above is unit 2's dated reading (E1b/L-7).** **The in-force
-> partition is §14.14's** — rows **45**, distinct paths **38**, live `router()`
-> **39**, non-exempt AUTH **44**, and the **fourteen** request-encoding terms
-> summing **44** (`… + 4 + 6 + 1`). A later unit's delta is recorded in its own
-> appendix and never edits this paragraph (the §14.12 forward-pointer pattern).
+> partition is §14.15's** — rows **46**, distinct paths **39**, live `router()`
+> **40**, non-exempt AUTH **45**, and the **fifteen** request-encoding terms
+> summing **45** (`… + 4 + 6 + 1 + 1`, the last term `CLASS_IMPORT_WRITE`). A
+> later unit's delta is recorded in its own appendix and never edits this
+> paragraph (the §14.12 forward-pointer pattern).
 
 **SH-47's measured cost (the DONE-row deliverable).** The bench
 (`tests/should_have_view_bench.rs`, `#[ignore]`d) seeds **500** `Claim`
@@ -2939,6 +2940,144 @@ separate facts route; no ontology body; no instances; no rules/waivers; no
 container/zip/manifest and no checksum field; and no `revision` selector ("the
 wiki as of N" is REFUSED — the watermark is a coherence token for the page, never
 an as-of request).
+
+### 14.15 Appendix — the per-wiki **graph import (restore)** (`WIKI-IMPORT`, `POST /wikis/:id/import`, row 46) (2026-12-23)
+
+**Authority.** `docs/specs/wiki-import-review.md` as **REVISION 4** — §3 (clauses
+**WI-1…WI-15**), §4 (the wire surface and the plumbing), §5 (the census at the
+export unit's base and the site list), §6 (invariants **INV-WI-1…INV-WI-9**) and
+§8.1/§8.4 (the nine decisions **D-WI-1…D-WI-9** as ruled, plus
+**`D-WI-RECONSTRUCT`** and **`ONTOLOGY-WIKI-SCOPED`** — the latter decided in
+principle with its own gate-1 proposal owed and **no code** following from it) —
+with the decision rows in `docs/decisions.md`. §14.14 is the producer half (the
+export whose body this route accepts) and §14.8/§14.9 the fact write surface the
+restored rows obey. **Additive only:** one route row (**46**), **no §11 code**,
+**no `StoreError` variant**, **no `/changes` `kind`**, **no `ENGINE_ENDPOINTS`
+row**, **no batch method**, **no new golden vector** (a bespoke `payload`, no
+method token, no codec) and no clause of §14.1–§14.14 moves.
+
+**The wire shape, stated once.** The request's `payload` **is the export's body**
+(`GET /wikis/:id/export`), plus exactly three members. Nothing is re-nested and
+nothing is renamed: send the export body, add three members, delete nothing.
+
+```
+POST /wikis/:id/import                                        (row 46, POST-only)
+
+{ "schemaVersion": 1, "idFormat": "opaque-string-v1",
+  "payload": {
+    // ─── the export's body, UNCHANGED ──────────────────────────────────────
+    "format": "provident-graph/1", "format_version": 1,
+    "wiki_id": "wiki-1",
+    "wiki": { "wiki_id": "wiki-1", "name": "Field notes" },
+    "watermark": "1234",                                   // provenance only
+    "counts": { "documents": 12, "facts": 40 },            // REQUIRED, verified
+    "ontology": { …the export's store-scoped summary… },   // optional, echoed
+    "items": [ { "kind": "document", "document": { … } },
+               { "kind": "fact",     "fact":     { … } } ],
+    "limit": 50, "cursor": null, "complete": true, "retry": false,  // accepted, IGNORED
+    // ─── the three members the export does not carry ──────────────────────
+    "caller": "alice",
+    "authorship": { "source": "Human", "authority": "HumanSenior" },
+    "dryRun": false } }
+
+→ 200 { "schemaVersion": 1, "idFormat": "opaque-string-v1",
+        "payload": {
+          "imported": { "wiki": {wiki_id, name}, "documents": 12, "facts": 40 },
+          "by":       { "caller": "alice", "authorship": {…echoed…} },
+          "skipped":  { "items": 0, "kinds": [] },
+          "derived":  { "edge_states": 34, "revision": 0 },
+          "dropped":  { "attestation_bindings": 0,
+                        "annotations": "not-exported", "instances": "not-exported" },
+          "source":   { "watermark": "1234", "revision_max": 7,
+                        "ontology": {…echoed, or null…} },
+          "state_report": [ { "document_id": "doc-3", "state": "Published",
+                              "unresolved": 2 } ],
+          "rows": 53, "cursor": "1287", "valid": true, "applied": true } }
+→ 200 (post-commit step failed) { …, "valid": true, "applied": true, "failed": "lexical" }
+→ 200 (dryRun) { …, "cursor": null, "valid": true }            // nothing written
+→ 4xx { "schemaVersion": 1, "idFormat": "opaque-string-v1",
+        "payload": { "error": { "code", "message" } } }        // validation_error|conflict|
+                                                               // engine_error|persistence_unavailable
+→ 400 top-level { "code": "invalid_envelope", "message": … }   // the frame's own decode code
+→ 401 top-level { "code": "unauthenticated", "message": … }    // transport, not a §11 row
+→ 413 top-level { "code": "payload_too_large", "message": … }  // the ROUTE's own transport
+                                                               // refusal: body > IMPORT_BODY_MAX_BYTES
+                                                               // (67_108_864 = 64 MiB, D-WI-9 = A)
+```
+
+| # | clause | what the shell may rely on | cites |
+| --- | --- | --- | --- |
+| **1** | **THE ROUTE, ITS POSITION AND ITS FRAME** | `POST /wikis/:id/import` is **one** row, appended after row 45 as **row 46**, over one new distinct path, with one `.route(` registration. It is **POST-only** (a `GET` on the path is **405**) and is **not** an eighth two-verb path, so the identity is `46 rows = 39 paths + 7`. The frame is the batch's, not a method family's: the two F2 header fields plus a **bespoke `payload`** — **no `method` token, no `args`, no decoder family, no `ENGINE_ENDPOINTS` row, no golden vector**. `:id` is the wiki and is **authoritative**: `payload.wiki_id` and `payload.wiki.wiki_id` must **both** equal it, and a disagreement is **`400 validation_error`** naming the three values. **The response is the same envelope**: a write answers in the write families' frame, its §11 refusals nest at **`payload.error`**, while the frame's own decode failure and the route's transport codes stay **top-level**. The route carries its **own** byte bound — `IMPORT_BODY_MAX_BYTES = 67_108_864` (64 MiB) on this path **only** — and an over-limit body is the route's own classified **`413 payload_too_large`**, never the framework's plain-text 413. | review WI-1, §4.1, §5.1, D-WI-7, D-WI-9 |
+| **2** | **WHAT AN IMPORT IS, AND ITS TWO PRECONDITIONS** | It **reconstructs one whole wiki under the artifact's own identity, into a store that does not already hold it or anything it names**. **(i)** the wiki does not exist **and** the artifact's wiki name is legal (`non-empty`, `≤ 100` chars, `createWiki`'s own rule; a violation is `400 validation_error` naming `name`); **(ii)** **no id in the artifact already exists in the store** — not just the wiki: `Doc.doc_id` is **globally unique**, so a store that minted `doc-1…` for another wiki collides with the artifact's `doc-1`, and either collision is **`409 conflict` naming the id**. *No merge, no append, no resume.* The wiki record is created by the import (`{wiki_id, name}` from `payload.wiki`), so a caller never needs a prior `POST /wikis`. A retry after a **failed** import is a clean first attempt; a retry after a **successful** one is that 409, never a duplicate. | review WI-2, WI-4, INV-WI-1, INV-WI-9, M-3, L-4 |
+| **3** | **IDENTITY IS PRESERVED; THE COUNTER IS RAISED, NEVER LOWERED** | The restored wiki keeps the artifact's **`wiki_id`**, every **`document_id`** and **`node_id`**, and every **`(wiki_id, fact_key)`** — **no id is re-allocated and no reference is rewritten**: `NextSection`/`doc-head`/`doc-end` endpoints, fact citations and `attests_replaced_*` coordinates still name what they named. The allocator hands out `m.next − 1` after incrementing, so after importing scheme suffixes with document maximum `N` the import writes **`m.next = max(m.next, N + 1)`** **inside the same transaction**, and **it may never lower the counter**: a store that had already issued ids keeps its own higher value, so the next allocation can re-issue neither an imported id nor a **burned (deleted)** one. A scheme-matching id must be a **canonical decimal** inside **`0 ≤ N ≤ ID_SUFFIX_MAX = 2^63 − 2`** (`0` included: the allocator's first id is `doc-0`); an id outside the bound is **`400 validation_error` naming the id**, not "treated as an opaque id". An id that does not match the scheme at all needs no counter move (the allocator can never produce it). | review WI-3, INV-WI-2, D-WI-1, B-2/H-1 |
+| **4** | **ONE TRANSACTION, ON THE BATCH'S PLUMBING** | The wiki, every document, every fact, every `:Change` row, the counter raise and **one** retention trim commit together or **none of them does** (the three locks in the batch's fixed order — `change_lock → fact_home_lock → ontology_lock`; the import writes no annotation and takes the ontology lock anyway, because a lock order with a hole is how the next additive item family re-orders it; the change epoch loaded once with **N contiguous `seq`s**; **one** trim after the last row). A refusal leaves **no wiki, no document, no fact, no row, no cursor move, no floor move, no counter move**. There is **no resumable cursor and no staging area**. The costs are named: the write path is held for one transaction, one row per record is written, and the request body's bound is the route's own 64 MiB. | review WI-4, INV-WI-1, D-WI-3, H-4 |
+| **5** | **STATE, NOT HISTORY** | A restored document is **born at revision 0 with its graph** (the shape `approveFact` already uses: `update_document_tx(…, base_revision 0, change: None, bump_revision: false)`), takes **one `create_document` row**, **no `update_document` row** and **no revision bump**, and its `state` (`Draft`/`Published`/`Archived`) lands **as the artifact records it**, as an **initial condition**: **no `publish`/`unpublish`/`archive` replay** runs, so neither `InvalidState` nor `UnresolvedReference` can refuse an import, and `revision`/`updated_at` are not moved by a transition that never ran. The artifact's `revision` is **history**: it is echoed once as **`source.revision_max`** and never restored, so a re-export of the restored wiki shows `revision: 0` for every document. A restored fact's **`last_seq` is its own import row's `seq`** — a fresh token in the target's value space, never a value the artifact carried (`FactView` has no such field). | review WI-5, WI-6, INV-WI-3, D-WI-2 |
+| **6** | **FACTS: THE PAIR, THE VALUE, THE GROUNDING AND A FRESH TOKEN** | A fact lands under the artifact's own **`(wiki_id, fact_key)`** (the store's natural key and `Fact.uid`), with its **`value`, `citations` (order and dedup preserved), `authorship`, `document_id`/`node_id` (the home) and `updated_at`** verbatim. `citations` must be **non-empty**; a duplicate `(wiki_id, fact_key)` **inside the artifact** is `400` naming the key; a home document or node that is not in the artifact is the same `400`. **Every citation must resolve, into the wiki it names:** an intra-wiki citation must name a document whose stored wiki **is** the artifact's wiki (else `400` naming the citation and both wikis); a `cross_wiki: true` citation must name a document whose stored wiki **is not** it (else the same refusal) **and must resolve on the target** — i.e. the other wiki has already been restored — so a dangling external citation is a `400` naming the citation and the missing wiki, never a silently mislabelled `wiki_id: null, cross_wiki: false`. Nothing is ever remapped, inlined or dropped. | review WI-7, WI-8, INV-WI-4, D-WI-8, M-5 |
+| **7** | **THE APPROVAL IS RECONSTRUCTED, NOT RE-RUN** (`D-WI-RECONSTRUCT`) | A fiat attestation arrives as an ordinary document carrying its eleven `attests_*` binding/audit fields. The import writes them **verbatim iff, within the artifact, exactly one document the fact names (its citation set ∪ its home) carries `attests_wiki == this wiki` and `attests_fact == this fact key`**. Then the fact's read serves the **same `attestation` block** the source did and the `should have` **fiat exclusion keeps working** (the incomplete view subtracts the attestation document, so a fact that measured 2 against `should have 3` still measures 2). Otherwise — no such document, a binding naming another wiki or fact, or more than one candidate — **no binding is written**: the document lands ordinary, the fact reads without a block, the per-fact **`state_report`** names it (`attestation: "not-bound"`), `dropped.attestation_bindings` counts it, and that fact's completeness may read **stronger** than its source's and cannot be repaired (the coordinate resolves, so `approveFact` refuses it). **The check proves the record agrees with the grounding, never that an approval operation ran: the event chain is not reproduced** (no row, no caller, no order). The import is a **second writer of the binding**, narrow by construction: only on a document it is creating, only from the artifact's bytes, only under that predicate. | review WI-10, INV-WI-6, D-WI-4, `D-WI-RECONSTRUCT`, H-5 |
+| **8** | **DERIVED FIELDS ARE RE-DERIVED** | **(i) Edge `state`:** phase 1 writes every `:Doc`, `:N` and `:Edge` with `state = NULL`; phase 2 derives **every** reference edge's state **once, after the last node and edge of the wiki is in the transaction**, through the store's own rule — so a **forward reference** is judged against the **completed** wiki and lands `Resolved`, and a forged `Resolved` over an absent target lands the store's own `Broken`. The artifact's `state` is dropped, never imported. **(ii) Embeddings:** not exported and not imported — a restored node has **no vector**, so the vector leg is empty for the restored wiki until a re-embed pass. **(iii) The lexical sidecar:** rebuilt for the restored documents **after** the commit, in effect order; a failure there answers `200` with **`applied: true`** and **`failed: "lexical"`** (the graph already landed) and never undoes the restore — the boot rebuild is the backstop. | review WI-11, INV-WI-5, H-3, M-6, N-WI-9 |
+| **9** | **ANNOTATIONS, INSTANCES AND THE REGISTRY DO NOT TRAVEL** | The import writes **nothing** to the ontology: no type/property/constraint declaration, no migration, no tombstone, no version bump, no `:Ont_*` annotation row, no dirty-flag move and no revalidation — the registry before and after is identical. The artifact's `ontology` summary is **provenance**, echoed as `source.ontology`, never applied (the registry is store-global today, which is why a declaration would mutate other wikis' vocabulary). **The gap, stated plainly:** a restored wiki has **no node-type annotations and no instance rows** (`dropped.annotations`/`dropped.instances` = `"not-exported"`); a consumer that needs them re-applies them through the ontology surface after declaring any missing type. **Custom constraints are not a restore risk:** they are label-scoped to annotations, and the import writes none, so the closed validation set is the **seven native constraints** plus the graph shape and the fact rules. (`ONTOLOGY-WIKI-SCOPED` makes annotations restorable **in principle**; the export must also carry definitions and instances, and **v1 restores none**.) | review WI-9, INV-WI-7, D-WI-5, N-WI-4/5 |
+| **10** | **THE ARTIFACT IS VALIDATED, NOT TRUSTED** | Before anything is written: **`format`/`format_version`** must be the pinned pair (anything else is `400` naming the pair; no `unsupported_format_version` code exists); the **path/wiki triple** must agree; the wiki name is legal; **`counts` is required and verified** (`counts.documents`/`counts.facts` must equal the item counts — **the truncated-artifact refusal**); **duplicate `document_id`s or `(wiki, fact_key)`s inside the artifact are `400`**; every scheme-matching id's suffix is canonical and in bound; **each document's graph satisfies** *exactly one `doc-head` and one `doc-end`* **unless it is empty** (the legal create state). **The item stream is open by `kind`:** an item whose `kind` the import does not recognise is **skipped and named in `skipped.kinds`**, never a refusal. **The caller's item order is not relied on:** documents are written before facts whatever order the array is in, and edge states are derived at the end, so a hand-assembled artifact that lists a fact ahead of its home document restores the same wiki. **Paging members are accepted and ignored** (`limit`, `cursor`, `complete`, `retry`), so a **single-page export body is postable byte-for-byte** as `payload`. | review WI-12, G5, WX-5/WX-11(e), H-2/M-9 |
+| **11** | **THE OUTCOME SET AND `dryRun`** | **Four §11 rows, nested at `payload.error`: `400 validation_error`, `409 conflict`, `502 engine_error` (an item body that cannot be decoded), `503 persistence_unavailable` (the fenced handle).** **One decode code:** `400 invalid_envelope`, top-level, for the F2 frame (and for a missing/malformed `caller`/`authorship`, the write families' posture). **Two transport codes:** `401 unauthenticated` and the route's own **`413 payload_too_large`** — both top-level, **neither a §11 row**. **Deliberately absent:** `invalid_state` and `unresolved_reference` (no transition runs) and `engine_unavailable` (the route never gates on READY). **The §11 table stays 24 rows and `StoreError` 24 variants.** `dryRun: true` runs the whole executor and the post-state pass and then **rolls back**: the body is the same modulo **`cursor: null`**, nothing persists, and a preview's ids are the ids the real import will use (they are the artifact's). `applied` is `true` when the graph landed (including when a post-commit derived step failed, which names the step in `failed`), `false` on a refusal. | review WI-13, §11, §14.5, L-2, D-WI-9 |
+| **12** | **THE ROWS, THE FEED, AND WHAT A CURSOR IS** | The import writes **one row per record, reusing the landed kinds — no new `kind`, the closed set stays 21**: **one `create_wiki`**, **one `create_document` per document**, **one `create_fact` per fact**, in the import's own write order (documents, then facts), each with its own **contiguously reserved `seq`** and the same row shape the equivalent single write produces. **`rows = 1 + documents + facts`** and the response's **`cursor` is the last row's `seq`**. **What the feed does:** `GET /changes` **replays the retained window from the retention floor** and then tails; a presented `since` **below** the floor is `400 resync_required`, and **any other value is replaced by the floor** — there is **no delta selector**. A consumer detects the import by **comparing its filed cursor with the head** and then **de-duplicating** the replay; the response's `cursor` is what it files. | review WI-14, M-2, H-6 |
+| **13** | **AUTHORIZATION, ATTRIBUTION, AND WHAT THE ENGINE DOES NOT DECIDE** | The route requires the boot's **Bearer token** like every non-exempt row; a token-less request is the closed **`401`**, not a policy decision. `payload.caller` and `payload.authorship` (`{source, authority}`) are **required**, and a missing or malformed one is **`400 invalid_envelope`** — an import is not the one write that can be issued anonymously. The engine records **what the artifact said** and nothing about **who imported it**: a document's `author` and a fact's `authorship` are the artifact's values (written verbatim), the `:Change` rows carry no caller field, and the import's own `caller`/`authorship` are shape-checked and **echoed in `payload.by` but written to no row**. *"Who imported this wiki, and when"* is therefore a **shell-side audit obligation**; nothing may read the restored `author`/`authorship` as the importer's. | review WI-15, INV-WI-8, §14.5, §14.8 clause 1 |
+
+**Count and census (as moved by this unit, at the export unit's base):**
+`route_bijection()` 45 → **46** (one row appended after row 45); live `router()`
+39 → **40** (one `.route(`); distinct paths 38 → **39**; non-exempt AUTH rows
+44 → **45** (`/engine/status` stays the one exemption); `P-IM-44` 97 → **99**
+(cap 97 → **99**), `P-IM-48` 92 → **94** (cap 92 → **94**),
+`AUTH_EXECUTED_TOTAL` 283 → **287**, and `Σ caps` held at **400** by the named
+offset `P-IM-47` 45 → **41** (`99 + 40 + 31 + 41 + 94 + 40 + 55 = 400`). The
+request-encoding partition gains its own term — a bespoke-payload **write** is not
+a CRUD envelope, a batch or a record write — so it is **fifteen** terms summing
+**45**: `11 + 4 + 1 + 2 + 2 + 1 + 2 + 4 + 2 + 3 + 1 + 4 + 6 + 1 + 1 = 45`, where
+the final `+ 1` is **`CLASS_IMPORT_WRITE`**. `TWO_VERB_PATHS` stays `[&str; 7]`.
+**Unmoved:** `ENGINE_ENDPOINTS` **11**, the §11 code table **24**, `StoreError`
+variants **24**, the closed `/changes` `kind` set **21**, `BATCH_METHODS` **8**,
+`INIT_CONSTRAINTS` **7** and `registrySchemaVersion` **3** — no CRUD method, no
+new code, no new kind and no record-format change.
+
+**The reconstruction predicate, stated once (WI-10).** Let `D` be the set of the
+fact's *named* documents — those its citation set or its home names, which the
+artifact carries — whose fields satisfy `attests_wiki == artifact.wiki_id` **and**
+`attests_fact == fact.fact_key`. `|D| == 1` ⇒ write that document's eleven
+`attests_*` fields **verbatim**; `|D| == 0` or `|D| > 1` ⇒ write **none** of them
+on any document, and (when at least one named document carried *a* binding) report
+the fact `attestation: "not-bound"` and count it in
+`dropped.attestation_bindings`. A document carrying a binding that no fact names
+is written ordinary and binds nothing. The predicate consults **only the
+artifact** — no live store state, no `approveFact` row, no clock — which is why an
+identical artifact restores identically into a store that has never seen an
+approval.
+
+**Recorded residuals (not contract, recorded so they are not rediscovered).**
+(a) **The request body's bound is 64 MiB and is a promise to revisit**: a wiki
+whose artifact exceeds it cannot be imported through this route until the bound
+moves (a dated amendment, or the parked chunked/staged mode), and a 64 MiB body is
+a 64 MiB allocation per request — the same class `P-1` already accepts, at a
+larger size. (b) **A warm store cannot take an artifact whose ids it already
+holds** — that is the stated precondition, not a surprise; a mirror pull into a
+warm store needs the parked remap mode (a rewrite table, a second identity). (c)
+**Revisions do not travel**: `revision` is the optimistic-concurrency token, not
+an edit metric, so a restored document reading `0` is correct and not a loss. (d)
+**The vector leg is empty** after a restore, so a hybrid query loses its dense
+half for that wiki until a re-embed pass; the lexical and graph legs work
+immediately. (e) **The wiki's settings, rules and waivers are not in the
+artifact**, so a restored wiki has none until the shell re-applies them. (f) **A
+restored approval is a record without an event**, and in the no-binding case a
+restored fact can read *more complete* than its source and `approveFact` cannot
+repair it — keep the source artifact as the audit record and never read a
+restored wiki's completeness as the source's. (g) **A long import blocks the
+store's write path** for the length of one transaction and writes one row per
+record; the bench is owed before any "the import is slow" claim is answered.
+
+**Unit boundary, stated so nothing is pre-wired.** There is no merge, append,
+sync or two-way reconciliation; no id remapping; no paged/staged/resumable upload;
+no whole-store checkpoint loader; no ontology declaration, migration or
+annotation restore; no rules/waivers/settings restore; no embedding provider call;
+no repair of a malformed artifact (the remedy is a better artifact); and no
+stored importer identity. **Restore is not a replacement for the durable
+checkpoint**, which remains the only restore that brings back history.
 
 ---
 
