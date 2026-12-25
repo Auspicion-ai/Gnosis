@@ -186,7 +186,14 @@ superseded in fact and is kept as the close-out-time record: all three branches 
 `docs/consumer-ontology-guide` are on `origin` at the SHAs the merge order names, and
 **the three PRs are prepared but not opened** (their bodies are written out; this
 environment has no `gh` and no API token). Nothing is merged. The resume point is
-`docs/session-handoff-2026-12-25.md`.)*** **The unit's own reviews are closed:** stage 1 cleared **4 CRITICAL /
+`docs/session-handoff-2026-12-25.md`.)*** ***(MERGED 2026-12-25 — the close-out marker
+above is itself superseded in fact, and this is the in-force record: **#27**
+`feat/ontology-wiki-scope` (`e066677`), **#28** `feat/ontology-export` (`f2b460a`),
+**#29** `feat/ontology-import` (`fccbe55`), in order, then the branches deleted on origin.
+`main` is `fccbe55` — tree byte-identical to the measured `3163418`, full suite
+`1692 / 0 / 4` over 93 result lines. The one branch left, `docs/consumer-ontology-guide`
+(`dd7df01`), is **not** mergeable as it stands: it teaches the store-global registry and
+needs the revision filed as `docs/defects.md::CONSUMER-ONTOLOGY-GUIDE-STALE`.)*** **The unit's own reviews are closed:** stage 1 cleared **4 CRITICAL /
 4 HIGH** and a delta CRITICAL/MEDIUM (S1b/S1c); stage 2 cleared its **CRITICAL** (the
 two-token `o1`/`o2` sandwich) and **2 HIGH** (S2b), then landed the provenance exception
 and the two consumer notes (S2c); stage 3 cleared **2 HIGH / 6 MEDIUM / 8 LOW** (OW-S3b)

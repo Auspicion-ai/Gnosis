@@ -14,16 +14,17 @@ files named in §8; the live trackers are `docs/next-steps.md`, `docs/pending.md
 
 ## 1. Tree state (verified 2026-12-25)
 
-| ref | SHA | on origin | what it is |
-| --- | --- | --- | --- |
-| `main` | `dfba5e5` | yes | settings (#24), wiki-export (#25), wiki-import (#26) merged; production |
-| `feat/ontology-wiki-scope` | `d203262` | yes | **stage 1** — per-wiki registry, format 3 → 4 fork, the two reads (row 47) |
-| `feat/ontology-export` | `07074f2` | yes | **stage 2** — the export's per-wiki `ontology` block, the `(watermark, ontology_version)` pair, `kind:"instance"` |
-| `feat/ontology-import` | `b5be1b1` | yes | **stage 3** — the import restores the block and the instance rows, or refuses (+ this handoff commit) |
-| `docs/consumer-ontology-guide` | `dd7df01` | yes | docs-only consumer guide; **rebase onto the landed arc before merging** |
+| ref | SHA | state |
+| --- | --- | --- |
+| `main` | `fccbe55` | the three ontology merges (**#27**, **#28**, **#29**) over `dfba5e5` (settings #24, export #25, import #26); **its tree is byte-identical to the measured `3163418`** |
+| `feat/ontology-wiki-scope` | `d203262` | **merged, PR #27** — branch deleted on origin |
+| `feat/ontology-export` | `07074f2` | **merged, PR #28** — deleted on origin |
+| `feat/ontology-import` | `3163418` | **merged, PR #29** — deleted on origin |
+| `docs/consumer-ontology-guide` | `dd7df01` | **NOT merged** — 56 commits behind `main` and **semantically stale against the arc**, so it needs a revision pass, not a rebase (§4) |
 
 Working tree clean, no untracked files, no leftover `cargo` or `gnosis-server` processes.
-**The three PRs have not been opened** — see §4.
+The three PRs were opened and merged on 2026-12-25; the "prepared, not opened" state this
+document was committed with was true of the environment (no `gh`, no token), not of you.
 
 **Census in force** (pinned by `tests/` and `engine-wire-contract.md` §11/§14): route rows
 **47**, distinct paths **40**, live `router()` registrations **41**, non-exempt AUTH rows
@@ -75,34 +76,36 @@ failures): **one `cargo` at a time** (`pgrep -x cargo`; never `pgrep -f` — it 
 itself), serial `--test-threads=1`, and `scripts/sweep-target.sh` to prune
 `target/debug/build/<pkg>/<hash>` generations (it refuses mid-build).
 
-## 4. Merge queue (the user's action — PRs are not opened)
+## 4. Merge queue — **DONE** (#27–#29); the one remaining branch is stale
 
-Order matters; each branch is stacked on the previous, and each PR's **base** is the
-previous branch so the diff shows only that stage:
+Merged in order on 2026-12-25: **#27** `feat/ontology-wiki-scope` (`e066677`), **#28**
+`feat/ontology-export` (`f2b460a`), **#29** `feat/ontology-import` (`fccbe55`), each based
+on the previous branch, then the three branches were deleted on origin. **`main`'s tree is
+byte-identical to `3163418`**, so every branch-measured green carries unchanged — confirmed
+by a full run on `main` (§3).
 
-| # | base ← head | title |
+The PR bodies written to `/tmp/opencode/prs/` are history now; their content is also in the
+three close-out commit messages (`d203262`, `07074f2`, `b5be1b1`) and in the merge commits.
+
+### `docs/consumer-ontology-guide` (`dd7df01`) must **not** be merged as it stands
+
+It is the one branch left, 56 commits behind, and it **merges cleanly but teaches the
+pre-arc model** — a textual rebase would publish documentation that contradicts the
+contract:
+
+| where | what it says | in force since |
 | --- | --- | --- |
-| 1 | `main` ← `feat/ontology-wiki-scope` | stage 1 — the per-wiki registry, the fork, and the two reads |
-| 2 | `feat/ontology-wiki-scope` ← `feat/ontology-export` | stage 2 — the ontology block, the token pair, the instance kind |
-| 3 | `feat/ontology-export` ← `feat/ontology-import` | stage 3 — restore the ontology and annotations, or refuse |
+| §1 (lines 92–97) | *"One global registry per engine store — **not one per wiki**… there is no per-wiki scope"* | stage 1: the registry is **per wiki**; the store-level record keeps only layout/format/migration log |
+| §2 / §4.1 | `GET /ontology` named as **the** read surface; a route table of **six** rows (23–28); *"the table now carries 41 rows"* | row **47** `GET /wikis/:id/ontology` exists, the table carries **47**, and the instance read plus the three declaration routes require **`wikiId`** |
+| §7 | the refusal table has no wiki-scoping refusals | a declaration in the wrong wiki, a block whose `wiki_id`/`wiki_term` disagrees, and the per-wiki `valid:false` are all classified refusals now |
+| §8 items 3 and 12 | *"The registry is store-global (Q2). Two wikis on one store **cannot** hold different type sets"*; *"a value above 3 is a `valid:false` data inconsistency"* | false since stage 1; `registrySchemaVersion` **4** is the current format |
+| throughout | no export/import carriage | stage 2/3: the artifact's per-wiki `ontology` block, the `(watermark, ontology_version)` pair, `kind:"instance"`, and the import's restore-or-refuse |
 
-Ready-to-paste bodies were written to `/tmp/opencode/prs/01-stage1-wiki-scope.md`,
-`02-stage2-ontology-export.md`, `03-stage3-ontology-import.md`. `/tmp` may not survive a
-reboot: if those are gone, each close-out commit message (`d203262`, `07074f2`,
-`b5be1b1`) carries the same summary/gates/findings text and is the fallback source.
-
-There is **no GitHub CLI or API token in this environment** (`gh`/`hub`/`glab` absent, no
-`~/.config/gh`, `origin` is SSH-only), which is why the PRs were prepared rather than
-opened. Compare links:
-
-```
-https://github.com/Auspicion-ai/Gnosis/compare/main...feat/ontology-wiki-scope?expand=1
-https://github.com/Auspicion-ai/Gnosis/compare/feat/ontology-wiki-scope...feat/ontology-export?expand=1
-https://github.com/Auspicion-ai/Gnosis/compare/feat/ontology-export...feat/ontology-import?expand=1
-```
-
-After the third merges: rebase `docs/consumer-ontology-guide` (`dd7df01`) onto `main` and
-open its own docs-only PR.
+**The work is a revision, not a rebase:** rewrite the guide against `ontology-wiki-scoped-review.md`
+(stages 1–3), `wiki-export-review.md` REVISION 6 and `wiki-import-review.md` REVISION 5,
+with `engine-wire-contract.md` §14.14–§14.16 as the consumer source; then rebase, then PR.
+Filed as `docs/defects.md::CONSUMER-ONTOLOGY-GUIDE-STALE` so it cannot be merged by
+accident.
 
 ## 5. What is owed — the next unit
 
@@ -165,9 +168,10 @@ shim migration are test/ledger work and can ride a single wire-boundary pass.
 
 ## 9. First three actions
 
-1. **Open and merge the three PRs in order** (§4), then rebase and merge
-   `docs/consumer-ontology-guide`; confirm `main` afterwards with the §3 command
-   (expected **1692 / 0 / 4 over 93 lines**).
+1. **Revise and merge `docs/consumer-ontology-guide`** (§4) — it is the only branch left
+   and it currently teaches the store-global model; rewrite it against the landed
+   contracts, rebase, then open its PR. (The three arc PRs are merged; `main` is
+   `fccbe55` and green at **1692 / 0 / 4 over 93 lines**.)
 2. **Start the owed-list unit** — the three sweep/cost rows as one wiki-scoped-sweep
    unit; the four stage-1 conditions and the shim migration as one wire-boundary pass.
 3. **Commit Zodiac's untracked tree** when you are next in that repo (§7) — it is the one
