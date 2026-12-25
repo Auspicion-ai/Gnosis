@@ -3686,8 +3686,9 @@ async fn wi11_edge_states_are_derived_once_over_the_completed_wiki() {
 // ---------------------------------------------------------------------------------------------
 
 /// **WI-12 / G5 / T-WI-12.** The format pair, the `counts` cross-check (the truncated artifact),
-/// the wiki name, duplicate document ids and the graph shape are checked before anything is
-/// written; an **empty** graph is the legal create state, and the paging members are ignored.
+/// the wiki name, duplicate document ids, the graph shape and the declaration log (M-3: an entry
+/// above the block's `version`, refused naming its version and `op`) are checked before anything
+/// is written; an **empty** graph is the legal create state, and the paging members are ignored.
 #[tokio::test]
 async fn wi12_the_artifact_is_validated_before_anything_is_written() {
     let src = Server::spawn().await;
@@ -3771,19 +3772,62 @@ async fn wi12_the_artifact_is_validated_before_anything_is_written() {
         "WI-12: two `doc-head` edges violate the store's shape rule"
     );
 
+    // (f) the declaration log is validated at decode: an entry whose `version` sits above the
+    //     block's own content token is a 400 naming the entry's version **and its `op`**
+    //     (REVISION 5/M-3 — both log refusals name the pair, so a reader can find the row).
+    let mut post_dated = artifact.clone();
+    let block_version = post_dated["ontology"]["version"]
+        .as_u64()
+        .unwrap_or_else(|| {
+            panic!(
+                "OW-14: the export's block carries a numeric `version`: {}",
+                post_dated["ontology"]
+            )
+        });
+    let ahead = block_version + 1;
+    post_dated["ontology"]["versions"]
+        .as_array_mut()
+        .expect("OW-14: the block carries a `versions` array")
+        .push(json!({
+            "version": ahead,
+            "op": "add",
+            "entity": "node",
+            "name": "PostDated",
+            "type": "PostDated",
+            "at": "2026-01-01T00:00:00Z",
+            "content_hash": "0123456789abcdef",
+        }));
+    let r = dst.import(&wiki, &post_dated, "user:alice").await;
+    let (code, message) = nested_refusal(&r, 400);
+    assert_eq!(
+        code, "validation_error",
+        "REVISION 5/M-3: the log is the wiki's declaration history, so an entry above the \
+         block's `version` is a validation refusal"
+    );
+    assert_mentions(
+        &message,
+        &ahead.to_string(),
+        "M-3: the refusal names the entry's version",
+    );
+    assert_mentions(
+        &message,
+        "add",
+        "M-3: and the entry's `op`, as the third-op arm names `remove`",
+    );
+
     // Nothing above wrote anything.
     assert_eq!(
         dst.wiki_status(&wiki).await,
         404,
-        "INV-WI-1: none of the five refusals wrote a wiki"
+        "INV-WI-1: none of the six refusals wrote a wiki"
     );
     assert_eq!(
         dst.document_status(&doc).await,
         404,
-        "INV-WI-1: none of the five refusals wrote a document"
+        "INV-WI-1: none of the six refusals wrote a document"
     );
 
-    // (f) an empty graph is the legal create state, and the import lands it empty.
+    // (g) an empty graph is the legal create state, and the import lands it empty.
     let mut empty_graph = artifact.clone();
     document_item_mut(&mut empty_graph, &doc)["document"]["graph"] =
         json!({ "nodes": [], "edges": [] });

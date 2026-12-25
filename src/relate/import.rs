@@ -648,11 +648,14 @@ fn validate_ontology_block(block: &ImportOntology) -> Result<(), ImportRequestEr
             )));
         }
         if entry.version > block.version {
+            // **REVISION 5/M-3** — both log refusals name the entry's **version and `op`**
+            // (the third-op arm names both in one sentence; this arm names the entry's own
+            // pair plus the block's token, so a reader can find the row without the JSON).
             return Err(artifact(format!(
-                "the artifact's `ontology.versions` carries the entry at version {}, above the \
-                 block's own `version` {}: the log is the wiki's declaration history and cannot \
-                 post-date its content token",
-                entry.version, block.version
+                "the artifact's `ontology.versions` carries the entry at version {} with the op \
+                 {:?}, above the block's own `version` {}: the log is the wiki's declaration \
+                 history and cannot post-date its content token",
+                entry.version, entry.op, block.version
             )));
         }
     }

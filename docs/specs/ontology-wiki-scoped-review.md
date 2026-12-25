@@ -80,6 +80,94 @@ fork rule and its three reasons, the route, the instance-read argument, the two-
 the six decisions (then open) and their prices, the nine invariants, and the five property
 rows.
 
+## ERRATA E8 — the stage-3 blind set's eight readings (2026-12-24)
+
+**What this is.** The independent blind set (`tests/blind_ontology_import_greens.rs`,
+12 cells) was authored from `ontology-wiki-scoped-review.md` (OW-6/OW-7/OW-9/OW-14/OW-15,
+E6), `wiki-import-review.md` **REVISION 5** and `wi-*` alone — **no `src/**`, no
+`tests/ontology_import.rs`, no `§14.15`** — and passed **12/12** after one finding. Eight
+of its readings are pinned here so a later reader does not mistake a deliberate contract
+reading for a test gap. **No clause id, cell id, invariant or census figure moves**; each
+item carries an **(E8)** marker.
+
+1. **(E8) The restore is asserted read-to-read, not block-to-read.** `GET
+   /wikis/:id/ontology` serves the same registry shape on both stores, so "the same
+   declarations, the same `version`, the same `versions` log, `valid:true`" is asserted
+   as **source read == target read**. The artifact's **snake_case** block and the read's
+   **camelCase** body are two spellings of one registry (OW-7/§6.2), so comparing them
+   member-for-member would test a spelling, not a restore; the one place the *block* is
+   compared is `source.ontology`, which is the echo.
+2. **(E8) `version == block.version` and `version != versions.len()` are pinned
+   separately** (`6` vs `4` on the annotated fixture). A restore that recomputed the
+   token from the log would answer `4`, the exact collapse OW-S2b/AR2-11 forbids; a
+   restore that copied the block would answer `6` without the log being its reason.
+   One assertion cannot tell those apart, so the cell asserts both.
+3. **(E8) `source.ontology` is the block echoed unchanged** — the block the artifact
+   carried, returned verbatim (cell 1 compares it member-for-member on the annotated
+   fixture). The echo is the artifact's, **not** the recomputed read: cell 12 feeds a
+   `valid:false` block and asserts the **read** recomputes while the response's `valid`
+   is the sweep's — the two are different members and are not conflated.
+4. **(E8) A `valid:false` block is accepted and recomputed, never refused.** REVISION 5's
+   `valid` rule (M-1/M-2) says the verdict is a claim about the **rows**, so a block
+   carrying `valid:false`/`errors` over a self-consistent instance set lands a wiki that
+   reads `valid:true`/`errors:[]`. The reading is asserted as an **acceptance** (cell
+   12); the alternative — a refusal — would be a contract change, and is called out in
+   that cell's comment rather than silently chosen.
+5. **(E8) The projection excludes the log's content hashes and compares declarations as
+   sets, while the log's order is preserved.** The clause excludes the hash (recomputed
+   on the target, spelled differently in block vs read) and calls the declarations "a
+   set"; the `versions` log is history, so its order is compared. The cell therefore
+   sorts each declaration family, nulls the hash, and compares the log array as-is.
+6. **(E8) Refusal naming is asserted only where the contract pins it.** The duplicate
+   instance identity **names all three** (entity, type, identity); the block-identity
+   refusal **names both** values; the declaration log **names the entry's version and
+   `op`** (both arms). The orphan, absent-type, foreign-`wikiId` and reserved-name
+   refusals are asserted as `400` with nothing written — their wording is not pinned, so
+   this set does not invent a needle.
+7. **(E8) "One transaction" is read through its observables.** A wire set cannot see a
+   transaction boundary, so a refusal is asserted as **nothing standing** (no wiki, no
+   document, no head move, and — for the ontology — no per-wiki copy and no store-level
+   count), and a success as **the head moving exactly `rows`** (the import's own
+   instrument). `dropped`/`skipped` are the same claim's second instrument.
+8. **(E8) `dropped.annotations == dropped.instances`, numerically.** The two members are
+   one number because an annotation has no item family of its own (REVISION 5's reading
+   4); the cell asserts both are `0` **and** equal on a clean restore, so a future arm
+   that fills one and not the other reddens.
+
+**The red cell, before and after (recorded so the finding is not lost).** The blind set
+first ran **11/12**: `ow15_a_declaration_log_entry_with_a_third_op_or_a_later_version_is_refused`
+asserted REVISION 5/M-3's "**both** refusals name the entry's version **and `op`**", and
+the post-dating arm's message named the entry's version and the block's but **not the
+`op`** (the third-op arm already named both). That is a **contract deviation in the
+message**, not a misreading: the fix is in `validate_ontology_block` (the message now
+carries the entry's `op`), the blind cell was **not edited**, and the set ran **12/12**.
+The same naming is pinned a second time outside the blind set —
+`tests/wiki_import.rs::wi12_the_artifact_is_validated_before_anything_is_written`'s new
+log arm and `tests/ontology_import.rs`'s M-3 cell — so a regression reddens without the
+blind set.
+
+**Reach limits (stated, not worked around).** The set cannot produce a **pre-fork
+store**, so `definitions:"inherited"`, the per-declaration `forked`/`forkedAt` flags and
+the OW-16/N-1 provenance write are unreachable; a fresh restore is `definitions:"own"`
+(asserted). It cannot reach the **`409` "different declaration already in the target
+wiki" arm** (WI-2 refuses an import into an existing wiki, and the id-distinct wiki that
+could hold the declarations collides on the term first): the contract says the branch
+needs a test seed, and no cell fakes it. It cannot produce the **wiki-term collision**
+(two live wiki ids normalising to one term — `createWiki` takes a name, not an id). It
+cannot produce the **inert-constraint difference** (the declaration path either creates
+the constraint or refuses) and names it in the projection cell. It stays on
+`entity:"node"`, so the **`{edgeKey}` identity arm** is exercised by no cell here (the
+duplicate-identity and orphan cells are node-arm cells; the same clause). It does not
+manufacture a **non-zero `dropped`** — every unrestorable row is a refusal, so `0 / 0` is
+the only value a `200` can carry. And it cannot observe a **durable reopen**: every child
+boots an in-memory store, so a restart-with-reload of the restored registry is not
+reachable from this set; the post-commit cache reload is the in-process instrument
+(`payload.valid` is its verdict) and the boot load is the landed backstop.
+
+**Disclosure.** No `src/**`, no `tests/ontology_import.rs` and no `§14.15` line was read;
+the harness idiom (spawn / hand-over line / SSE feed read / reaping) is copied from the
+two landed blind spawned-server suites, and no assertion is copied from any suite.
+
 ## ERRATA E7 — the stage-2 blind set's seven readings (2026-12-24)
 
 **What this is.** The independent blind set (`tests/blind_ontology_export_greens.rs`,

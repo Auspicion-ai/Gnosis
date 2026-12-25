@@ -2646,8 +2646,10 @@ async fn ow_s3b_the_version_log_is_validated_and_an_unrestorable_entry_keeps_its
     );
     assert!(
         message.contains(&(block_version + 1).to_string())
-            && message.contains(&block_version.to_string()),
-        "M-3: the refusal names the entry's version and the block's; message: {message:?}"
+            && message.contains(&block_version.to_string())
+            && message.contains("add"),
+        "M-3/REVISION 5: **both** log refusals name the entry's version **and `op`** — this arm \
+         names the entry's `add` and its version, plus the block's; message: {message:?}"
     );
     assert_nothing_written(&target, &source.wiki, &source.docs, head_before).await;
 }
