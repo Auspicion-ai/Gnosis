@@ -181,7 +181,12 @@ export's per-wiki `ontology` block, the `(watermark, ontology_version)` pair and
 **§14.15** clause 9, `wiki-import-review.md` **REVISION 5**, errata **E8**). The branch
 chain is `feat/ontology-wiki-scope` → `feat/ontology-export` → `feat/ontology-import`
 (nothing merged, nothing pushed; `main` @ `dfba5e5` carries settings, wiki-export and
-wiki-import only). **The unit's own reviews are closed:** stage 1 cleared **4 CRITICAL /
+wiki-import only). ***(SESSION CLOSE, 2026-12-25 — the `nothing pushed` half is
+superseded in fact and is kept as the close-out-time record: all three branches and
+`docs/consumer-ontology-guide` are on `origin` at the SHAs the merge order names, and
+**the three PRs are prepared but not opened** (their bodies are written out; this
+environment has no `gh` and no API token). Nothing is merged. The resume point is
+`docs/session-handoff-2026-12-25.md`.)*** **The unit's own reviews are closed:** stage 1 cleared **4 CRITICAL /
 4 HIGH** and a delta CRITICAL/MEDIUM (S1b/S1c); stage 2 cleared its **CRITICAL** (the
 two-token `o1`/`o2` sandwich) and **2 HIGH** (S2b), then landed the provenance exception
 and the two consumer notes (S2c); stage 3 cleared **2 HIGH / 6 MEDIUM / 8 LOW** (OW-S3b)
