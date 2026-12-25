@@ -427,6 +427,24 @@ decode-layer presence check only and is never compared to anything
   and the ontology is global (Q2), not wiki-scoped. `GET /ontology` is the read
   surface; a consumer polls it, exactly as it polls the status route.
 
+***(OW-S2b amendment, 2026-12-24 — `ONTOLOGY-WIKI-SCOPED` stage 2 / AR2-11.)***
+The wiki-scoped ruling makes `version` a **content token**, not a
+declaration-only counter. In force from the stage-2 export landing:
+**`ontology.version` advances by one on every applied ontology mutation** — an
+accepted declaration (as before) **and an applied annotation (instance) write**
+(the write commits, even when the row is unchanged); **the `versions` log stays
+the declaration history** and gains no annotation entry. The two facts are
+deliberate and must not be conflated: `version` is what the export's second token
+(`ontology_version`) reports, while `versions` is what a restore replays. **A
+restore therefore takes `version` from the artifact's block** (OW-15), **never
+recomputing it from `versions`** — the log's tail is the last *declaration*, and
+the difference is exactly the annotation writes. The declaration/no-op rules
+above are unchanged: a content-identical **declaration** is still the token-less
+`applied:false` no-op; an **instance** re-assign is a write (§3.4's
+"at-least-once per successful call"). The export's consumer obligations and the
+block's shape live in `wiki-export-review.md` **REVISION 6** and
+`engine-wire-contract.md` **§14.14**.
+
 ### 3.5 Validation matrix
 
 | Case | Outcome | Home |
@@ -846,6 +864,13 @@ default on those rows (§4.3).
   `ontologyVersion` by 1. A content-identical repeat does **not** (§3.4), except
   the one-time L5 repair: an identical redeclaration whose served name is still
   the pre-A1 type-scoped form reconciles that name, commits, and bumps once.
+- ***(OW-S2b amendment, 2026-12-24 — `ONTOLOGY-WIKI-SCOPED` stage 2 / AR2-11.)***
+  An **applied annotation (instance) write also bumps `ontologyVersion` by 1**
+  (the write commits even when the row is unchanged), so `version` is a content
+  token over declarations **and** annotations; the `versions` log remains the
+  **declaration** history (it gains no annotation entry). A restore takes
+  `version` from the artifact's block, never recomputing it from `versions`. See
+  §3.4's amendment and `wiki-export-review.md` **REVISION 6**.
 - The `versions` array of the `GET /ontology` body (§3.1) is the append-only log:
   `{version, op:"add"|"tombstone", entity, type?, name, property?, kind?, at,
   contentHash}`. **L6 (2026-12-18):** a property/constraint entry carries its

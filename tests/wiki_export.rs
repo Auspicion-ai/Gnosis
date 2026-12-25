@@ -1,12 +1,13 @@
 //! Per-wiki graph export — **RED-stage executable set** (`GET /wikis/:id/export`).
 //!
 //! **Author-role:** `test_writer`. No `src/**` file was read to decide what these cells assert.
-//! Every expectation is traceable to `docs/specs/wiki-export-review.md` (**REVISION 4**): the
-//! thirteen clauses `WX-1…WX-13` (§3), the nine invariants `INV-EX-1…INV-EX-9` (§6), decisions
-//! `D-EX-1…D-EX-7` as ruled (§8.1 — export-only, paged JSON, item-ordinal cursor, facts inline,
-//! ontology summary = counts + `version` + `registry_schema_version` **only**, instances **out**,
-//! backup primary ⇒ import is the required follow-up), and §5.1's **Ordering** record (this route
-//! is **row 45**, appended after the settings rows 42–44).
+//! Every expectation is traceable to `docs/specs/wiki-export-review.md` — the thirteen clauses
+//! `WX-1…WX-13` (§3), the nine invariants `INV-EX-1…INV-EX-9` (§6), decisions `D-EX-1…D-EX-7`
+//! (§8.1) and §5.1's **Ordering** record (this route is **row 45**, appended after the settings
+//! rows 42–44) — **as amended by REVISION 6 (2026-12-24, `ONTOLOGY-WIKI-SCOPED` C-5)**:
+//! `D-EX-5`/`D-EX-6` are reopened and resolved, so the `ontology` block is **this wiki's** registry
+//! (definitions, `definitions`, `valid`/`errors`, the bounded `versions` log) and the `instance`
+//! item kind is **in**; the pin is the pair `(watermark, ontology_version)`.
 //!
 //! Harness idiom (spawn / hand-over line / HTTP / SSE) is copied from the landed blind
 //! spawned-server suites; **no assertion is copied from any suite**. Fixtures are declared through
@@ -14,7 +15,11 @@
 //!
 //! **Cells: 37** (28 red-stage wire cells + 9 E1b cells: the seam/retry cells, the in-window
 //! delete, the revalidation pair and the paging/query cells). Each name carries the clause id(s)
-//! it derives from.
+//! it derives from. **REVISION 6 re-pinned, and did not remove, the cells that carried the old
+//! store-scoped summary or the two-member `counts`:** `wx1`'s head-member set gains
+//! `ontology_version`; `wx5`'s head carries three counts and the per-wiki block; `wx6`'s "absent"
+//! cell now asserts the block **is** the wiki's (and a sibling's name is absent); `wx2`'s source
+//! census names the non-mutating `validity_snapshot`/`export_ontology_for`.
 //!
 //! **Hermetic.** In-memory boot store only (`GNOSIS_SERVER_STORE_PATH` removed from the child's
 //! environment), loopback only, no ambient provider, every spawned child reaped by `Drop`.
@@ -157,14 +162,16 @@ const PRE_UNIT_ROWS: [(&str, &str); PRE_UNIT_ROW_COUNT] = [
     ),
 ];
 
-/// The head members the contract pins (WX-4/WX-5). A member **outside** this set is a body the
-/// record does not describe — and `WX-8` forbids anything time-varying, so the cell refuses extras.
-const HEAD_MEMBERS: [&str; 12] = [
+/// The head members the contract pins (WX-4/WX-5, OW-14). A member **outside** this set is a body
+/// the record does not describe — and `WX-8` forbids anything time-varying, so the cell refuses
+/// extras. `ontology_version` is OW-14's second token, beside `watermark`.
+const HEAD_MEMBERS: [&str; 13] = [
     "format",
     "format_version",
     "wiki_id",
     "wiki",
     "watermark",
+    "ontology_version",
     "limit",
     "cursor",
     "complete",
@@ -1384,33 +1391,62 @@ async fn wx5_the_head_carries_the_pinned_snapshot_token_set() {
     keys.sort_unstable();
     assert_eq!(
         keys,
-        vec!["documents", "facts"],
-        "WX-5(iv)/WX-6: `counts` has exactly two members — no `instances` (D-EX-6); got {page}"
+        vec!["documents", "facts", "instances"],
+        "WX-5(iv)/OW-14: `counts` carries one member per item family — `documents`, `facts` \
+         and `instances`; got {page}"
     );
     assert_eq!(
         counts_of(&page),
         (3, 2),
         "WX-5(iv): `counts` describes the WIKI, not the page; got {page}"
     );
+    assert_eq!(
+        counts["instances"],
+        json!(0),
+        "OW-14: this wiki declares no type and holds no annotation, so its instance count is \
+         zero; got {page}"
+    );
 
     let ontology = page["ontology"]
         .as_object()
         .unwrap_or_else(|| panic!("WX-5(v): `ontology` is an object; got {page}"));
-    let mut okeys: Vec<&str> = ontology.keys().map(|k| k.as_str()).collect();
+    // **OW-14** — the block is the wiki's registry, not the old store-wide summary. The exact
+    // declaration shapes are `tests/ontology_export.rs`'s cells; this cell pins the head's
+    // two-token invariant and the block's own **exact** snake_case key set.
+    let mut okeys: Vec<&str> = ontology.keys().map(|key| key.as_str()).collect();
     okeys.sort_unstable();
     assert_eq!(
         okeys,
-        vec!["counts", "registry_schema_version", "version"],
-        "WX-5(v)/D-EX-5: the summary is `version` + `registry_schema_version` + `counts` ONLY; \
-         got {page}"
+        vec![
+            "constraints",
+            "counts",
+            "definitions",
+            "errors",
+            "node_types",
+            "properties",
+            "registry_schema_version",
+            "relationship_types",
+            "valid",
+            "version",
+            "versions",
+            "wiki_id",
+            "wiki_term",
+        ],
+        "OW-14: the block's key set is the contract's — no extra member, no camelCase island \
+         — and it carries the bounded `versions` log; got {page}"
     );
     assert!(
         page["ontology"]["version"].is_u64(),
         "WX-5(v): `ontology.version` is an integer; got {page}"
     );
-    assert!(
-        page["ontology"]["registry_schema_version"].is_u64(),
-        "WX-5(v): `ontology.registry_schema_version` is an integer; got {page}"
+    assert_eq!(
+        page["ontology_version"], page["ontology"]["version"],
+        "OW-14: `ontology_version` and the block's `version` are equal inside one page; got {page}"
+    );
+    assert_eq!(
+        page["ontology"]["registry_schema_version"],
+        json!(4),
+        "WX-5(v)/§5.1: `registry_schema_version` is the store's registry format (4); got {page}"
     );
     let mut ckeys: Vec<&str> = page["ontology"]["counts"]
         .as_object()
@@ -1427,8 +1463,8 @@ async fn wx5_the_head_carries_the_pinned_snapshot_token_set() {
             "properties",
             "relationship_types"
         ],
-        "WX-5(v): the four custom counts (snake_case — this is NOT `GET /ontology`'s camelCase \
-         body); got {page}"
+        "WX-5(v)/OW-14: the block's own counts stay the four custom counts (snake_case — this \
+         is NOT `GET /ontology`'s camelCase body); got {page}"
     );
 
     // WX-8: the item order, and the two kinds' own identity fields.
@@ -1440,7 +1476,8 @@ async fn wx5_the_head_carries_the_pinned_snapshot_token_set() {
     assert_eq!(decoded.facts.len(), 2, "WX-5(iii): {page}");
     assert!(
         decoded.skipped_kinds.is_empty(),
-        "WX-5: the server produces only the two known kinds; got {:?}",
+        "WX-5: the server produces only the known kinds, and this fixture has no annotation; \
+         got {:?}",
         decoded.skipped_kinds
     );
 }
@@ -1536,16 +1573,18 @@ async fn wx4_a_fact_is_inline_in_the_same_item_stream_as_the_fact_view_verbatim(
     }
 }
 
-/// **WX-6 / D-EX-5 / D-EX-6 / INV-EX-9 / T-EX-16.** What the artifact deliberately does **not**
-/// carry: no instance item (v1 out), no registry body (no names, no `valid`, no `errors`, no
-/// version log, no built-ins), no rules/waivers, no feed/derived/host state — and the summary is
-/// store-scoped, so two wikis in one store export **identical** `ontology` blocks.
+/// **WX-6 / OW-14 / INV-OW-9 / T-EX-16.** What the artifact deliberately does **not** carry:
+/// no instance item when the wiki has no annotation, no built-ins, no store-level `distinct`/
+/// `wikis` (that is `GET /ontology`'s body), no rules/waivers, no feed/derived/host state.
+/// **And OW-14 replaces the old store-scoped summary:** the block *is* this wiki's registry, so
+/// it does carry the wiki's `valid`/`errors`/`definitions` and its **declared names**, and two
+/// wikis with different vocabularies export **different** blocks.
 #[tokio::test]
 async fn wx6_the_registry_body_instances_rules_and_last_seq_are_absent() {
     let w = world("export-absent", 2, 1).await;
     let s = &w.srv;
 
-    // A custom declaration proves the summary counts custom entries without serving a name.
+    // One wiki declares a type; its sibling does not — so the two blocks must differ.
     s.declare_node_type(&w.wiki, "ExportProbe").await;
     let other = s.create_wiki("export-absent-sibling").await;
     s.create_document(&other, "sibling doc").await;
@@ -1553,19 +1592,20 @@ async fn wx6_the_registry_body_instances_rules_and_last_seq_are_absent() {
     let a = s.page(&w.wiki, "limit=100").await;
     let b = s.page(&other, "limit=100").await;
 
-    // WX-6: no instance item, no third kind, no registry body member.
+    // WX-6: no annotation exists, so no instance item is invented; no non-graph surface travels.
     for page in [&a, &b] {
         let decoded = decode_items(page);
         assert!(
             decoded.skipped_kinds.is_empty(),
-            "WX-6/D-EX-6: v1 produces no `instance` (or other) item kind; got {:?}",
+            "WX-6/OW-14: no annotation exists, so no `instance` (or other) item is produced; \
+             got {:?}",
             decoded.skipped_kinds
         );
         for item in items_of(page) {
             assert_ne!(
                 item["kind"].as_str(),
                 Some("instance"),
-                "WX-6/D-EX-6: ontology instances/annotations are OUT of v1; got {item}"
+                "OW-15: a wiki with no annotation carries no instance item; got {item}"
             );
         }
         let text = canonical(page);
@@ -1574,8 +1614,6 @@ async fn wx6_the_registry_body_instances_rules_and_last_seq_are_absent() {
             "built_ins",
             "builtins",
             "version_log",
-            "\"valid\"",
-            "\"errors\"",
             "waivers",
             "\"rules\"",
             "\"queryAudit\"",
@@ -1583,23 +1621,49 @@ async fn wx6_the_registry_body_instances_rules_and_last_seq_are_absent() {
         ] {
             assert!(
                 !text.contains(forbidden),
-                "WX-6/D-EX-5: `{forbidden}` must not appear in the artifact; got {text}"
+                "WX-6: `{forbidden}` must not appear in the artifact; got {text}"
             );
         }
+        // The store-level body's own members are not embedded (OW-7/OW-14).
         assert!(
-            !text.contains("ExportProbe"),
-            "WX-5(v)/INV-EX-9: the summary discloses NO declared name; got {text}"
+            page["ontology"].get("distinct").is_none() && page["ontology"].get("wikis").is_none(),
+            "OW-14: the block is the per-wiki registry, not `GET /ontology`'s store body; got \
+             {page}"
         );
     }
 
-    assert_eq!(
+    // OW-14/INV-OW-9 — the block is the wiki's, so it discloses its own declared name and the
+    // two wikis cannot share one block. This is the *opposite* of the old store-scoped summary.
+    assert!(
+        a["ontology"].to_string().contains("ExportProbe"),
+        "OW-14/INV-OW-9: the block carries this wiki's declaration; got {}",
+        a["ontology"]
+    );
+    assert!(
+        !b["ontology"].to_string().contains("ExportProbe"),
+        "OW-14/INV-OW-9: a sibling's declaration is not in this wiki's block; got {}",
+        b["ontology"]
+    );
+    assert_ne!(
         a["ontology"], b["ontology"],
-        "WX-5(v)/T-EX-16/INV-EX-9: the `ontology` summary is STORE-scoped — two wikis in one \
-         store export identical blocks"
+        "OW-14/INV-OW-9: two wikis with different vocabularies cannot export one block; A: {}, \
+         B: {}",
+        a["ontology"], b["ontology"]
+    );
+    assert_eq!(
+        a["ontology"]["wiki_id"],
+        json!(w.wiki),
+        "OW-14: the block names the wiki it describes; got {}",
+        a["ontology"]
+    );
+    assert!(
+        a["ontology"]["valid"].is_boolean() && a["ontology"]["errors"].is_array(),
+        "OW-14/H-9: the block carries the wiki's non-mutating validity snapshot; got {}",
+        a["ontology"]
     );
     assert!(
         a["ontology"]["counts"]["node_types"].as_u64().unwrap_or(0) >= 1,
-        "WX-5(v): the declared custom node type is counted (custom entries only); got {}",
+        "OW-14: the declared custom node type is counted (custom entries only); got {}",
         a["ontology"]
     );
 }
@@ -2615,6 +2679,12 @@ fn seam_identities(page: &ExportPage) -> Vec<String> {
                     .expect("a document item carries `document_id`")
             ),
             ExportItem::Fact { fact } => format!("fact:{}", fact.fact_key),
+            ExportItem::Instance {
+                entity,
+                type_name,
+                identity,
+                ..
+            } => format!("instance:{}:{type_name}:{identity}", entity.as_str()),
         })
         .collect()
 }
@@ -2854,10 +2924,11 @@ fn wx2_an_export_leaves_a_pending_revalidation_to_the_next_validity_read() {
     );
 }
 
-/// **WX-2 / INV-EX-1 / INV-EX-9 / T-EX-9(iii).** The source census: neither the
+/// **WX-2 / INV-EX-1 / OW-14 / T-EX-9(iii).** The source census: neither the
 /// export module nor the `export_wiki_page*` region names a revalidating read
-/// (`revalidate`, `ontology_registry`, `ontology_status`). The export's only
-/// registry access is the non-revalidating `ontology_summary`.
+/// (`revalidate`, `ontology_registry`, `ontology_status`). The export's registry
+/// access is the non-revalidating `validity_snapshot` and the per-wiki
+/// `export_ontology_for` block.
 #[test]
 fn wx2_the_export_region_never_names_a_revalidating_registry_read() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -2890,8 +2961,9 @@ fn wx2_the_export_region_never_names_a_revalidating_registry_read() {
         );
     }
     assert!(
-        region.contains("ontology_summary()"),
-        "INV-EX-9: the export reads the non-revalidating summary"
+        region.contains("validity_snapshot_on(") && region.contains("export_ontology_for("),
+        "OW-14/INV-EX-9: the export reads the non-revalidating validity snapshot and builds \
+         the wiki's own block"
     );
 }
 

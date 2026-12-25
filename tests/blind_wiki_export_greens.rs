@@ -11,6 +11,12 @@
 //!
 //! **Cells: 23.** Each name carries the clause id(s) it derives from; each body repeats them.
 //!
+//! **REVISION 6 (2026-12-24) — the `ONTOLOGY-WIKI-SCOPED` stage-2 re-pin.** The ruling reopened
+//! `D-EX-5`/`D-EX-6`/`INV-EX-9`/`WX-3`/`WX-11(b),(d)`. The cells that asserted the old
+//! store-scoped summary or the two-member `counts` were **re-pinned, not removed**: `wx5` now
+//! asserts the three counts and the per-wiki block (with `ontology_version == ontology.version`);
+//! the open-`kind` helper accepts the third kind. No cell was deleted or renamed.
+//!
 //! **Hermetic.** In-memory boot store only (`GNOSIS_SERVER_STORE_PATH` removed from the child's
 //! explicit environment), loopback only, no ambient provider, every spawned child reaped by
 //! `Drop`.
@@ -695,7 +701,12 @@ fn ids_of(items: &[Value]) -> Vec<String> {
             match kind_of(i).as_str() {
                 "document" => i.pointer("/document/document_id"),
                 "fact" => i.pointer("/fact/fact_key"),
-                other => panic!("WX-5: only `document` and `fact` kinds are served; got {other}"),
+                "instance" => i
+                    .pointer("/identity/documentId")
+                    .or_else(|| i.pointer("/identity/edgeKey")),
+                other => panic!(
+                    "OW-14: only `document`, `fact` and `instance` kinds are served; got {other}"
+                ),
             }
             .and_then(Value::as_str)
             .unwrap_or_else(|| panic!("WX-5: the item carries its identity: {i}"))
@@ -916,8 +927,9 @@ async fn wx5_the_head_carries_the_pinned_member_set() {
     let keys: Vec<&String> = counts.as_object().expect("an object").keys().collect();
     assert_eq!(
         keys.len(),
-        2,
-        "WX-5(iv)/F-6: `counts` has exactly `documents` and `facts` (no `instances`): {page}"
+        3,
+        "WX-5(iv)/OW-14: `counts` carries one member per item family — `documents`, `facts` \
+         and `instances`: {page}"
     );
     assert_eq!(
         counts["documents"],
@@ -929,9 +941,10 @@ async fn wx5_the_head_carries_the_pinned_member_set() {
         json!(1),
         "WX-5(iv): `counts.facts` is the wiki's fact count: {page}"
     );
-    assert!(
-        counts.get("instances").is_none(),
-        "WX-5(iv)/F-6/D-EX-6: instances are out of v1, so nothing counts them: {page}"
+    assert_eq!(
+        counts["instances"],
+        json!(0),
+        "OW-14: this wiki holds no annotation, so `counts.instances` is zero: {page}"
     );
 
     let ontology = page
@@ -958,13 +971,29 @@ async fn wx5_the_head_carries_the_pinned_member_set() {
             "WX-5(v): `ontology.counts.{field}` is an integer: {page}"
         );
     }
-    let onto_keys: Vec<&String> = ontology.as_object().expect("an object").keys().collect();
+    // **OW-14** — the block is this wiki's registry, and the page carries the
+    // second token beside `watermark`. The two are equal inside one page.
     assert_eq!(
-        onto_keys.len(),
-        3,
-        "WX-5(v)/INV-EX-9: the summary is `version`, `registry_schema_version` and `counts` only \
-         — no `valid`, no `errors`, no definitions, no versions log: {page}"
+        page["ontology_version"], ontology["version"],
+        "OW-14: `ontology_version` and the block's `version` are equal inside one page: {page}"
     );
+    for member in [
+        "wiki_id",
+        "wiki_term",
+        "definitions",
+        "valid",
+        "errors",
+        "node_types",
+        "relationship_types",
+        "properties",
+        "constraints",
+        "counts",
+    ] {
+        assert!(
+            ontology.get(member).is_some(),
+            "OW-14: the block carries `{member}`: {page}"
+        );
+    }
     assert!(
         !page.get("items").and_then(Value::as_array).is_none(),
         "WX-4: the page carries an `items` array: {page}"

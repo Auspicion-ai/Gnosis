@@ -1697,13 +1697,15 @@ async fn wi1_the_success_body_is_the_f2_envelope_with_the_report_members() {
 
     assert_eq!(
         payload["dropped"]["annotations"],
-        json!("not-exported"),
-        "WI-9/§4.2: `dropped.annotations` is the fixed string `not-exported`"
+        json!("skipped-not-restored"),
+        "WI-9/§4.2 (OW-S2b/AR2-02): the artifact carries annotations as `instance` items and \
+         the stage-3 import skips them, so the field states the loss"
     );
     assert_eq!(
         payload["dropped"]["instances"],
-        json!("not-exported"),
-        "WI-9/§4.2: `dropped.instances` is the fixed string `not-exported`"
+        json!("skipped-not-restored"),
+        "WI-9/§4.2 (OW-S2b/AR2-02): the artifact carries instances and the stage-3 import \
+         skips them, so the field states the loss"
     );
     assert_eq!(
         payload["dropped"]["attestation_bindings"],
@@ -2996,13 +2998,16 @@ async fn wi8_a_wrong_wiki_citation_is_refused_naming_both_wikis() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// WI-9 — ANNOTATIONS, INSTANCES AND THE REGISTRY DO NOT TRAVEL
+// WI-9 — THE EXPORT NOW CARRIES THEM; THE IMPORT (STAGE 3) DOES NOT YET RESTORE THEM
 // ---------------------------------------------------------------------------------------------
 
-/// **WI-9 / INV-WI-7 / T-WI-18 / `ONTOLOGY-WIKI-SCOPED`.** v1 restores **no annotation**: the
+/// **WI-9 / INV-WI-7 / T-WI-18 / `ONTOLOGY-WIKI-SCOPED` (stage 3 pending).** Stage 2's export
+/// now carries the wiki's ontology definitions **and** its `instance` items (OW-14/OW-15), so
+/// the artifact names `Claim`. The import is still **stage 3's** — it does not yet restore
+/// either half: it **skips** the unknown `instance` kind and echoes the block. Therefore the
 /// restored wiki carries no `:Ont_*` instance rows, the target's registry is bit-identical
-/// across the import, and a custom constraint is **vacuously** satisfied (it is label-scoped to
-/// annotations, and the import writes none).
+/// across the import, and a custom constraint is **vacuously** satisfied. This cell is the
+/// dated record of that gap: stage 3 must change it to "they travel and are restored".
 #[tokio::test]
 async fn wi9_no_annotation_instance_rows_travel_and_a_custom_constraint_is_vacuous() {
     // The source wiki is typed: a node type, a property, a constraint, and one instance.
@@ -3022,9 +3027,22 @@ async fn wi9_no_annotation_instance_rows_travel_and_a_custom_constraint_is_vacuo
     );
     let artifact = src.export(&wiki).await;
     assert!(
-        !artifact.to_string().contains("Claim"),
-        "D-EX-6/WI-9: the export carries no instance rows (the `ontology` summary is \
-         store-scoped metadata, not a vocabulary): {artifact}"
+        artifact.to_string().contains("Claim"),
+        "OW-14/OW-15 (stage 2): the export carries this wiki's definitions and its instance \
+         item; the block names `Claim` and `counts.instances` is one: {artifact}"
+    );
+    assert_eq!(
+        artifact["counts"]["instances"],
+        json!(1),
+        "OW-14: the head's `counts.instances` counts the exported annotation: {artifact}"
+    );
+    assert!(
+        artifact["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .any(|item| item["kind"] == json!("instance")),
+        "OW-15: the annotation travels as an `instance` item: {artifact}"
     );
 
     // The target store declares the SAME type (the shell's re-apply obligation, §10.2 step 8),
@@ -3042,9 +3060,24 @@ async fn wi9_no_annotation_instance_rows_travel_and_a_custom_constraint_is_vacuo
         "invariant of the fixture: the target registry has the type"
     );
 
-    expect_import_200(
+    let payload = expect_import_200(
         &dst.import(&wiki, &artifact, "user:alice").await,
         "WI-9: the wiki restores over a registry that already declares its type",
+    );
+
+    // 0. Stage 3 is not in this unit: the import **skips** the unknown `instance` kind and
+    //    still reports instances as not exported. The report is the honest gap.
+    assert_eq!(
+        payload["skipped"]["kinds"],
+        json!(["instance"]),
+        "WI-12 (stage 2): the import does not yet know the `instance` kind, so it names it in \
+         `skipped.kinds`: {payload}"
+    );
+    assert_eq!(
+        payload["dropped"]["instances"],
+        json!("skipped-not-restored"),
+        "WI-9 (OW-S2b/AR2-02): the artifact carried the instance and the import skipped it — \
+         the field states the loss; stage 3 restores it: {payload}"
     );
 
     // 1. No ontology instance row exists for the restored wiki's nodes.
@@ -3052,8 +3085,8 @@ async fn wi9_no_annotation_instance_rows_travel_and_a_custom_constraint_is_vacuo
     assert_eq!(
         page["total"],
         json!(0),
-        "WI-9/N-WI-5: the import wrote no `:Ont_*` annotation row, so the type's instance page \
-         is empty after the restore: {page}"
+        "WI-9/N-WI-5 (stage 3 pending): the import wrote no `:Ont_*` annotation row, so the \
+         type's instance page is empty after the restore: {page}"
     );
 
     // 2. The registry is untouched: version, counts, validity and errors are identical.

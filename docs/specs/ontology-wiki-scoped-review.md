@@ -80,6 +80,60 @@ fork rule and its three reasons, the route, the instance-read argument, the two-
 the six decisions (then open) and their prices, the nine invariants, and the five property
 rows.
 
+## ERRATA E7 — the stage-2 blind set's seven readings (2026-12-24)
+
+**What this is.** The independent blind set (`tests/blind_ontology_export_greens.rs`,
+17 cells) was authored from `ontology-wiki-scoped-review.md` and
+`wiki-export-review.md` (REVISION 6) alone and passed **17/17**. Seven of its readings
+are pinned here so a later reader does not mistake a deliberate contract reading for a
+test gap. **No clause id, cell id, invariant or census figure moves**; each item carries
+an **(E7)** marker.
+
+1. **(E7) The block's key set is exactly the 13 members OW-14 prints.** `version`,
+   `registry_schema_version`, `wiki_id`, `wiki_term`, `definitions`, `valid`, `errors`,
+   `node_types`, `relationship_types`, `properties`, `constraints`, `counts`, `versions`.
+   A block that also served a store-level key (`distinct`, `wikis`, `builtins`) or the
+   camelCase registry spelling is a finding here, not a tolerance.
+2. **(E7) `version` starts at 0 for a wiki with no record**, advances **+1 per accepted
+   declaration** and **+1 per applied annotation write** (the OW-S2b/AR2-03-04 reading:
+   three declarations + two annotations ⇒ `version == 5` while `versions.len() == 3`).
+3. **(E7) `ontology_version` is a top-level head member**, the pair partner of
+   `watermark` (WX-3's REVISION 6 extension); it is present on every page of a walk, a
+   number, and equal to the page's own `ontology.version` (OW-14's "the two must be equal
+   inside one page").
+4. **(E7) The page's `counts` is exactly `{documents, facts, instances}`; the block's
+   `counts` keeps the four declaration names** (`node_types`, `relationship_types`,
+   `properties`, `constraints`, snake_case) — OW-14's last bullet and WX-5(iv) as
+   amended.
+5. **(E7) The instance item is the read's item plus `kind`, `entity` and `wikiId`**, and
+   the cell compares the `type`/`identity`/`properties` subtrees rather than the whole
+   object — an extra carried member is not a red; a missing identity or a re-spelled
+   property set is.
+6. **(E7) "Set and order match the read" is asserted by concatenating the per-type
+   reads in `type` order** (the export's pinned `(entity, type, documentId,
+   nodeId\|edgeKey)` reduces to that on the reachable node arm).
+7. **(E7) The `versions` entries' wiki scoping is asserted on the wire only where the
+   record prints it; the blind set deliberately omitted it** rather than risk a false
+   red on a member it could not derive from the contract alone. The implementer's cell
+   (`ontology_export`'s `ow15_the_artifact_carries_what_a_restore_needs`) covers
+   `versions[*].wiki_id`, and the per-wiki read covers the served `wikiId`.
+
+**Reach limits (stated, not worked around).** The blind set cannot produce a pre-fork
+store, so it cannot reach `definitions:"inherited"`, the per-declaration `forked`/
+`forkedAt` flag, the OW-16/N-1 provenance write (the one block-visible write outside the
+version token, AR2-07) or the `"inherited" → "own"` flip; it asserts the reachable fresh
+form (`definitions:"own"`). It cannot reach the invalid-wiki block (`valid:false` +
+`errors` needs a §6.4 finding, a hand-edited store or a state the declaration/instance
+paths refuse) and asserts the reachable `valid:true`/`errors:[]` on an annotated wiki. It
+stays on `entity:"node"`, so the `{documentId,nodeId}` identity arm is exercised and the
+`{edgeKey}` arm is not (both are the same clause). The implementer's cells cover each
+unreachable half.
+
+**Disclosure.** Two `grep`s of `docs/specs/` (to confirm landed method names) surfaced
+unrelated prose from `engine-wire-contract.md` §14.7-clause-1-style and
+`ontology-surface-spec.md` §3.1; **no cell rests on any §14.14/§14.16 line**, and every
+assertion is traceable to the two records above.
+
 ## ERRATA E6 — the blind set's six readings (2026-12-24)
 
 **What this is.** The independent blind set (`tests/blind_ontology_wiki_scope_greens.rs`,
@@ -1076,6 +1130,35 @@ names the whole reopened set.)*
   the feed, cursors, **and the wiki's settings `schemaId`** (OW-17, M-9). The artifact is
   still a **portable copy, not a restore** until the import lands (D-EX-7's sentence,
   unchanged).
+
+**OW-S2b amendments (2026-12-24 — the stage-2 implementation's dated record).**
+
+- **`version` is a content token (AR2-11).** `ontology.version` advances by one
+  on every applied ontology mutation — an accepted declaration **and an applied
+  annotation (instance) write**, even when the instance row is unchanged (an
+  instance write is a write; `T-OW-3`'s token-less no-op is a **declaration**
+  rule). The `versions` log remains the **declaration** history: an annotation
+  appends no entry. A restore takes `version` from the artifact's block and
+  **never** recomputes it from `versions`. The producer contract's same-dated
+  marker is in `ontology-surface-spec.md` §3.4/§6.1.
+- **The second token is sandwiched (AR2-01).** The export reads
+  `ontology_version` **before** the instance content (`o1`) and again at the tail
+  (`o2`), and `retry |= o1 != o2` (bounded by `EXPORT_SNAPSHOT_ATTEMPTS`). A
+  declaration or annotation landing between the two readings is a *moved window*
+  and the page restarts; it never pairs stale `items` with the new token. The
+  engine still does **not** restart a **cursor** on the version alone — the
+  cross-page pair check is the consumer's.
+- **Orphan annotations travel (AR2-08).** An annotation whose identity no longer
+  exists (a hand-edited out-of-band node/edge delete) is still a row under the
+  type's label, so it is exported as an `instance` item and the block's
+  non-mutating §6.4 snapshot reports the wiki **`valid:false`** with the finding.
+  It is not silently dropped; stage 3 must refuse or re-point it against the
+  target (see `wiki-import-review.md`'s stage-2 marker).
+- **Stage 3's obligation is named.** The import (stage 3, not landed) must
+  restore the block's declarations and the `instance` items and replace the
+  `dropped.instances`/`dropped.annotations` `"skipped-not-restored"` string with
+  a real restoration (see `engine-wire-contract.md` §14.15 clause 9 and
+  `wiki-import-review.md` WI-9/INV-WI-7).
 
 *Home:* this clause; `wiki-export-review.md` WX-3/WX-5/WX-6/WX-11(b), T-EX-18.
 *Cells:* T-OW-33, T-OW-34, T-OW-35, T-OW-46, T-OW-49, T-OW-50.
