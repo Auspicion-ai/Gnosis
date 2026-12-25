@@ -11,18 +11,21 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::ontology::{
-    annotation_label, compile_constraint_cypher, constraint_content_hash, constraint_name,
-    is_reserved_property_name, is_reserved_type_name, legacy_constraint_name,
-    normalize_property_value, parse_annotation_label, property_content_hash,
-    validate_property_name, OntologyConstraintDeclaration, OntologyConstraintDrop,
+    annotation_label, constraint_name, is_reserved_property_name, is_reserved_type_name,
+    legacy_constraint_name, normalize_property_value, parse_scoped_annotation_label,
+    validate_property_name, wiki_annotation_label, wiki_compile_constraint_cypher,
+    wiki_constraint_content_hash, wiki_constraint_name, wiki_property_content_hash, wiki_term,
+    wiki_type_content_hash, OntologyConstraintDeclaration, OntologyConstraintDrop,
     OntologyConstraintDropOutcome, OntologyConstraintKind, OntologyConstraintRename,
     OntologyEntity, OntologyIdentity, OntologyInstance, OntologyIntegrityReport,
-    OntologyMigrationKind, OntologyMigrationLabelScope, OntologyMigrationRecord,
-    OntologyMigrationRemovals, OntologyMigrationRename, OntologyOrphan,
+    OntologyMigrationKind, OntologyMigrationRecord, OntologyMigrationRemovals,
+    OntologyMigrationRename, OntologyMigrationWikiScope, OntologyOrphan,
     OntologyPropertyDeclaration, OntologyStatus, OntologyTypeDeclaration, OntologyValueType,
-    OntologyVersionEntry, REGISTRY_CONSTRAINTS_FIELD, REGISTRY_MIGRATIONS_FIELD,
-    REGISTRY_PROPERTIES_FIELD, REGISTRY_SCHEMA_VERSION_CURRENT, REGISTRY_SCHEMA_VERSION_LEGACY,
-    REGISTRY_SCHEMA_VERSION_MIGRATED, REGISTRY_TYPES_FIELD, REGISTRY_VERSIONS_FIELD,
+    OntologyVersionEntry, OntologyWikiForkRecord, OntologyWikiScopeHashes, OntologyWikiScopeLabels,
+    OntologyWikiSummary, OntologyWikiTermRecord, REGISTRY_CONSTRAINTS_FIELD, REGISTRY_META_NAME,
+    REGISTRY_MIGRATIONS_FIELD, REGISTRY_PROPERTIES_FIELD, REGISTRY_SCHEMA_VERSION_CURRENT,
+    REGISTRY_SCHEMA_VERSION_LEGACY, REGISTRY_SCHEMA_VERSION_MIGRATED, REGISTRY_TYPES_FIELD,
+    REGISTRY_VERSIONS_FIELD, REGISTRY_WIKI_META_NAME,
 };
 use crate::{
     Alias, Attestation, AttestationCoordinate, Authority, Authorship, AuthorshipSource, BlockedBy,
@@ -38,6 +41,12 @@ use crate::{
     UpdateFactRequest, Wiki, WikiId,
 };
 use relate::Value;
+
+/// **C-1 test seam** — milliseconds added to a fork's measured `tookMs` in this
+/// process, so the `> FORK_WALL_CLOCK_CEILING` warning path (and its non-refusal)
+/// is reachable without a 5 s sleep. Production never sets it; it can only add
+/// to the *recorded* value, never change the fork's outcome.
+static FORK_SLOW_FOR_TEST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 use time::OffsetDateTime;
 
 use crate::relate::incomplete::{self, IncompletePage, IncompleteQuery};
@@ -179,6 +188,10 @@ pub struct RelateStore {
     /// lands in O2). Loaded from the `:Meta` registry node at open, so the read
     /// surface never scans the graph.
     ontology_version: std::sync::atomic::AtomicU64,
+    /// **`ONTOLOGY-WIKI-SCOPED` OW-1/§4.3** — each loaded scope's own
+    /// `ontologyVersion`, keyed by wiki id. The per-wiki read serves the wiki's
+    /// own number; the store-level read serves the maximum.
+    ontology_wiki_versions: std::sync::Mutex<BTreeMap<String, u64>>,
     /// O1 — the boot validation's error list (`valid` is `errors.is_empty()`).
     /// A readable-but-unsupported record is data inconsistency (`valid:false`);
     /// an unreadable one refuses the open (spec §6.4).
@@ -188,7 +201,11 @@ pub struct RelateStore {
     /// labels). Kept apart from the record-level `ontology_errors` so a
     /// declaration can re-run validation and clear a repaired finding without
     /// losing the record's own error. `valid` is both lists empty.
-    ontology_validation_errors: std::sync::Mutex<Vec<String>>,
+    ontology_validation_errors: std::sync::Mutex<BTreeMap<String, Vec<String>>>,
+    /// **H-3** — wikis holding more than one `ontology_registry_wiki` record.
+    /// The duplicate is reported per wiki and makes that wiki invalid (writes
+    /// 503) without refusing the store; C-4's premise is that it is detected.
+    ontology_duplicate_wikis: std::sync::Mutex<BTreeSet<String>>,
     /// **A2-R1b (H1b)** — a mutation that can change the §6.4 findings (an
     /// instance write or a document delete/rewrite) sets this flag after its
     /// commit. The next validity read (`GET /ontology`, the status producer, the
@@ -306,6 +323,13 @@ pub enum OntologyDeclareOutcome {
         declaration: OntologyTypeDeclaration,
         token: u64,
     },
+    /// **OW-16/N-1** — the provenance write: a declare that was otherwise the
+    /// pure no-op but found `forked:true`. It commits a token and clears the
+    /// flag, without changing the hash, version or log.
+    Provenance {
+        declaration: OntologyTypeDeclaration,
+        token: u64,
+    },
     Unchanged {
         declaration: OntologyTypeDeclaration,
     },
@@ -317,6 +341,11 @@ pub enum OntologyDeclareOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OntologyPropertyDeclareOutcome {
     Applied {
+        declaration: OntologyPropertyDeclaration,
+        token: u64,
+    },
+    /// **OW-16/N-1** — the provenance write (see the type outcome).
+    Provenance {
         declaration: OntologyPropertyDeclaration,
         token: u64,
     },
@@ -556,12 +585,18 @@ pub enum OntologyConstraintDeclareOutcome {
         declaration: OntologyConstraintDeclaration,
         token: u64,
     },
+    /// **OW-16/N-1** — the provenance write (see the type outcome).
+    Provenance {
+        declaration: OntologyConstraintDeclaration,
+        token: u64,
+    },
     Unchanged {
         declaration: OntologyConstraintDeclaration,
     },
 }
 
 /// O4's constraint-declaration transaction branch.
+#[allow(dead_code)]
 enum ConstraintPlan {
     Applied {
         declaration: OntologyConstraintDeclaration,
@@ -569,12 +604,16 @@ enum ConstraintPlan {
         constraints: Vec<OntologyConstraintDeclaration>,
         versions: Vec<OntologyVersionEntry>,
     },
+    Provenance {
+        declaration: OntologyConstraintDeclaration,
+    },
     Unchanged {
         declaration: OntologyConstraintDeclaration,
     },
 }
 
 /// O3's property-declaration transaction branch.
+#[allow(dead_code)]
 enum PropertyPlan {
     Applied {
         declaration: OntologyPropertyDeclaration,
@@ -582,12 +621,16 @@ enum PropertyPlan {
         properties: Vec<OntologyPropertyDeclaration>,
         versions: Vec<OntologyVersionEntry>,
     },
+    Provenance {
+        declaration: OntologyPropertyDeclaration,
+    },
     Unchanged {
         declaration: OntologyPropertyDeclaration,
     },
 }
 
 /// The transaction's internal branch, before the commit decision.
+#[allow(dead_code)]
 enum DeclarePlan {
     Applied {
         declaration: OntologyTypeDeclaration,
@@ -595,9 +638,45 @@ enum DeclarePlan {
         types: Vec<OntologyTypeDeclaration>,
         versions: Vec<OntologyVersionEntry>,
     },
+    Provenance {
+        declaration: OntologyTypeDeclaration,
+    },
     Unchanged {
         declaration: OntologyTypeDeclaration,
     },
+}
+
+/// The store-level `:Meta{name:'ontology_registry'}` record, as read at open.
+struct RegistryRecord {
+    version: Option<u64>,
+    rsv: Option<u32>,
+    types: Option<String>,
+    properties: Option<String>,
+    constraints: Option<String>,
+    versions: Option<String>,
+    migrations: Option<String>,
+    layout: Option<String>,
+}
+
+impl RegistryRecord {
+    /// Whether any of the five declaration fields is present on the record (the
+    /// §5.4 pre-fork/half-forked rows key on *presence*, even of `'[]'`).
+    fn has_declaration_fields(&self) -> bool {
+        self.types.is_some()
+            || self.properties.is_some()
+            || self.constraints.is_some()
+            || self.versions.is_some()
+    }
+}
+
+/// One `:Meta{name:'ontology_registry_wiki', wiki_id}` record, as read at open.
+struct WikiRegistryRecord {
+    wiki_id: String,
+    version: u64,
+    types: Option<String>,
+    properties: Option<String>,
+    constraints: Option<String>,
+    versions: Option<String>,
 }
 
 /// M1/M2 — the breaking-migration transaction's payload: everything the commit
@@ -605,6 +684,7 @@ enum DeclarePlan {
 /// record, so the committed record is the log's last entry — one source, never
 /// a second copy beside it. Both a hard remove and a rename land the same six
 /// pieces (declarations, version log, record), so they share the one plan.
+#[allow(dead_code)]
 struct OntologyMigrationPlan {
     next_version: u64,
     schema_version: u32,
@@ -719,7 +799,7 @@ fn parse_registry_json_array<T: serde::de::DeserializeOwned>(
 /// `:Ont_*` row, never a declared property. One table for the §6.4 validator and
 /// the M2 rename's stored-column check, so a new identity column cannot be added
 /// to one sweep and forgotten by the other.
-const ANNOTATION_IDENTITY_COLUMNS: [&str; 10] = [
+const ANNOTATION_IDENTITY_COLUMNS: [&str; 11] = [
     "entity",
     "doc_id",
     "node_id",
@@ -730,6 +810,7 @@ const ANNOTATION_IDENTITY_COLUMNS: [&str; 10] = [
     "tgt_node",
     "kind",
     "relation_type",
+    "wiki_id",
 ];
 
 /// O5/M1 — bound an append-only registry log (the version log, §6.1, and the
@@ -746,45 +827,53 @@ fn bound_log<T>(entries: &mut Vec<T>) {
     }
 }
 
-/// Write the constraint registry (its declarations, the version log and the
-/// owning `ontologyVersion`) in the caller's transaction. One helper for the
-/// new-declaration tail and the L5 name-reconciliation branch, so the two
-/// cannot serialize a different record shape.
-fn write_constraint_registry(
-    engine: &RelateEngine,
-    c: &mut relate::Connection,
-    next: u64,
+/// **`ONTOLOGY-WIKI-SCOPED` OW-4** — normalize a declaration's `default` against
+/// its value type (a `null` is the absence sentinel). One rule for the legacy
+/// and per-wiki property entry points.
+fn normalize_declared_default(
+    value_type: OntologyValueType,
+    default: Option<serde_json::Value>,
+) -> SpikeResult<Option<serde_json::Value>> {
+    match default {
+        Some(serde_json::Value::Null) | None => Ok(None),
+        Some(value) => normalize_property_value(value_type, &value)
+            .map(Some)
+            .map_err(|message| SpikeError::Store(StoreError::ValidationError(message))),
+    }
+}
+
+/// **`ONTOLOGY-WIKI-SCOPED` M-4/C-6** — the by-key counts beside `counts` (which
+/// counts declaration copies): deduplicated on `(entity, name)` and so on.
+fn distinct_ontology_counts(
+    types: &[OntologyTypeDeclaration],
+    properties: &[OntologyPropertyDeclaration],
     constraints: &[OntologyConstraintDeclaration],
-    versions: &[OntologyVersionEntry],
-) -> SpikeResult<()> {
-    let constraints_json = serde_json::to_string(constraints).map_err(|e| {
-        SpikeError::Relate(relate::Error::Semantic(format!(
-            "the ontology constraint declarations do not serialize: {e}"
-        )))
-    })?;
-    let versions_json = serde_json::to_string(versions).map_err(|e| {
-        SpikeError::Relate(relate::Error::Semantic(format!(
-            "the ontology version log does not serialize: {e}"
-        )))
-    })?;
-    let mut w = BTreeMap::new();
-    w.insert(
-        "name".to_string(),
-        Value::String(crate::ontology::REGISTRY_META_NAME.into()),
-    );
-    w.insert("version".to_string(), Value::Int(next as i64));
-    w.insert(
-        "constraints".to_string(),
-        Value::String(constraints_json.into()),
-    );
-    w.insert("versions".to_string(), Value::String(versions_json.into()));
-    engine.write(
-        c,
-        "MATCH (m:Meta {name: $name}) \
-         SET m.version = $version, m.constraints = $constraints, m.versions = $versions",
-        w,
-    )?;
-    Ok(())
+) -> crate::ontology::OntologyCounts {
+    let node_keys: BTreeSet<(OntologyEntity, &str)> = types
+        .iter()
+        .filter(|d| d.entity == OntologyEntity::Node)
+        .map(|d| (d.entity, d.name.as_str()))
+        .collect();
+    let rel_keys: BTreeSet<(OntologyEntity, &str)> = types
+        .iter()
+        .filter(|d| d.entity == OntologyEntity::Relationship)
+        .map(|d| (d.entity, d.name.as_str()))
+        .collect();
+    let property_keys: BTreeSet<(OntologyEntity, &str, &str)> = properties
+        .iter()
+        .map(|d| (d.entity, d.type_name.as_str(), d.name.as_str()))
+        .collect();
+    let constraint_keys: BTreeSet<(OntologyEntity, &str, &str, OntologyConstraintKind)> =
+        constraints
+            .iter()
+            .map(|d| (d.entity, d.type_name.as_str(), d.property.as_str(), d.kind))
+            .collect();
+    crate::ontology::OntologyCounts {
+        node_types: node_keys.len() as u64,
+        relationship_types: rel_keys.len() as u64,
+        properties: property_keys.len() as u64,
+        constraints: constraint_keys.len() as u64,
+    }
 }
 
 /// Replace the in-memory declaration/version caches atomically-enough for the
@@ -818,6 +907,175 @@ fn replace_ontology_caches(
     }
 }
 
+/// One registry scope's record fields, as read for a declaration transaction.
+struct ScopeRegistryRecord {
+    version: u64,
+    types: Option<String>,
+    properties: Option<String>,
+    constraints: Option<String>,
+    versions: Option<String>,
+}
+
+/// One wiki's fork copy: its term and its copied declarations/log.
+type WikiForkCopy = (
+    String,
+    Vec<OntologyTypeDeclaration>,
+    Vec<OntologyPropertyDeclaration>,
+    Vec<OntologyConstraintDeclaration>,
+    Vec<OntologyVersionEntry>,
+);
+
+impl RelateStore {
+    /// Read one wiki's registry record. A wiki with no record reads an empty
+    /// registry (OW-1: absence is not an error).
+    fn read_wiki_record_on(
+        &self,
+        c: &mut relate::Connection,
+        wiki: &str,
+    ) -> SpikeResult<ScopeRegistryRecord> {
+        let mut p = BTreeMap::new();
+        p.insert(
+            "name".to_string(),
+            Value::String(REGISTRY_WIKI_META_NAME.into()),
+        );
+        p.insert("wiki".to_string(), Value::String(wiki.into()));
+        let r = self.engine.write(
+            c,
+            "MATCH (m:Meta {name: $name, wiki_id: $wiki}) \
+             RETURN m.version AS version, m.types AS types, \
+                    m.properties AS properties, m.constraints AS constraints, \
+                    m.versions AS versions",
+            p,
+        )?;
+        match r.rows.first() {
+            Some(row) => Ok(ScopeRegistryRecord {
+                version: as_i64(&row[0])
+                    .filter(|v| *v >= 0)
+                    .map(|v| v as u64)
+                    .unwrap_or(0),
+                types: as_str(&row[1]),
+                properties: as_str(&row[2]),
+                constraints: as_str(&row[3]),
+                versions: as_str(&row[4]),
+            }),
+            None => Ok(ScopeRegistryRecord {
+                version: 0,
+                types: None,
+                properties: None,
+                constraints: None,
+                versions: None,
+            }),
+        }
+    }
+
+    /// Write the given fields to one wiki's record, creating it on first write
+    /// (`MERGE`). The store-level record is never touched here: its only fields
+    /// are `layout`, `registry_schema_version` and `migrations` (OW-2).
+    fn write_wiki_fields(
+        &self,
+        c: &mut relate::Connection,
+        wiki: &str,
+        fields: BTreeMap<String, Value>,
+    ) -> SpikeResult<()> {
+        let mut params = BTreeMap::new();
+        params.insert(
+            "name".to_string(),
+            Value::String(REGISTRY_WIKI_META_NAME.into()),
+        );
+        params.insert("wiki".to_string(), Value::String(wiki.into()));
+        let mut assignments = Vec::new();
+        for (key, value) in fields {
+            assignments.push(format!("m.{key} = ${key}"));
+            params.insert(key, value);
+        }
+        let query = format!(
+            "MERGE (m:Meta {{name: $name, wiki_id: $wiki}}) SET {}",
+            assignments.join(", ")
+        );
+        self.engine.write(c, &query, params)?;
+        Ok(())
+    }
+
+    /// Write a constraint scope's record (version, constraints, versions) in the
+    /// caller's transaction.
+    fn write_wiki_constraints(
+        &self,
+        c: &mut relate::Connection,
+        wiki: &str,
+        next: u64,
+        constraints: &[OntologyConstraintDeclaration],
+        versions: &[OntologyVersionEntry],
+    ) -> SpikeResult<()> {
+        let constraints_json = serde_json::to_string(constraints).map_err(|e| {
+            SpikeError::Relate(relate::Error::Semantic(format!(
+                "the ontology constraint declarations do not serialize: {e}"
+            )))
+        })?;
+        let versions_json = serde_json::to_string(versions).map_err(|e| {
+            SpikeError::Relate(relate::Error::Semantic(format!(
+                "the ontology version log does not serialize: {e}"
+            )))
+        })?;
+        let mut w = BTreeMap::new();
+        w.insert("version".to_string(), Value::Int(next as i64));
+        w.insert(
+            "constraints".to_string(),
+            Value::String(constraints_json.into()),
+        );
+        w.insert("versions".to_string(), Value::String(versions_json.into()));
+        self.write_wiki_fields(c, wiki, w)
+    }
+
+    /// The `_in` declaration entry points require an existing wiki and a
+    /// non-colliding normalised term (OW-5/OW-8). A collision is a 400 naming
+    /// both wikis; an unknown wiki is the landed `wiki_not_found`.
+    fn ensure_declaration_scope(&self, wiki: &str) -> SpikeResult<String> {
+        self.require_wiki(&WikiId(wiki.to_string()))?;
+        let term = wiki_term(wiki).ok_or_else(|| {
+            SpikeError::Store(StoreError::ValidationError(format!(
+                "wiki {wiki:?} normalises to an empty ontology term"
+            )))
+        })?;
+        for other in self.list_wikis()? {
+            if other.wiki_id.0 == wiki {
+                continue;
+            }
+            if wiki_term(&other.wiki_id.0).as_deref() == Some(term.as_str()) {
+                return Err(SpikeError::Store(StoreError::ValidationError(format!(
+                    "wikis {:?} and {wiki:?} normalise to the same ontology term {term:?}",
+                    other.wiki_id.0
+                ))));
+            }
+        }
+        Ok(term)
+    }
+
+    /// **Test-compatibility shim only.** The landed `RelateStore`/`PortStore`
+    /// entry points that predate OW-8 take no wiki; they resolve the store's
+    /// **one** wiki and refuse if the store has zero or several. There is no
+    /// termless registry path: every write lands on a per-wiki record.
+    fn single_wiki_for_test(&self) -> SpikeResult<String> {
+        let wikis = self.list_wikis()?;
+        match wikis.as_slice() {
+            [only] => Ok(only.wiki_id.0.clone()),
+            // **N-2** — never create a wiki from a shim (a read such as
+            // `list_ontology_instances` must not commit a `:Wiki` row, and the
+            // sole `:Wiki` row is the wrong key when documents exist in a wiki
+            // id with no `:Wiki` row). An empty store is the landed 400.
+            [] => Err(SpikeError::Store(StoreError::ValidationError(
+                "this ontology call predates the required `wikiId` and the store has no wiki; \
+                 pass an explicit wiki"
+                    .into(),
+            ))),
+            _ => Err(SpikeError::Store(StoreError::ValidationError(
+                "this ontology call predates the required `wikiId` and the store has several \
+                 wikis; pass an explicit wiki"
+                    .into(),
+            ))),
+        }
+    }
+}
+
 impl RelateStore {
     pub fn open_memory(dim: usize) -> SpikeResult<Self> {
         let store = Self {
@@ -841,8 +1099,10 @@ impl RelateStore {
             ontology_version: std::sync::atomic::AtomicU64::new(
                 crate::ontology::INITIAL_ONTOLOGY_VERSION,
             ),
+            ontology_wiki_versions: std::sync::Mutex::new(BTreeMap::new()),
             ontology_errors: std::sync::Mutex::new(Vec::new()),
-            ontology_validation_errors: std::sync::Mutex::new(Vec::new()),
+            ontology_validation_errors: std::sync::Mutex::new(BTreeMap::new()),
+            ontology_duplicate_wikis: std::sync::Mutex::new(BTreeSet::new()),
             ontology_dirty: std::sync::atomic::AtomicBool::new(false),
             ontology_types: std::sync::Mutex::new(Vec::new()),
             ontology_properties: std::sync::Mutex::new(Vec::new()),
@@ -885,8 +1145,10 @@ impl RelateStore {
             ontology_version: std::sync::atomic::AtomicU64::new(
                 crate::ontology::INITIAL_ONTOLOGY_VERSION,
             ),
+            ontology_wiki_versions: std::sync::Mutex::new(BTreeMap::new()),
             ontology_errors: std::sync::Mutex::new(Vec::new()),
-            ontology_validation_errors: std::sync::Mutex::new(Vec::new()),
+            ontology_validation_errors: std::sync::Mutex::new(BTreeMap::new()),
+            ontology_duplicate_wikis: std::sync::Mutex::new(BTreeSet::new()),
             ontology_dirty: std::sync::atomic::AtomicBool::new(false),
             ontology_types: std::sync::Mutex::new(Vec::new()),
             ontology_properties: std::sync::Mutex::new(Vec::new()),
@@ -905,12 +1167,12 @@ impl RelateStore {
         // served, so a durable reopen keeps the version and a corrupt registry
         // refuses the open (spec §6.4).
         store.load_ontology_registry()?;
-        // B1 §6.3 — the open-time label-scope migration runs after the registry
-        // is loaded (it reads the declarations/recorded format) and before the
-        // boot validator (which expects only entity-scoped labels). It is
-        // idempotent: a store already at format 3 is a no-op, and a failed
-        // migration rolls back and refuses the open (fail closed).
-        store.migrate_legacy_annotation_labels()?;
+        // **`ONTOLOGY-WIKI-SCOPED` OW-16/§5.2** — the open-time fork runs after
+        // the registry is loaded (it reads the store's recorded format and its
+        // declarations) and before the boot validator (which expects only
+        // wiki-scoped labels). It is idempotent (a fresh or already-forked store
+        // is a no-op) and a failed fork rolls back and refuses the open.
+        store.fork_ontology_if_needed()?;
         // O5 §6.4: validate the loaded registry against the graph. A data
         // inconsistency opens **Degraded** with `valid:false` (declarations stay
         // allowed as the repair path; instance writes refuse 503); a registry
@@ -923,114 +1185,191 @@ impl RelateStore {
         Ok(store)
     }
 
-    /// O1/O2 — load and validate the ontology registry from its `:Meta` node
-    /// (created idempotently by `init_schema` at every open, memory and
-    /// durable). A missing or unreadable node is **corruption**: the open
-    /// refuses, the durable-store precedent (spec §6.4). A readable node whose
-    /// `registry_schema_version` is outside this build's readable range
-    /// (`REGISTRY_SCHEMA_VERSION_LEGACY..=REGISTRY_SCHEMA_VERSION_MIGRATED`) is
-    /// **data inconsistency**: recorded in `errors` so the read surface answers
-    /// `valid:false`. A format-1 store (no `migrations` field), a pre-B1
-    /// format-2 store and the current format are all readable — every delta is
-    /// additive.
+    /// **`ONTOLOGY-WIKI-SCOPED` OW-1/OW-2/§4.1** — load the store-level record and
+    /// every per-wiki `ontology_registry_wiki` record into the in-memory caches,
+    /// and classify the store against §5.4's state table:
     ///
-    /// **R9 (2026-12-18)** — a store this build creates is written at
-    /// `REGISTRY_SCHEMA_VERSION_CURRENT` by `init_schema`, so a fresh store reads
-    /// the current format here with **no** migration record; the range's lower
-    /// bound is the legacy floor only (the migration source).
+    /// - **fresh** (format 4, `layout:'per-wiki'`, no declaration fields, no
+    ///   per-wiki records) — valid and **not** a fork candidate;
+    /// - **pre-fork** (format 1/2/3, no `layout`) — the fork runs after this load;
+    /// - **forked** (format 4, `layout:'per-wiki'`, no store-level declarations,
+    ///   per-wiki records present) — valid;
+    /// - **contradictory** (format 4 with no `layout`, an unknown layout, a format
+    ///   that lags the layout, or a per-wiki record set beside store-level
+    ///   declarations) — the open refuses.
     ///
-    /// O2 adds the `types`/`versions` JSON-text fields; a malformed array is a
-    /// registry that cannot be read at all, so it refuses the open (fail closed,
-    /// §6.4), never silently serving a partial registry.
+    /// **There is no store-level declaration scope.** Declarations present on
+    /// the store-level record are refused in a format-4/per-wiki-layout store
+    /// (whatever the per-wiki count) and beside any per-wiki record in a
+    /// pre-format-4 store; only a pre-format-4 record with **no** per-wiki
+    /// record is the fork input (C-2 / §5.4).
     fn load_ontology_registry(&self) -> SpikeResult<()> {
         let mut c = self.engine.connection()?;
-        let mut p = BTreeMap::new();
-        p.insert(
-            "name".to_string(),
-            Value::String(crate::ontology::REGISTRY_META_NAME.into()),
-        );
-        let r = self.engine.write(
-            &mut c,
-            "MATCH (m:Meta {name: $name}) \
-             RETURN m.version AS version, m.registry_schema_version AS rsv, \
-                    m.types AS types, m.properties AS properties, \
-                    m.constraints AS constraints, m.versions AS versions, \
-                    m.migrations AS migrations",
-            p,
-        )?;
-        let row = r.rows.first().ok_or_else(|| {
-            SpikeError::Relate(relate::Error::Semantic(
-                "the ontology registry metadata node is missing".into(),
-            ))
-        })?;
-        let version = as_i64(&row[0])
-            .filter(|v| *v >= 0)
-            .map(|v| v as u64)
-            .ok_or_else(|| {
-                SpikeError::Relate(relate::Error::Semantic(
-                    "the ontology registry version is unreadable".into(),
-                ))
-            })?;
+        let record = self.read_registry_record_on(&mut c)?;
+        let wiki_records = self.read_wiki_records_on(&mut c)?;
+        let store_fields_present = record.has_declaration_fields();
+
         let mut errors: Vec<String> = Vec::new();
-        // M1/R9: the readable range is `LEGACY..=MIGRATED` — every format this
-        // build can still read (1, 2 and the current 3). The store's own value
-        // is what the read surface serves, so a legacy store reports 1/2 until
-        // the open-time migration advances it, and a store this build created
-        // reports 3 from its first read.
-        let recorded_schema_version = match as_i64(&row[1]) {
-            Some(rsv)
-                if rsv >= i64::from(REGISTRY_SCHEMA_VERSION_LEGACY)
-                    && rsv <= i64::from(REGISTRY_SCHEMA_VERSION_MIGRATED) =>
-            {
-                rsv as u32
-            }
-            Some(rsv) => {
-                errors.push(format!(
-                    "unsupported ontology registry schema version: expected {}..={}, found {rsv}",
-                    REGISTRY_SCHEMA_VERSION_LEGACY, REGISTRY_SCHEMA_VERSION_MIGRATED
-                ));
-                // The served value for an unreadable record is the legacy floor:
-                // the read states a format it can name, never a minted one.
-                REGISTRY_SCHEMA_VERSION_LEGACY
-            }
+        let recorded_schema_version = match record.rsv {
+            Some(rsv) => rsv,
             None => {
                 errors.push("the ontology registry schema version is unreadable".to_string());
                 REGISTRY_SCHEMA_VERSION_LEGACY
             }
         };
-        let types: Vec<OntologyTypeDeclaration> =
-            parse_registry_json_array::<OntologyTypeDeclaration>(
-                as_str(&row[2]).as_deref(),
-                REGISTRY_TYPES_FIELD,
-            )?;
-        let properties: Vec<OntologyPropertyDeclaration> =
-            parse_registry_json_array::<OntologyPropertyDeclaration>(
-                as_str(&row[3]).as_deref(),
+        let above_range = recorded_schema_version > REGISTRY_SCHEMA_VERSION_MIGRATED;
+        if above_range {
+            errors.push(format!(
+                "unsupported ontology registry schema version: expected {}..={}, found {}",
+                REGISTRY_SCHEMA_VERSION_LEGACY,
+                REGISTRY_SCHEMA_VERSION_MIGRATED,
+                recorded_schema_version
+            ));
+        }
+        // R9: an unreadable record is served as the legacy floor, never a minted
+        // format (the read states a format it can name).
+        let served_schema_version = if above_range {
+            REGISTRY_SCHEMA_VERSION_LEGACY
+        } else {
+            recorded_schema_version
+        };
+
+        if !above_range {
+            match record.layout.as_deref() {
+                None => {
+                    if recorded_schema_version >= REGISTRY_SCHEMA_VERSION_MIGRATED {
+                        return Err(SpikeError::Relate(relate::Error::Semantic(
+                            "a format-4 ontology registry is missing its layout: \
+                             the store is contradictory and the open refuses"
+                                .into(),
+                        )));
+                    }
+                    // §5.4 row 5, verbatim: pre-format-4 declarations beside any
+                    // per-wiki record are corruption.
+                    if !wiki_records.is_empty() {
+                        return Err(SpikeError::Relate(relate::Error::Semantic(
+                            "a pre-format-4 ontology registry holds per-wiki records \
+                             beside store-level declarations: the store is half-forked and \
+                             the open refuses"
+                                .into(),
+                        )));
+                    }
+                }
+                Some("per-wiki") => {
+                    if recorded_schema_version < REGISTRY_SCHEMA_VERSION_MIGRATED {
+                        return Err(SpikeError::Relate(relate::Error::Semantic(
+                            "the ontology registry format lags its per-wiki layout: \
+                             the store is contradictory and the open refuses"
+                                .into(),
+                        )));
+                    }
+                    // §5.4 row 8 / C-2: after the fork the store-level record may
+                    // never carry declaration fields, whatever the per-wiki count.
+                    if store_fields_present {
+                        return Err(SpikeError::Relate(relate::Error::Semantic(
+                            "the store-level ontology registry carries declaration fields \
+                             beside the per-wiki layout: the store is half-forked and the \
+                             open refuses"
+                                .into(),
+                        )));
+                    }
+                }
+                Some(other) => {
+                    return Err(SpikeError::Relate(relate::Error::Semantic(format!(
+                        "the ontology registry carries an unknown layout {other:?}"
+                    ))));
+                }
+            }
+        }
+
+        // --- the store-level migration log (the one ordered log) -------------
+        let mut migrations: Vec<OntologyMigrationRecord> =
+            parse_registry_json_array(record.migrations.as_deref(), REGISTRY_MIGRATIONS_FIELD)?;
+        bound_log(&mut migrations);
+
+        // --- duplicate per-wiki records (H-3 / C-4's detection premise) ------
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for wiki_record in &wiki_records {
+            *counts.entry(wiki_record.wiki_id.clone()).or_default() += 1;
+        }
+        let mut duplicates: BTreeSet<String> = BTreeSet::new();
+        for (wiki, count) in &counts {
+            if *count > 1 {
+                // The duplicate is a per-wiki finding: it is named by
+                // `ontology_error_messages_for(wiki)` and the sibling stays clean.
+                duplicates.insert(wiki.clone());
+            }
+        }
+        match self.ontology_duplicate_wikis.lock() {
+            Ok(mut slot) => *slot = duplicates,
+            Err(poisoned) => *poisoned.into_inner() = duplicates,
+        }
+
+        // --- every per-wiki record (the only declaration source) -------------
+        let mut types: Vec<OntologyTypeDeclaration> = Vec::new();
+        let mut properties: Vec<OntologyPropertyDeclaration> = Vec::new();
+        let mut constraints: Vec<OntologyConstraintDeclaration> = Vec::new();
+        let mut versions: Vec<OntologyVersionEntry> = Vec::new();
+        let mut scope_versions: BTreeMap<String, u64> = BTreeMap::new();
+        for wiki_record in &wiki_records {
+            let wiki = wiki_record.wiki_id.clone();
+            let mut wiki_types: Vec<OntologyTypeDeclaration> =
+                parse_registry_json_array(wiki_record.types.as_deref(), REGISTRY_TYPES_FIELD)?;
+            let mut wiki_properties: Vec<OntologyPropertyDeclaration> = parse_registry_json_array(
+                wiki_record.properties.as_deref(),
                 REGISTRY_PROPERTIES_FIELD,
             )?;
-        let constraints: Vec<OntologyConstraintDeclaration> =
-            parse_registry_json_array::<OntologyConstraintDeclaration>(
-                as_str(&row[4]).as_deref(),
-                REGISTRY_CONSTRAINTS_FIELD,
-            )?;
-        let mut versions: Vec<OntologyVersionEntry> =
-            parse_registry_json_array::<OntologyVersionEntry>(
-                as_str(&row[5]).as_deref(),
+            let mut wiki_constraints: Vec<OntologyConstraintDeclaration> =
+                parse_registry_json_array(
+                    wiki_record.constraints.as_deref(),
+                    REGISTRY_CONSTRAINTS_FIELD,
+                )?;
+            let mut wiki_versions: Vec<OntologyVersionEntry> = parse_registry_json_array(
+                wiki_record.versions.as_deref(),
                 REGISTRY_VERSIONS_FIELD,
             )?;
-        bound_log(&mut versions);
-        let mut migrations: Vec<OntologyMigrationRecord> =
-            parse_registry_json_array::<OntologyMigrationRecord>(
-                as_str(&row[6]).as_deref(),
-                REGISTRY_MIGRATIONS_FIELD,
-            )?;
-        bound_log(&mut migrations);
+            bound_log(&mut wiki_versions);
+            for declaration in &mut wiki_types {
+                if declaration.wiki_id.is_empty() {
+                    declaration.wiki_id = wiki.clone();
+                }
+            }
+            for declaration in &mut wiki_properties {
+                if declaration.wiki_id.is_empty() {
+                    declaration.wiki_id = wiki.clone();
+                }
+            }
+            for declaration in &mut wiki_constraints {
+                if declaration.wiki_id.is_empty() {
+                    declaration.wiki_id = wiki.clone();
+                }
+            }
+            for entry in &mut wiki_versions {
+                if entry.wiki_id.is_empty() {
+                    entry.wiki_id = wiki.clone();
+                }
+            }
+            types.extend(wiki_types);
+            properties.extend(wiki_properties);
+            constraints.extend(wiki_constraints);
+            versions.extend(wiki_versions);
+            // A duplicate wiki's two records both load; the duplicate set marks
+            // the wiki invalid and `wiki_summaries` reports it.
+            scope_versions
+                .entry(wiki)
+                .and_modify(|v| *v = (*v).max(wiki_record.version))
+                .or_insert(wiki_record.version);
+        }
+
+        let max_version = scope_versions.values().copied().max().unwrap_or(0);
         self.ontology_version
-            .store(version, std::sync::atomic::Ordering::Release);
-        self.ontology_schema_version.store(
-            recorded_schema_version,
-            std::sync::atomic::Ordering::Release,
-        );
+            .store(max_version, std::sync::atomic::Ordering::Release);
+        self.ontology_schema_version
+            .store(served_schema_version, std::sync::atomic::Ordering::Release);
+        match self.ontology_wiki_versions.lock() {
+            Ok(mut slot) => *slot = scope_versions,
+            Err(poisoned) => *poisoned.into_inner() = scope_versions,
+        }
         match self.ontology_migrations.lock() {
             Ok(mut slot) => *slot = migrations,
             Err(poisoned) => *poisoned.into_inner() = migrations,
@@ -1053,345 +1392,587 @@ impl RelateStore {
         Ok(())
     }
 
-    /// B1 §6.3/§6.4 — the **open-time label-scope migration**: re-label a
-    /// pre-B1 store's shared `:Ont_<type>` annotation rows to the entity-scoped
-    /// `:Ont_node_<type>` / `:Ont_rel_<type>` labels (using each row's `entity`
-    /// discriminator), drop the native constraints compiled on the old shared
-    /// label, recreate them on the entity-scoped labels, and reconcile a
-    /// pre-A1 declaration's served constraint name (L5). One relate
-    /// transaction: a failure rolls back and refuses the open (fail closed).
-    ///
-    /// Idempotency: a store already at [`REGISTRY_SCHEMA_VERSION_MIGRATED`] is a
-    /// no-op — which is every store this build creates, since R9 writes a new
-    /// record at [`REGISTRY_SCHEMA_VERSION_CURRENT`] (**no** migration record on
-    /// a fresh store). A store below it (1 or 2) advances once and appends one
-    /// dated `{kind:"labelScope", …}` migration record — with zero counts when
-    /// there was nothing legacy to move, so the format move is stated, not
-    /// hidden. A recorded format the loader could not read (the §6.4 data
-    /// inconsistency) is never touched.
-    fn migrate_legacy_annotation_labels(&self) -> SpikeResult<()> {
-        // An unreadable/unsupported registry is the §6.4 data inconsistency;
-        // leave it for the read surface and never rewrite it.
-        {
-            let errors = match self.ontology_errors.lock() {
-                Ok(guard) => guard.clone(),
-                Err(poisoned) => poisoned.into_inner().clone(),
-            };
-            if !errors.is_empty() {
-                return Ok(());
-            }
+    /// Read the store-level `:Meta{name:'ontology_registry'}` record.
+    fn read_registry_record_on(&self, c: &mut relate::Connection) -> SpikeResult<RegistryRecord> {
+        let mut p = BTreeMap::new();
+        p.insert("name".to_string(), Value::String(REGISTRY_META_NAME.into()));
+        let r = self.engine.write(
+            c,
+            "MATCH (m:Meta {name: $name}) \
+             RETURN m.version AS version, m.registry_schema_version AS rsv, \
+                    m.types AS types, m.properties AS properties, \
+                    m.constraints AS constraints, m.versions AS versions, \
+                    m.migrations AS migrations, m.layout AS layout",
+            p,
+        )?;
+        let row = r.rows.first().ok_or_else(|| {
+            SpikeError::Relate(relate::Error::Semantic(
+                "the ontology registry metadata node is missing".into(),
+            ))
+        })?;
+        Ok(RegistryRecord {
+            version: as_i64(&row[0]).filter(|v| *v >= 0).map(|v| v as u64),
+            rsv: as_i64(&row[1]).and_then(|v| u32::try_from(v).ok()),
+            types: as_str(&row[2]),
+            properties: as_str(&row[3]),
+            constraints: as_str(&row[4]),
+            versions: as_str(&row[5]),
+            migrations: as_str(&row[6]),
+            layout: as_str(&row[7]),
+        })
+    }
+
+    /// Read every `:Meta{name:'ontology_registry_wiki'}` record.
+    fn read_wiki_records_on(
+        &self,
+        c: &mut relate::Connection,
+    ) -> SpikeResult<Vec<WikiRegistryRecord>> {
+        let mut p = BTreeMap::new();
+        p.insert(
+            "name".to_string(),
+            Value::String(REGISTRY_WIKI_META_NAME.into()),
+        );
+        let r = self.engine.write(
+            c,
+            "MATCH (m:Meta {name: $name}) \
+             RETURN m.wiki_id AS wiki_id, m.version AS version, m.types AS types, \
+                    m.properties AS properties, m.constraints AS constraints, \
+                    m.versions AS versions ORDER BY m.wiki_id",
+            p,
+        )?;
+        Ok(r.rows
+            .iter()
+            .filter_map(|row| {
+                Some(WikiRegistryRecord {
+                    wiki_id: as_str(&row[0])?,
+                    version: as_i64(&row[1]).unwrap_or(0).max(0) as u64,
+                    types: as_str(&row[2]),
+                    properties: as_str(&row[3]),
+                    constraints: as_str(&row[4]),
+                    versions: as_str(&row[5]),
+                })
+            })
+            .collect())
+    }
+
+    /// **`ONTOLOGY-WIKI-SCOPED` OW-16/§5.2** — the open-time fork. When the
+    /// store-level record is in the *pre-fork* state (format 1/2/3, no `layout`,
+    /// no per-wiki records), one relate transaction copies every declaration to
+    /// every existing wiki, flags each copy `forked:true`, rewrites every
+    /// `contentHash` (declarations and log entries) to the wiki-bearing preimage,
+    /// re-labels every annotation by its document's wiki, drops and recreates
+    /// every compiled constraint under the wiki-scoped name, writes exactly one
+    /// `wikiScope` record, sets the format to 4 and the layout to `per-wiki`.
+    /// Idempotent (a forked store is a no-op) and fail-closed (the state table has
+    /// already refused a contradictory store). A zero-wiki store holding
+    /// declarations refuses the open with a named reason (C-3); a zero-count
+    /// zero-wiki store still advances the format and records the move.
+    fn fork_ontology_if_needed(&self) -> SpikeResult<()> {
+        let mut probe = self.engine.connection()?;
+        let probe_record = self.read_registry_record_on(&mut probe)?;
+        if probe_record.layout.is_some() {
+            return Ok(());
         }
-        if self
-            .ontology_schema_version
-            .load(std::sync::atomic::Ordering::Acquire)
-            >= REGISTRY_SCHEMA_VERSION_MIGRATED
+        if probe_record
+            .rsv
+            .map(|rsv| rsv >= REGISTRY_SCHEMA_VERSION_MIGRATED)
+            .unwrap_or(false)
         {
             return Ok(());
         }
+        if probe_record
+            .rsv
+            .map(|rsv| rsv > REGISTRY_SCHEMA_VERSION_MIGRATED)
+            .unwrap_or(false)
+        {
+            return Ok(());
+        }
+        drop(probe);
+
         let _guard = match self.ontology_lock.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
+        let started = std::time::Instant::now();
         let mut c = self.engine.connection()?;
         c.begin()?;
-        let outcome = (|| -> SpikeResult<Option<OntologyMigrationPlan>> {
-            let mut p = BTreeMap::new();
-            p.insert(
-                "name".to_string(),
-                Value::String(crate::ontology::REGISTRY_META_NAME.into()),
-            );
-            let r = self.engine.write(
-                &mut c,
-                "MATCH (m:Meta {name: $name}) \
-                 RETURN m.version AS version, m.registry_schema_version AS rsv, \
-                        m.types AS types, m.properties AS properties, \
-                        m.constraints AS constraints, m.versions AS versions, \
-                        m.migrations AS migrations",
-                p,
-            )?;
-            let row = r.rows.first().ok_or_else(|| {
-                SpikeError::Relate(relate::Error::Semantic(
-                    "the ontology registry metadata node is missing".into(),
-                ))
-            })?;
-            let current_version = as_i64(&row[0])
-                .filter(|v| *v >= 0)
-                .map(|v| v as u64)
-                .ok_or_else(|| {
-                    SpikeError::Relate(relate::Error::Semantic(
-                        "the ontology registry version is unreadable".into(),
-                    ))
-                })?;
-            let schema_from = as_i64(&row[1])
-                .and_then(|v| u32::try_from(v).ok())
-                .ok_or_else(|| {
-                    SpikeError::Relate(relate::Error::Semantic(
-                        "the ontology registry schema version is unreadable".into(),
-                    ))
-                })?;
-            // Another writer (or a previous open) already moved the format.
-            if schema_from >= REGISTRY_SCHEMA_VERSION_MIGRATED {
-                return Ok(None);
+        let outcome = (|| -> SpikeResult<bool> {
+            let record = self.read_registry_record_on(&mut c)?;
+            if record.layout.is_some() {
+                return Ok(false);
+            }
+            let schema_from = match record.rsv {
+                Some(rsv) if rsv < REGISTRY_SCHEMA_VERSION_MIGRATED => rsv,
+                _ => return Ok(false),
+            };
+            if !self.read_wiki_records_on(&mut c)?.is_empty() {
+                return Err(SpikeError::Relate(relate::Error::Semantic(
+                    "a pre-format-4 ontology registry holds per-wiki records: \
+                     the store is half-forked and the open refuses"
+                        .into(),
+                )));
             }
             let types: Vec<OntologyTypeDeclaration> =
-                parse_registry_json_array(as_str(&row[2]).as_deref(), REGISTRY_TYPES_FIELD)?;
+                parse_registry_json_array(record.types.as_deref(), REGISTRY_TYPES_FIELD)?;
             let properties: Vec<OntologyPropertyDeclaration> =
-                parse_registry_json_array(as_str(&row[3]).as_deref(), REGISTRY_PROPERTIES_FIELD)?;
-            let mut constraints: Vec<OntologyConstraintDeclaration> =
-                parse_registry_json_array(as_str(&row[4]).as_deref(), REGISTRY_CONSTRAINTS_FIELD)?;
-            let mut versions: Vec<OntologyVersionEntry> =
-                parse_registry_json_array(as_str(&row[5]).as_deref(), REGISTRY_VERSIONS_FIELD)?;
+                parse_registry_json_array(record.properties.as_deref(), REGISTRY_PROPERTIES_FIELD)?;
+            let constraints: Vec<OntologyConstraintDeclaration> = parse_registry_json_array(
+                record.constraints.as_deref(),
+                REGISTRY_CONSTRAINTS_FIELD,
+            )?;
+            let versions: Vec<OntologyVersionEntry> =
+                parse_registry_json_array(record.versions.as_deref(), REGISTRY_VERSIONS_FIELD)?;
             let mut migrations: Vec<OntologyMigrationRecord> =
-                parse_registry_json_array(as_str(&row[6]).as_deref(), REGISTRY_MIGRATIONS_FIELD)?;
+                parse_registry_json_array(record.migrations.as_deref(), REGISTRY_MIGRATIONS_FIELD)?;
+            let store_version = record.version.unwrap_or(0);
 
-            // (1) find the legacy shared labels actually present, and move each
-            // label's rows by the row's own `entity` discriminator. Only a
-            // grammar-valid type suffix is interpolated; anything else is left
-            // for the validator to report (never injected).
-            let labels = self.engine.write(
+            // (1) enumerate the wikis: every `:Wiki` row union every `:Doc`'s wiki.
+            let wiki_rows = self.engine.write(
                 &mut c,
-                "CALL db.labels() YIELD label RETURN label",
+                "MATCH (w:Wiki) RETURN w.wiki_id AS wiki_id",
                 BTreeMap::new(),
             )?;
-            let mut legacy_labels: Vec<String> = labels
+            let doc_rows = self.engine.write(
+                &mut c,
+                "MATCH (d:Doc) WHERE d.wiki_id IS NOT NULL \
+                 RETURN DISTINCT d.wiki_id AS wiki_id",
+                BTreeMap::new(),
+            )?;
+            let mut wikis: Vec<String> = wiki_rows
                 .rows
                 .iter()
+                .chain(doc_rows.rows.iter())
                 .filter_map(|row| as_str(&row[0]))
-                .filter(|label| {
-                    label.starts_with("Ont_") && parse_annotation_label(label).is_none()
-                })
                 .collect();
-            legacy_labels.sort();
-            legacy_labels.dedup();
-            let mut moved: u64 = 0;
-            for label in &legacy_labels {
-                let Some(type_name) = label.strip_prefix("Ont_") else {
-                    continue;
-                };
-                if crate::ontology::validate_type_name(type_name).is_err() {
-                    continue;
-                }
-                // The entities present under the legacy label (a row without a
-                // readable discriminator is left for the validator).
-                let entity_rows = self.engine.write(
-                    &mut c,
-                    &format!("MATCH (v:{label}) RETURN DISTINCT v.entity AS entity"),
-                    BTreeMap::new(),
-                )?;
-                let mut entities: Vec<OntologyEntity> = entity_rows
-                    .rows
-                    .iter()
-                    .filter_map(|row| as_str(&row[0]))
-                    .filter_map(|token| OntologyEntity::from_wire(&token))
-                    .collect();
-                entities.sort_by_key(|entity| entity.as_str());
-                entities.dedup();
-                for entity in entities {
-                    let target = annotation_label(entity, type_name);
-                    let mut move_params = BTreeMap::new();
-                    move_params.insert("entity".to_string(), Value::String(entity.as_str().into()));
-                    let moved_rows = self
-                        .engine
-                        .write(
-                            &mut c,
-                            &format!(
-                                "MATCH (v:{label}) WHERE v.entity = $entity \
-                                 SET v:{target} REMOVE v:{label} RETURN count(v) AS moved"
-                            ),
-                            move_params,
-                        )
-                        .map_err(map_constraint_write_error)?;
-                    moved += moved_rows
-                        .rows
-                        .first()
-                        .and_then(|row| as_i64(&row[0]))
-                        .unwrap_or(0)
-                        .max(0) as u64;
-                }
-            }
+            wikis.sort();
+            wikis.dedup();
 
-            // (2) drop every native constraint compiled on the old shared label,
-            // then ensure the entity-scoped form. A legacy name is dropped once
-            // even when two declarations shared it; an inert policy refusal is
-            // recorded honestly (the old label is empty, so it cannot enforce
-            // the new rows either way).
-            let mut native_constraints: Vec<OntologyConstraintDrop> = Vec::new();
-            let mut dropped: HashSet<String> = HashSet::new();
-            let mut recreated: Vec<String> = Vec::new();
-            let mut reconciled: Vec<OntologyConstraintRename> = Vec::new();
-            let mut next = current_version;
             let at = now();
-            for declaration in &mut constraints {
-                let scoped = constraint_name(
-                    declaration.entity,
-                    &declaration.type_name,
-                    &declaration.property,
-                    declaration.kind,
-                );
-                let legacy = legacy_constraint_name(
-                    &declaration.type_name,
-                    &declaration.property,
-                    declaration.kind,
-                );
-                if legacy != scoped
-                    && !dropped.contains(&legacy)
-                    && self.native_constraint_present(&mut c, &legacy)?
-                {
-                    let drop = self.drop_compiled_constraint(&mut c, &legacy)?;
-                    dropped.insert(legacy);
-                    native_constraints.push(drop);
+            let mut terms = Vec::new();
+            let mut seen_terms: BTreeMap<String, String> = BTreeMap::new();
+            for wiki in &wikis {
+                let term = wiki_term(wiki).ok_or_else(|| {
+                    SpikeError::Store(StoreError::ValidationError(format!(
+                        "wiki {wiki:?} normalises to an empty ontology term"
+                    )))
+                })?;
+                if let Some(other) = seen_terms.insert(term.clone(), wiki.clone()) {
+                    return Err(SpikeError::Store(StoreError::ValidationError(format!(
+                        "wikis {other:?} and {wiki:?} normalise to the same ontology term {term:?}"
+                    ))));
                 }
-                c.query(&compile_constraint_cypher(
-                    declaration.entity,
-                    &declaration.type_name,
-                    &declaration.property,
-                    declaration.kind,
-                ))
-                .map_err(map_constraint_declaration_error)?;
-                recreated.push(scoped.clone());
-                if declaration.name != scoped {
-                    // L5 — reconcile the served name even when the declaration
-                    // was never re-declared, and log it (L6) under the new name.
-                    let from_name = declaration.name.clone();
-                    declaration.name = scoped.clone();
-                    next = next.saturating_add(1);
-                    versions.push(OntologyVersionEntry {
-                        version: next,
-                        op: "add".to_string(),
-                        entity: declaration.entity,
-                        name: scoped.clone(),
-                        type_name: Some(declaration.type_name.clone()),
-                        property: Some(declaration.property.clone()),
-                        kind: Some(declaration.kind.as_str().to_string()),
-                        at: at.clone(),
-                        content_hash: declaration.content_hash.clone(),
-                    });
-                    reconciled.push(OntologyConstraintRename {
-                        from: from_name,
-                        to: scoped,
-                        entity: declaration.entity,
-                        type_name: declaration.type_name.clone(),
-                        property: declaration.property.clone(),
-                        kind: declaration.kind,
-                    });
+                terms.push(OntologyWikiTermRecord {
+                    wiki_id: wiki.clone(),
+                    wiki_term: term,
+                });
+            }
+
+            let mut labels = OntologyWikiScopeLabels {
+                moved: 0,
+                orphans: 0,
+                legacy_labels: Vec::new(),
+                native_constraints: Vec::new(),
+                recreated: Vec::new(),
+                reconciled: Vec::new(),
+            };
+            let mut forked_records: Vec<OntologyWikiForkRecord> = Vec::new();
+            let mut rewritten_declarations: u64 = 0;
+            let mut rewritten_log_entries: u64 = 0;
+            let mut names_reconciled: u64 = 0;
+
+            if wikis.is_empty() {
+                // **C-3** — a pre-fork store holding declarations but no wiki has
+                // nowhere to copy them into. Stamping it format 4 would leave the
+                // store-level declarations in place and make the next open refuse;
+                // this is an operator problem, so refuse now with a named reason.
+                if !types.is_empty()
+                    || !properties.is_empty()
+                    || !constraints.is_empty()
+                    || !versions.is_empty()
+                {
+                    return Err(SpikeError::Relate(relate::Error::Semantic(
+                        "the store holds ontology declarations but no wiki to fork them into; \
+                         create a wiki before upgrading (ONTOLOGY-WIKI-SCOPED §5.2 step 1 \
+                         requires at least one wiki for a non-empty fork)"
+                            .into(),
+                    )));
+                }
+                // A zero-count pre-fork store still moves the format and states the
+                // move (zero counts).
+                migrations.push(OntologyMigrationRecord {
+                    kind: OntologyMigrationKind::WikiScope,
+                    at,
+                    version: store_version,
+                    schema_version_from: schema_from,
+                    schema_version_to: REGISTRY_SCHEMA_VERSION_MIGRATED,
+                    removed: None,
+                    renamed: None,
+                    label_scope: None,
+                    wiki_scope: Some(OntologyMigrationWikiScope {
+                        terms,
+                        forked: forked_records,
+                        hashes: OntologyWikiScopeHashes {
+                            from: "legacy".to_string(),
+                            rewritten_declarations: 0,
+                            rewritten_log_entries: 0,
+                            names_reconciled: 0,
+                        },
+                        labels,
+                        refused_terms: Vec::new(),
+                        took_ms: 0,
+                    }),
+                });
+                bound_log(&mut migrations);
+                let migrations_json = serde_json::to_string(&migrations).map_err(|e| {
+                    SpikeError::Relate(relate::Error::Semantic(format!(
+                        "the ontology migration log does not serialize: {e}"
+                    )))
+                })?;
+                let mut w = BTreeMap::new();
+                w.insert("name".to_string(), Value::String(REGISTRY_META_NAME.into()));
+                w.insert(
+                    "migrations".to_string(),
+                    Value::String(migrations_json.into()),
+                );
+                w.insert(
+                    "registry_schema_version".to_string(),
+                    Value::Int(i64::from(REGISTRY_SCHEMA_VERSION_MIGRATED)),
+                );
+                w.insert("layout".to_string(), Value::String("per-wiki".into()));
+                // **N-1** — the zero-count branch must retire the legacy
+                // declaration fields exactly as the non-empty branch does;
+                // otherwise the just-stamped format-4 record reads
+                // `layout + declarations` and the post-commit reload (and every
+                // later open) refuses. The fields are present as `'[]'` on the
+                // oldest upgrade path.
+                self.engine.write(
+                    &mut c,
+                    "MATCH (m:Meta {name: $name}) \
+                     SET m.layout = $layout, m.registry_schema_version = $registry_schema_version, \
+                         m.migrations = $migrations \
+                     REMOVE m.version, m.types, m.properties, m.constraints, m.versions",
+                    w,
+                )?;
+                return Ok(true);
+            }
+
+            // (2) copy every declaration to every wiki, with the wiki-bearing
+            // hashes and the provenance flag (a field rewrite, never a
+            // re-declaration: no `add` entry, no version bump, no log growth).
+            let mut per_wiki: Vec<WikiForkCopy> = Vec::new();
+            for wiki in &wikis {
+                let term = seen_terms
+                    .iter()
+                    .find_map(|(term, id)| (id == wiki).then(|| term.clone()))
+                    .expect("a derived term");
+                let mut wiki_types = types.clone();
+                for declaration in &mut wiki_types {
+                    declaration.wiki_id = wiki.clone();
+                    declaration.forked = true;
+                    declaration.forked_at = Some(at.clone());
+                    declaration.content_hash =
+                        wiki_type_content_hash(wiki, declaration.entity, &declaration.name);
+                    rewritten_declarations += 1;
+                }
+                let mut wiki_properties = properties.clone();
+                for declaration in &mut wiki_properties {
+                    declaration.wiki_id = wiki.clone();
+                    declaration.forked = true;
+                    declaration.forked_at = Some(at.clone());
+                    declaration.content_hash = wiki_property_content_hash(
+                        wiki,
+                        declaration.entity,
+                        &declaration.type_name,
+                        &declaration.name,
+                        declaration.value_type,
+                        declaration.required,
+                        declaration.default.as_ref(),
+                    );
+                    rewritten_declarations += 1;
+                }
+                let mut wiki_constraints = constraints.clone();
+                for declaration in &mut wiki_constraints {
+                    declaration.wiki_id = wiki.clone();
+                    declaration.forked = true;
+                    declaration.forked_at = Some(at.clone());
+                    declaration.content_hash = wiki_constraint_content_hash(
+                        wiki,
+                        declaration.entity,
+                        &declaration.type_name,
+                        &declaration.property,
+                        declaration.kind,
+                    );
+                    rewritten_declarations += 1;
+                    let new_name = wiki_constraint_name(
+                        &term,
+                        declaration.entity,
+                        &declaration.type_name,
+                        &declaration.property,
+                        declaration.kind,
+                    );
+                    if declaration.name != new_name {
+                        names_reconciled += 1;
+                        labels.reconciled.push(OntologyConstraintRename {
+                            from: declaration.name.clone(),
+                            to: new_name.clone(),
+                            entity: declaration.entity,
+                            type_name: declaration.type_name.clone(),
+                            property: declaration.property.clone(),
+                            kind: declaration.kind,
+                        });
+                        declaration.name = new_name;
+                    }
+                }
+                let mut wiki_versions = versions.clone();
+                for entry in &mut wiki_versions {
+                    entry.wiki_id = wiki.clone();
+                    let hash = if let (Some(property), Some(kind)) =
+                        (entry.property.as_deref(), entry.kind.as_deref())
+                    {
+                        OntologyConstraintKind::from_wire(kind).map(|kind| {
+                            wiki_constraint_content_hash(
+                                wiki,
+                                entry.entity,
+                                entry.type_name.as_deref().unwrap_or(&entry.name),
+                                property,
+                                kind,
+                            )
+                        })
+                    } else if entry.property.is_none()
+                        && entry
+                            .type_name
+                            .as_deref()
+                            .map(|t| t == entry.name)
+                            .unwrap_or(true)
+                    {
+                        Some(wiki_type_content_hash(wiki, entry.entity, &entry.name))
+                    } else {
+                        wiki_properties
+                            .iter()
+                            .find(|p| {
+                                p.entity == entry.entity
+                                    && p.name == entry.name
+                                    && entry
+                                        .type_name
+                                        .as_deref()
+                                        .map(|t| t == p.type_name)
+                                        .unwrap_or(true)
+                            })
+                            .map(|p| p.content_hash.clone())
+                            .or_else(|| {
+                                Some(wiki_type_content_hash(wiki, entry.entity, &entry.name))
+                            })
+                    };
+                    if let Some(hash) = hash {
+                        if entry.content_hash != hash {
+                            entry.content_hash = hash;
+                            rewritten_log_entries += 1;
+                        }
+                    }
+                }
+                bound_log(&mut wiki_versions);
+                per_wiki.push((
+                    term,
+                    wiki_types,
+                    wiki_properties,
+                    wiki_constraints,
+                    wiki_versions,
+                ));
+            }
+
+            // (3) re-label every annotation row by its document's wiki.
+            let moved_by_wiki = self.fork_relabel_annotations(&mut c, &wikis, &mut labels)?;
+
+            // (4) drop and recreate the compiled constraints under the wiki names.
+            let mut dropped: HashSet<String> = HashSet::new();
+            for (term, _wt, _wp, wiki_constraints, _wv) in &per_wiki {
+                for declaration in wiki_constraints {
+                    let pre_a1 = legacy_constraint_name(
+                        &declaration.type_name,
+                        &declaration.property,
+                        declaration.kind,
+                    );
+                    let b1 = constraint_name(
+                        declaration.entity,
+                        &declaration.type_name,
+                        &declaration.property,
+                        declaration.kind,
+                    );
+                    for legacy in [pre_a1, b1] {
+                        if legacy != declaration.name
+                            && !dropped.contains(&legacy)
+                            && self.native_constraint_present(&mut c, &legacy)?
+                        {
+                            let drop = self.drop_compiled_constraint(&mut c, &legacy)?;
+                            dropped.insert(legacy);
+                            labels.native_constraints.push(drop);
+                        }
+                    }
+                    c.query(&wiki_compile_constraint_cypher(
+                        term,
+                        declaration.entity,
+                        &declaration.type_name,
+                        &declaration.property,
+                        declaration.kind,
+                    ))
+                    .map_err(map_constraint_declaration_error)?;
+                    labels.recreated.push(declaration.name.clone());
                 }
             }
-            bound_log(&mut versions);
 
-            // (3) advance the format once and append the dated record. No
-            // legacy data is still a recorded move: the store's format moved.
-            let schema_to = schema_from.max(REGISTRY_SCHEMA_VERSION_MIGRATED);
+            // (5) write the per-wiki records.
+            for (term, wiki_types, wiki_properties, wiki_constraints, wiki_versions) in &per_wiki {
+                let wiki = terms
+                    .iter()
+                    .find(|t| &t.wiki_term == term)
+                    .map(|t| t.wiki_id.clone())
+                    .expect("a wiki for the term");
+                let version = wiki_versions
+                    .iter()
+                    .map(|v| v.version)
+                    .max()
+                    .unwrap_or(store_version);
+                let types_json = serde_json::to_string(wiki_types).map_err(|e| {
+                    SpikeError::Relate(relate::Error::Semantic(format!(
+                        "the ontology declarations do not serialize: {e}"
+                    )))
+                })?;
+                let properties_json = serde_json::to_string(wiki_properties).map_err(|e| {
+                    SpikeError::Relate(relate::Error::Semantic(format!(
+                        "the ontology property declarations do not serialize: {e}"
+                    )))
+                })?;
+                let constraints_json = serde_json::to_string(wiki_constraints).map_err(|e| {
+                    SpikeError::Relate(relate::Error::Semantic(format!(
+                        "the ontology constraint declarations do not serialize: {e}"
+                    )))
+                })?;
+                let versions_json = serde_json::to_string(wiki_versions).map_err(|e| {
+                    SpikeError::Relate(relate::Error::Semantic(format!(
+                        "the ontology version log does not serialize: {e}"
+                    )))
+                })?;
+                let mut w = BTreeMap::new();
+                w.insert(
+                    "name".to_string(),
+                    Value::String(REGISTRY_WIKI_META_NAME.into()),
+                );
+                w.insert("wiki".to_string(), Value::String(wiki.clone().into()));
+                w.insert("version".to_string(), Value::Int(version as i64));
+                w.insert("types".to_string(), Value::String(types_json.into()));
+                w.insert(
+                    "properties".to_string(),
+                    Value::String(properties_json.into()),
+                );
+                w.insert(
+                    "constraints".to_string(),
+                    Value::String(constraints_json.into()),
+                );
+                w.insert("versions".to_string(), Value::String(versions_json.into()));
+                self.engine.write(
+                    &mut c,
+                    "MERGE (m:Meta {name: $name, wiki_id: $wiki}) \
+                     SET m.version = $version, m.types = $types, \
+                         m.properties = $properties, m.constraints = $constraints, \
+                         m.versions = $versions",
+                    w,
+                )?;
+                forked_records.push(OntologyWikiForkRecord {
+                    wiki_id: wiki.clone(),
+                    types: wiki_types.len() as u64,
+                    properties: wiki_properties.len() as u64,
+                    constraints: wiki_constraints.len() as u64,
+                    instances: moved_by_wiki.get(&wiki).copied().unwrap_or(0),
+                    version,
+                    forked: true,
+                });
+            }
+
+            let took_ms = started.elapsed().as_millis() as u64
+                + FORK_SLOW_FOR_TEST_MS.load(std::sync::atomic::Ordering::Acquire);
+            // **C-1 / §5.2 / §10 C-3** — the ceiling is a bench acceptance, not a
+            // runtime gate. Record the elapsed time, warn above the ceiling, and
+            // never refuse the open: a compile-time constant cannot adapt to a
+            // store, and a runtime refusal would brick the large stores the fork
+            // is riskiest for.
+            if took_ms > crate::ontology::FORK_WALL_CLOCK_CEILING {
+                eprintln!(
+                    "gnosis: warning: the ontology fork took {took_ms} ms, above the {} ms \
+                     FORK_WALL_CLOCK_CEILING; the open continues (a bench overrun is a \
+                     return to the gate, not an unopenable store)",
+                    crate::ontology::FORK_WALL_CLOCK_CEILING
+                );
+            }
+            let scope_version = forked_records
+                .iter()
+                .map(|f| f.version)
+                .max()
+                .unwrap_or(store_version);
             migrations.push(OntologyMigrationRecord {
-                kind: OntologyMigrationKind::LabelScope,
+                kind: OntologyMigrationKind::WikiScope,
                 at,
-                version: next,
+                version: scope_version,
                 schema_version_from: schema_from,
-                schema_version_to: schema_to,
+                schema_version_to: REGISTRY_SCHEMA_VERSION_MIGRATED,
                 removed: None,
                 renamed: None,
-                label_scope: Some(OntologyMigrationLabelScope {
-                    legacy_labels,
-                    moved,
-                    native_constraints,
-                    recreated,
-                    reconciled,
+                label_scope: None,
+                wiki_scope: Some(OntologyMigrationWikiScope {
+                    terms,
+                    forked: forked_records,
+                    hashes: OntologyWikiScopeHashes {
+                        from: "legacy".to_string(),
+                        rewritten_declarations,
+                        rewritten_log_entries,
+                        names_reconciled,
+                    },
+                    labels,
+                    refused_terms: Vec::new(),
+                    took_ms,
                 }),
             });
             bound_log(&mut migrations);
 
-            let types_json = serde_json::to_string(&types).map_err(|e| {
-                SpikeError::Relate(relate::Error::Semantic(format!(
-                    "the ontology declarations do not serialize: {e}"
-                )))
-            })?;
-            let properties_json = serde_json::to_string(&properties).map_err(|e| {
-                SpikeError::Relate(relate::Error::Semantic(format!(
-                    "the ontology property declarations do not serialize: {e}"
-                )))
-            })?;
-            let constraints_json = serde_json::to_string(&constraints).map_err(|e| {
-                SpikeError::Relate(relate::Error::Semantic(format!(
-                    "the ontology constraint declarations do not serialize: {e}"
-                )))
-            })?;
-            let versions_json = serde_json::to_string(&versions).map_err(|e| {
-                SpikeError::Relate(relate::Error::Semantic(format!(
-                    "the ontology version log does not serialize: {e}"
-                )))
-            })?;
+            // (6) amend the store-level record: keep only layout/format/log.
             let migrations_json = serde_json::to_string(&migrations).map_err(|e| {
                 SpikeError::Relate(relate::Error::Semantic(format!(
                     "the ontology migration log does not serialize: {e}"
                 )))
             })?;
             let mut w = BTreeMap::new();
-            w.insert(
-                "name".to_string(),
-                Value::String(crate::ontology::REGISTRY_META_NAME.into()),
-            );
-            w.insert("version".to_string(), Value::Int(next as i64));
-            w.insert(
-                "registry_schema_version".to_string(),
-                Value::Int(i64::from(schema_to)),
-            );
-            w.insert("types".to_string(), Value::String(types_json.into()));
-            w.insert(
-                "properties".to_string(),
-                Value::String(properties_json.into()),
-            );
-            w.insert(
-                "constraints".to_string(),
-                Value::String(constraints_json.into()),
-            );
-            w.insert("versions".to_string(), Value::String(versions_json.into()));
+            w.insert("name".to_string(), Value::String(REGISTRY_META_NAME.into()));
             w.insert(
                 "migrations".to_string(),
                 Value::String(migrations_json.into()),
             );
+            w.insert(
+                "registry_schema_version".to_string(),
+                Value::Int(i64::from(REGISTRY_SCHEMA_VERSION_MIGRATED)),
+            );
+            w.insert("layout".to_string(), Value::String("per-wiki".into()));
             self.engine.write(
                 &mut c,
                 "MATCH (m:Meta {name: $name}) \
-                 SET m.version = $version, m.registry_schema_version = $registry_schema_version, \
-                     m.types = $types, m.properties = $properties, \
-                     m.constraints = $constraints, m.versions = $versions, \
-                     m.migrations = $migrations",
+                 SET m.layout = $layout, m.registry_schema_version = $registry_schema_version, \
+                     m.migrations = $migrations \
+                 REMOVE m.version, m.types, m.properties, m.constraints, m.versions",
                 w,
             )?;
-            Ok(Some(OntologyMigrationPlan {
-                next_version: next,
-                schema_version: schema_to,
-                types,
-                properties,
-                constraints,
-                versions,
-                migrations,
-            }))
+            Ok(true)
         })();
         match outcome {
-            Ok(Some(plan)) => {
+            Ok(true) => {
                 let bookmark = self.commit(&mut c)?;
                 self.engine.record_bookmark(bookmark);
-                self.ontology_version
-                    .store(plan.next_version, std::sync::atomic::Ordering::Release);
-                self.ontology_schema_version
-                    .store(plan.schema_version, std::sync::atomic::Ordering::Release);
-                match self.ontology_migrations.lock() {
-                    Ok(mut slot) => *slot = plan.migrations,
-                    Err(poisoned) => *poisoned.into_inner() = plan.migrations,
-                }
-                replace_ontology_caches(
-                    &self.ontology_types,
-                    &self.ontology_properties,
-                    &self.ontology_constraints,
-                    &self.ontology_versions,
-                    plan.types,
-                    plan.properties,
-                    plan.constraints,
-                    plan.versions,
-                );
+                // Re-read the forked store into the caches.
+                self.ontology_errors
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clear();
+                self.load_ontology_registry()?;
                 Ok(())
             }
-            Ok(None) => {
+            Ok(false) => {
                 let _ = c.rollback();
                 Ok(())
             }
@@ -1400,6 +1981,147 @@ impl RelateStore {
                 Err(e)
             }
         }
+    }
+
+    /// Re-label every legacy annotation row by its document's wiki (fork step 5),
+    /// one `MATCH … SET/REMOVE` per `(label, wiki, entity)` group (M-14, the
+    /// M2/B1 shape). Rows whose document cannot be resolved are counted as
+    /// orphans (M-13) and left in place. Returns the moved-row count per wiki so
+    /// `forked[].instances` is measured, not hardcoded (M-12).
+    fn fork_relabel_annotations(
+        &self,
+        c: &mut relate::Connection,
+        wikis: &[String],
+        labels: &mut OntologyWikiScopeLabels,
+    ) -> SpikeResult<BTreeMap<String, u64>> {
+        let all_labels = self.engine.write(
+            c,
+            "CALL db.labels() YIELD label RETURN label",
+            BTreeMap::new(),
+        )?;
+        let mut legacy: Vec<String> = all_labels
+            .rows
+            .iter()
+            .filter_map(|row| as_str(&row[0]))
+            .filter(|label| {
+                label.starts_with("Ont_")
+                    && parse_scoped_annotation_label(label)
+                        .map(|(_, term, _)| term.is_none())
+                        .unwrap_or(true)
+            })
+            .collect();
+        legacy.sort();
+        legacy.dedup();
+        let mut docs: BTreeMap<String, String> = BTreeMap::new();
+        for wiki in wikis {
+            let mut p = BTreeMap::new();
+            p.insert("wiki".to_string(), Value::String(wiki.clone().into()));
+            let r = self.engine.write(
+                c,
+                "MATCH (d:Doc {wiki_id: $wiki}) RETURN d.doc_id AS doc",
+                p,
+            )?;
+            for row in &r.rows {
+                if let Some(doc) = as_str(&row[0]) {
+                    docs.insert(doc, wiki.clone());
+                }
+            }
+        }
+        let mut moved_by_wiki: BTreeMap<String, u64> = BTreeMap::new();
+        for label in &legacy {
+            labels.legacy_labels.push(label.clone());
+            let parsed = parse_scoped_annotation_label(label);
+            let fixed_entity = parsed.as_ref().map(|(entity, _, _)| *entity);
+            let type_name = match &parsed {
+                Some((_, _, type_name)) => type_name.clone(),
+                None => match label.strip_prefix("Ont_") {
+                    Some(rest) => rest.to_string(),
+                    None => continue,
+                },
+            };
+            if crate::ontology::validate_type_name(&type_name).is_err() {
+                continue;
+            }
+            let rows = self.engine.write(
+                c,
+                &format!(
+                    "MATCH (v:{label}) \
+                     RETURN DISTINCT v.entity AS entity, v.doc_id AS doc_id, \
+                            v.src_doc AS src_doc"
+                ),
+                BTreeMap::new(),
+            )?;
+            // Group the distinct (entity, doc) pairs by (wiki, entity).
+            let mut groups: BTreeMap<(String, OntologyEntity), BTreeSet<String>> = BTreeMap::new();
+            for row in &rows.rows {
+                let entity = match fixed_entity {
+                    Some(entity) => entity,
+                    None => match as_str(&row[0]).and_then(|t| OntologyEntity::from_wire(&t)) {
+                        Some(entity) => entity,
+                        None => continue,
+                    },
+                };
+                let doc = match entity {
+                    OntologyEntity::Node => as_str(&row[1]),
+                    OntologyEntity::Relationship => as_str(&row[2]),
+                };
+                let Some(doc) = doc else { continue };
+                match docs.get(&doc) {
+                    Some(wiki) => {
+                        groups
+                            .entry((wiki.clone(), entity))
+                            .or_default()
+                            .insert(doc);
+                    }
+                    None => labels.orphans += 1,
+                }
+            }
+            for ((wiki, entity), docs_in_group) in groups {
+                let Some(term) = wiki_term(&wiki) else {
+                    continue;
+                };
+                let target = wiki_annotation_label(&term, entity, &type_name);
+                let field = match entity {
+                    OntologyEntity::Node => "v.doc_id",
+                    OntologyEntity::Relationship => "v.src_doc",
+                };
+                let mut p = BTreeMap::new();
+                p.insert("entity".to_string(), Value::String(entity.as_str().into()));
+                p.insert(
+                    "docs".to_string(),
+                    Value::List(
+                        docs_in_group
+                            .iter()
+                            .map(|doc| Value::String(doc.as_str().into()))
+                            .collect::<Vec<_>>()
+                            .into(),
+                    ),
+                );
+                p.insert("wiki".to_string(), Value::String(wiki.clone().into()));
+                // One statement per label per wiki term (M-14).
+                let moved = self
+                    .engine
+                    .write(
+                        c,
+                        &format!(
+                            "MATCH (v:{label}) WHERE v.entity = $entity AND {field} IN $docs \
+                             SET v:{target}, v.wiki_id = $wiki REMOVE v:{label} \
+                             RETURN count(v) AS moved"
+                        ),
+                        p,
+                    )
+                    .map_err(map_constraint_write_error)?;
+                let moved = moved
+                    .rows
+                    .first()
+                    .and_then(|row| as_i64(&row[0]))
+                    .unwrap_or(0)
+                    .max(0) as u64;
+                labels.moved += moved;
+                *moved_by_wiki.entry(wiki).or_default() += moved;
+            }
+        }
+        Ok(moved_by_wiki)
     }
 
     /// O1/O2 — the ontology read surface (`GET /ontology`, spec §3.1): the
@@ -1412,6 +2134,78 @@ impl RelateStore {
         // `errors` can never lag the store (no reopen needed).
         self.revalidate_ontology_if_dirty();
         let errors = self.ontology_error_messages();
+        let (types, properties, constraints, versions) = self.ontology_cache_snapshot();
+        let distinct = distinct_ontology_counts(&types, &properties, &constraints);
+        let wikis = self.wiki_summaries(&types, &properties, &constraints);
+        let version = self
+            .ontology_version
+            .load(std::sync::atomic::Ordering::Acquire);
+        crate::ontology::OntologyBody::from_parts(
+            version,
+            self.ontology_schema_version
+                .load(std::sync::atomic::Ordering::Acquire),
+            errors.is_empty(),
+            errors,
+            &types,
+            &properties,
+            &constraints,
+            &versions,
+        )
+        .with_store_summary(distinct, wikis)
+    }
+
+    /// **`ONTOLOGY-WIKI-SCOPED` OW-7** — one wiki's registry body
+    /// (`GET /wikis/:id/ontology`). An unknown wiki is the landed
+    /// `wiki_not_found`; a wiki with no record reads an empty registry at the
+    /// store's format (absence is not an error).
+    pub fn wiki_ontology(&self, wiki: &str) -> SpikeResult<crate::ontology::OntologyBody> {
+        self.require_wiki(&WikiId(wiki.to_string()))?;
+        self.revalidate_ontology_if_dirty();
+        let errors = self.ontology_error_messages_for(wiki);
+        let (types, properties, constraints, versions) = self.ontology_cache_snapshot();
+        let types: Vec<_> = types.into_iter().filter(|d| d.wiki_id == wiki).collect();
+        let properties: Vec<_> = properties
+            .into_iter()
+            .filter(|d| d.wiki_id == wiki)
+            .collect();
+        let constraints: Vec<_> = constraints
+            .into_iter()
+            .filter(|d| d.wiki_id == wiki)
+            .collect();
+        let versions: Vec<_> = versions.into_iter().filter(|v| v.wiki_id == wiki).collect();
+        let term = wiki_term(wiki).ok_or_else(|| {
+            SpikeError::Store(StoreError::ValidationError(format!(
+                "wiki {wiki:?} normalises to an empty ontology term"
+            )))
+        })?;
+        let version = self
+            .ontology_wiki_versions
+            .lock()
+            .map(|guard| guard.get(wiki).copied().unwrap_or(0))
+            .unwrap_or(0);
+        Ok(crate::ontology::OntologyBody::from_parts(
+            version,
+            self.ontology_schema_version
+                .load(std::sync::atomic::Ordering::Acquire),
+            errors.is_empty(),
+            errors,
+            &types,
+            &properties,
+            &constraints,
+            &versions,
+        )
+        .with_wiki(wiki, &term))
+    }
+
+    /// The four registry caches, cloned under their locks.
+    fn ontology_cache_snapshot(
+        &self,
+    ) -> (
+        Vec<OntologyTypeDeclaration>,
+        Vec<OntologyPropertyDeclaration>,
+        Vec<OntologyConstraintDeclaration>,
+        Vec<OntologyVersionEntry>,
+    ) {
         let types = match self.ontology_types.lock() {
             Ok(guard) => guard.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
@@ -1428,18 +2222,54 @@ impl RelateStore {
             Ok(guard) => guard.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
         };
-        crate::ontology::OntologyBody::from_parts(
-            self.ontology_version
-                .load(std::sync::atomic::Ordering::Acquire),
-            self.ontology_schema_version
-                .load(std::sync::atomic::Ordering::Acquire),
-            errors.is_empty(),
-            errors,
-            &types,
-            &properties,
-            &constraints,
-            &versions,
-        )
+        (types, properties, constraints, versions)
+    }
+
+    /// The derived `wikis[]` array (OW-7/OW-13): one entry per real (non-empty)
+    /// wiki scope, ordered `wikiId` ascending.
+    fn wiki_summaries(
+        &self,
+        types: &[OntologyTypeDeclaration],
+        properties: &[OntologyPropertyDeclaration],
+        constraints: &[OntologyConstraintDeclaration],
+    ) -> Vec<OntologyWikiSummary> {
+        let versions = match self.ontology_wiki_versions.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        versions
+            .into_iter()
+            .filter(|(wiki, _)| !wiki.is_empty())
+            .map(|(wiki, version)| {
+                let wiki_types: Vec<_> = types
+                    .iter()
+                    .filter(|d| d.wiki_id == wiki)
+                    .cloned()
+                    .collect();
+                let wiki_properties: Vec<_> = properties
+                    .iter()
+                    .filter(|d| d.wiki_id == wiki)
+                    .cloned()
+                    .collect();
+                let wiki_constraints: Vec<_> = constraints
+                    .iter()
+                    .filter(|d| d.wiki_id == wiki)
+                    .cloned()
+                    .collect();
+                let valid = self.ontology_error_messages_for(&wiki).is_empty();
+                OntologyWikiSummary {
+                    term: wiki_term(&wiki).unwrap_or_default(),
+                    wiki_id: wiki,
+                    version,
+                    valid,
+                    counts: crate::ontology::OntologyCounts::custom(
+                        &wiki_types,
+                        &wiki_properties,
+                        &wiki_constraints,
+                    ),
+                }
+            })
+            .collect()
     }
 
     /// M1 §6.3 — the store's **migration log**: every breaking migration this
@@ -1475,6 +2305,7 @@ impl RelateStore {
             version: body.version,
             valid: body.valid,
             counts: body.counts,
+            wikis: body.wikis.unwrap_or_default(),
         }
     }
 
@@ -1531,7 +2362,33 @@ impl RelateStore {
             Ok(guard) => guard.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
         };
-        errors.extend(validation);
+        for (_, messages) in validation {
+            errors.extend(messages);
+        }
+        errors
+    }
+
+    /// **OW-6 / INV-OW-7 (H-1)** — one wiki's findings: the store-level
+    /// record errors (format, duplicates) plus that wiki's own §6.4 findings.
+    fn ontology_error_messages_for(&self, wiki: &str) -> Vec<String> {
+        let mut errors = match self.ontology_errors.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        let verification = match self.ontology_validation_errors.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        errors.extend(verification.get(wiki).cloned().unwrap_or_default());
+        let duplicate = match self.ontology_duplicate_wikis.lock() {
+            Ok(guard) => guard.contains(wiki),
+            Err(poisoned) => poisoned.into_inner().contains(wiki),
+        };
+        if duplicate {
+            errors.push(format!(
+                "the ontology registry holds more than one record for wiki {wiki:?}"
+            ));
+        }
         errors
     }
 
@@ -1543,21 +2400,35 @@ impl RelateStore {
     /// identity branch is content-addressed: same `(entity, name)` + same content
     /// hash is a no-op (no write, no version bump, no token), while a different
     /// hash is the `409`.
+    #[doc(hidden)]
     pub fn declare_ontology_type(
         &self,
         entity: OntologyEntity,
         name: &str,
     ) -> SpikeResult<OntologyDeclareOutcome> {
-        let content_hash = crate::ontology::type_content_hash(entity, name);
-        self.declare_ontology_type_hashed(entity, name, &content_hash)
+        let wiki = self.single_wiki_for_test()?;
+        let content_hash = wiki_type_content_hash(&wiki, entity, name);
+        self.declare_ontology_type_wiki(&wiki, entity, name, &content_hash)
     }
 
-    /// The transaction half of [`Self::declare_ontology_type`], lifted so the
-    /// conflict branch is reachable in tests without inventing a wire
-    /// definition term (the content hash is an input here; the wire computes it
-    /// from the natural key).
-    fn declare_ontology_type_hashed(
+    /// **OW-8** — declare a custom type into one wiki. `wikiId` is required on
+    /// the wire; an unknown wiki is `wiki_not_found`, and the content hash
+    /// carries the wiki term (OW-3).
+    pub fn declare_ontology_type_in(
         &self,
+        wiki: &str,
+        entity: OntologyEntity,
+        name: &str,
+    ) -> SpikeResult<OntologyDeclareOutcome> {
+        self.ensure_declaration_scope(wiki)?;
+        let content_hash = wiki_type_content_hash(wiki, entity, name);
+        self.declare_ontology_type_wiki(wiki, entity, name, &content_hash)
+    }
+
+    /// The transaction half: one per-wiki record, always (C-2).
+    fn declare_ontology_type_wiki(
+        &self,
+        wiki: &str,
         entity: OntologyEntity,
         name: &str,
         content_hash: &str,
@@ -1578,49 +2449,52 @@ impl RelateStore {
                     "ontology type name {name:?} is reserved"
                 ))));
             }
-            let mut p = BTreeMap::new();
-            p.insert(
-                "name".to_string(),
-                Value::String(crate::ontology::REGISTRY_META_NAME.into()),
-            );
-            let r = self.engine.write(
-                &mut c,
-                "MATCH (m:Meta {name: $name}) \
-                 RETURN m.version AS version, m.types AS types, m.versions AS versions",
-                p,
-            )?;
-            let row = r.rows.first().ok_or_else(|| {
-                SpikeError::Relate(relate::Error::Semantic(
-                    "the ontology registry metadata node is missing".into(),
-                ))
-            })?;
-            let current_version = as_i64(&row[0])
-                .filter(|v| *v >= 0)
-                .map(|v| v as u64)
-                .ok_or_else(|| {
-                    SpikeError::Relate(relate::Error::Semantic(
-                        "the ontology registry version is unreadable".into(),
-                    ))
-                })?;
+            let record = self.read_wiki_record_on(&mut c, wiki)?;
             let mut types: Vec<OntologyTypeDeclaration> =
-                parse_registry_json_array(as_str(&row[1]).as_deref(), REGISTRY_TYPES_FIELD)?;
+                parse_registry_json_array(record.types.as_deref(), REGISTRY_TYPES_FIELD)?;
             let mut versions: Vec<OntologyVersionEntry> =
-                parse_registry_json_array(as_str(&row[2]).as_deref(), REGISTRY_VERSIONS_FIELD)?;
+                parse_registry_json_array(record.versions.as_deref(), REGISTRY_VERSIONS_FIELD)?;
             if let Some(existing) = types
                 .iter()
                 .find(|d| d.entity == entity && d.name == name)
                 .cloned()
             {
-                return if existing.content_hash == content_hash {
-                    Ok(DeclarePlan::Unchanged {
-                        declaration: existing,
-                    })
-                } else {
-                    Err(SpikeError::Store(StoreError::ConflictError))
-                };
+                if existing.content_hash != content_hash {
+                    return Err(SpikeError::Store(StoreError::ConflictError));
+                }
+                // **OW-16/N-1** — a declare that is otherwise the pure no-op but
+                // finds a copied declaration's provenance flag is a write: clear
+                // the flag, commit, and leave version/hash/log untouched.
+                if existing.forked {
+                    if let Some(slot) = types
+                        .iter_mut()
+                        .find(|d| d.entity == entity && d.name == name)
+                    {
+                        slot.forked = false;
+                        slot.forked_at = None;
+                    }
+                    let types_json = serde_json::to_string(&types).map_err(|e| {
+                        SpikeError::Relate(relate::Error::Semantic(format!(
+                            "the ontology declarations do not serialize: {e}"
+                        )))
+                    })?;
+                    let mut w = BTreeMap::new();
+                    w.insert("types".to_string(), Value::String(types_json.into()));
+                    self.write_wiki_fields(&mut c, wiki, w)?;
+                    let declaration = types
+                        .iter()
+                        .find(|d| d.entity == entity && d.name == name)
+                        .cloned()
+                        .expect("the cleared declaration");
+                    return Ok(DeclarePlan::Provenance { declaration });
+                }
+                return Ok(DeclarePlan::Unchanged {
+                    declaration: existing,
+                });
             }
-            let next = current_version.saturating_add(1);
+            let next = record.version.saturating_add(1);
             let at = now();
+            let wiki_id = wiki.to_string();
             let declaration = OntologyTypeDeclaration {
                 entity,
                 name: name.to_string(),
@@ -1628,6 +2502,9 @@ impl RelateStore {
                 version: next,
                 at: at.clone(),
                 deprecated: false,
+                wiki_id: wiki_id.clone(),
+                forked: false,
+                forked_at: None,
             };
             types.push(declaration.clone());
             versions.push(OntologyVersionEntry {
@@ -1640,6 +2517,7 @@ impl RelateStore {
                 kind: None,
                 at,
                 content_hash: content_hash.to_string(),
+                wiki_id,
             });
             bound_log(&mut versions);
             let types_json = serde_json::to_string(&types).map_err(|e| {
@@ -1653,19 +2531,10 @@ impl RelateStore {
                 )))
             })?;
             let mut w = BTreeMap::new();
-            w.insert(
-                "name".to_string(),
-                Value::String(crate::ontology::REGISTRY_META_NAME.into()),
-            );
             w.insert("version".to_string(), Value::Int(next as i64));
             w.insert("types".to_string(), Value::String(types_json.into()));
             w.insert("versions".to_string(), Value::String(versions_json.into()));
-            self.engine.write(
-                &mut c,
-                "MATCH (m:Meta {name: $name}) \
-                 SET m.version = $version, m.types = $types, m.versions = $versions",
-                w,
-            )?;
+            self.write_wiki_fields(&mut c, wiki, w)?;
             Ok(DeclarePlan::Applied {
                 declaration,
                 next_version: next,
@@ -1680,11 +2549,22 @@ impl RelateStore {
                 let _ = c.rollback();
                 Ok(OntologyDeclareOutcome::Unchanged { declaration })
             }
+            Ok(DeclarePlan::Provenance { declaration }) => {
+                let bookmark = self.commit(&mut c)?;
+                self.engine.record_bookmark(bookmark.clone());
+                let token = bookmark
+                    .as_deref()
+                    .and_then(RelateEngine::commit_seq_of)
+                    .unwrap_or(declaration.version);
+                self.load_ontology_registry()?;
+                self.mark_ontology_dirty();
+                Ok(OntologyDeclareOutcome::Provenance { declaration, token })
+            }
             Ok(DeclarePlan::Applied {
                 declaration,
                 next_version,
-                types,
-                versions,
+                types: _,
+                versions: _,
             }) => {
                 let bookmark = self.commit(&mut c)?;
                 self.engine.record_bookmark(bookmark.clone());
@@ -1695,26 +2575,7 @@ impl RelateStore {
                     // the version is a decimal, monotone fallback (never a feed
                     // cursor — spec §3.4).
                     .unwrap_or(next_version);
-                self.ontology_version
-                    .store(next_version, std::sync::atomic::Ordering::Release);
-                let properties = match self.ontology_properties.lock() {
-                    Ok(guard) => guard.clone(),
-                    Err(poisoned) => poisoned.into_inner().clone(),
-                };
-                let constraints = match self.ontology_constraints.lock() {
-                    Ok(guard) => guard.clone(),
-                    Err(poisoned) => poisoned.into_inner().clone(),
-                };
-                replace_ontology_caches(
-                    &self.ontology_types,
-                    &self.ontology_properties,
-                    &self.ontology_constraints,
-                    &self.ontology_versions,
-                    types,
-                    properties,
-                    constraints,
-                    versions,
-                );
+                self.load_ontology_registry()?;
                 // **A2-R1b (H1b)** — a declaration may clear a missing-type
                 // finding (the repair step), so a pending revalidation is flagged
                 // before the read can serve the old state.
@@ -1739,8 +2600,11 @@ impl RelateStore {
         name: &str,
         content_hash: &str,
     ) -> SpikeResult<()> {
-        match self.declare_ontology_type_hashed(entity, name, content_hash)? {
-            OntologyDeclareOutcome::Applied { .. } => Ok(()),
+        let wiki = self.single_wiki_for_test()?;
+        match self.declare_ontology_type_wiki(&wiki, entity, name, content_hash)? {
+            OntologyDeclareOutcome::Applied { .. } | OntologyDeclareOutcome::Provenance { .. } => {
+                Ok(())
+            }
             OntologyDeclareOutcome::Unchanged { .. } => Err(SpikeError::Store(
                 StoreError::ValidationError("the seeded declaration already exists".into()),
             )),
@@ -1756,6 +2620,7 @@ impl RelateStore {
     /// same definition is a no-op, a changed definition is `409 conflict`, and
     /// only an accepted new declaration commits (and bumps the version).
     #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
     pub fn declare_ontology_property(
         &self,
         entity: OntologyEntity,
@@ -1765,14 +2630,10 @@ impl RelateStore {
         required: bool,
         default: Option<serde_json::Value>,
     ) -> SpikeResult<OntologyPropertyDeclareOutcome> {
-        let default = match default {
-            Some(serde_json::Value::Null) | None => None,
-            Some(value) => Some(
-                normalize_property_value(value_type, &value)
-                    .map_err(|message| SpikeError::Store(StoreError::ValidationError(message)))?,
-            ),
-        };
-        let content_hash = property_content_hash(
+        let wiki = self.single_wiki_for_test()?;
+        let default = normalize_declared_default(value_type, default)?;
+        let content_hash = wiki_property_content_hash(
+            &wiki,
             entity,
             type_name,
             name,
@@ -1780,7 +2641,8 @@ impl RelateStore {
             required,
             default.as_ref(),
         );
-        self.declare_ontology_property_hashed(
+        self.declare_ontology_property_wiki(
+            &wiki,
             entity,
             type_name,
             name,
@@ -1791,12 +2653,47 @@ impl RelateStore {
         )
     }
 
-    /// The transaction half of [`Self::declare_ontology_property`], lifted so a
-    /// stored-but-different definition (the `409`) is reachable through a test
-    /// seed without adding a definition term to the wire (§3.4).
+    /// **OW-8** — declare a property into one wiki (the wiki-bearing hash and
+    /// the wiki-scoped label).
     #[allow(clippy::too_many_arguments)]
-    fn declare_ontology_property_hashed(
+    pub fn declare_ontology_property_in(
         &self,
+        wiki: &str,
+        entity: OntologyEntity,
+        type_name: &str,
+        name: &str,
+        value_type: OntologyValueType,
+        required: bool,
+        default: Option<serde_json::Value>,
+    ) -> SpikeResult<OntologyPropertyDeclareOutcome> {
+        self.ensure_declaration_scope(wiki)?;
+        let default = normalize_declared_default(value_type, default)?;
+        let content_hash = wiki_property_content_hash(
+            wiki,
+            entity,
+            type_name,
+            name,
+            value_type,
+            required,
+            default.as_ref(),
+        );
+        self.declare_ontology_property_wiki(
+            wiki,
+            entity,
+            type_name,
+            name,
+            value_type,
+            required,
+            default,
+            &content_hash,
+        )
+    }
+
+    /// The transaction half of the two property entry points.
+    #[allow(clippy::too_many_arguments)]
+    fn declare_ontology_property_wiki(
+        &self,
+        wiki: &str,
         entity: OntologyEntity,
         type_name: &str,
         name: &str,
@@ -1821,33 +2718,9 @@ impl RelateStore {
                     "ontology property name {name:?} is reserved"
                 ))));
             }
-            let mut p = BTreeMap::new();
-            p.insert(
-                "name".to_string(),
-                Value::String(crate::ontology::REGISTRY_META_NAME.into()),
-            );
-            let r = self.engine.write(
-                &mut c,
-                "MATCH (m:Meta {name: $name}) \
-                 RETURN m.version AS version, m.types AS types, m.properties AS properties, \
-                        m.versions AS versions",
-                p,
-            )?;
-            let row = r.rows.first().ok_or_else(|| {
-                SpikeError::Relate(relate::Error::Semantic(
-                    "the ontology registry metadata node is missing".into(),
-                ))
-            })?;
-            let current_version = as_i64(&row[0])
-                .filter(|v| *v >= 0)
-                .map(|v| v as u64)
-                .ok_or_else(|| {
-                    SpikeError::Relate(relate::Error::Semantic(
-                        "the ontology registry version is unreadable".into(),
-                    ))
-                })?;
+            let record = self.read_wiki_record_on(&mut c, wiki)?;
             let types: Vec<OntologyTypeDeclaration> =
-                parse_registry_json_array(as_str(&row[1]).as_deref(), REGISTRY_TYPES_FIELD)?;
+                parse_registry_json_array(record.types.as_deref(), REGISTRY_TYPES_FIELD)?;
             if !types
                 .iter()
                 .any(|t| t.entity == entity && t.name == type_name)
@@ -1858,32 +2731,57 @@ impl RelateStore {
                 ))));
             }
             let mut properties: Vec<OntologyPropertyDeclaration> =
-                parse_registry_json_array(as_str(&row[2]).as_deref(), REGISTRY_PROPERTIES_FIELD)?;
+                parse_registry_json_array(record.properties.as_deref(), REGISTRY_PROPERTIES_FIELD)?;
             let mut versions: Vec<OntologyVersionEntry> =
-                parse_registry_json_array(as_str(&row[3]).as_deref(), REGISTRY_VERSIONS_FIELD)?;
+                parse_registry_json_array(record.versions.as_deref(), REGISTRY_VERSIONS_FIELD)?;
             if let Some(existing) = properties
                 .iter()
                 .find(|d| d.entity == entity && d.type_name == type_name && d.name == name)
                 .cloned()
             {
-                return if existing.content_hash == content_hash {
-                    Ok(PropertyPlan::Unchanged {
-                        declaration: existing,
-                    })
-                } else {
-                    Err(SpikeError::Store(StoreError::ConflictError))
-                };
+                if existing.content_hash != content_hash {
+                    return Err(SpikeError::Store(StoreError::ConflictError));
+                }
+                if existing.forked {
+                    if let Some(slot) = properties
+                        .iter_mut()
+                        .find(|d| d.entity == entity && d.type_name == type_name && d.name == name)
+                    {
+                        slot.forked = false;
+                        slot.forked_at = None;
+                    }
+                    let properties_json = serde_json::to_string(&properties).map_err(|e| {
+                        SpikeError::Relate(relate::Error::Semantic(format!(
+                            "the ontology property declarations do not serialize: {e}"
+                        )))
+                    })?;
+                    let mut w = BTreeMap::new();
+                    w.insert(
+                        "properties".to_string(),
+                        Value::String(properties_json.into()),
+                    );
+                    self.write_wiki_fields(&mut c, wiki, w)?;
+                    let declaration = properties
+                        .iter()
+                        .find(|d| d.entity == entity && d.type_name == type_name && d.name == name)
+                        .cloned()
+                        .expect("the cleared declaration");
+                    return Ok(PropertyPlan::Provenance { declaration });
+                }
+                return Ok(PropertyPlan::Unchanged {
+                    declaration: existing,
+                });
             }
+            let label = {
+                let term = wiki_term(wiki).unwrap_or_default();
+                wiki_annotation_label(&term, entity, type_name)
+            };
             // **A2-R1a (H1) — validate-first for a required property.** A
             // `required:true` (and default-less) declaration is an implicit
             // `exists`: if an existing instance of the type lacks it, refuse 400
-            // (the §5.6 precedent) and write nothing — otherwise the registry
-            // would commit `valid:false` and the instance-write guard would lock
-            // the only repair path. With a default, the declaration proceeds and
-            // materializes the default on those same rows **inside this
-            // transaction**, so "required means present" stays true.
+            // (the §5.6 precedent) and write nothing. The label is the wiki's
+            // label, so a sibling wiki's rows are never candidates (OW-4).
             if required {
-                let label = annotation_label(entity, type_name);
                 match default.as_ref() {
                     None => {
                         let offenders = self
@@ -1916,8 +2814,9 @@ impl RelateStore {
                     }
                 }
             }
-            let next = current_version.saturating_add(1);
+            let next = record.version.saturating_add(1);
             let at = now();
+            let wiki_id = wiki.to_string();
             let declaration = OntologyPropertyDeclaration {
                 entity,
                 type_name: type_name.to_string(),
@@ -1928,6 +2827,9 @@ impl RelateStore {
                 content_hash: content_hash.to_string(),
                 version: next,
                 at: at.clone(),
+                wiki_id: wiki_id.clone(),
+                forked: false,
+                forked_at: None,
             };
             properties.push(declaration.clone());
             versions.push(OntologyVersionEntry {
@@ -1940,6 +2842,7 @@ impl RelateStore {
                 kind: None,
                 at,
                 content_hash: content_hash.to_string(),
+                wiki_id,
             });
             bound_log(&mut versions);
             let properties_json = serde_json::to_string(&properties).map_err(|e| {
@@ -1953,22 +2856,13 @@ impl RelateStore {
                 )))
             })?;
             let mut w = BTreeMap::new();
-            w.insert(
-                "name".to_string(),
-                Value::String(crate::ontology::REGISTRY_META_NAME.into()),
-            );
             w.insert("version".to_string(), Value::Int(next as i64));
             w.insert(
                 "properties".to_string(),
                 Value::String(properties_json.into()),
             );
             w.insert("versions".to_string(), Value::String(versions_json.into()));
-            self.engine.write(
-                &mut c,
-                "MATCH (m:Meta {name: $name}) \
-                 SET m.version = $version, m.properties = $properties, m.versions = $versions",
-                w,
-            )?;
+            self.write_wiki_fields(&mut c, wiki, w)?;
             Ok(PropertyPlan::Applied {
                 declaration,
                 next_version: next,
@@ -1983,11 +2877,22 @@ impl RelateStore {
                 let _ = c.rollback();
                 Ok(OntologyPropertyDeclareOutcome::Unchanged { declaration })
             }
+            Ok(PropertyPlan::Provenance { declaration }) => {
+                let bookmark = self.commit(&mut c)?;
+                self.engine.record_bookmark(bookmark.clone());
+                let token = bookmark
+                    .as_deref()
+                    .and_then(RelateEngine::commit_seq_of)
+                    .unwrap_or(declaration.version);
+                self.load_ontology_registry()?;
+                self.refresh_ontology_validation();
+                Ok(OntologyPropertyDeclareOutcome::Provenance { declaration, token })
+            }
             Ok(PropertyPlan::Applied {
                 declaration,
                 next_version,
-                properties,
-                versions,
+                properties: _,
+                versions: _,
             }) => {
                 let bookmark = self.commit(&mut c)?;
                 self.engine.record_bookmark(bookmark.clone());
@@ -1995,26 +2900,7 @@ impl RelateStore {
                     .as_deref()
                     .and_then(RelateEngine::commit_seq_of)
                     .unwrap_or(next_version);
-                self.ontology_version
-                    .store(next_version, std::sync::atomic::Ordering::Release);
-                let types = match self.ontology_types.lock() {
-                    Ok(guard) => guard.clone(),
-                    Err(poisoned) => poisoned.into_inner().clone(),
-                };
-                let constraints = match self.ontology_constraints.lock() {
-                    Ok(guard) => guard.clone(),
-                    Err(poisoned) => poisoned.into_inner().clone(),
-                };
-                replace_ontology_caches(
-                    &self.ontology_types,
-                    &self.ontology_properties,
-                    &self.ontology_constraints,
-                    &self.ontology_versions,
-                    types,
-                    properties,
-                    constraints,
-                    versions,
-                );
+                self.load_ontology_registry()?;
                 // O5 §6.4 item 3: a newly-required property can invalidate
                 // existing annotations (and re-declaring can repair), so the
                 // property path re-runs validation.
@@ -2045,6 +2931,7 @@ impl RelateStore {
     /// declaration is `409 conflict`; relate's `ConstraintAlreadyExists`/
     /// `ConstraintConflict` map to `409`; `IncompatibleGraphTypeDependence`
     /// and every syntax/shape refusal map to `400 validation_error`.
+    #[doc(hidden)]
     pub fn declare_ontology_constraint(
         &self,
         entity: OntologyEntity,
@@ -2052,7 +2939,50 @@ impl RelateStore {
         property: &str,
         kind: OntologyConstraintKind,
     ) -> SpikeResult<OntologyConstraintDeclareOutcome> {
-        let content_hash = constraint_content_hash(entity, type_name, property, kind);
+        let wiki = self.single_wiki_for_test()?;
+        let content_hash = wiki_constraint_content_hash(&wiki, entity, type_name, property, kind);
+        self.declare_ontology_constraint_wiki(
+            &wiki,
+            entity,
+            type_name,
+            property,
+            kind,
+            &content_hash,
+        )
+    }
+
+    /// **OW-8** — declare a constraint into one wiki (the wiki-bearing hash and
+    /// the wiki-scoped compiled name/label).
+    pub fn declare_ontology_constraint_in(
+        &self,
+        wiki: &str,
+        entity: OntologyEntity,
+        type_name: &str,
+        property: &str,
+        kind: OntologyConstraintKind,
+    ) -> SpikeResult<OntologyConstraintDeclareOutcome> {
+        self.ensure_declaration_scope(wiki)?;
+        let content_hash = wiki_constraint_content_hash(wiki, entity, type_name, property, kind);
+        self.declare_ontology_constraint_wiki(
+            wiki,
+            entity,
+            type_name,
+            property,
+            kind,
+            &content_hash,
+        )
+    }
+
+    fn declare_ontology_constraint_wiki(
+        &self,
+        wiki: &str,
+        entity: OntologyEntity,
+        type_name: &str,
+        property: &str,
+        kind: OntologyConstraintKind,
+        content_hash: &str,
+    ) -> SpikeResult<OntologyConstraintDeclareOutcome> {
+        let term = wiki_term(wiki).unwrap_or_default();
         let _guard = match self.ontology_lock.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
@@ -2074,33 +3004,10 @@ impl RelateStore {
                     "ontology constraint property {property:?} is reserved"
                 ))));
             }
-            let mut p = BTreeMap::new();
-            p.insert(
-                "name".to_string(),
-                Value::String(crate::ontology::REGISTRY_META_NAME.into()),
-            );
-            let r = self.engine.write(
-                &mut c,
-                "MATCH (m:Meta {name: $name}) \
-                 RETURN m.version AS version, m.types AS types, m.properties AS properties, \
-                        m.constraints AS constraints, m.versions AS versions",
-                p,
-            )?;
-            let row = r.rows.first().ok_or_else(|| {
-                SpikeError::Relate(relate::Error::Semantic(
-                    "the ontology registry metadata node is missing".into(),
-                ))
-            })?;
-            let current_version = as_i64(&row[0])
-                .filter(|v| *v >= 0)
-                .map(|v| v as u64)
-                .ok_or_else(|| {
-                    SpikeError::Relate(relate::Error::Semantic(
-                        "the ontology registry version is unreadable".into(),
-                    ))
-                })?;
+            let record = self.read_wiki_record_on(&mut c, wiki)?;
+            let current_version = record.version;
             let types: Vec<OntologyTypeDeclaration> =
-                parse_registry_json_array(as_str(&row[1]).as_deref(), REGISTRY_TYPES_FIELD)?;
+                parse_registry_json_array(record.types.as_deref(), REGISTRY_TYPES_FIELD)?;
             if !types
                 .iter()
                 .any(|t| t.entity == entity && t.name == type_name)
@@ -2111,7 +3018,7 @@ impl RelateStore {
                 ))));
             }
             let properties: Vec<OntologyPropertyDeclaration> =
-                parse_registry_json_array(as_str(&row[2]).as_deref(), REGISTRY_PROPERTIES_FIELD)?;
+                parse_registry_json_array(record.properties.as_deref(), REGISTRY_PROPERTIES_FIELD)?;
             let declared_property = properties
                 .iter()
                 .find(|d| d.entity == entity && d.type_name == type_name && d.name == property)
@@ -2125,13 +3032,30 @@ impl RelateStore {
                     "ontology list property {property:?} may not carry a {kind:?} constraint"
                 ))));
             }
-            let mut constraints: Vec<OntologyConstraintDeclaration> =
-                parse_registry_json_array(as_str(&row[3]).as_deref(), REGISTRY_CONSTRAINTS_FIELD)?;
+            let mut constraints: Vec<OntologyConstraintDeclaration> = parse_registry_json_array(
+                record.constraints.as_deref(),
+                REGISTRY_CONSTRAINTS_FIELD,
+            )?;
             let mut versions: Vec<OntologyVersionEntry> =
-                parse_registry_json_array(as_str(&row[4]).as_deref(), REGISTRY_VERSIONS_FIELD)?;
-            // A1: the compiled name carries the entity, so a node type and a
-            // relationship type of the same name occupy two distinct names.
-            let compiled_name = constraint_name(entity, type_name, property, kind);
+                parse_registry_json_array(record.versions.as_deref(), REGISTRY_VERSIONS_FIELD)?;
+            // A1: the compiled name carries the entity (and, per wiki, the term),
+            // so a node type and a relationship type of the same name occupy two
+            // distinct names.
+            let compiled_name_for =
+                |entity: OntologyEntity,
+                 type_name: &str,
+                 property: &str,
+                 kind: OntologyConstraintKind| {
+                    wiki_constraint_name(&term, entity, type_name, property, kind)
+                };
+            let compiled_cypher_for =
+                |entity: OntologyEntity,
+                 type_name: &str,
+                 property: &str,
+                 kind: OntologyConstraintKind| {
+                    wiki_compile_constraint_cypher(&term, entity, type_name, property, kind)
+                };
+            let compiled_name = compiled_name_for(entity, type_name, property, kind);
             let legacy_name = legacy_constraint_name(type_name, property, kind);
             // L5 — a content-identical redeclaration is normally the read-only
             // no-op, but a pre-A1 store's served name may still be the
@@ -2151,6 +3075,20 @@ impl RelateStore {
                     return Err(SpikeError::Store(StoreError::ConflictError));
                 }
                 if existing.name == compiled_name {
+                    if existing.forked {
+                        constraints[index].forked = false;
+                        constraints[index].forked_at = None;
+                        self.write_wiki_constraints(
+                            &mut c,
+                            wiki,
+                            current_version,
+                            &constraints,
+                            &versions,
+                        )?;
+                        return Ok(ConstraintPlan::Provenance {
+                            declaration: constraints[index].clone(),
+                        });
+                    }
                     return Ok(ConstraintPlan::Unchanged {
                         declaration: existing,
                     });
@@ -2166,10 +3104,8 @@ impl RelateStore {
                         }
                     }
                 }
-                c.query(&compile_constraint_cypher(
-                    entity, type_name, property, kind,
-                ))
-                .map_err(map_constraint_declaration_error)?;
+                c.query(&compiled_cypher_for(entity, type_name, property, kind))
+                    .map_err(map_constraint_declaration_error)?;
                 let next = current_version.saturating_add(1);
                 let at = now();
                 constraints[index].name = compiled_name.clone();
@@ -2182,10 +3118,11 @@ impl RelateStore {
                     property: Some(property.to_string()),
                     kind: Some(kind.as_str().to_string()),
                     at,
-                    content_hash: content_hash.clone(),
+                    content_hash: content_hash.to_string(),
+                    wiki_id: wiki.to_string(),
                 });
                 bound_log(&mut versions);
-                write_constraint_registry(&self.engine, &mut c, next, &constraints, &versions)?;
+                self.write_wiki_constraints(&mut c, wiki, next, &constraints, &versions)?;
                 return Ok(ConstraintPlan::Applied {
                     declaration: constraints[index].clone(),
                     next_version: next,
@@ -2197,7 +3134,13 @@ impl RelateStore {
             // owns the same name with a different natural key is a conflict
             // (§5.4). With the entity in the name this is now only the
             // same-entity lower-case collision (e.g. `Person` vs `PERSON`).
-            if constraints.iter().any(|d| d.name == compiled_name) {
+            // A same-wiki declaration whose compiled name differs only by the
+            // type's letter case is the landed 409 (the served name preserves the
+            // declaration's case, so the comparison is case-insensitive).
+            if constraints
+                .iter()
+                .any(|d| d.name.eq_ignore_ascii_case(&compiled_name))
+            {
                 return Err(SpikeError::Store(StoreError::ConflictError));
             }
             // A1 legacy reconciliation (spec §5.3's A1 amendment). A store
@@ -2229,13 +3172,13 @@ impl RelateStore {
                     }
                 }
                 if let Some(index) = owner {
-                    let reconciled_name = constraint_name(
+                    let reconciled_name = compiled_name_for(
                         constraints[index].entity,
                         constraints[index].type_name.as_str(),
                         constraints[index].property.as_str(),
                         constraints[index].kind,
                     );
-                    let reconciled_cypher = compile_constraint_cypher(
+                    let reconciled_cypher = compiled_cypher_for(
                         constraints[index].entity,
                         constraints[index].type_name.as_str(),
                         constraints[index].property.as_str(),
@@ -2247,8 +3190,16 @@ impl RelateStore {
                     owner_reconciled = Some(index);
                 }
             }
-            self.validate_constraint_against_existing(&mut c, entity, type_name, property, kind)?;
-            let cypher = compile_constraint_cypher(entity, type_name, property, kind);
+            let validation_label = wiki_annotation_label(&term, entity, type_name);
+            self.validate_constraint_against_existing(
+                &mut c,
+                entity,
+                type_name,
+                property,
+                kind,
+                &validation_label,
+            )?;
+            let cypher = compiled_cypher_for(entity, type_name, property, kind);
             c.query(&cypher).map_err(map_constraint_declaration_error)?;
             let mut next = current_version.saturating_add(1);
             let at = now();
@@ -2267,6 +3218,7 @@ impl RelateStore {
                     kind: Some(owner.kind.as_str().to_string()),
                     at: at.clone(),
                     content_hash: owner.content_hash.clone(),
+                    wiki_id: wiki.to_string(),
                 });
                 next = next.saturating_add(1);
             }
@@ -2276,9 +3228,12 @@ impl RelateStore {
                 property: property.to_string(),
                 kind,
                 name: compiled_name.clone(),
-                content_hash: content_hash.clone(),
+                content_hash: content_hash.to_string(),
                 version: next,
                 at: at.clone(),
+                wiki_id: wiki.to_string(),
+                forked: false,
+                forked_at: None,
             };
             constraints.push(declaration.clone());
             versions.push(OntologyVersionEntry {
@@ -2290,10 +3245,11 @@ impl RelateStore {
                 property: Some(property.to_string()),
                 kind: Some(kind.as_str().to_string()),
                 at,
-                content_hash,
+                content_hash: content_hash.to_string(),
+                wiki_id: wiki.to_string(),
             });
             bound_log(&mut versions);
-            write_constraint_registry(&self.engine, &mut c, next, &constraints, &versions)?;
+            self.write_wiki_constraints(&mut c, wiki, next, &constraints, &versions)?;
             Ok(ConstraintPlan::Applied {
                 declaration,
                 next_version: next,
@@ -2308,11 +3264,22 @@ impl RelateStore {
                 let _ = c.rollback();
                 Ok(OntologyConstraintDeclareOutcome::Unchanged { declaration })
             }
+            Ok(ConstraintPlan::Provenance { declaration }) => {
+                let bookmark = self.commit(&mut c)?;
+                self.engine.record_bookmark(bookmark.clone());
+                let token = bookmark
+                    .as_deref()
+                    .and_then(RelateEngine::commit_seq_of)
+                    .unwrap_or(declaration.version);
+                self.load_ontology_registry()?;
+                self.mark_ontology_dirty();
+                Ok(OntologyConstraintDeclareOutcome::Provenance { declaration, token })
+            }
             Ok(ConstraintPlan::Applied {
                 declaration,
                 next_version,
-                constraints,
-                versions,
+                constraints: _,
+                versions: _,
             }) => {
                 let bookmark = self.commit(&mut c)?;
                 self.engine.record_bookmark(bookmark.clone());
@@ -2320,26 +3287,7 @@ impl RelateStore {
                     .as_deref()
                     .and_then(RelateEngine::commit_seq_of)
                     .unwrap_or(next_version);
-                self.ontology_version
-                    .store(next_version, std::sync::atomic::Ordering::Release);
-                let types = match self.ontology_types.lock() {
-                    Ok(guard) => guard.clone(),
-                    Err(poisoned) => poisoned.into_inner().clone(),
-                };
-                let properties = match self.ontology_properties.lock() {
-                    Ok(guard) => guard.clone(),
-                    Err(poisoned) => poisoned.into_inner().clone(),
-                };
-                replace_ontology_caches(
-                    &self.ontology_types,
-                    &self.ontology_properties,
-                    &self.ontology_constraints,
-                    &self.ontology_versions,
-                    types,
-                    properties,
-                    constraints,
-                    versions,
-                );
+                self.load_ontology_registry()?;
                 // **A2-R1b (H1b)** — revalidate on the next validity read.
                 self.mark_ontology_dirty();
                 Ok(OntologyConstraintDeclareOutcome::Applied { declaration, token })
@@ -2364,7 +3312,19 @@ impl RelateStore {
     /// of the type are refused; existing instances remain readable and the
     /// registry stays `valid:true`. A second tombstone is a no-op (no commit,
     /// no bump). An unknown `(entity, name)` is `400 validation_error`.
+    #[doc(hidden)]
     pub fn tombstone_ontology_type(&self, entity: OntologyEntity, name: &str) -> SpikeResult<()> {
+        let wiki = self.single_wiki_for_test()?;
+        self.tombstone_ontology_type_in(&wiki, entity, name)
+    }
+
+    /// **OW-11** — the per-wiki tombstone: only that wiki's declaration and log.
+    pub fn tombstone_ontology_type_in(
+        &self,
+        wiki: &str,
+        entity: OntologyEntity,
+        name: &str,
+    ) -> SpikeResult<()> {
         let _guard = match self.ontology_lock.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
@@ -2375,34 +3335,12 @@ impl RelateStore {
         let outcome = (|| -> SpikeResult<
             Option<(u64, Vec<OntologyTypeDeclaration>, Vec<OntologyVersionEntry>)>,
         > {
-            let mut p = BTreeMap::new();
-            p.insert(
-                "name".to_string(),
-                Value::String(crate::ontology::REGISTRY_META_NAME.into()),
-            );
-            let r = self.engine.write(
-                &mut c,
-                "MATCH (m:Meta {name: $name}) \
-                 RETURN m.version AS version, m.types AS types, m.versions AS versions",
-                p,
-            )?;
-            let row = r.rows.first().ok_or_else(|| {
-                SpikeError::Relate(relate::Error::Semantic(
-                    "the ontology registry metadata node is missing".into(),
-                ))
-            })?;
-            let current_version = as_i64(&row[0])
-                .filter(|v| *v >= 0)
-                .map(|v| v as u64)
-                .ok_or_else(|| {
-                    SpikeError::Relate(relate::Error::Semantic(
-                        "the ontology registry version is unreadable".into(),
-                    ))
-                })?;
+            let record = self.read_wiki_record_on(&mut c, wiki)?;
+            let current_version = record.version;
             let mut types: Vec<OntologyTypeDeclaration> =
-                parse_registry_json_array(as_str(&row[1]).as_deref(), REGISTRY_TYPES_FIELD)?;
+                parse_registry_json_array(record.types.as_deref(), REGISTRY_TYPES_FIELD)?;
             let mut versions: Vec<OntologyVersionEntry> =
-                parse_registry_json_array(as_str(&row[2]).as_deref(), REGISTRY_VERSIONS_FIELD)?;
+                parse_registry_json_array(record.versions.as_deref(), REGISTRY_VERSIONS_FIELD)?;
             let index = types
                 .iter()
                 .position(|d| d.entity == entity && d.name == name)
@@ -2427,6 +3365,7 @@ impl RelateStore {
                 kind: None,
                 at: now(),
                 content_hash: types[index].content_hash.clone(),
+                wiki_id: wiki.to_string(),
             });
             bound_log(&mut versions);
             let types_json = serde_json::to_string(&types).map_err(|e| {
@@ -2440,19 +3379,10 @@ impl RelateStore {
                 )))
             })?;
             let mut w = BTreeMap::new();
-            w.insert(
-                "name".to_string(),
-                Value::String(crate::ontology::REGISTRY_META_NAME.into()),
-            );
             w.insert("version".to_string(), Value::Int(next as i64));
             w.insert("types".to_string(), Value::String(types_json.into()));
             w.insert("versions".to_string(), Value::String(versions_json.into()));
-            self.engine.write(
-                &mut c,
-                "MATCH (m:Meta {name: $name}) \
-                 SET m.version = $version, m.types = $types, m.versions = $versions",
-                w,
-            )?;
+            self.write_wiki_fields(&mut c, wiki, w)?;
             Ok(Some((next, types, versions)))
         })();
         match outcome {
@@ -2473,16 +3403,8 @@ impl RelateStore {
                     Ok(guard) => guard.clone(),
                     Err(poisoned) => poisoned.into_inner().clone(),
                 };
-                replace_ontology_caches(
-                    &self.ontology_types,
-                    &self.ontology_properties,
-                    &self.ontology_constraints,
-                    &self.ontology_versions,
-                    types,
-                    properties,
-                    constraints,
-                    versions,
-                );
+                let _ = (types, properties, constraints, versions);
+                self.load_ontology_registry()?;
                 // **A2-R1b (H1b)** — revalidate on the next validity read.
                 self.mark_ontology_dirty();
                 Ok(())
@@ -2525,7 +3447,21 @@ impl RelateStore {
     /// store-level method is the documented operator path. The schema DDL and
     /// the registry write share the transaction, so a rollback restores the
     /// dropped constraint (measured).
+    #[doc(hidden)]
     pub fn hard_remove_ontology_type(&self, entity: OntologyEntity, name: &str) -> SpikeResult<()> {
+        let wiki = self.single_wiki_for_test()?;
+        self.hard_remove_ontology_type_in(&wiki, entity, name)
+    }
+
+    /// **OW-11/H-2** — the per-wiki hard remove: it reads and writes only that
+    /// wiki's record, counts only that wiki's instances, drops only that wiki's
+    /// compiled constraints, and records the wiki in the payload.
+    pub fn hard_remove_ontology_type_in(
+        &self,
+        wiki: &str,
+        entity: OntologyEntity,
+        name: &str,
+    ) -> SpikeResult<()> {
         let _guard = match self.ontology_lock.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
@@ -2533,50 +3469,24 @@ impl RelateStore {
         let mut c = self.engine.connection()?;
         c.begin()?;
         let outcome = (|| -> SpikeResult<Option<OntologyMigrationPlan>> {
-            let mut p = BTreeMap::new();
-            p.insert(
-                "name".to_string(),
-                Value::String(crate::ontology::REGISTRY_META_NAME.into()),
-            );
-            let r = self.engine.write(
-                &mut c,
-                "MATCH (m:Meta {name: $name}) \
-                 RETURN m.version AS version, m.registry_schema_version AS rsv, \
-                        m.types AS types, m.properties AS properties, \
-                        m.constraints AS constraints, m.versions AS versions, \
-                        m.migrations AS migrations",
-                p,
-            )?;
-            let row = r.rows.first().ok_or_else(|| {
-                SpikeError::Relate(relate::Error::Semantic(
-                    "the ontology registry metadata node is missing".into(),
-                ))
-            })?;
-            let current_version = as_i64(&row[0])
-                .filter(|v| *v >= 0)
-                .map(|v| v as u64)
-                .ok_or_else(|| {
-                    SpikeError::Relate(relate::Error::Semantic(
-                        "the ontology registry version is unreadable".into(),
-                    ))
-                })?;
-            let schema_from = as_i64(&row[1])
-                .and_then(|v| u32::try_from(v).ok())
-                .ok_or_else(|| {
-                    SpikeError::Relate(relate::Error::Semantic(
-                        "the ontology registry schema version is unreadable".into(),
-                    ))
-                })?;
+            let record = self.read_wiki_record_on(&mut c, wiki)?;
+            let store_record = self.read_registry_record_on(&mut c)?;
+            let current_version = record.version;
+            let schema_from = store_record.rsv.unwrap_or(REGISTRY_SCHEMA_VERSION_CURRENT);
             let mut types: Vec<OntologyTypeDeclaration> =
-                parse_registry_json_array(as_str(&row[2]).as_deref(), REGISTRY_TYPES_FIELD)?;
+                parse_registry_json_array(record.types.as_deref(), REGISTRY_TYPES_FIELD)?;
             let mut properties: Vec<OntologyPropertyDeclaration> =
-                parse_registry_json_array(as_str(&row[3]).as_deref(), REGISTRY_PROPERTIES_FIELD)?;
-            let mut constraints: Vec<OntologyConstraintDeclaration> =
-                parse_registry_json_array(as_str(&row[4]).as_deref(), REGISTRY_CONSTRAINTS_FIELD)?;
+                parse_registry_json_array(record.properties.as_deref(), REGISTRY_PROPERTIES_FIELD)?;
+            let mut constraints: Vec<OntologyConstraintDeclaration> = parse_registry_json_array(
+                record.constraints.as_deref(),
+                REGISTRY_CONSTRAINTS_FIELD,
+            )?;
             let mut versions: Vec<OntologyVersionEntry> =
-                parse_registry_json_array(as_str(&row[5]).as_deref(), REGISTRY_VERSIONS_FIELD)?;
-            let mut migrations: Vec<OntologyMigrationRecord> =
-                parse_registry_json_array(as_str(&row[6]).as_deref(), REGISTRY_MIGRATIONS_FIELD)?;
+                parse_registry_json_array(record.versions.as_deref(), REGISTRY_VERSIONS_FIELD)?;
+            let mut migrations: Vec<OntologyMigrationRecord> = parse_registry_json_array(
+                store_record.migrations.as_deref(),
+                REGISTRY_MIGRATIONS_FIELD,
+            )?;
             let index = types
                 .iter()
                 .position(|d| d.entity == entity && d.name == name)
@@ -2588,7 +3498,8 @@ impl RelateStore {
                 })?;
             // Refuse while any instance of THIS entity exists: the shared
             // annotation label may also carry the other entity's instances.
-            let label = annotation_label(entity, name);
+            let term = wiki_term(wiki).unwrap_or_default();
+            let label = wiki_annotation_label(&term, entity, name);
             let mut count_params = BTreeMap::new();
             count_params.insert("entity".to_string(), Value::String(entity.as_str().into()));
             let counts = self.engine.write(
@@ -2643,6 +3554,7 @@ impl RelateStore {
                 kind: None,
                 at: at.clone(),
                 content_hash: removed_type.content_hash.clone(),
+                wiki_id: wiki.to_string(),
             });
             bound_log(&mut versions);
             // (c) the format moves to this build's migration generation (§6.1,
@@ -2658,6 +3570,7 @@ impl RelateStore {
                 schema_version_from: schema_from,
                 schema_version_to: schema_to,
                 removed: Some(OntologyMigrationRemovals {
+                    wiki_id: wiki.to_string(),
                     removed_type,
                     properties: removed_properties,
                     constraints: removed_constraints,
@@ -2665,6 +3578,7 @@ impl RelateStore {
                 }),
                 renamed: None,
                 label_scope: None,
+                wiki_scope: None,
             });
             bound_log(&mut migrations);
             let types_json = serde_json::to_string(&types).map_err(|e| {
@@ -2693,15 +3607,7 @@ impl RelateStore {
                 )))
             })?;
             let mut w = BTreeMap::new();
-            w.insert(
-                "name".to_string(),
-                Value::String(crate::ontology::REGISTRY_META_NAME.into()),
-            );
             w.insert("version".to_string(), Value::Int(next as i64));
-            w.insert(
-                "registry_schema_version".to_string(),
-                Value::Int(i64::from(schema_to)),
-            );
             w.insert("types".to_string(), Value::String(types_json.into()));
             w.insert(
                 "properties".to_string(),
@@ -2712,18 +3618,26 @@ impl RelateStore {
                 Value::String(constraints_json.into()),
             );
             w.insert("versions".to_string(), Value::String(versions_json.into()));
-            w.insert(
+            self.write_wiki_fields(&mut c, wiki, w)?;
+            let mut sw = BTreeMap::new();
+            sw.insert(
+                "name".to_string(),
+                Value::String(crate::ontology::REGISTRY_META_NAME.into()),
+            );
+            sw.insert(
+                "registry_schema_version".to_string(),
+                Value::Int(i64::from(schema_to)),
+            );
+            sw.insert(
                 "migrations".to_string(),
                 Value::String(migrations_json.into()),
             );
             self.engine.write(
                 &mut c,
                 "MATCH (m:Meta {name: $name}) \
-                 SET m.version = $version, m.registry_schema_version = $registry_schema_version, \
-                     m.types = $types, m.properties = $properties, \
-                     m.constraints = $constraints, m.versions = $versions, \
+                 SET m.registry_schema_version = $registry_schema_version, \
                      m.migrations = $migrations",
-                w,
+                sw,
             )?;
             Ok(Some(OntologyMigrationPlan {
                 next_version: next,
@@ -2747,16 +3661,8 @@ impl RelateStore {
                     Ok(mut slot) => *slot = plan.migrations,
                     Err(poisoned) => *poisoned.into_inner() = plan.migrations,
                 }
-                replace_ontology_caches(
-                    &self.ontology_types,
-                    &self.ontology_properties,
-                    &self.ontology_constraints,
-                    &self.ontology_versions,
-                    plan.types,
-                    plan.properties,
-                    plan.constraints,
-                    plan.versions,
-                );
+                let _ = plan;
+                self.load_ontology_registry()?;
                 // A removal can expose an annotation label as undeclared.
                 self.refresh_ontology_validation();
                 Ok(())
@@ -2819,8 +3725,23 @@ impl RelateStore {
     /// tombstoned by anything else, is `400 validation_error`; the reserved seven
     /// are never targets. There is **no wire route** for this (§5.4): it is the
     /// documented store-level operator path.
+    #[doc(hidden)]
     pub fn migrate_rename_ontology_type(
         &self,
+        entity: OntologyEntity,
+        from: &str,
+        to: &str,
+    ) -> SpikeResult<()> {
+        let wiki = self.single_wiki_for_test()?;
+        self.migrate_rename_ontology_type_in(&wiki, entity, from, to)
+    }
+
+    /// **OW-11/H-2** — the per-wiki rename: both declarations, the rows and the
+    /// compiled constraints are read/moved inside that wiki's record and labels;
+    /// the record carries the wiki.
+    pub fn migrate_rename_ontology_type_in(
+        &self,
+        wiki: &str,
         entity: OntologyEntity,
         from: &str,
         to: &str,
@@ -2832,50 +3753,24 @@ impl RelateStore {
         let mut c = self.engine.connection()?;
         c.begin()?;
         let outcome = (|| -> SpikeResult<Option<OntologyMigrationPlan>> {
-            let mut p = BTreeMap::new();
-            p.insert(
-                "name".to_string(),
-                Value::String(crate::ontology::REGISTRY_META_NAME.into()),
-            );
-            let r = self.engine.write(
-                &mut c,
-                "MATCH (m:Meta {name: $name}) \
-                 RETURN m.version AS version, m.registry_schema_version AS rsv, \
-                        m.types AS types, m.properties AS properties, \
-                        m.constraints AS constraints, m.versions AS versions, \
-                        m.migrations AS migrations",
-                p,
-            )?;
-            let row = r.rows.first().ok_or_else(|| {
-                SpikeError::Relate(relate::Error::Semantic(
-                    "the ontology registry metadata node is missing".into(),
-                ))
-            })?;
-            let current_version = as_i64(&row[0])
-                .filter(|v| *v >= 0)
-                .map(|v| v as u64)
-                .ok_or_else(|| {
-                    SpikeError::Relate(relate::Error::Semantic(
-                        "the ontology registry version is unreadable".into(),
-                    ))
-                })?;
-            let schema_from = as_i64(&row[1])
-                .and_then(|v| u32::try_from(v).ok())
-                .ok_or_else(|| {
-                    SpikeError::Relate(relate::Error::Semantic(
-                        "the ontology registry schema version is unreadable".into(),
-                    ))
-                })?;
+            let record = self.read_wiki_record_on(&mut c, wiki)?;
+            let store_record = self.read_registry_record_on(&mut c)?;
+            let current_version = record.version;
+            let schema_from = store_record.rsv.unwrap_or(REGISTRY_SCHEMA_VERSION_CURRENT);
             let mut types: Vec<OntologyTypeDeclaration> =
-                parse_registry_json_array(as_str(&row[2]).as_deref(), REGISTRY_TYPES_FIELD)?;
+                parse_registry_json_array(record.types.as_deref(), REGISTRY_TYPES_FIELD)?;
             let properties: Vec<OntologyPropertyDeclaration> =
-                parse_registry_json_array(as_str(&row[3]).as_deref(), REGISTRY_PROPERTIES_FIELD)?;
-            let mut constraints: Vec<OntologyConstraintDeclaration> =
-                parse_registry_json_array(as_str(&row[4]).as_deref(), REGISTRY_CONSTRAINTS_FIELD)?;
+                parse_registry_json_array(record.properties.as_deref(), REGISTRY_PROPERTIES_FIELD)?;
+            let mut constraints: Vec<OntologyConstraintDeclaration> = parse_registry_json_array(
+                record.constraints.as_deref(),
+                REGISTRY_CONSTRAINTS_FIELD,
+            )?;
             let mut versions: Vec<OntologyVersionEntry> =
-                parse_registry_json_array(as_str(&row[5]).as_deref(), REGISTRY_VERSIONS_FIELD)?;
-            let mut migrations: Vec<OntologyMigrationRecord> =
-                parse_registry_json_array(as_str(&row[6]).as_deref(), REGISTRY_MIGRATIONS_FIELD)?;
+                parse_registry_json_array(record.versions.as_deref(), REGISTRY_VERSIONS_FIELD)?;
+            let mut migrations: Vec<OntologyMigrationRecord> = parse_registry_json_array(
+                store_record.migrations.as_deref(),
+                REGISTRY_MIGRATIONS_FIELD,
+            )?;
             let declaration_error =
                 |message: String| SpikeError::Store(StoreError::ValidationError(message));
             // (1) the self/target rules first, so a reserved target is named as
@@ -2954,8 +3849,9 @@ impl RelateStore {
                 .filter(|d| d.entity == entity && d.type_name == to)
                 .cloned()
                 .collect();
-            let label_from = annotation_label(entity, from);
-            let label_to = annotation_label(entity, to);
+            let term = wiki_term(wiki).unwrap_or_default();
+            let label_from = wiki_annotation_label(&term, entity, from);
+            let label_to = wiki_annotation_label(&term, entity, to);
 
             // (1a) every stored column of `:Ont_<from>` must be declared on `to`
             // with the same value type — measured from the rows themselves, not
@@ -3223,6 +4119,7 @@ impl RelateStore {
                 kind: None,
                 at: at.clone(),
                 content_hash: removed_type.content_hash.clone(),
+                wiki_id: wiki.to_string(),
             });
             bound_log(&mut versions);
 
@@ -3238,12 +4135,14 @@ impl RelateStore {
                 schema_version_to: schema_to,
                 removed: None,
                 renamed: Some(OntologyMigrationRename {
+                    wiki_id: wiki.to_string(),
                     from: from.to_string(),
                     to: to.to_string(),
                     moved,
                     native_constraints,
                 }),
                 label_scope: None,
+                wiki_scope: None,
             });
             bound_log(&mut migrations);
             let types_json = serde_json::to_string(&types).map_err(|e| {
@@ -3272,15 +4171,7 @@ impl RelateStore {
                 )))
             })?;
             let mut w = BTreeMap::new();
-            w.insert(
-                "name".to_string(),
-                Value::String(crate::ontology::REGISTRY_META_NAME.into()),
-            );
             w.insert("version".to_string(), Value::Int(next as i64));
-            w.insert(
-                "registry_schema_version".to_string(),
-                Value::Int(i64::from(schema_to)),
-            );
             w.insert("types".to_string(), Value::String(types_json.into()));
             w.insert(
                 "properties".to_string(),
@@ -3291,18 +4182,26 @@ impl RelateStore {
                 Value::String(constraints_json.into()),
             );
             w.insert("versions".to_string(), Value::String(versions_json.into()));
-            w.insert(
+            self.write_wiki_fields(&mut c, wiki, w)?;
+            let mut sw = BTreeMap::new();
+            sw.insert(
+                "name".to_string(),
+                Value::String(crate::ontology::REGISTRY_META_NAME.into()),
+            );
+            sw.insert(
+                "registry_schema_version".to_string(),
+                Value::Int(i64::from(schema_to)),
+            );
+            sw.insert(
                 "migrations".to_string(),
                 Value::String(migrations_json.into()),
             );
             self.engine.write(
                 &mut c,
                 "MATCH (m:Meta {name: $name}) \
-                 SET m.version = $version, m.registry_schema_version = $registry_schema_version, \
-                     m.types = $types, m.properties = $properties, \
-                     m.constraints = $constraints, m.versions = $versions, \
+                 SET m.registry_schema_version = $registry_schema_version, \
                      m.migrations = $migrations",
-                w,
+                sw,
             )?;
             Ok(Some(OntologyMigrationPlan {
                 next_version: next,
@@ -3326,16 +4225,8 @@ impl RelateStore {
                     Ok(mut slot) => *slot = plan.migrations,
                     Err(poisoned) => *poisoned.into_inner() = plan.migrations,
                 }
-                replace_ontology_caches(
-                    &self.ontology_types,
-                    &self.ontology_properties,
-                    &self.ontology_constraints,
-                    &self.ontology_versions,
-                    plan.types,
-                    plan.properties,
-                    plan.constraints,
-                    plan.versions,
-                );
+                let _ = plan;
+                self.load_ontology_registry()?;
                 // The moved rows now sit under `to`'s declarations; re-run the
                 // §6.4 check so a rename can never leave a silent `valid:true`.
                 self.refresh_ontology_validation();
@@ -3476,15 +4367,16 @@ impl RelateStore {
     /// label-scoped because the compiled constraint is, and the label is
     /// entity-scoped (B1), so a node declaration never validates against the
     /// relationship type's rows.
+    #[allow(clippy::too_many_arguments)]
     fn validate_constraint_against_existing(
         &self,
         c: &mut relate::Connection,
-        entity: OntologyEntity,
+        _entity: OntologyEntity,
         type_name: &str,
         property: &str,
         kind: OntologyConstraintKind,
+        label: &str,
     ) -> SpikeResult<()> {
-        let label = annotation_label(entity, type_name);
         if kind.requires_presence() {
             let query = format!(
                 "MATCH (v:{label}) WHERE v.{property} IS NULL \
@@ -3541,7 +4433,9 @@ impl RelateStore {
         // the unknown-type refusal.
         let _ = self.declare_ontology_type(entity, type_name)?;
         let value_type = OntologyValueType::String;
-        match self.declare_ontology_property_hashed(
+        let wiki = self.single_wiki_for_test()?;
+        match self.declare_ontology_property_wiki(
+            &wiki,
             entity,
             type_name,
             name,
@@ -3550,7 +4444,8 @@ impl RelateStore {
             None,
             content_hash,
         )? {
-            OntologyPropertyDeclareOutcome::Applied { .. } => Ok(()),
+            OntologyPropertyDeclareOutcome::Applied { .. }
+            | OntologyPropertyDeclareOutcome::Provenance { .. } => Ok(()),
             OntologyPropertyDeclareOutcome::Unchanged { .. } => Err(SpikeError::Store(
                 StoreError::ValidationError("the seeded property already exists".into()),
             )),
@@ -3567,6 +4462,7 @@ impl RelateStore {
     /// graph identity. It is never a `Node`/`Edge` field and never writes
     /// `n.kind`/`e.kind`; the validated §9 Q1 grammar makes interpolating the
     /// label and property names into Cypher safe (values stay parameters).
+    #[doc(hidden)]
     pub fn assign_ontology_instance(
         &self,
         entity: OntologyEntity,
@@ -3574,51 +4470,63 @@ impl RelateStore {
         identity: &OntologyIdentity,
         supplied: &BTreeMap<String, serde_json::Value>,
     ) -> SpikeResult<OntologyInstanceWriteOutcome> {
-        // **L7 (B3, 2026-12-18)** — the instance write is serialized with the
-        // declaration/migration writers. Without the lock the type/property
-        // snapshot and the existence pre-check run outside the MERGE's
-        // transaction, so a concurrent declaration or a duplicate concurrent
-        // write could race the commit (the report's L7). The lock changes no
-        // single-writer behaviour: the same pre-check, the same MERGE, the same
-        // token.
+        self.assign_ontology_instance_scoped(entity, type_name, identity, supplied)
+    }
+
+    /// **`ONTOLOGY-WIKI-SCOPED` OW-6/OW-9** — the wire's instance write: the
+    /// wiki is **derived from the document**, never an argument (a node from its
+    /// document, an edge from its source document), and the type is looked up in
+    /// *that* wiki's registry.
+    pub fn assign_ontology_instance_scoped(
+        &self,
+        entity: OntologyEntity,
+        type_name: &str,
+        identity: &OntologyIdentity,
+        supplied: &BTreeMap<String, serde_json::Value>,
+    ) -> SpikeResult<OntologyInstanceWriteOutcome> {
         let _guard = match self.ontology_lock.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        if self.ontology_invalid() {
+        let mut c = self.engine.connection()?;
+        let document_id = match identity {
+            OntologyIdentity::Node { document_id, .. } => DocumentId(document_id.clone()),
+            OntologyIdentity::Relationship(edge) => DocumentId(edge.source_document_id.0.clone()),
+        };
+        let wiki = self.doc_wiki_on(&mut c, &document_id)?.ok_or_else(|| {
+            SpikeError::Store(StoreError::ValidationError(format!(
+                "ontology instance document {} does not exist or carries no wiki",
+                document_id.0
+            )))
+        })?;
+        if self.ontology_invalid_for(&wiki) {
             return Err(SpikeError::Store(StoreError::EngineUnavailable));
         }
-        let mut c = self.engine.connection()?;
         c.begin()?;
-        let instance =
-            match self.assign_ontology_instance_tx(&mut c, entity, type_name, identity, supplied) {
-                Ok(instance) => instance,
-                Err(e) => {
-                    let _ = c.rollback();
-                    return Err(e);
-                }
-            };
+        let instance = match self
+            .assign_ontology_instance_tx(&mut c, &wiki, entity, type_name, identity, supplied)
+        {
+            Ok(instance) => instance,
+            Err(e) => {
+                let _ = c.rollback();
+                return Err(e);
+            }
+        };
         let bookmark = self.commit(&mut c)?;
         self.engine.record_bookmark(bookmark.clone());
-        // **A2-R1b (H1b)** — the instance set changed; revalidate on the
-        // next validity read (one scan per burst of writes, never on the
-        // write itself).
         self.mark_ontology_dirty();
         let token = bookmark
             .as_deref()
             .and_then(RelateEngine::commit_seq_of)
-            // Defensive: a committed write should publish a bookmark;
-            // never a feed cursor (§3.4).
             .unwrap_or(0);
         Ok(OntologyInstanceWriteOutcome { instance, token })
     }
-
-    /// C1 — the transaction-aware instance write (the validation + MERGE body
     /// without the lock/commit/dirty mark). Every existence/constraint read runs
     /// on `c`, so a batch can annotate a node or edge an earlier op created.
     fn assign_ontology_instance_tx(
         &self,
         c: &mut relate::Connection,
+        wiki: &str,
         entity: OntologyEntity,
         type_name: &str,
         identity: &OntologyIdentity,
@@ -3629,15 +4537,22 @@ impl RelateStore {
                 "the ontology instance identity does not match the request entity".into(),
             )));
         }
+        // **INV-OW-7 (H-1)** — only the offending wiki's writes refuse.
+        if self.ontology_invalid_for(wiki) {
+            return Err(SpikeError::Store(StoreError::EngineUnavailable));
+        }
         // O5 §6.3: a tombstoned type refuses NEW instances; existing annotations
         // remain readable through `list_ontology_instances`.
+        // **C-4** — the type must be declared in the wiki derived from the
+        // document; there is no fallback to another scope. A type absent there is
+        // the landed 400 "not declared".
         let type_declaration = self
             .ontology_types()
             .into_iter()
-            .find(|d| d.entity == entity && d.name == type_name)
+            .find(|d| d.wiki_id == wiki && d.entity == entity && d.name == type_name)
             .ok_or_else(|| {
                 SpikeError::Store(StoreError::ValidationError(format!(
-                    "ontology type {type_name:?} is not declared for {} entities",
+                    "ontology type {type_name:?} is not declared for {} entities in wiki {wiki:?}",
                     entity.as_str()
                 )))
             })?;
@@ -3646,7 +4561,7 @@ impl RelateStore {
                 "ontology type {type_name:?} is deprecated and refuses new instances"
             ))));
         }
-        let declarations = self.ontology_property_declarations(entity, type_name);
+        let declarations = self.ontology_property_declarations_scoped(wiki, entity, type_name);
         // 2. identity exists in the graph.
         match identity {
             OntologyIdentity::Node {
@@ -3721,9 +4636,12 @@ impl RelateStore {
         // 6. O4's constraint hook. O4 compiles `unique`/`exists`/`key` into
         // label-scoped relate constraints; O3 keeps the boundary here so the
         // write path does not move when that unit lands.
-        self.check_ontology_constraints_on(c, entity, type_name, identity, &materialized)?;
+        self.check_ontology_constraints_on(c, wiki, entity, type_name, identity, &materialized)?;
 
-        let label = annotation_label(entity, type_name);
+        let label = {
+            let term = wiki_term(wiki).unwrap_or_default();
+            wiki_annotation_label(&term, entity, type_name)
+        };
         let mut params = BTreeMap::new();
         let mut sets: Vec<String> = Vec::new();
         let mut removes: Vec<String> = Vec::new();
@@ -3738,7 +4656,9 @@ impl RelateStore {
                 );
                 params.insert("node".to_string(), Value::String(node_id.as_str().into()));
                 sets.push("v.entity = $entity".to_string());
+                sets.push("v.wiki_id = $wiki".to_string());
                 params.insert("entity".to_string(), Value::String("node".into()));
+                params.insert("wiki".to_string(), Value::String(wiki.into()));
             }
             OntologyIdentity::Relationship(edge) => {
                 params.insert(
@@ -3754,7 +4674,9 @@ impl RelateStore {
                     "v.kind = $kind".to_string(),
                     "v.relation_type = $rt".to_string(),
                 ]);
+                sets.push("v.wiki_id = $wiki".to_string());
                 params.insert("entity".to_string(), Value::String("relationship".into()));
+                params.insert("wiki".to_string(), Value::String(wiki.into()));
                 params.insert(
                     "sd".to_string(),
                     Value::String(edge.source_document_id.0.as_str().into()),
@@ -3836,6 +4758,36 @@ impl RelateStore {
         document_id: Option<&str>,
         node_id: Option<&str>,
     ) -> SpikeResult<(Vec<OntologyInstance>, u64)> {
+        let wiki = self.single_wiki_for_test()?;
+        self.list_ontology_instances_scoped(&wiki, type_name, page, page_size, document_id, node_id)
+    }
+
+    /// **`ONTOLOGY-WIKI-SCOPED` OW-9/C-2** — the per-wiki instance read: only the
+    /// named wiki's rows for a type declared there (the H-4 fix).
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_ontology_instances_scoped(
+        &self,
+        wiki: &str,
+        type_name: &str,
+        page: u64,
+        page_size: u64,
+        document_id: Option<&str>,
+        node_id: Option<&str>,
+    ) -> SpikeResult<(Vec<OntologyInstance>, u64)> {
+        self.require_wiki(&WikiId(wiki.to_string()))?;
+        self.list_ontology_instances_impl(wiki, type_name, page, page_size, document_id, node_id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn list_ontology_instances_impl(
+        &self,
+        wiki: &str,
+        type_name: &str,
+        page: u64,
+        page_size: u64,
+        document_id: Option<&str>,
+        node_id: Option<&str>,
+    ) -> SpikeResult<(Vec<OntologyInstance>, u64)> {
         if page < 1 || !(1..=100).contains(&page_size) {
             return Err(SpikeError::Store(StoreError::ValidationError(
                 "page must be >= 1 and page_size must be in 1..=100".into(),
@@ -3844,7 +4796,7 @@ impl RelateStore {
         let entities: Vec<OntologyEntity> = self
             .ontology_types()
             .into_iter()
-            .filter(|d| d.name == type_name)
+            .filter(|d| d.wiki_id == wiki && d.name == type_name)
             .map(|d| d.entity)
             .collect();
         if entities.is_empty() {
@@ -3860,7 +4812,7 @@ impl RelateStore {
         let declarations: Vec<OntologyPropertyDeclaration> = self
             .ontology_properties()
             .into_iter()
-            .filter(|d| d.type_name == type_name && unique.contains(&d.entity))
+            .filter(|d| d.wiki_id == wiki && d.type_name == type_name && unique.contains(&d.entity))
             .collect();
         let mut names: Vec<String> = declarations.iter().map(|d| d.name.clone()).collect();
         names.sort();
@@ -3869,9 +4821,10 @@ impl RelateStore {
         // occupies two labels. The read keeps its type-only signature (the wire
         // `type` param is not entity-scoped) by matching either label and using
         // the row's `entity` discriminator, exactly as before.
+        let term = wiki_term(wiki).unwrap_or_default();
         let labels: Vec<String> = unique
             .iter()
-            .map(|entity| annotation_label(*entity, type_name))
+            .map(|entity| wiki_annotation_label(&term, *entity, type_name))
             .collect();
         let mut projected: Vec<String> = vec![
             "v.entity AS entity".to_string(),
@@ -4001,13 +4954,22 @@ impl RelateStore {
         self.revalidate_ontology_if_dirty();
         let errors = self.ontology_error_messages();
         let mut orphans = Vec::new();
-        let mut seen: Vec<(OntologyEntity, String)> = Vec::new();
+        let mut seen: Vec<(String, OntologyEntity, String)> = Vec::new();
         for declaration in self.ontology_types() {
-            if seen.contains(&(declaration.entity, declaration.name.clone())) {
+            if seen.contains(&(
+                declaration.wiki_id.clone(),
+                declaration.entity,
+                declaration.name.clone(),
+            )) {
                 continue;
             }
-            seen.push((declaration.entity, declaration.name.clone()));
-            let label = annotation_label(declaration.entity, &declaration.name);
+            seen.push((
+                declaration.wiki_id.clone(),
+                declaration.entity,
+                declaration.name.clone(),
+            ));
+            let term = wiki_term(&declaration.wiki_id).unwrap_or_default();
+            let label = wiki_annotation_label(&term, declaration.entity, &declaration.name);
             let mut c = self.engine.connection()?;
             match declaration.entity {
                 OntologyEntity::Node => {
@@ -4138,9 +5100,11 @@ impl RelateStore {
     /// relate constraint is the atomic backstop inside relate's write path.
     /// The O4 constraint hook on the caller's connection, so the uniqueness leg
     /// sees an earlier batch op's annotation rows.
+    #[allow(clippy::too_many_arguments)]
     fn check_ontology_constraints_on(
         &self,
         c: &mut relate::Connection,
+        wiki: &str,
         entity: OntologyEntity,
         type_name: &str,
         identity: &OntologyIdentity,
@@ -4149,12 +5113,13 @@ impl RelateStore {
         let constraints: Vec<OntologyConstraintDeclaration> = self
             .ontology_constraints()
             .into_iter()
-            .filter(|c| c.entity == entity && c.type_name == type_name)
+            .filter(|c| c.wiki_id == wiki && c.entity == entity && c.type_name == type_name)
             .collect();
         if constraints.is_empty() {
             return Ok(());
         }
-        let label = annotation_label(entity, type_name);
+        let term = wiki_term(wiki).unwrap_or_default();
+        let label = wiki_annotation_label(&term, entity, type_name);
         for constraint in &constraints {
             let value = materialized
                 .iter()
@@ -4242,7 +5207,43 @@ impl RelateStore {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        !validation.is_empty()
+        if validation.values().any(|messages| !messages.is_empty()) {
+            return true;
+        }
+        let duplicate = match self.ontology_duplicate_wikis.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        !duplicate.is_empty()
+    }
+
+    /// **OW-6 / INV-OW-7 (H-1)** — one wiki's validity. A sibling's defect does
+    /// not redden this wiki's write path; the store-level `Degraded` still sees
+    /// it through [`Self::ontology_invalid`].
+    fn ontology_invalid_for(&self, wiki: &str) -> bool {
+        self.revalidate_ontology_if_dirty();
+        let record = match self.ontology_errors.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if !record.is_empty() {
+            return true;
+        }
+        let validation = match self.ontology_validation_errors.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if validation
+            .get(wiki)
+            .is_some_and(|messages| !messages.is_empty())
+        {
+            return true;
+        }
+        let duplicate = match self.ontology_duplicate_wikis.lock() {
+            Ok(guard) => guard.contains(wiki),
+            Err(poisoned) => poisoned.into_inner().contains(wiki),
+        };
+        duplicate
     }
 
     /// O5 §6.4 — validate the registry against the stored data. The four
@@ -4278,9 +5279,16 @@ impl RelateStore {
             .store(false, std::sync::atomic::Ordering::Release);
         let errors = match self.collect_ontology_validation_errors() {
             Ok(errors) => errors,
-            Err(error) => vec![format!(
-                "the ontology registry validation could not run: {error}"
-            )],
+            Err(error) => {
+                let mut map = BTreeMap::new();
+                map.insert(
+                    String::new(),
+                    vec![format!(
+                        "the ontology registry validation could not run: {error}"
+                    )],
+                );
+                map
+            }
         };
         let mut slot = match self.ontology_validation_errors.lock() {
             Ok(guard) => guard,
@@ -4310,9 +5318,16 @@ impl RelateStore {
         }
         let errors = match self.collect_ontology_validation_errors() {
             Ok(errors) => errors,
-            Err(error) => vec![format!(
-                "the ontology registry validation could not run: {error}"
-            )],
+            Err(error) => {
+                let mut map = BTreeMap::new();
+                map.insert(
+                    String::new(),
+                    vec![format!(
+                        "the ontology registry validation could not run: {error}"
+                    )],
+                );
+                map
+            }
         };
         let mut slot = match self.ontology_validation_errors.lock() {
             Ok(guard) => guard,
@@ -4321,7 +5336,7 @@ impl RelateStore {
         *slot = errors;
     }
 
-    fn collect_ontology_validation_errors(&self) -> SpikeResult<Vec<String>> {
+    fn collect_ontology_validation_errors(&self) -> SpikeResult<BTreeMap<String, Vec<String>>> {
         let mut c = self.engine.connection()?;
         self.collect_ontology_validation_errors_on(&mut c)
     }
@@ -4333,10 +5348,18 @@ impl RelateStore {
     fn collect_ontology_validation_errors_on(
         &self,
         c: &mut relate::Connection,
-    ) -> SpikeResult<Vec<String>> {
+    ) -> SpikeResult<BTreeMap<String, Vec<String>>> {
         let types = self.ontology_types();
         let properties = self.ontology_properties();
-        let mut errors: Vec<String> = Vec::new();
+        let term_to_wiki: BTreeMap<String, String> = match self.ontology_wiki_versions.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+        .into_keys()
+        .filter(|wiki| !wiki.is_empty())
+        .filter_map(|wiki| wiki_term(&wiki).map(|term| (term, wiki)))
+        .collect();
+        let mut errors: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let labels = self.engine.write(
             c,
             "CALL db.labels() YIELD label RETURN label",
@@ -4344,7 +5367,12 @@ impl RelateStore {
         )?;
         let mut labels: Vec<String> = labels.rows.iter().filter_map(|r| as_str(&r[0])).collect();
         for declaration in &types {
-            labels.push(annotation_label(declaration.entity, &declaration.name));
+            labels.push(if declaration.wiki_id.is_empty() {
+                annotation_label(declaration.entity, &declaration.name)
+            } else {
+                let term = wiki_term(&declaration.wiki_id).unwrap_or_default();
+                wiki_annotation_label(&term, declaration.entity, &declaration.name)
+            });
         }
         labels.sort();
         labels.dedup();
@@ -4352,30 +5380,60 @@ impl RelateStore {
             if !label.starts_with("Ont_") {
                 continue;
             }
-            // B1: the label names its entity (`Ont_node_<type>` /
-            // `Ont_rel_<type>`). The open-time label-scope migration removes
-            // every pre-A1 shared label before this validator runs, so a
-            // remaining unparseable `Ont_*` label is a hand-created orphan and
+            // The label names its entity (`Ont_node_<type>` / `Ont_rel_<type>`)
+            // and, per wiki, its term (`Ont_node_<w>_<type>`). A pre-B1 shared
+            // label (`Ont_<type>`) carries no entity; its rows' discriminator
+            // decides. An unparseable `Ont_*` label is a hand-created orphan and
             // is reported rather than silently skipped.
-            let Some((label_entity, type_name)) = parse_annotation_label(&label) else {
-                errors.push(format!(
-                    "annotation label {label:?} is not an entity-scoped annotation label"
-                ));
-                continue;
+            let (label_entity, scope_id, type_name) = match parse_scoped_annotation_label(&label) {
+                Some((entity, term, type_name)) => {
+                    let scope = match term {
+                        None => String::new(),
+                        Some(term) => match term_to_wiki.get(&term) {
+                            Some(wiki) => wiki.clone(),
+                            None => {
+                                errors.entry(String::new()).or_default().push(format!(
+                                    "annotation label {label:?} names an undeclared wiki term {term:?}"
+                                ));
+                                continue;
+                            }
+                        },
+                    };
+                    (Some(entity), scope, type_name)
+                }
+                None => match label.strip_prefix("Ont_") {
+                    Some(type_name) if !type_name.is_empty() => {
+                        (None, String::new(), type_name.to_string())
+                    }
+                    _ => {
+                        errors.entry(String::new()).or_default().push(format!(
+                            "annotation label {label:?} is not an ontology annotation label"
+                        ));
+                        continue;
+                    }
+                },
             };
             let type_declarations: Vec<&OntologyTypeDeclaration> = types
                 .iter()
-                .filter(|d| d.name == type_name && d.entity == label_entity)
+                .filter(|d| {
+                    d.wiki_id == scope_id
+                        && d.name == type_name
+                        && label_entity.map(|e| d.entity == e).unwrap_or(true)
+                })
                 .collect();
             if type_declarations.is_empty() {
-                errors.push(format!(
+                errors.entry(scope_id.clone()).or_default().push(format!(
                     "annotation label {label:?} has no declared ontology type"
                 ));
                 continue;
             }
             let mut property_names: Vec<String> = properties
                 .iter()
-                .filter(|p| p.type_name == type_name && p.entity == label_entity)
+                .filter(|p| {
+                    p.wiki_id == scope_id
+                        && p.type_name == type_name
+                        && label_entity.map(|e| p.entity == e).unwrap_or(true)
+                })
                 .map(|p| p.name.clone())
                 .collect();
             property_names.sort();
@@ -4519,13 +5577,13 @@ impl RelateStore {
             for row in &rows.rows {
                 let entity_token = as_str(&row[0]).unwrap_or_default();
                 let Some(entity) = OntologyEntity::from_wire(&entity_token) else {
-                    errors.push(format!(
+                    errors.entry(scope_id.clone()).or_default().push(format!(
                         "annotation in {label:?} has an unknown entity {entity_token:?}"
                     ));
                     continue;
                 };
                 if !type_declarations.iter().any(|t| t.entity == entity) {
-                    errors.push(format!(
+                    errors.entry(scope_id.clone()).or_default().push(format!(
                         "annotation label {label:?} is not declared for {entity_token} entities"
                     ));
                 }
@@ -4533,14 +5591,17 @@ impl RelateStore {
                     if !ANNOTATION_IDENTITY_COLUMNS.contains(&key.as_str())
                         && !property_names.iter().any(|name| name == &key)
                     {
-                        errors.push(format!(
+                        errors.entry(scope_id.clone()).or_default().push(format!(
                             "annotation in {label:?} carries undeclared column {key:?}"
                         ));
                     }
                 }
                 for (index, name) in property_names.iter().enumerate() {
                     let Some(declaration) = properties.iter().find(|d| {
-                        d.entity == entity && d.type_name == type_name && &d.name == name
+                        d.wiki_id == scope_id
+                            && d.entity == entity
+                            && d.type_name == type_name
+                            && &d.name == name
                     }) else {
                         continue;
                     };
@@ -4548,7 +5609,7 @@ impl RelateStore {
                         && declaration.default.is_none()
                         && matches!(row.get(10 + index), None | Some(Value::Null))
                     {
-                        errors.push(format!(
+                        errors.entry(scope_id.clone()).or_default().push(format!(
                             "annotation in {label:?} is missing required property {name:?}"
                         ));
                     }
@@ -4558,9 +5619,9 @@ impl RelateStore {
                         let document_id = DocumentId(as_str(&row[1]).unwrap_or_default());
                         let node_id = NodeId(as_str(&row[2]).unwrap_or_default());
                         if missing_nodes.contains(&(document_id.0.clone(), node_id.0.clone())) {
-                            errors.push(format!(
+                            errors.entry(scope_id.clone()).or_default().push(format!(
                                 "annotation {label:?} at node {}/{} is orphaned: the node no \
-                                 longer exists",
+                                     longer exists",
                                 document_id.0, node_id.0
                             ));
                         }
@@ -4575,9 +5636,9 @@ impl RelateStore {
                             relation_type: as_str(&row[8]),
                         };
                         if missing_edges.contains(&edge.encode()) {
-                            errors.push(format!(
+                            errors.entry(scope_id.clone()).or_default().push(format!(
                                 "annotation {label:?} at relationship {} is orphaned: the edge no \
-                                 longer exists",
+                                     longer exists",
                                 edge.encode()
                             ));
                         }
@@ -4609,14 +5670,15 @@ impl RelateStore {
         }
     }
 
-    fn ontology_property_declarations(
+    fn ontology_property_declarations_scoped(
         &self,
+        wiki: &str,
         entity: OntologyEntity,
         type_name: &str,
     ) -> Vec<OntologyPropertyDeclaration> {
         self.ontology_properties()
             .into_iter()
-            .filter(|d| d.entity == entity && d.type_name == type_name)
+            .filter(|d| d.wiki_id == wiki && d.entity == entity && d.type_name == type_name)
             .collect()
     }
 
@@ -4735,6 +5797,13 @@ impl RelateStore {
     /// `Error::Storage` (the fenced-handle class). `#[doc(hidden)] pub` and no
     /// production caller, so the 503 mapping is reachable deterministically.
     #[doc(hidden)]
+    /// **C-1 test seam** — add `ms` to every fork's measured `tookMs` in this
+    /// process. The open must still succeed and record the inflated value.
+    #[doc(hidden)]
+    pub fn set_fork_slow_for_test(ms: u64) {
+        FORK_SLOW_FOR_TEST_MS.store(ms, std::sync::atomic::Ordering::Release);
+    }
+
     pub fn fail_next_commit_for_test(&self) {
         self.fail_next_commit
             .store(true, std::sync::atomic::Ordering::Release);
@@ -9588,8 +10657,23 @@ impl RelateStore {
                 identity,
                 supplied,
             } => {
-                let instance =
-                    self.assign_ontology_instance_tx(c, *entity, type_name, identity, supplied)?;
+                // **OW-6/OW-9** — the batch's instance write derives the wiki
+                // from the document exactly as the single write does.
+                let document_id = match identity {
+                    OntologyIdentity::Node { document_id, .. } => DocumentId(document_id.clone()),
+                    OntologyIdentity::Relationship(edge) => {
+                        DocumentId(edge.source_document_id.0.clone())
+                    }
+                };
+                let wiki = self.doc_wiki_on(c, &document_id)?.ok_or_else(|| {
+                    SpikeError::Store(StoreError::ValidationError(format!(
+                        "ontology instance document {} does not exist or carries no wiki",
+                        document_id.0
+                    )))
+                })?;
+                let instance = self.assign_ontology_instance_tx(
+                    c, &wiki, *entity, type_name, identity, supplied,
+                )?;
                 let key = match identity {
                     OntologyIdentity::Node {
                         document_id,
@@ -9780,7 +10864,11 @@ impl RelateStore {
         // The §6.4 scan is the one annotation-identity implementation (it also
         // reports undeclared columns/required values, so the final state is
         // fully valid). Run on the open transaction, not a fresh connection.
-        for detail in self.collect_ontology_validation_errors_on(c)? {
+        for detail in self
+            .collect_ontology_validation_errors_on(c)?
+            .into_values()
+            .flatten()
+        {
             let op = provenance.attribute(&detail);
             violations.push(BatchViolation {
                 op,
@@ -13637,7 +14725,7 @@ impl RelateStore {
     /// The live registry facts a declare reads (SH-12/SH-44/SH-45). Read from
     /// the same caches the ontology read surface serves; the declaration lock
     /// is held by the caller so no declaration can interleave.
-    fn should_registry(&self) -> ShouldRegistry {
+    fn should_registry(&self, wiki: &str) -> ShouldRegistry {
         let types = match self.ontology_types.lock() {
             Ok(guard) => guard.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
@@ -13646,15 +14734,21 @@ impl RelateStore {
             Ok(guard) => guard.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
         };
+        // **OW-10** — the rule's own wiki, never a sibling's.
+        let in_scope = |declaration_wiki: &str| declaration_wiki == wiki;
         ShouldRegistry {
             node_types: types
                 .into_iter()
-                .filter(|declaration| declaration.entity == OntologyEntity::Node)
+                .filter(|declaration| {
+                    in_scope(&declaration.wiki_id) && declaration.entity == OntologyEntity::Node
+                })
                 .map(|declaration| (declaration.name, declaration.deprecated))
                 .collect(),
             properties: properties
                 .into_iter()
-                .filter(|declaration| declaration.entity == OntologyEntity::Node)
+                .filter(|declaration| {
+                    in_scope(&declaration.wiki_id) && declaration.entity == OntologyEntity::Node
+                })
                 .map(|declaration| {
                     (
                         declaration.type_name,
@@ -13771,7 +14865,7 @@ impl RelateStore {
         new: &NewRule,
     ) -> SpikeResult<ShouldWriteOutcome<RuleView>> {
         let _guard = self.lock_should_declarations();
-        let registry = self.should_registry();
+        let registry = self.should_registry(&wiki_id.0);
         let mut c = self.engine.connection()?;
         c.begin()?;
         let plan = (|| -> SpikeResult<ShouldRulePlan> {
@@ -13868,7 +14962,7 @@ impl RelateStore {
         authorship: &Authorship,
     ) -> SpikeResult<ShouldWriteOutcome<RuleView>> {
         let _guard = self.lock_should_declarations();
-        let registry = self.should_registry();
+        let registry = self.should_registry(&wiki_id.0);
         let mut c = self.engine.connection()?;
         c.begin()?;
         let plan = (|| -> SpikeResult<ShouldRulePlan> {
@@ -13949,7 +15043,7 @@ impl RelateStore {
         self.require_wiki(wiki_id)?;
         let mut c = self.engine.connection()?;
         let rows = self.should_rule_rows_on(&mut c, &wiki_id.0, None)?;
-        let registry = self.should_registry();
+        let registry = self.should_registry(&wiki_id.0);
         let total = rows.len() as u64;
         let retired = rows.iter().filter(|r| r.retired_at.is_some()).count() as u64;
         let live = total.saturating_sub(retired);
@@ -14268,7 +15362,7 @@ impl RelateStore {
     ) -> SpikeResult<IncompletePage> {
         self.require_wiki(wiki_id)?;
         let watermark = self.change_cursor()?;
-        let registry = self.should_registry();
+        let registry = self.should_registry(&wiki_id.0);
         // SH-29/L-5/N-21 — an unknown or typo'd `type` is a 400 naming it, never
         // a silent `candidates: 0`. Addressability is the declare path's rule: a
         // built-in node token or a declared custom node type (SH-3), and the one
@@ -14372,7 +15466,7 @@ impl RelateStore {
         }
         for type_name in &declared_types {
             for ((document_id, node_id), properties) in
-                self.should_instances_on(&mut c, type_name)?
+                self.should_instances_on(&mut c, &wiki_id.0, type_name)?
             {
                 // SH-4: a node subject is a live graph node in this wiki — an
                 // annotation whose node is gone (or lives in another wiki) is not
@@ -14490,12 +15584,17 @@ impl RelateStore {
     fn should_instances_on(
         &self,
         c: &mut relate::Connection,
+        wiki: &str,
         type_name: &str,
     ) -> SpikeResult<HashMap<(String, String), BTreeMap<String, JsonValue>>> {
         let mut names: Vec<String> = self
             .ontology_properties()
             .into_iter()
-            .filter(|d| d.type_name == type_name && d.entity == OntologyEntity::Node)
+            .filter(|d| {
+                d.type_name == type_name
+                    && d.entity == OntologyEntity::Node
+                    && (d.wiki_id.is_empty() || d.wiki_id == wiki)
+            })
             .map(|d| d.name)
             .collect();
         names.sort();
@@ -14508,16 +15607,26 @@ impl RelateStore {
             projected.push(format!("v.{name} AS p{index}"));
         }
         let mut params = BTreeMap::new();
+        let mut labels = vec![annotation_label(OntologyEntity::Node, type_name)];
+        if let Some(term) = wiki_term(wiki) {
+            labels.push(wiki_annotation_label(
+                &term,
+                OntologyEntity::Node,
+                type_name,
+            ));
+        }
         params.insert(
-            "label".to_string(),
-            Value::String(
-                annotation_label(OntologyEntity::Node, type_name)
-                    .as_str()
+            "labels".to_string(),
+            Value::List(
+                labels
+                    .iter()
+                    .map(|label| Value::String(label.as_str().into()))
+                    .collect::<Vec<_>>()
                     .into(),
             ),
         );
         let query = format!(
-            "MATCH (v) WHERE any(l IN labels(v) WHERE l = $label) AND v.entity = 'node' \
+            "MATCH (v) WHERE any(l IN labels(v) WHERE l IN $labels) AND v.entity = 'node' \
              RETURN {}",
             projected.join(", ")
         );

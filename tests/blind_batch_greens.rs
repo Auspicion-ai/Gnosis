@@ -401,10 +401,11 @@ fn bb01_route_is_the_single_post_only_batch_row() {
     );
     assert_eq!(
         rows.len(),
-        46,
+        47,
         "§14.10 census: the batch row is row 34 (33 ⇒ 34); SHOULD-HAVE U1's six record rows \
          append after it, U2's view row appends at 41, WIKI-COMPILATION-SETTINGS appends \
-         rows 42–44, WIKI-EXPORT appends row 45 and WIKI-IMPORT appends row 46"
+         rows 42–44, WIKI-EXPORT appends row 45, WIKI-IMPORT appends row 46 and \
+         ONTOLOGY-WIKI-SCOPED appends row 47"
     );
     let paths: BTreeSet<&str> = rows
         .iter()
@@ -412,8 +413,8 @@ fn bb01_route_is_the_single_post_only_batch_row() {
         .collect();
     assert_eq!(
         paths.len(),
-        39,
-        "§14.10 census: 46 rows over 39 distinct paths"
+        40,
+        "§14.10 census: 47 rows over 40 distinct paths"
     );
 }
 

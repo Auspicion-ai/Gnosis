@@ -82,9 +82,9 @@ const PRE_UNIT_ROW_COUNT: usize = 44;
 // WIKI-IMPORT (2026-12-23) appended row 46 after this route, so the post-unit table
 // carries 46 rows over 39 paths and the live router 40 registrations. The export's own
 // position (row 45, index 44) and its one GET-only path are unmoved.
-const IN_FORCE_ROWS: usize = 46;
-const DISTINCT_PATHS: usize = 39;
-const LIVE_REGISTRATIONS: usize = 40;
+const IN_FORCE_ROWS: usize = 47;
+const DISTINCT_PATHS: usize = 40;
+const LIVE_REGISTRATIONS: usize = 41;
 
 /// §5.1's identity: `46 rows = 39 paths + 7` two-verb paths; the export is GET-only and is
 /// **not** an eighth (`TWO_VERB_PATHS` stays `[&str; 7]`), and neither is the import.
@@ -500,10 +500,10 @@ impl Server {
         r.json()
     }
 
-    async fn declare_node_type(&self, name: &str) {
+    async fn declare_node_type(&self, wiki: &str, name: &str) {
         let body = envelope(
             "declareOntologyType",
-            json!({ "caller": "user:alice", "entity": "node", "name": name }),
+            json!({ "caller": "user:alice", "wikiId": wiki, "entity": "node", "name": name }),
         );
         let r = self.post("/ontology/types", &body).await;
         assert_eq!(
@@ -1546,7 +1546,7 @@ async fn wx6_the_registry_body_instances_rules_and_last_seq_are_absent() {
     let s = &w.srv;
 
     // A custom declaration proves the summary counts custom entries without serving a name.
-    s.declare_node_type("ExportProbe").await;
+    s.declare_node_type(&w.wiki, "ExportProbe").await;
     let other = s.create_wiki("export-absent-sibling").await;
     s.create_document(&other, "sibling doc").await;
 
@@ -2074,7 +2074,7 @@ async fn wx3_an_ontology_declaration_changes_the_summary_while_the_watermark_sta
         .as_u64()
         .expect("WX-5(v): `ontology.counts.node_types` is an integer");
 
-    s.declare_node_type("ExportDeclared").await;
+    s.declare_node_type(&w.wiki, "ExportDeclared").await;
 
     let after = s.page(&w.wiki, "limit=100").await;
     assert_eq!(

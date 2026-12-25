@@ -475,7 +475,7 @@ fn delete_fact_racing_merge_keeps_one_row_per_mutation() {
 // 2a — a store this build creates is born at the CURRENT format
 // ---------------------------------------------------------------------------
 
-/// **`R9` — a fresh store reads `registrySchemaVersion: 3` with NO migration
+/// **`R9` — a fresh store reads `registrySchemaVersion: 4` with NO migration
 /// record**, in-memory and durable (and across a durable reopen).
 ///
 /// Before `R9` the in-memory store reported 1 while its labels were already
@@ -491,7 +491,7 @@ fn a_fresh_store_is_born_at_the_current_format_with_no_record() {
         REGISTRY_SCHEMA_VERSION_CURRENT,
         "§6.1/R9: a new record is created at the current format"
     );
-    assert_eq!(memory.ontology_registry().registry_schema_version, 3);
+    assert_eq!(memory.ontology_registry().registry_schema_version, 4);
     assert!(
         memory.ontology_migrations().is_empty(),
         "§6.1/R9: a fresh in-memory store owes no migration record"
@@ -549,16 +549,66 @@ fn a_legacy_format_store_migrates_to_the_current_format_with_one_record() {
         let path = path.to_str().expect("utf8 path");
         {
             let store = RelateStore::open_path(path, 4).expect("the durable store opens");
+            store.create_wiki("W").expect("the fixture wiki");
             store
                 .declare_ontology_type(OntologyEntity::Node, "Person")
                 .expect("the declaration lands");
             // Hand-build the older recorded format (the pre-R9 shapes: 1 from a
             // fresh O1–O6 store, 2 after a pre-B1 hard remove/rename).
             let mut c = store.engine().connection().expect("a connection");
-            c.query(&format!(
-                "MATCH (m:Meta {{name: 'ontology_registry'}}) SET m.registry_schema_version = {from}"
-            ))
+            // Forge the pre-fork (format <= 3) store: move the per-wiki
+            // declarations to the store-level record and delete the per-wiki
+            // record (the fork input).
+            let wiki = store.list_wikis().expect("wikis")[0].wiki_id.0.clone();
+            let mut wp = std::collections::BTreeMap::new();
+            wp.insert(
+                "wiki".to_string(),
+                relate::Value::String(wiki.clone().into()),
+            );
+            let r = c
+                .query_with_params(
+                    "MATCH (m:Meta {name: 'ontology_registry_wiki', wiki_id: $wiki}) \
+                     RETURN m.types AS types, m.properties AS properties, \
+                            m.constraints AS constraints, m.versions AS versions",
+                    wp,
+                )
+                .expect("the per-wiki record reads");
+            let types_json = r.rows[0][0].as_string().expect("types JSON").to_string();
+            let properties_json = r.rows[0][1].as_string().unwrap_or("[]").to_string();
+            let constraints_json = r.rows[0][2].as_string().unwrap_or("[]").to_string();
+            let versions_json = r.rows[0][3].as_string().unwrap_or("[]").to_string();
+            let mut params = std::collections::BTreeMap::new();
+            params.insert(
+                "types".to_string(),
+                relate::Value::String(types_json.into()),
+            );
+            params.insert(
+                "properties".to_string(),
+                relate::Value::String(properties_json.into()),
+            );
+            params.insert(
+                "constraints".to_string(),
+                relate::Value::String(constraints_json.into()),
+            );
+            params.insert(
+                "versions".to_string(),
+                relate::Value::String(versions_json.into()),
+            );
+            params.insert(
+                "registry_schema_version".to_string(),
+                relate::Value::Int(i64::from(from)),
+            );
+            c.query_with_params(
+                "MATCH (m:Meta {name: 'ontology_registry'}) \
+                 SET m.types = $types, m.properties = $properties, \
+                     m.constraints = $constraints, m.versions = $versions, \
+                     m.registry_schema_version = $registry_schema_version \
+                 REMOVE m.layout",
+                params,
+            )
             .expect("the older format is written");
+            c.query("MATCH (m:Meta {name: 'ontology_registry_wiki'}) DELETE m")
+                .expect("the per-wiki record is removed for the pre-fork fixture");
         }
 
         let migrated = RelateStore::open_path(path, 4).expect("the older store migrates at open");
@@ -581,9 +631,9 @@ fn a_legacy_format_store_migrates_to_the_current_format_with_one_record() {
         assert_eq!(
             migrations.len(),
             1,
-            "§6.3: one move, one dated record (format {from} → 3)"
+            "§6.3: one move, one dated record (format {from} → 4)"
         );
-        assert_eq!(migrations[0].kind, OntologyMigrationKind::LabelScope);
+        assert_eq!(migrations[0].kind, OntologyMigrationKind::WikiScope);
         assert_eq!(
             migrations[0].schema_version_from, from,
             "§6.3: the record states the format the store actually carried"

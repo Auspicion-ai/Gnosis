@@ -67,7 +67,7 @@ pub fn health_with_durability(
         subsystems: status.subsystems.clone(),
         last_error: status.last_error.clone(),
         durability: durability.to_string(),
-        ontology: *ontology,
+        ontology: ontology.clone(),
     }
 }
 

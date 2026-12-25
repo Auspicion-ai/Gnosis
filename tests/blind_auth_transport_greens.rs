@@ -1371,8 +1371,8 @@ async fn autg17_every_non_exempt_row_is_behind_the_layer() {
     let pairs = row_pairs();
     assert_eq!(
         route_table_size(),
-        46,
-        "§2.2: the table carries the 46 pinned rows (the layer is not a route; O1/O2/O3/O4 append \
+        47,
+        "§2.2: the table carries the 47 pinned rows (the layer is not a route; O1/O2/O3/O4 append \
          the ontology rows, ER-01 E1 the two fact read rows, ER-01W W1 the fact write row, \
          ER-02 W3/W4 the two fact lifecycle rows, C3 the batch row, SHOULD-HAVE U1 the six \
          record rows, U2 the view read, WIKI-COMPILATION-SETTINGS the three settings rows, \
@@ -1411,8 +1411,8 @@ async fn autg17_every_non_exempt_row_is_behind_the_layer() {
         );
     }
     assert_eq!(
-        non_exempt, 45,
-        "§2.5: `11 + 4 + 1 + 2 + 2 + 1 + 2 + 4 + 2 + 3 + 1 + 4 + 6 + 1 + 1 = 45` non-exempt rows"
+        non_exempt, 46,
+        "§2.5: `11 + 4 + 1 + 2 + 2 + 1 + 2 + 4 + 2 + 3 + 1 + 4 + 6 + 1 + 1 + 1 = 46` non-exempt rows"
     );
     assert_eq!(query_rows, 1, "§2.5 C3: the query POST is one row");
     assert_eq!(sse_rows, 2, "§2.5 C4: BOTH SSE rows are covered");
@@ -1430,8 +1430,8 @@ fn autg18_the_layer_is_not_a_route() {
     let pairs = row_pairs();
     assert_eq!(
         route_table_size(),
-        46,
-        "§2.2: the table keeps 46 rows (22 landed + O1/O2/O3/O4's ontology rows + ER-01 E1's two \
+        47,
+        "§2.2: the table keeps 47 rows (22 landed + O1/O2/O3/O4's ontology rows + ER-01 E1's two \
          fact read rows + ER-01W W1's fact write row + ER-02 W3/W4's two fact lifecycle rows + \
          C3's batch row + SHOULD-HAVE U1's six record rows + U2's view row + the three settings \
          rows + WIKI-EXPORT's export row + WIKI-IMPORT's import row)"
@@ -1445,16 +1445,16 @@ fn autg18_the_layer_is_not_a_route() {
     distinct_rows.dedup();
     assert_eq!(
         distinct_rows.len(),
-        46,
-        "§2.2: the 46 `(verb, path)` rows are pairwise distinct"
+        47,
+        "§2.2: the 47 `(verb, path)` rows are pairwise distinct"
     );
     let mut paths: Vec<String> = pairs.iter().map(|(_, p)| p.clone()).collect();
     paths.sort();
     paths.dedup();
     assert_eq!(
         paths.len(),
-        39,
-        "§2.2: the 46 rows sit on 39 distinct paths (`8` CRUD + the trio + `3` U4 + `4` `A2` + \
+        40,
+        "§2.2: the 47 rows sit on 40 distinct paths (`8` CRUD + the trio + `3` U4 + `4` `A2` + \
          the maintenance row + the six ontology rows + the two fact read rows + W1's fact write \
          row + ER-02's two lifecycle rows + C3's batch row + SHOULD-HAVE U1's six rows over four \
          paths + U2's view row + the settings family's three rows over two paths + WIKI-EXPORT's \
@@ -1474,8 +1474,8 @@ fn autg18_the_layer_is_not_a_route() {
     let region = router_region();
     assert_eq!(
         count_of(&region, ".route("),
-        40,
-        "§2.1 (F-1): `fn router`'s own region declares 40 `.route(` calls mapping to the 46 rows \
+        41,
+        "§2.1 (F-1): `fn router`'s own region declares 41 `.route(` calls mapping to the 47 rows \
          (a needle pinned at the pre-`A2` 14 would pass on a stale tree)"
     );
     for (i, line) in region.lines().filter(|l| l.contains(".route(")).enumerate() {

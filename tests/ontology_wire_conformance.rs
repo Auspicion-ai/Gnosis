@@ -49,7 +49,11 @@ fn ontology_request_decode_matrix() {
     assert_eq!(method, OntologyMethod::DeclareOntologyType);
     assert_eq!(method.method_str(), "declareOntologyType");
     match args {
-        OntologyRequestArgs::DeclareOntologyType { entity, name } => {
+        OntologyRequestArgs::DeclareOntologyType {
+            entity,
+            name,
+            wiki_id: _,
+        } => {
             assert_eq!(entity, "node");
             assert_eq!(name, "Person");
         }
@@ -110,6 +114,9 @@ fn ontology_request_decode_matrix() {
 #[test]
 fn applied_declaration_carries_a_decimal_advancing_token() {
     let store = Store::open_memory(4).expect("the in-memory adapter opens");
+    store
+        .create_wiki_sync_for_test("W")
+        .expect("the fixture wiki");
     let first = store
         .declare_ontology_type(OntologyEntity::Node, "Person")
         .expect("the first declaration lands");
@@ -169,6 +176,9 @@ fn applied_declaration_carries_a_decimal_advancing_token() {
 #[test]
 fn identical_redeclaration_envelope_is_the_read_only_shape() {
     let store = Store::open_memory(4).expect("the in-memory adapter opens");
+    store
+        .create_wiki_sync_for_test("W")
+        .expect("the fixture wiki");
     let first = store
         .declare_ontology_type(OntologyEntity::Relationship, "Employment")
         .expect("the first declaration lands");
@@ -222,6 +232,9 @@ fn identical_redeclaration_envelope_is_the_read_only_shape() {
 fn refusals_render_the_landed_error_codes() {
     let store = Store::open_memory(4).expect("the in-memory adapter opens");
     store
+        .create_wiki_sync_for_test("W")
+        .expect("the fixture wiki");
+    store
         .seed_ontology_type_for_test(OntologyEntity::Node, "Person", "planted-hash")
         .expect("the test seed lands");
     let conflict = store
@@ -263,6 +276,9 @@ fn refusals_render_the_landed_error_codes() {
 #[test]
 fn ontology_envelope_key_sets_are_exact() {
     let store = Store::open_memory(4).expect("the in-memory adapter opens");
+    store
+        .create_wiki_sync_for_test("W")
+        .expect("the fixture wiki");
     let outcome = store
         .declare_ontology_type(OntologyEntity::Node, "Person")
         .expect("the declaration lands");
@@ -385,6 +401,7 @@ fn ontology_property_request_decode_matrix() {
     match args {
         OntologyRequestArgs::DeclareOntologyProperty {
             entity,
+            wiki_id: _,
             type_name,
             name,
             value_type,
@@ -469,6 +486,9 @@ fn ontology_instance_request_decode_matrix() {
 fn property_declaration_envelopes_match_the_two_shapes() {
     use gnosis::ontology::{OntologyEntity, OntologyValueType};
     let store = Store::open_memory(4).expect("the in-memory adapter opens");
+    store
+        .create_wiki_sync_for_test("W")
+        .expect("the fixture wiki");
     store
         .declare_ontology_type(OntologyEntity::Node, "Person")
         .expect("type");
@@ -687,6 +707,7 @@ fn ontology_constraint_request_decode_matrix() {
     match args {
         OntologyRequestArgs::DeclareOntologyConstraint {
             entity,
+            wiki_id: _,
             type_name,
             property,
             kind,
@@ -716,6 +737,9 @@ fn ontology_constraint_request_decode_matrix() {
 fn constraint_declaration_envelopes_match_the_two_shapes() {
     use gnosis::ontology::{OntologyConstraintKind, OntologyEntity};
     let store = Store::open_memory(4).expect("the in-memory adapter opens");
+    store
+        .create_wiki_sync_for_test("W")
+        .expect("the fixture wiki");
     declare_person_email(&store);
     let first = store
         .declare_ontology_constraint(
@@ -741,7 +765,10 @@ fn constraint_declaration_envelopes_match_the_two_shapes() {
     assert_eq!(payload["resultVersion"], 2);
     assert_eq!(payload["commitToken"], token.to_string());
     assert_eq!(payload["result"]["kind"], "unique");
-    assert_eq!(payload["result"]["name"], "ont_node_person_email_unique");
+    assert_eq!(
+        payload["result"]["name"],
+        "ont_node_wiki_0_Person_email_unique"
+    );
 
     let version = store.ontology_registry().version;
     let repeat = store
@@ -772,6 +799,9 @@ fn constraint_declaration_envelopes_match_the_two_shapes() {
 fn constraint_conflict_renders_conflict_code() {
     use gnosis::ontology::{OntologyConstraintKind, OntologyEntity, OntologyValueType};
     let store = Store::open_memory(4).expect("the in-memory adapter opens");
+    store
+        .create_wiki_sync_for_test("W")
+        .expect("the fixture wiki");
     declare_person_email(&store);
     store
         .declare_ontology_type(OntologyEntity::Node, "PERSON")

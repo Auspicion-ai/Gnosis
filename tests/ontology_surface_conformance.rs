@@ -15,11 +15,10 @@
 
 use gnosis::ontology::{
     compile_constraint_cypher, constraint_name, constraint_names, is_reserved_type_name,
-    reserved_type_names, type_content_hash, OntologyBody, OntologyBuiltins,
-    OntologyConstraintDeclaration, OntologyConstraintDrop, OntologyConstraintDropOutcome,
-    OntologyConstraintKind, OntologyCounts, OntologyEntity, OntologyIdentity,
-    OntologyMigrationKind, OntologyStatus, OntologyValueType, MAX_VERSION_ENTRIES,
-    REGISTRY_SCHEMA_VERSION_CURRENT, REGISTRY_SCHEMA_VERSION_LEGACY,
+    reserved_type_names, OntologyBody, OntologyBuiltins, OntologyConstraintDeclaration,
+    OntologyConstraintDrop, OntologyConstraintDropOutcome, OntologyConstraintKind, OntologyCounts,
+    OntologyEntity, OntologyIdentity, OntologyMigrationKind, OntologyStatus, OntologyValueType,
+    MAX_VERSION_ENTRIES, REGISTRY_SCHEMA_VERSION_CURRENT, REGISTRY_SCHEMA_VERSION_LEGACY,
     REGISTRY_SCHEMA_VERSION_MIGRATED, RESERVED_EDGE_KINDS, RESERVED_NODE_KINDS,
     RESERVED_ROUTE_COUNT, RESERVED_WIRE_CODE_COUNT,
 };
@@ -55,7 +54,7 @@ fn token<T: serde::Serialize>(value: &T) -> String {
 fn empty_registry_json() -> serde_json::Value {
     serde_json::json!({
         "version": 0,
-        "registrySchemaVersion": 3,
+        "registrySchemaVersion": 4,
         "valid": true,
         "errors": [],
         "builtins": {
@@ -79,7 +78,14 @@ fn empty_registry_json() -> serde_json::Value {
             "properties": 0,
             "constraints": 0
         },
-        "versions": []
+        "versions": [],
+        "distinct": {
+            "nodeTypes": 0,
+            "relationshipTypes": 0,
+            "properties": 0,
+            "constraints": 0
+        },
+        "wikis": []
     })
 }
 
@@ -96,9 +102,9 @@ fn ontology_read_empty_registry_is_version_zero() {
     assert_eq!(body.version, 0, "§6.1: a fresh registry is version 0");
     assert_eq!(
         body.registry_schema_version, REGISTRY_SCHEMA_VERSION_CURRENT,
-        "§6.1: a new record is created at the current format (R9: 3)"
+        "§6.1: a new record is created at the current format (R9: 4)"
     );
-    assert_eq!(body.registry_schema_version, 3);
+    assert_eq!(body.registry_schema_version, 4);
     assert!(body.valid, "§6.4: an empty registry is valid");
     assert!(body.errors.is_empty());
     assert!(body.node_types.is_empty());
@@ -247,7 +253,7 @@ fn reserved_set_matches_the_tree() {
     );
     assert_eq!(
         routes.len(),
-        RESERVED_ROUTE_COUNT + 24,
+        RESERVED_ROUTE_COUNT + 25,
         "O1 appends GET /ontology; O2 appends POST /ontology/types; O3 appends rows 25/27/28; \
          O4 inserts row 26; ER-01 E1 appends the two fact read rows (29/30), ER-01W W1 the \
          fact write row (31), ER-02 W3/W4 the two fact lifecycle rows (32/33), C3 the batch \
@@ -408,6 +414,7 @@ fn type_names(body: &OntologyBody, entity: OntologyEntity) -> Vec<String> {
 #[test]
 fn declare_node_type_is_additive() {
     let store = Store::open_memory(4).expect("the in-memory adapter opens");
+    ensure_port_wiki(&store);
     let before = store.ontology_registry();
     assert_eq!(before.version, 0);
 
@@ -423,7 +430,11 @@ fn declare_node_type_is_additive() {
     assert_eq!(declaration.version, 1);
     assert_eq!(
         declaration.content_hash,
-        type_content_hash(OntologyEntity::Node, "Person"),
+        gnosis::ontology::wiki_type_content_hash(
+            &declaration.wiki_id,
+            OntologyEntity::Node,
+            "Person"
+        ),
         "§3.4: the stored definition is the canonical content hash"
     );
     assert!(
@@ -470,6 +481,7 @@ fn declare_node_type_is_additive() {
 #[test]
 fn declare_relationship_type_is_additive() {
     let store = Store::open_memory(4).expect("the in-memory adapter opens");
+    ensure_port_wiki(&store);
     let outcome = store
         .declare_ontology_type(OntologyEntity::Relationship, "Employment")
         .expect("a valid new relationship type is accepted");
@@ -493,6 +505,7 @@ fn declare_relationship_type_is_additive() {
 #[test]
 fn identical_redeclaration_is_a_no_op() {
     let store = Store::open_memory(4).expect("the in-memory adapter opens");
+    ensure_port_wiki(&store);
     let first = store
         .declare_ontology_type(OntologyEntity::Node, "Person")
         .expect("the first declaration lands");
@@ -608,6 +621,7 @@ fn reserved_kind_name_is_refused() {
 #[test]
 fn duplicate_type_different_definition_is_409() {
     let store = Store::open_memory(4).expect("the in-memory adapter opens");
+    ensure_port_wiki(&store);
     // Seed a declaration whose stored content hash is not the canonical one: the
     // seed stands in for a hand-edited/legacy record, so the conflict branch is
     // reachable without adding a definition term to the wire (§3.4).
@@ -709,6 +723,7 @@ fn builtin_kind_tokens_are_byte_identical() {
     // A custom declaration never writes n.kind/e.kind: the tokens above are the
     // only structural vocabulary the surface can produce (C-3).
     let store = Store::open_memory(4).expect("the in-memory adapter opens");
+    ensure_port_wiki(&store);
     let _ = store
         .declare_ontology_type(OntologyEntity::Node, "Person")
         .expect("a custom type is a registry entry");
@@ -729,6 +744,7 @@ fn declared_type_survives_reopen() {
 
     let (hash, body_before) = {
         let store = Store::open_path(path, 4).expect("the durable store opens");
+        ensure_port_wiki(&store);
         let outcome = store
             .declare_ontology_type(OntologyEntity::Relationship, "Employment")
             .expect("the declaration lands durably");
@@ -818,7 +834,11 @@ fn graph_with(doc: &DocumentId, nodes: Vec<Node>, extra_edges: Vec<Edge>) -> Gra
 /// A store with one wiki + document, rewritten once to a valid graph.
 fn fixture(nodes: &[&str]) -> (RelateStore, WikiId, DocumentId) {
     let store = RelateStore::open_memory(4).expect("the in-memory adapter opens");
-    let wiki = store.create_wiki("W").expect("wiki").wiki_id;
+    let wiki = store
+        .list_wikis()
+        .ok()
+        .and_then(|wikis| wikis.into_iter().next().map(|w| w.wiki_id))
+        .unwrap_or_else(|| store.create_wiki("W").expect("wiki").wiki_id);
     let doc = store
         .create_document(&wiki, "T", &[], None)
         .expect("document")
@@ -835,6 +855,31 @@ fn fixture(nodes: &[&str]) -> (RelateStore, WikiId, DocumentId) {
     (store, wiki, doc)
 }
 
+/// Ensure the store has one wiki (the pre-OW-8 lib calls land in it). The
+/// wire requires an explicit wiki; this is the test fixture's setup.
+fn ensure_wiki(store: &RelateStore) {
+    if store
+        .list_wikis()
+        .map(|wikis| wikis.is_empty())
+        .unwrap_or(true)
+    {
+        store.create_wiki("W").expect("the fixture wiki");
+    }
+}
+
+/// The `PortStore` twin of [`ensure_wiki`].
+fn ensure_port_wiki(store: &Store) {
+    if store
+        .list_wikis_sync_for_test()
+        .map(|wikis| wikis.is_empty())
+        .unwrap_or(true)
+    {
+        store
+            .create_wiki_sync_for_test("W")
+            .expect("the fixture wiki");
+    }
+}
+
 fn declare_type_property(
     store: &RelateStore,
     name: &str,
@@ -842,6 +887,7 @@ fn declare_type_property(
     required: bool,
     default: Option<serde_json::Value>,
 ) {
+    ensure_wiki(store);
     store
         .declare_ontology_type(OntologyEntity::Node, "Person")
         .expect("the Person type is declared");
@@ -1692,6 +1738,7 @@ fn relationship_instance_round_trips_six_term_identity() {
 #[test]
 fn property_declaration_is_idempotent_and_conflicts() {
     let store = Store::open_memory(4).expect("the in-memory adapter opens");
+    ensure_port_wiki(&store);
     store
         .declare_ontology_type(OntologyEntity::Node, "Person")
         .expect("type");
@@ -1859,6 +1906,7 @@ fn orphan_annotation_is_reported_without_error() {
 // ---------------------------------------------------------------------------
 
 fn declare_person_email(store: &RelateStore) {
+    ensure_wiki(store);
     store
         .declare_ontology_type(OntologyEntity::Node, "Person")
         .expect("the Person type is declared");
@@ -1930,7 +1978,10 @@ fn unique_constraint_rejects_duplicate_value() {
     assert_eq!(body.constraints[0]["kind"], "unique");
     assert_eq!(body.constraints[0]["type"], "Person");
     assert_eq!(body.constraints[0]["property"], "email");
-    assert_eq!(body.constraints[0]["name"], "ont_node_person_email_unique");
+    assert_eq!(
+        body.constraints[0]["name"],
+        "ont_node_wiki_0_Person_email_unique"
+    );
 
     store
         .assign_ontology_instance(
@@ -2051,6 +2102,7 @@ fn exists_constraint_rejects_missing_value() {
 #[test]
 fn reserved_constraint_name_is_refused() {
     let store = RelateStore::open_memory(4).expect("the in-memory adapter opens");
+    ensure_wiki(&store);
     store
         .declare_ontology_type(OntologyEntity::Node, "Person")
         .unwrap();
@@ -2255,6 +2307,7 @@ fn fixture_with_two_links() -> (RelateStore, DocumentId, Edge, Edge) {
 
 /// Declare `Person.email` on both entity kinds.
 fn declare_person_email_both(store: &RelateStore) {
+    ensure_wiki(store);
     for entity in [OntologyEntity::Node, OntologyEntity::Relationship] {
         store
             .declare_ontology_type(entity, "Person")
@@ -2353,8 +2406,14 @@ fn node_and_relationship_same_name_unique_constraints_coexist() {
         .iter()
         .filter_map(|constraint| constraint["name"].as_str())
         .collect();
-    assert!(names.contains(&"ont_node_person_email_unique"), "{names:?}");
-    assert!(names.contains(&"ont_rel_person_email_unique"), "{names:?}");
+    assert!(
+        names.contains(&"ont_node_wiki_0_Person_email_unique"),
+        "{names:?}"
+    );
+    assert!(
+        names.contains(&"ont_rel_wiki_0_Person_email_unique"),
+        "{names:?}"
+    );
     assert_ne!(
         constraint_name(
             OntologyEntity::Node,
@@ -2375,7 +2434,7 @@ fn node_and_relationship_same_name_unique_constraints_coexist() {
     assert!(
         native
             .iter()
-            .any(|name| name == "ont_node_person_email_unique"),
+            .any(|name| name == "ont_node_wiki_0_Person_email_unique"),
         "the first declaration's entity-scoped name is measured in SHOW CONSTRAINTS: {native:?}"
     );
     assert!(
@@ -2589,29 +2648,41 @@ fn legacy_type_scoped_constraint_is_reconciled_on_declaration() {
     // registry declaration both carry the old type-scoped name.
     {
         let mut c = store.engine().connection().expect("a connection");
-        c.query("DROP CONSTRAINT ont_node_person_email_unique IF EXISTS")
+        c.query("DROP CONSTRAINT ont_node_wiki_0_Person_email_unique IF EXISTS")
             .expect("the new-name constraint drops");
         c.query(
             "CREATE CONSTRAINT ont_person_email_unique IF NOT EXISTS FOR (v:Ont_Person) \
              REQUIRE v.email IS UNIQUE",
         )
         .expect("the legacy-name constraint is created");
+        let wiki = store.list_wikis().expect("wikis")[0].wiki_id.0.clone();
+        let mut p = std::collections::BTreeMap::new();
+        p.insert(
+            "wiki".to_string(),
+            relate::Value::String(wiki.clone().into()),
+        );
         let r = c
-            .query("MATCH (m:Meta {name: 'ontology_registry'}) RETURN m.constraints AS constraints")
+            .query_with_params(
+                "MATCH (m:Meta {name: 'ontology_registry_wiki', wiki_id: $wiki}) \
+                 RETURN m.constraints AS constraints",
+                p,
+            )
             .expect("the registry read succeeds");
         let mut constraints: Vec<OntologyConstraintDeclaration> =
             serde_json::from_str(r.rows[0][0].as_string().expect("the JSON text"))
                 .expect("the registry parses");
-        assert_eq!(constraints[0].name, "ont_node_person_email_unique");
+        assert_eq!(constraints[0].name, "ont_node_wiki_0_Person_email_unique");
         constraints[0].name = "ont_person_email_unique".to_string();
         let json = serde_json::to_string(&constraints).expect("the registry serializes");
         let mut params = std::collections::BTreeMap::new();
+        params.insert("wiki".to_string(), relate::Value::String(wiki.into()));
         params.insert(
             "constraints".to_string(),
             relate::Value::String(json.into()),
         );
         c.query_with_params(
-            "MATCH (m:Meta {name: 'ontology_registry'}) SET m.constraints = $constraints",
+            "MATCH (m:Meta {name: 'ontology_registry_wiki', wiki_id: $wiki}) \
+             SET m.constraints = $constraints",
             params,
         )
         .expect("the legacy declaration is written");
@@ -2641,7 +2712,7 @@ fn legacy_type_scoped_constraint_is_reconciled_on_declaration() {
     assert!(
         native
             .iter()
-            .any(|name| name == "ont_node_person_email_unique"),
+            .any(|name| name == "ont_node_wiki_0_Person_email_unique"),
         "A1: an entity-scoped constraint is created: {native:?}"
     );
     assert_entity_scoped_native_names(&store);
@@ -2650,7 +2721,8 @@ fn legacy_type_scoped_constraint_is_reconciled_on_declaration() {
     for constraint in &body.constraints {
         let name = constraint["name"].as_str().expect("a name");
         assert!(
-            name == "ont_node_person_email_unique" || name == "ont_rel_person_email_unique",
+            name == "ont_node_wiki_0_Person_email_unique"
+                || name == "ont_rel_wiki_0_Person_email_unique",
             "A1: the reconciled registry names are entity-scoped, found {name:?}"
         );
     }
@@ -2659,12 +2731,12 @@ fn legacy_type_scoped_constraint_is_reconciled_on_declaration() {
     let entries = &body.versions;
     assert!(entries.len() >= 2, "the log carries the two entries");
     let owner_entry = &entries[entries.len() - 2];
-    assert_eq!(owner_entry["name"], "ont_node_person_email_unique");
+    assert_eq!(owner_entry["name"], "ont_node_wiki_0_Person_email_unique");
     assert_eq!(owner_entry["type"], "Person");
     assert_eq!(owner_entry["property"], "email");
     assert_eq!(owner_entry["kind"], "unique");
     let new_entry = entries.last().expect("the new declaration's entry");
-    assert_eq!(new_entry["name"], "ont_rel_person_email_unique");
+    assert_eq!(new_entry["name"], "ont_rel_wiki_0_Person_email_unique");
     assert_eq!(new_entry["type"], "Person");
     assert_eq!(new_entry["kind"], "unique");
 
@@ -2931,6 +3003,7 @@ fn constraint_survives_reopen() {
 #[test]
 fn version_bumps_once_per_new_declaration() {
     let store = Store::open_memory(4).expect("the in-memory adapter opens");
+    ensure_port_wiki(&store);
     assert_eq!(store.ontology_registry().version, 0);
 
     store
@@ -3021,6 +3094,7 @@ fn version_bumps_once_per_new_declaration() {
 #[test]
 fn identical_redeclaration_does_not_bump_version() {
     let store = Store::open_memory(4).expect("the in-memory adapter opens");
+    ensure_port_wiki(&store);
     store
         .declare_ontology_type(OntologyEntity::Node, "Person")
         .expect("the first declaration lands");
@@ -3240,7 +3314,10 @@ fn hard_remove_with_zero_instances_drops_the_constraint_and_bumps_schema() {
             OntologyConstraintKind::Unique,
         )
         .expect("the unique constraint lands");
-    let compiled = constraint_name(
+    let wiki = store.list_wikis().expect("wikis")[0].wiki_id.0.clone();
+    let term = gnosis::ontology::wiki_term(&wiki).expect("a wiki term");
+    let compiled = gnosis::ontology::wiki_constraint_name(
+        &term,
         OntologyEntity::Node,
         "Person",
         "email",
@@ -3381,14 +3458,9 @@ fn hard_remove_migration_record_is_durable() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let path = tmp.path().join("store");
     let path = path.to_str().expect("utf8 path");
-    let compiled = constraint_name(
-        OntologyEntity::Node,
-        "Person",
-        "email",
-        OntologyConstraintKind::Unique,
-    );
     let record;
     let body_version;
+    let compiled;
     {
         let store = RelateStore::open_path(path, 4).expect("the durable store opens");
         declare_person_email(&store);
@@ -3400,6 +3472,15 @@ fn hard_remove_migration_record_is_durable() {
                 OntologyConstraintKind::Unique,
             )
             .expect("the unique constraint lands");
+        let wiki = store.list_wikis().expect("wikis")[0].wiki_id.0.clone();
+        let term = gnosis::ontology::wiki_term(&wiki).expect("a wiki term");
+        compiled = gnosis::ontology::wiki_constraint_name(
+            &term,
+            OntologyEntity::Node,
+            "Person",
+            "email",
+            OntologyConstraintKind::Unique,
+        );
         assert!(native_constraint_names(&store).contains(&compiled));
         store
             .hard_remove_ontology_type(OntologyEntity::Node, "Person")
@@ -3675,6 +3756,7 @@ fn boot_detects_orphaned_annotation_and_reads_degraded() {
 #[test]
 fn status_reports_ontology_version_and_counts() {
     let store = RelateStore::open_memory(4).expect("the in-memory adapter opens");
+    ensure_wiki(&store);
     assert_eq!(
         store.ontology_status(),
         OntologyStatus::empty(),
@@ -3736,7 +3818,8 @@ fn status_reports_ontology_version_and_counts() {
                 "relationshipTypes": 1,
                 "properties": 1,
                 "constraints": 1
-            }
+            },
+            "wikis": summary.wikis.clone()
         }),
         "§6.5: the additive key's camelCase shape"
     );
@@ -3890,8 +3973,8 @@ fn route_bijection_appends_six_rows() {
     let table = route_bijection();
     assert_eq!(
         table.len(),
-        PRE_ONTOLOGY_ROWS.len() + ONTOLOGY_ROWS.len() + 2 + 1 + 2 + 1 + 6 + 1 + 3 + 1 + 1,
-        "§3.1: 22 + 6 + 2 + 1 + 2 + 1 + 6 + 1 + 3 + 1 + 1 = 46 rows (the ontology family, \
+        PRE_ONTOLOGY_ROWS.len() + ONTOLOGY_ROWS.len() + 2 + 1 + 2 + 1 + 6 + 1 + 3 + 1 + 1 + 1,
+        "§3.1: 22 + 6 + 2 + 1 + 2 + 1 + 6 + 1 + 3 + 1 + 1 + 1 = 47 rows (the ontology family, \
          ER-01 E1's two fact read rows, ER-01W W1's fact write row, ER-02 W3/W4's two fact \
          lifecycle rows, C3's batch row, SHOULD-HAVE U1's six record rows, U2's incomplete view, \
          WIKI-COMPILATION-SETTINGS' three settings rows, WIKI-EXPORT's per-wiki export row and \
@@ -3941,6 +4024,7 @@ fn route_bijection_appends_six_rows() {
             ),
             ("GET /wikis/:id/export", "export_wiki_handler"),
             ("POST /wikis/:id/import", "import_wiki_handler"),
+            ("GET /wikis/:id/ontology", "wiki_ontology_read_handler"),
         ],
         "ER-01 E1 / ER-01W W1 / ER-02 / C3 / SHOULD-HAVE U1+U2 / WIKI-COMPILATION-SETTINGS / \
          WIKI-EXPORT / WIKI-IMPORT: rows 29/30 are the fact reads, 31 the fact write, 32/33 the \
@@ -3957,7 +4041,7 @@ fn route_bijection_appends_six_rows() {
         );
         handlers.push(handler);
     }
-    assert_eq!(handlers.len(), 46);
+    assert_eq!(handlers.len(), 47);
 
     // The six ontology handlers are pairwise distinct from each other and from
     // every landed handler (C-7's "pairwise distinct" clause).
@@ -3988,7 +4072,7 @@ fn route_bijection_appends_six_rows() {
 
     // §1.5's reserved count is still 22, and the ontology family is exactly 6.
     assert_eq!(RESERVED_ROUTE_COUNT, 22);
-    assert_eq!(table.len(), RESERVED_ROUTE_COUNT + 24);
+    assert_eq!(table.len(), RESERVED_ROUTE_COUNT + 25);
 
     // §5.4: no drop route, ever.
     for (verb_path, _) in table {
@@ -4139,7 +4223,7 @@ fn a_format_beyond_this_build_is_data_inconsistency() {
         body.errors
             .iter()
             .any(|error| error
-                .contains("unsupported ontology registry schema version: expected 1..=3")),
+                .contains("unsupported ontology registry schema version: expected 1..=4")),
         "§6.1: the error names the readable range, found {:?}",
         body.errors
     );
@@ -4350,13 +4434,17 @@ fn rename_moves_the_compiled_constraint_to_the_new_type() {
             OntologyConstraintKind::Unique,
         )
         .expect("the new constraint lands");
-    let old = constraint_name(
+    let wiki = store.list_wikis().expect("wikis")[0].wiki_id.0.clone();
+    let term = gnosis::ontology::wiki_term(&wiki).expect("a wiki term");
+    let old = gnosis::ontology::wiki_constraint_name(
+        &term,
         OntologyEntity::Node,
         "Person",
         "email",
         OntologyConstraintKind::Unique,
     );
-    let new = constraint_name(
+    let new = gnosis::ontology::wiki_constraint_name(
+        &term,
         OntologyEntity::Node,
         "Human",
         "email",
@@ -5111,13 +5199,13 @@ fn node_only_unique_does_not_govern_relationship_instances() {
     assert!(
         native
             .iter()
-            .any(|name| name == "ont_node_person_email_unique"),
+            .any(|name| name == "ont_node_wiki_0_Person_email_unique"),
         "the node constraint's native form exists: {native:?}"
     );
     assert!(
         !native
             .iter()
-            .any(|name| name == "ont_rel_person_email_unique"),
+            .any(|name| name == "ont_rel_wiki_0_Person_email_unique"),
         "M1: no relationship constraint was declared, so none is created: {native:?}"
     );
 
@@ -5197,7 +5285,7 @@ fn hard_remove_of_node_owner_keeps_the_relationship_backstop_enforced() {
     }
     assert!(native_constraint_names(&store)
         .iter()
-        .any(|name| name == "ont_rel_person_email_unique"));
+        .any(|name| name == "ont_rel_wiki_0_Person_email_unique"));
 
     // The node declaration has no instances, so the hard remove is allowed.
     store
@@ -5208,19 +5296,22 @@ fn hard_remove_of_node_owner_keeps_the_relationship_backstop_enforced() {
     assert!(
         !names
             .iter()
-            .any(|name| name == "ont_node_person_email_unique"),
+            .any(|name| name == "ont_node_wiki_0_Person_email_unique"),
         "M2: the removed owner's constraint is gone: {names:?}"
     );
     assert!(
         names
             .iter()
-            .any(|name| name == "ont_rel_person_email_unique"),
+            .any(|name| name == "ont_rel_wiki_0_Person_email_unique"),
         "M2: the survivor's native constraint is still present: {names:?}"
     );
     let body = store.ontology_registry();
     assert_eq!(body.counts.constraints, 1);
     assert_eq!(body.constraints[0]["entity"], "relationship");
-    assert_eq!(body.constraints[0]["name"], "ont_rel_person_email_unique");
+    assert_eq!(
+        body.constraints[0]["name"],
+        "ont_rel_wiki_0_Person_email_unique"
+    );
 
     store
         .assign_ontology_instance(
@@ -5235,7 +5326,7 @@ fn hard_remove_of_node_owner_keeps_the_relationship_backstop_enforced() {
     // relationship label with the same value must be refused by the constraint.
     let mut c = store.engine().connection().expect("a connection");
     let raw = c.query(
-        "CREATE (:Ont_rel_Person {entity: 'relationship', edge_key: 'raw', \
+        "CREATE (:Ont_rel_wiki_0_Person {entity: 'relationship', edge_key: 'raw', \
          email: 'survivor@example'})",
     );
     assert!(
@@ -5276,7 +5367,7 @@ fn renaming_the_node_owner_keeps_the_relationship_backstop_enforced() {
     assert!(
         names
             .iter()
-            .any(|name| name == "ont_rel_person_email_unique"),
+            .any(|name| name == "ont_rel_wiki_0_Person_email_unique"),
         "M2: the relationship constraint survives the node owner's rename: {names:?}"
     );
     let body = store.ontology_registry();
@@ -5297,7 +5388,7 @@ fn renaming_the_node_owner_keeps_the_relationship_backstop_enforced() {
     let mut c = store.engine().connection().expect("a connection");
     assert!(
         c.query(
-            "CREATE (:Ont_rel_Person {entity: 'relationship', edge_key: 'raw', \
+            "CREATE (:Ont_rel_wiki_0_Person {entity: 'relationship', edge_key: 'raw', \
              email: 'renamed@example'})",
         )
         .is_err(),
@@ -5324,15 +5415,25 @@ fn identical_redeclaration_reconciles_a_legacy_name() {
     // Simulate the pre-A1 name on the (already entity-scoped) label.
     {
         let mut c = store.engine().connection().expect("a connection");
-        c.query("DROP CONSTRAINT ont_node_person_email_unique IF EXISTS")
+        c.query("DROP CONSTRAINT ont_node_wiki_0_Person_email_unique IF EXISTS")
             .expect("the scoped name drops");
         c.query(
             "CREATE CONSTRAINT ont_person_email_unique IF NOT EXISTS \
-             FOR (v:Ont_node_Person) REQUIRE v.email IS UNIQUE",
+             FOR (v:Ont_node_wiki_0_Person) REQUIRE v.email IS UNIQUE",
         )
         .expect("the legacy name is created");
+        let wiki = store.list_wikis().expect("wikis")[0].wiki_id.0.clone();
+        let mut p = std::collections::BTreeMap::new();
+        p.insert(
+            "wiki".to_string(),
+            relate::Value::String(wiki.clone().into()),
+        );
         let r = c
-            .query("MATCH (m:Meta {name: 'ontology_registry'}) RETURN m.constraints AS constraints")
+            .query_with_params(
+                "MATCH (m:Meta {name: 'ontology_registry_wiki', wiki_id: $wiki}) \
+                 RETURN m.constraints AS constraints",
+                p,
+            )
             .expect("the registry read");
         let mut constraints: Vec<OntologyConstraintDeclaration> =
             serde_json::from_str(r.rows[0][0].as_string().expect("JSON"))
@@ -5340,12 +5441,14 @@ fn identical_redeclaration_reconciles_a_legacy_name() {
         constraints[0].name = "ont_person_email_unique".to_string();
         let json = serde_json::to_string(&constraints).expect("serialize");
         let mut params = std::collections::BTreeMap::new();
+        params.insert("wiki".to_string(), relate::Value::String(wiki.into()));
         params.insert(
             "constraints".to_string(),
             relate::Value::String(json.into()),
         );
         c.query_with_params(
-            "MATCH (m:Meta {name: 'ontology_registry'}) SET m.constraints = $constraints",
+            "MATCH (m:Meta {name: 'ontology_registry_wiki', wiki_id: $wiki}) \
+             SET m.constraints = $constraints",
             params,
         )
         .expect("the legacy declaration is written");
@@ -5371,13 +5474,16 @@ fn identical_redeclaration_reconciles_a_legacy_name() {
     assert!(
         names
             .iter()
-            .any(|name| name == "ont_node_person_email_unique"),
+            .any(|name| name == "ont_node_wiki_0_Person_email_unique"),
         "L5: the entity-scoped native name is created: {names:?}"
     );
     let body = store.ontology_registry();
-    assert_eq!(body.constraints[0]["name"], "ont_node_person_email_unique");
+    assert_eq!(
+        body.constraints[0]["name"],
+        "ont_node_wiki_0_Person_email_unique"
+    );
     let last = body.versions.last().expect("a log entry");
-    assert_eq!(last["name"], "ont_node_person_email_unique");
+    assert_eq!(last["name"], "ont_node_wiki_0_Person_email_unique");
     assert_eq!(last["type"], "Person");
     assert_eq!(last["property"], "email");
     assert_eq!(last["kind"], "unique");
@@ -5428,14 +5534,14 @@ fn version_log_entries_identify_the_type() {
         entries[1]["type"], "Person",
         "L6: the property entry names its type"
     );
-    assert_eq!(entries[2]["name"], "ont_node_person_email_unique");
+    assert_eq!(entries[2]["name"], "ont_node_wiki_0_Person_email_unique");
     assert_eq!(entries[2]["type"], "Person");
     assert_eq!(entries[2]["property"], "email");
     assert_eq!(entries[2]["kind"], "unique");
 }
 
 /// B1 §6.3/§6.4 — a durable pre-A1 store is migrated at open: the shared
-/// `:Ont_Person` rows are re-labelled to `:Ont_node_Person` / `:Ont_rel_Person`,
+/// `:Ont_Person` rows are re-labelled to `:Ont_node_wiki_0_Person` / `:Ont_rel_wiki_0_Person`,
 /// the old native constraint is dropped, both entity-scoped constraints are
 /// created, the served names reconcile (L5), the version log records the
 /// reconcile (L6), the format advances to 3 with a dated `labelScope` record,
@@ -5504,18 +5610,20 @@ fn legacy_shared_label_annotations_are_migrated_at_open() {
         // Rewind to the pre-A1 shape: one shared label, one shared native
         // constraint, two type-scoped registry names, format 1, no records.
         let mut c = store.engine().connection().expect("a connection");
-        c.query("DROP CONSTRAINT ont_node_person_email_unique IF EXISTS")
+        c.query("DROP CONSTRAINT ont_node_wiki_0_Person_email_unique IF EXISTS")
             .expect("the node scoped name drops");
-        c.query("DROP CONSTRAINT ont_rel_person_email_unique IF EXISTS")
+        c.query("DROP CONSTRAINT ont_rel_wiki_0_Person_email_unique IF EXISTS")
             .expect("the relationship scoped name drops");
         c.query(
             "CREATE CONSTRAINT ont_person_email_unique IF NOT EXISTS FOR (v:Ont_Person) \
              REQUIRE v.email IS UNIQUE",
         )
         .expect("the legacy shared constraint is created");
-        c.query("MATCH (v:Ont_node_Person) SET v:Ont_Person REMOVE v:Ont_node_Person")
-            .expect("the node row moves to the shared label");
-        c.query("MATCH (v:Ont_rel_Person) SET v:Ont_Person REMOVE v:Ont_rel_Person")
+        c.query(
+            "MATCH (v:Ont_node_wiki_0_Person) SET v:Ont_Person REMOVE v:Ont_node_wiki_0_Person",
+        )
+        .expect("the node row moves to the shared label");
+        c.query("MATCH (v:Ont_rel_wiki_0_Person) SET v:Ont_Person REMOVE v:Ont_rel_wiki_0_Person")
             .expect("the relationship row moves to the shared label");
         let shared = c
             .query("MATCH (v:Ont_Person) RETURN count(v) AS n")
@@ -5524,135 +5632,156 @@ fn legacy_shared_label_annotations_are_migrated_at_open() {
             matches!(shared.rows[0][0], relate::Value::Int(2)),
             "the fixture carries two shared-label rows"
         );
+        // Forge the pre-fork (format-1) store: move the per-wiki record's
+        // declarations to the store-level record, rename the constraint to the
+        // pre-A1 form, and delete the per-wiki record (the fork input).
+        let wiki_id = store.list_wikis().expect("wikis")[0].wiki_id.0.clone();
+        let mut wp = std::collections::BTreeMap::new();
+        wp.insert(
+            "wiki".to_string(),
+            relate::Value::String(wiki_id.clone().into()),
+        );
         let r = c
-            .query("MATCH (m:Meta {name: 'ontology_registry'}) RETURN m.constraints AS constraints")
-            .expect("the registry read");
+            .query_with_params(
+                "MATCH (m:Meta {name: 'ontology_registry_wiki', wiki_id: $wiki}) \
+                 RETURN m.types AS types, m.properties AS properties, \
+                        m.constraints AS constraints",
+                wp,
+            )
+            .expect("the per-wiki registry reads");
+        let types_json = r.rows[0][0].as_string().expect("types JSON").to_string();
+        let properties_json = r.rows[0][1]
+            .as_string()
+            .expect("properties JSON")
+            .to_string();
         let mut constraints: Vec<OntologyConstraintDeclaration> =
-            serde_json::from_str(r.rows[0][0].as_string().expect("JSON"))
+            serde_json::from_str(r.rows[0][2].as_string().expect("constraints JSON"))
                 .expect("the registry parses");
         for declaration in &mut constraints {
             declaration.name = "ont_person_email_unique".to_string();
+            declaration.wiki_id = String::new();
         }
-        let json = serde_json::to_string(&constraints).expect("serialize");
+        let constraints_json = serde_json::to_string(&constraints).expect("serialize");
         let mut params = std::collections::BTreeMap::new();
         params.insert(
+            "types".to_string(),
+            relate::Value::String(types_json.into()),
+        );
+        params.insert(
+            "properties".to_string(),
+            relate::Value::String(properties_json.into()),
+        );
+        params.insert(
             "constraints".to_string(),
-            relate::Value::String(json.into()),
+            relate::Value::String(constraints_json.into()),
         );
         c.query_with_params(
             "MATCH (m:Meta {name: 'ontology_registry'}) \
-             SET m.constraints = $constraints, m.registry_schema_version = 1, \
-                 m.version = 0, m.versions = '[]', m.migrations = '[]'",
+             SET m.types = $types, m.properties = $properties, \
+                 m.constraints = $constraints, m.versions = '[]', \
+                 m.version = 0, m.registry_schema_version = 1, m.migrations = '[]' \
+             REMOVE m.layout",
             params,
         )
         .expect("the pre-A1 registry is written");
+        c.query("MATCH (m:Meta {name: 'ontology_registry_wiki'}) DELETE m")
+            .expect("the per-wiki record is removed for the pre-fork fixture");
         // The store's in-memory cache is stale on purpose; the next open reads
         // the format-1 record and migrates it.
         (doc, first, second)
     };
 
-    let reopened = RelateStore::open_path(path, 4).expect("the pre-A1 store migrates at open");
+    let reopened = RelateStore::open_path(path, 4).expect("the pre-A1 store forks at open");
+    let wiki_id = reopened.list_wikis().expect("wikis")[0].wiki_id.0.clone();
+    let term = gnosis::ontology::wiki_term(&wiki_id).expect("a wiki term");
+    let node_scoped = format!("ont_node_{term}_Person_email_unique");
+    let rel_scoped = format!("ont_rel_{term}_Person_email_unique");
     let body = reopened.ontology_registry();
     assert!(
         body.valid,
-        "§6.4: the migration leaves a valid registry: {:?}",
+        "§6.4: the fork leaves a valid registry: {:?}",
         body.errors
     );
     assert_eq!(
         body.registry_schema_version, REGISTRY_SCHEMA_VERSION_MIGRATED,
-        "B1: the open advanced the record format to 3"
+        "OW-16: the open advanced the record format to 4"
     );
     let migrations = reopened.ontology_migrations();
     let record = migrations.last().expect("a migration record");
-    assert_eq!(record.kind, OntologyMigrationKind::LabelScope);
+    assert_eq!(record.kind, OntologyMigrationKind::WikiScope);
     assert_eq!(record.schema_version_from, 1);
     assert_eq!(record.schema_version_to, REGISTRY_SCHEMA_VERSION_MIGRATED);
-    let payload = record.label_scope.as_ref().expect("a labelScope payload");
-    assert_eq!(payload.legacy_labels, vec!["Ont_Person".to_string()]);
-    assert_eq!(payload.moved, 2, "the two shared-label rows moved");
-    assert_eq!(payload.reconciled.len(), 2);
-    assert_eq!(payload.recreated.len(), 2);
+    let payload = record.wiki_scope.as_ref().expect("a wikiScope payload");
+    assert_eq!(payload.labels.legacy_labels, vec!["Ont_Person".to_string()]);
+    assert_eq!(payload.labels.moved, 2, "the two shared-label rows moved");
+    assert_eq!(payload.labels.reconciled.len(), 2);
+    assert_eq!(payload.labels.recreated.len(), 2);
 
-    // The served names are entity-scoped (L5) and the log names the type (L6).
+    // M-6: the fork is a field rewrite, never a re-declaration: the rewritten
+    // format-1 fixture carried no version log, and none grows.
+    assert!(
+        body.versions.is_empty(),
+        "OW-16/M-6: the fork appends no `add` entry"
+    );
+
+    // The served names are wiki-scoped.
     for declaration in &body.constraints {
         let name = declaration["name"].as_str().expect("a name");
         assert!(
-            name == "ont_node_person_email_unique" || name == "ont_rel_person_email_unique",
-            "L5: the open-time reconcile served an entity-scoped name, found {name:?}"
-        );
-    }
-    let reconciled_entries: Vec<&serde_json::Value> = body
-        .versions
-        .iter()
-        .filter(|entry| entry["type"] == "Person" && entry["property"] == "email")
-        .collect();
-    assert_eq!(
-        reconciled_entries.len(),
-        2,
-        "L6: both reconciled declarations are logged with their type"
-    );
-    for entry in reconciled_entries {
-        assert_eq!(entry["kind"], "unique");
-        assert!(
-            entry["name"]
-                .as_str()
-                .is_some_and(|name| name.starts_with("ont_node_") || name.starts_with("ont_rel_")),
-            "L6: the log names the entity-scoped declaration"
+            name == node_scoped.as_str() || name == rel_scoped.as_str(),
+            "OW-16: the fork served a wiki-scoped name, found {name:?}"
         );
     }
 
-    // The native schema moved: the shared constraint is gone, both scoped
+    // The native schema moved: the shared constraint is gone, both wiki-scoped
     // constraints exist.
     let names = native_constraint_names(&reopened);
     assert!(
         !names.iter().any(|name| name == "ont_person_email_unique"),
-        "B1: the shared-label native constraint is dropped: {names:?}"
+        "OW-16: the shared-label native constraint is dropped: {names:?}"
     );
     assert!(
-        names
-            .iter()
-            .any(|name| name == "ont_node_person_email_unique")
-            && names
-                .iter()
-                .any(|name| name == "ont_rel_person_email_unique"),
-        "B1: both entity-scoped native constraints are recreated: {names:?}"
+        names.iter().any(|name| name == &node_scoped)
+            && names.iter().any(|name| name == &rel_scoped),
+        "OW-16: both wiki-scoped native constraints are recreated: {names:?}"
     );
 
     // Reads and enforcement follow the rows to their new labels.
     let (_, total) = reopened
-        .list_ontology_instances("Person", 1, 100, None, None)
+        .list_ontology_instances_scoped(&wiki_id, "Person", 1, 100, None, None)
         .expect("the migrated rows read");
     assert_eq!(total, 2);
     reopened
-        .assign_ontology_instance(
+        .assign_ontology_instance_scoped(
             OntologyEntity::Relationship,
             "Person",
             &relationship_identity(&second),
             &with_email("rel@example"),
         )
-        .expect_err("the relationship native constraint enforces after the migration");
+        .expect_err("the relationship native constraint enforces after the fork");
     let mut c = reopened.engine().connection().expect("a connection");
+    let label = format!("Ont_node_{term}_Person");
     assert!(
-        c.query(
-            "CREATE (:Ont_node_Person {entity: 'node', doc_id: 'raw', node_id: 'raw', \
-             email: 'node@example'})",
-        )
+        c.query(&format!(
+            "CREATE (:{label} {{entity: 'node', doc_id: 'raw', node_id: 'raw', \
+             wiki_id: '{wiki_id}', email: 'node@example'}})",
+        ))
         .is_err(),
-        "B1: the node native constraint enforces after the migration"
+        "OW-16: the node native constraint enforces after the fork"
     );
 
     let record_count = reopened.ontology_migrations().len();
     drop(c);
     drop(reopened);
-    let again = RelateStore::open_path(path, 4).expect("the migrated store reopens");
+    let again = RelateStore::open_path(path, 4).expect("the forked store reopens");
     assert!(
         again.ontology_registry().valid,
-        "§6.4: the migrated store stays valid"
+        "§6.4: the forked store stays valid"
     );
     assert_eq!(
         again.ontology_migrations().len(),
         record_count,
-        "B1: the label-scope migration is idempotent (no second record)"
+        "OW-16: the fork is idempotent (no second record)"
     );
     assert_eq!(
         again.registry_schema_version(),

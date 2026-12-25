@@ -73,6 +73,19 @@ impl PortStore {
         self.inner.create_wiki(name).map_err(store_error)
     }
 
+    /// **Test fixture only** — the sync form of [`Self::create_wiki`], so a
+    /// synchronous lib test can create its wiki before a pre-OW-8 declaration.
+    #[doc(hidden)]
+    pub fn create_wiki_sync_for_test(&self, name: &str) -> Result<Wiki, StoreError> {
+        self.inner.create_wiki(name).map_err(store_error)
+    }
+
+    /// **Test fixture only** — the sync form of the wiki list.
+    #[doc(hidden)]
+    pub fn list_wikis_sync_for_test(&self) -> Result<Vec<Wiki>, StoreError> {
+        self.inner.list_wikis().map_err(store_error)
+    }
+
     pub async fn create_document(
         &self,
         wiki_id: &WikiId,
@@ -586,10 +599,92 @@ impl PortStore {
         self.inner.ontology_registry()
     }
 
-    /// O2 — declare a custom node/relationship type (`POST /ontology/types`,
-    /// spec §3.4/§3.5). A content-identical repeat is a no-op (no commit, no
-    /// token, no version bump); a same-key/different-content repeat is
-    /// `409 conflict`.
+    /// **`ONTOLOGY-WIKI-SCOPED` OW-7** — one wiki's registry body
+    /// (`GET /wikis/:id/ontology`). An unknown wiki is `wiki_not_found`.
+    pub fn wiki_ontology(&self, wiki: &str) -> Result<crate::ontology::OntologyBody, StoreError> {
+        self.inner.wiki_ontology(wiki).map_err(store_error)
+    }
+
+    /// **OW-8** — declare a type into one wiki.
+    pub fn declare_ontology_type_in(
+        &self,
+        wiki: &str,
+        entity: crate::ontology::OntologyEntity,
+        name: &str,
+    ) -> Result<crate::relate::OntologyDeclareOutcome, StoreError> {
+        self.inner
+            .declare_ontology_type_in(wiki, entity, name)
+            .map_err(store_error)
+    }
+
+    /// **OW-8** — declare a property into one wiki.
+    #[allow(clippy::too_many_arguments)]
+    pub fn declare_ontology_property_in(
+        &self,
+        wiki: &str,
+        entity: crate::ontology::OntologyEntity,
+        type_name: &str,
+        name: &str,
+        value_type: crate::ontology::OntologyValueType,
+        required: bool,
+        default: Option<serde_json::Value>,
+    ) -> Result<crate::relate::OntologyPropertyDeclareOutcome, StoreError> {
+        self.inner
+            .declare_ontology_property_in(
+                wiki, entity, type_name, name, value_type, required, default,
+            )
+            .map_err(store_error)
+    }
+
+    /// **OW-8** — declare a constraint into one wiki.
+    pub fn declare_ontology_constraint_in(
+        &self,
+        wiki: &str,
+        entity: crate::ontology::OntologyEntity,
+        type_name: &str,
+        property: &str,
+        kind: crate::ontology::OntologyConstraintKind,
+    ) -> Result<crate::relate::OntologyConstraintDeclareOutcome, StoreError> {
+        self.inner
+            .declare_ontology_constraint_in(wiki, entity, type_name, property, kind)
+            .map_err(store_error)
+    }
+
+    /// **OW-6/OW-9** — the wire's instance write; the wiki is derived from the
+    /// document.
+    pub fn assign_ontology_instance_scoped(
+        &self,
+        entity: crate::ontology::OntologyEntity,
+        type_name: &str,
+        identity: &crate::ontology::OntologyIdentity,
+        properties: &std::collections::BTreeMap<String, serde_json::Value>,
+    ) -> Result<crate::relate::OntologyInstanceWriteOutcome, StoreError> {
+        self.inner
+            .assign_ontology_instance_scoped(entity, type_name, identity, properties)
+            .map_err(store_error)
+    }
+
+    /// **OW-9/C-2** — the per-wiki instance read.
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_ontology_instances_scoped(
+        &self,
+        wiki: &str,
+        type_name: &str,
+        page: u64,
+        page_size: u64,
+        document_id: Option<&str>,
+        node_id: Option<&str>,
+    ) -> Result<(Vec<crate::ontology::OntologyInstance>, u64), StoreError> {
+        self.inner
+            .list_ontology_instances_scoped(wiki, type_name, page, page_size, document_id, node_id)
+            .map_err(store_error)
+    }
+
+    /// **Hidden single-wiki test shim** — the documented boundary is
+    /// [`Self::declare_ontology_type_in`]. This resolves the store's one wiki
+    /// and writes its per-wiki record; it never writes a store-level
+    /// declaration.
+    #[doc(hidden)]
     pub fn declare_ontology_type(
         &self,
         entity: crate::ontology::OntologyEntity,
@@ -600,10 +695,10 @@ impl PortStore {
             .map_err(store_error)
     }
 
-    /// O3 — declare a custom property for one `(entity, type)` (spec
-    /// §4.2/§3.4). Content-identical repeat is a no-op; a changed definition is
-    /// `409 conflict`; only an accepted declaration commits.
+    /// **Hidden single-wiki test shim** — the documented boundary is
+    /// [`Self::declare_ontology_property_in`].
     #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
     pub fn declare_ontology_property(
         &self,
         entity: crate::ontology::OntologyEntity,
@@ -618,11 +713,9 @@ impl PortStore {
             .map_err(store_error)
     }
 
-    /// O4 — declare a custom `unique`/`exists`/`key` constraint
-    /// (`POST /ontology/constraints`, spec §5). Content-identical repeat is a
-    /// no-op; a same-name/same-key different declaration is `409 conflict`; an
-    /// undeclared/reserved type or property, a list property under `unique`/
-    /// `key`, and a §5.6 existing-data violation are `400 validation_error`.
+    /// **Hidden single-wiki test shim** — the documented boundary is
+    /// [`Self::declare_ontology_constraint_in`].
+    #[doc(hidden)]
     pub fn declare_ontology_constraint(
         &self,
         entity: crate::ontology::OntologyEntity,
@@ -635,9 +728,10 @@ impl PortStore {
             .map_err(store_error)
     }
 
-    /// O3 — the one instance-write boundary (`POST /ontology/instances`). Each
-    /// successful call is its own commit with its own token; a refusal writes
-    /// nothing and returns no token.
+    /// **Hidden single-wiki test shim** — the documented boundary is
+    /// [`Self::assign_ontology_instance_scoped`]; this derives the wiki from the
+    /// document, exactly as the wire does.
+    #[doc(hidden)]
     pub fn assign_ontology_instance(
         &self,
         entity: crate::ontology::OntologyEntity,
@@ -650,8 +744,10 @@ impl PortStore {
             .map_err(store_error)
     }
 
-    /// O3 — the paged instance read (`GET /ontology/instances`).
+    /// **Hidden single-wiki test shim** — the documented boundary is
+    /// [`Self::list_ontology_instances_scoped`].
     #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
     pub fn list_ontology_instances(
         &self,
         type_name: &str,

@@ -30,6 +30,12 @@ use crate::store::{DocumentId, EdgeIdRef, EdgeKind, NodeId, NodeKind};
 /// The reserved `:Meta` node's `name` key (the adapter's metadata pattern).
 pub const REGISTRY_META_NAME: &str = "ontology_registry";
 
+/// **`ONTOLOGY-WIKI-SCOPED` OW-1** — the per-wiki registry record's `name`
+/// literal. One `(:Meta {name:'ontology_registry_wiki', wiki_id})` per wiki; the
+/// store-level [`REGISTRY_META_NAME`] record keeps only the format and the
+/// migration log (OW-2).
+pub const REGISTRY_WIKI_META_NAME: &str = "ontology_registry_wiki";
+
 /// The registry record's JSON-text field carrying the declarations (spec
 /// §6.1). Relate rejects nested lists, so the array is stored as a JSON string
 /// and parsed on load — a format field, never a second source of truth.
@@ -60,7 +66,7 @@ pub const REGISTRY_SCHEMA_VERSION_LEGACY: u32 = 1;
 /// in-memory and fresh durable alike. A new store is therefore born at the
 /// current format and owes **no** migration record; only a store recorded at an
 /// older format (1/2) is migrated, and that move is recorded (§6.3).
-pub const REGISTRY_SCHEMA_VERSION_CURRENT: u32 = 3;
+pub const REGISTRY_SCHEMA_VERSION_CURRENT: u32 = 4;
 
 /// M1/B1 — the record format the breaking migrations this build can **perform**
 /// write, and the upper bound of the readable range (§6.1/§6.3): format 2 added
@@ -80,6 +86,15 @@ pub const REGISTRY_SCHEMA_VERSION_CURRENT: u32 = 3;
 /// the store unreadable on the next open. A value above this constant is the
 /// §6.4 data inconsistency (`valid:false`), never a silent accept.
 pub const REGISTRY_SCHEMA_VERSION_MIGRATED: u32 = REGISTRY_SCHEMA_VERSION_CURRENT;
+
+/// **`ONTOLOGY-WIKI-SCOPED` C-3/N-2 (decided 2026-12-23)** — the fork's
+/// **bench acceptance ceiling**, a compile-time constant (never a configuration
+/// read, an environment variable, a `GNOSIS-SERVER-*` key or a sixth
+/// configuration form). It is **not a runtime gate**: the fork records its own
+/// elapsed time (`tookMs`) in the `wikiScope` record and warns above this
+/// ceiling, but the open **never refuses** — a store that exceeds the budget is
+/// a return to the gate, not an unopenable store.
+pub const FORK_WALL_CLOCK_CEILING: u64 = 5_000;
 
 /// A fresh registry's `ontologyVersion` (spec §6.1: no custom entries yet; the
 /// built-ins are always present and are not versioned).
@@ -130,7 +145,7 @@ pub const RESERVED_ROUTE_COUNT: usize = 22;
 /// The two declaration surfaces a custom type may occupy (spec §3.4's natural
 /// key `(entity, name)`). The wire tokens are the lower-case `node` /
 /// `relationship` of the request args; the Rust spelling is this variant set.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OntologyEntity {
     Node,
@@ -188,6 +203,20 @@ pub struct OntologyTypeDeclaration {
     /// is an un-tombstoned declaration, never a refused open.
     #[serde(default)]
     pub deprecated: bool,
+    /// **`ONTOLOGY-WIKI-SCOPED` OW-3/§4.1** — the declaration's wiki,
+    /// denormalised from the owning record's key. Every declaration is per-wiki;
+    /// `skip_serializing_if` keeps a pre-proposal record's bytes unchanged on
+    /// the wire.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub wiki_id: String,
+    /// **OW-16/H-3** — the provenance flag: a declaration the fork copied
+    /// carries `forked:true` until a provenance write (OW-8's second arm) clears
+    /// it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub forked: bool,
+    /// The migration timestamp a copied declaration was flagged at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_at: Option<String>,
 }
 
 /// One append-only version-log entry (spec §6.1):
@@ -218,6 +247,10 @@ pub struct OntologyVersionEntry {
     pub kind: Option<String>,
     pub at: String,
     pub content_hash: String,
+    /// **`ONTOLOGY-WIKI-SCOPED` OW-3/§4.1** — the log entry's owning wiki (empty
+    /// on a legacy record; skipped on the wire for a legacy entry).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub wiki_id: String,
 }
 
 /// The one custom-type naming grammar (spec §9 Q1, in force): a capital letter
@@ -282,6 +315,12 @@ pub fn is_reserved_type_name(name: &str) -> bool {
     reserved_type_names()
         .iter()
         .any(|reserved| reserved == name)
+}
+
+/// The `skip_serializing_if` predicate for the provenance flag: a
+/// non-forked declaration keeps the legacy bytes (no `forked` key).
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// FNV-1a over a byte stream. The one hash helper for declarations (spec §3.4);
@@ -392,11 +431,28 @@ impl OntologyCounts {
 /// never a default there; the producer hands it the registry's own summary so
 /// the projection invents no version/count. An empty registry projects
 /// `{version:0, valid:true, counts:{…0}}`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OntologyStatus {
     pub version: u64,
     pub valid: bool,
+    pub counts: OntologyCounts,
+    /// **`ONTOLOGY-WIKI-SCOPED` OW-13** — the one additive sub-key: the same
+    /// derived per-wiki array `GET /ontology` serves (one producer, so the two
+    /// cannot disagree).
+    #[serde(default)]
+    pub wikis: Vec<OntologyWikiSummary>,
+}
+
+/// One entry of the derived `wikis[]` array (OW-7/OW-13): the wiki's identity,
+/// version, validity, normalised term and four copy counts — never a name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OntologyWikiSummary {
+    pub wiki_id: String,
+    pub version: u64,
+    pub valid: bool,
+    pub term: String,
     pub counts: OntologyCounts,
 }
 
@@ -412,6 +468,7 @@ impl OntologyStatus {
                 properties: 0,
                 constraints: 0,
             },
+            wikis: Vec::new(),
         }
     }
 }
@@ -435,6 +492,19 @@ pub struct OntologyBody {
     pub constraints: Vec<serde_json::Value>,
     pub counts: OntologyCounts,
     pub versions: Vec<serde_json::Value>,
+    /// **`ONTOLOGY-WIKI-SCOPED` OW-7** — the per-wiki body's wiki identity
+    /// (`GET /wikis/:id/ontology` only; absent on the store-level read).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wiki_id: Option<String>,
+    /// OW-5/§6.2 — the normalised wiki term, served on the per-wiki body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wiki_term: Option<String>,
+    /// **M-4/C-6** — the store-level read's by-key counts, beside `counts`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distinct: Option<OntologyCounts>,
+    /// **OW-7/OW-13** — the derived per-wiki summaries on the store-level read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wikis: Option<Vec<OntologyWikiSummary>>,
 }
 
 impl OntologyBody {
@@ -512,7 +582,35 @@ impl OntologyBody {
             properties,
             constraints,
             versions: versions[skip..].iter().map(to_value).collect(),
+            wiki_id: None,
+            wiki_term: None,
+            distinct: None,
+            wikis: None,
         }
+    }
+
+    /// The per-wiki body (`GET /wikis/:id/ontology`, OW-7): the same landed
+    /// shape plus `wikiId`/`wikiTerm`, and no store-level `distinct`/`wikis`.
+    pub fn with_wiki(mut self, wiki_id: &str, wiki_term: &str) -> Self {
+        self.wiki_id = Some(wiki_id.to_string());
+        self.wiki_term = Some(wiki_term.to_string());
+        self.distinct = None;
+        self.wikis = None;
+        self
+    }
+
+    /// The store-level body (`GET /ontology`, OW-7): `counts` are copies, and the
+    /// by-key `distinct` plus the per-wiki `wikis[]` ride beside them.
+    pub fn with_store_summary(
+        mut self,
+        distinct: OntologyCounts,
+        wikis: Vec<OntologyWikiSummary>,
+    ) -> Self {
+        self.wiki_id = None;
+        self.wiki_term = None;
+        self.distinct = Some(distinct);
+        self.wikis = Some(wikis);
+        self
     }
 }
 
@@ -587,7 +685,7 @@ impl OntologyValueType {
 /// instance of the type per value), `exists` (every instance has the property)
 /// and `key` (`unique` + `exists`). Every kind is scalar-property-only; a list
 /// property may carry only `exists` (§5.1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OntologyConstraintKind {
     Unique,
@@ -648,6 +746,14 @@ pub struct OntologyConstraintDeclaration {
     pub content_hash: String,
     pub version: u64,
     pub at: String,
+    /// **`ONTOLOGY-WIKI-SCOPED` OW-5** — the owning wiki.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub wiki_id: String,
+    /// **OW-16/H-3** — the fork's provenance flag.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub forked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_at: Option<String>,
 }
 
 /// The `constraints` registry field (spec §6.1; a JSON-text field because
@@ -672,6 +778,15 @@ pub struct OntologyPropertyDeclaration {
     pub content_hash: String,
     pub version: u64,
     pub at: String,
+    /// **`ONTOLOGY-WIKI-SCOPED` OW-4** — the owning wiki (empty on a legacy
+    /// record; skipped on the wire for a legacy declaration).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub wiki_id: String,
+    /// **OW-16/H-3** — the fork's provenance flag.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub forked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_at: Option<String>,
 }
 
 /// The `properties` registry field (spec §6.1; a JSON-text field because relate
@@ -699,6 +814,10 @@ pub enum OntologyMigrationKind {
     HardRemove,
     Rename,
     LabelScope,
+    /// **`ONTOLOGY-WIKI-SCOPED` OW-16/§5.1** — the open-time per-wiki fork. The
+    /// only new kind; `LabelScope` stays readable for its landed records and is
+    /// never produced by this build.
+    WikiScope,
 }
 
 impl OntologyMigrationKind {
@@ -708,6 +827,7 @@ impl OntologyMigrationKind {
             Self::HardRemove => "hardRemove",
             Self::Rename => "rename",
             Self::LabelScope => "labelScope",
+            Self::WikiScope => "wikiScope",
         }
     }
 }
@@ -744,6 +864,10 @@ pub struct OntologyConstraintDrop {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OntologyMigrationRemovals {
+    /// **OW-11/H-2** — the wiki the removal was scoped to. Absent on a
+    /// pre-proposal record, which is read as store-wide (it was).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub wiki_id: String,
     #[serde(rename = "type")]
     pub removed_type: OntologyTypeDeclaration,
     pub properties: Vec<OntologyPropertyDeclaration>,
@@ -759,6 +883,9 @@ pub struct OntologyMigrationRemovals {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OntologyMigrationRename {
+    /// **OW-11/H-2** — the wiki the rename was scoped to.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub wiki_id: String,
     pub from: String,
     pub to: String,
     /// The measured number of `:Ont_<from>` records re-labelled `:Ont_<to>`.
@@ -806,6 +933,73 @@ pub struct OntologyMigrationLabelScope {
     pub reconciled: Vec<OntologyConstraintRename>,
 }
 
+/// **`ONTOLOGY-WIKI-SCOPED` OW-5/§5.1** — one wiki's derived term in the fork
+/// record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OntologyWikiTermRecord {
+    pub wiki_id: String,
+    pub wiki_term: String,
+}
+
+/// One wiki's copied-declaration counts in the fork record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OntologyWikiForkRecord {
+    pub wiki_id: String,
+    pub types: u64,
+    pub properties: u64,
+    pub constraints: u64,
+    pub instances: u64,
+    pub version: u64,
+    pub forked: bool,
+}
+
+/// The fork's content-hash rewrite counts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OntologyWikiScopeHashes {
+    pub from: String,
+    pub rewritten_declarations: u64,
+    pub rewritten_log_entries: u64,
+    pub names_reconciled: u64,
+}
+
+/// The fork's label and native-constraint moves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OntologyWikiScopeLabels {
+    pub moved: u64,
+    /// **M-13** — annotation **identities** (distinct `(entity, document)` pairs,
+    /// not raw rows) whose document could not be resolved. They are reported,
+    /// never deleted (the §6.4 orphan rule).
+    #[serde(default)]
+    pub orphans: u64,
+    pub legacy_labels: Vec<String>,
+    pub native_constraints: Vec<OntologyConstraintDrop>,
+    pub recreated: Vec<String>,
+    pub reconciled: Vec<OntologyConstraintRename>,
+}
+
+/// **`ONTOLOGY-WIKI-SCOPED` OW-16/§5.1** — the `wikiScope` migration payload: the
+/// derived terms, the per-wiki copies, the hash rewrites, the label moves and
+/// the elapsed time (`tookMs`, C-3/N-2). The operator record; no wire key and no
+/// route.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OntologyMigrationWikiScope {
+    pub terms: Vec<OntologyWikiTermRecord>,
+    pub forked: Vec<OntologyWikiForkRecord>,
+    pub hashes: OntologyWikiScopeHashes,
+    pub labels: OntologyWikiScopeLabels,
+    #[serde(default)]
+    pub refused_terms: Vec<String>,
+    /// C-3/N-2 — the fork's own elapsed time, recorded so an operator sees the
+    /// cost (a bench acceptance, not a runtime gate).
+    #[serde(default)]
+    pub took_ms: u64,
+}
+
 /// M1/M2/B1 — one durable, dated breaking-migration record (§6.3). Stored in
 /// the registry's [`REGISTRY_MIGRATIONS_FIELD`] array, read back by
 /// [`crate::relate::RelateStore::ontology_migrations`]; the shape states the
@@ -834,6 +1028,8 @@ pub struct OntologyMigrationRecord {
     pub renamed: Option<OntologyMigrationRename>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label_scope: Option<OntologyMigrationLabelScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wiki_scope: Option<OntologyMigrationWikiScope>,
 }
 
 /// The §4.2 property-name grammar (Q1, in force): a lower-case letter followed
@@ -1115,6 +1311,169 @@ pub fn parse_annotation_label(label: &str) -> Option<(OntologyEntity, String)> {
         return None;
     }
     Some((entity, type_name.to_string()))
+}
+
+/// **`ONTOLOGY-WIKI-SCOPED` OW-5** — the normalised wiki term `<w>`: the wiki id
+/// lower-cased when it is already `^[a-z0-9]+(_[a-z0-9]+)*$`, else folded to
+/// `[a-z0-9_]`, runs collapsed and edges trimmed. A term of length 0 is
+/// `None` and is refused at declaration time (OW-5).
+pub fn wiki_term(wiki_id: &str) -> Option<String> {
+    let lowered = wiki_id.to_ascii_lowercase();
+    let already = !lowered.is_empty()
+        && lowered
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        && !lowered.starts_with('_')
+        && !lowered.ends_with('_')
+        && !lowered.contains("__");
+    if already {
+        return Some(lowered);
+    }
+    let mut out = String::new();
+    let mut last_underscore = false;
+    for ch in lowered.chars() {
+        if ch.is_ascii_lowercase() || ch.is_ascii_digit() {
+            out.push(ch);
+            last_underscore = false;
+        } else if !last_underscore {
+            out.push('_');
+            last_underscore = true;
+        }
+    }
+    let trimmed = out.trim_matches('_');
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// **OW-5** — the wiki-scoped annotation label `Ont_<entity>_<w>_<type>`.
+pub fn wiki_annotation_label(term: &str, entity: OntologyEntity, type_name: &str) -> String {
+    format!("Ont_{}_{}_{}", entity.constraint_token(), term, type_name)
+}
+
+/// **OW-5** — the wiki-scoped compiled constraint name
+/// `ont_<entity>_<w>_<type>_<property>_<kind>`.
+pub fn wiki_constraint_name(
+    term: &str,
+    entity: OntologyEntity,
+    type_name: &str,
+    property: &str,
+    kind: OntologyConstraintKind,
+) -> String {
+    format!(
+        "ont_{}_{}_{}_{}_{}",
+        entity.constraint_token(),
+        term,
+        type_name,
+        property,
+        kind.as_str()
+    )
+}
+
+/// **OW-5** — the wiki-scoped `CREATE CONSTRAINT` statement.
+pub fn wiki_compile_constraint_cypher(
+    term: &str,
+    entity: OntologyEntity,
+    type_name: &str,
+    property: &str,
+    kind: OntologyConstraintKind,
+) -> String {
+    let name = wiki_constraint_name(term, entity, type_name, property, kind);
+    let label = wiki_annotation_label(term, entity, type_name);
+    let requirement = match kind {
+        OntologyConstraintKind::Unique => "IS UNIQUE",
+        OntologyConstraintKind::Exists => "IS NOT NULL",
+        OntologyConstraintKind::Key => "IS KEY",
+    };
+    format!(
+        "CREATE CONSTRAINT {name} IF NOT EXISTS FOR (v:{label}) \
+         REQUIRE v.{property} {requirement}"
+    )
+}
+
+/// **OW-3** — the wiki-bearing type content hash: `wikiId \x1f entity \x1f name`.
+pub fn wiki_type_content_hash(wiki_id: &str, entity: OntologyEntity, name: &str) -> String {
+    fnv1a(
+        wiki_id
+            .bytes()
+            .chain([0x1f])
+            .chain(entity.as_str().bytes())
+            .chain([0x1f])
+            .chain(name.bytes()),
+    )
+}
+
+/// **OW-4** — the wiki-bearing property content hash.
+pub fn wiki_property_content_hash(
+    wiki_id: &str,
+    entity: OntologyEntity,
+    type_name: &str,
+    name: &str,
+    value_type: OntologyValueType,
+    required: bool,
+    default: Option<&serde_json::Value>,
+) -> String {
+    let canonical = serde_json::json!([
+        wiki_id,
+        entity.as_str(),
+        type_name,
+        name,
+        value_type.as_str(),
+        required,
+        default,
+    ]);
+    let text = serde_json::to_string(&canonical)
+        .unwrap_or_else(|_| format!("{wiki_id}\u{1f}{entity:?}\u{1f}{type_name}\u{1f}{name}"));
+    fnv1a(text.bytes())
+}
+
+/// **OW-5** — the wiki-bearing constraint content hash.
+pub fn wiki_constraint_content_hash(
+    wiki_id: &str,
+    entity: OntologyEntity,
+    type_name: &str,
+    property: &str,
+    kind: OntologyConstraintKind,
+) -> String {
+    fnv1a(
+        wiki_id
+            .bytes()
+            .chain([0x1f])
+            .chain(entity.as_str().bytes())
+            .chain([0x1f])
+            .chain(type_name.bytes())
+            .chain([0x1f])
+            .chain(property.bytes())
+            .chain([0x1f])
+            .chain(kind.as_str().bytes()),
+    )
+}
+
+/// **OW-5/§5.6** — parse a label that may carry a wiki term:
+/// `(entity, Option<term>, type)`. A legacy B1 label (`Ont_node_<type>`) returns
+/// `None` for the term; a shared pre-B1 label (`Ont_<type>`) returns `None` for
+/// the whole tuple. Type names carry no `_`, so the last `_` separates the term
+/// from the type.
+pub fn parse_scoped_annotation_label(
+    label: &str,
+) -> Option<(OntologyEntity, Option<String>, String)> {
+    let rest = label.strip_prefix("Ont_")?;
+    let (entity, rest) = if let Some(rest) = rest.strip_prefix("node_") {
+        (OntologyEntity::Node, rest)
+    } else {
+        (OntologyEntity::Relationship, rest.strip_prefix("rel_")?)
+    };
+    if rest.is_empty() {
+        return None;
+    }
+    match rest.rsplit_once('_') {
+        Some((term, type_name)) if !term.is_empty() && !type_name.is_empty() => {
+            Some((entity, Some(term.to_string()), type_name.to_string()))
+        }
+        _ => Some((entity, None, rest.to_string())),
+    }
 }
 
 /// A graph identity an annotation is keyed by (spec §2.3): a node's

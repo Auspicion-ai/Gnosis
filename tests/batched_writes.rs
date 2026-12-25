@@ -2747,7 +2747,7 @@ async fn http_annotation_moves_without_an_orphan() {
         "/ontology/types",
         &envelope(
             "declareOntologyType",
-            json!({"caller": "user:alice", "entity": "node", "name": "Person"}),
+            json!({"caller": "user:alice", "wikiId": wiki, "entity": "node", "name": "Person"}),
         ),
     )
     .await;
@@ -2759,7 +2759,7 @@ async fn http_annotation_moves_without_an_orphan() {
         &envelope(
             "declareOntologyProperty",
             json!({
-                "caller": "user:alice", "entity": "node", "type": "Person",
+                "caller": "user:alice", "wikiId": wiki, "entity": "node", "type": "Person",
                 "name": "email", "valueType": "string", "required": false, "default": null,
             }),
         ),
@@ -2827,7 +2827,7 @@ async fn http_annotation_moves_without_an_orphan() {
     let (status, instances) = get_json(
         &client,
         &base,
-        "/ontology/instances?type=Person&page=1&pageSize=10",
+        &format!("/ontology/instances?wikiId={wiki}&type=Person&page=1&pageSize=10"),
     )
     .await;
     assert_eq!(status, 200, "list instances: {instances}");
@@ -3813,10 +3813,11 @@ fn http_batch_route_census() {
     let routes = gnosis::route_bijection();
     assert_eq!(
         routes.len(),
-        46,
+        47,
         "the batch row is still row 34; later units append after it (SHOULD-HAVE U2's view row is \
-         41, the settings family's three rows are 42–44, WIKI-EXPORT's per-wiki export is 45 and \
-         WIKI-IMPORT's per-wiki import is 46)"
+         41, the settings family's three rows are 42–44, WIKI-EXPORT's per-wiki export is 45, \
+         WIKI-IMPORT's per-wiki import is 46 and ONTOLOGY-WIKI-SCOPED's per-wiki ontology read \
+         is 47)"
     );
     assert_eq!(routes[33], ("POST /batch", "batch_handler"));
     assert_eq!(

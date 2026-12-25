@@ -721,17 +721,20 @@ fn precondition_zero_is_a_positive_token_validation_error() {
 #[test]
 fn concurrent_identical_declarations_are_one_apply_and_one_noop() {
     let store = RelateStore::open_memory(2).expect("adapter");
+    let wiki = store.create_wiki("W").expect("the fixture wiki").wiki_id.0;
     let barrier = Barrier::new(2);
     let store_ref = &store;
     let barrier_ref = &barrier;
     let outcomes = std::thread::scope(|s| {
+        let wa = wiki.clone();
+        let wb = wiki.clone();
         let a = s.spawn(move || {
             barrier_ref.wait();
-            store_ref.declare_ontology_type(OntologyEntity::Node, "Person")
+            store_ref.declare_ontology_type_in(&wa, OntologyEntity::Node, "Person")
         });
         let b = s.spawn(move || {
             barrier_ref.wait();
-            store_ref.declare_ontology_type(OntologyEntity::Node, "Person")
+            store_ref.declare_ontology_type_in(&wb, OntologyEntity::Node, "Person")
         });
         [
             a.join().expect("declaration thread"),
@@ -744,7 +747,8 @@ fn concurrent_identical_declarations_are_one_apply_and_one_noop() {
     let mut conflicted = 0usize;
     for outcome in outcomes {
         match outcome {
-            Ok(gnosis::relate::OntologyDeclareOutcome::Applied { .. }) => applied += 1,
+            Ok(gnosis::relate::OntologyDeclareOutcome::Applied { .. })
+            | Ok(gnosis::relate::OntologyDeclareOutcome::Provenance { .. }) => applied += 1,
             Ok(gnosis::relate::OntologyDeclareOutcome::Unchanged { .. }) => unchanged += 1,
             Err(SpikeError::Store(StoreError::ConflictError)) => conflicted += 1,
             Err(other) => panic!("an unexpected declaration error: {other:?}"),

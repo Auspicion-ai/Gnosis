@@ -128,6 +128,8 @@ async fn live_ontology_declaration_round_trip() {
         .build()
         .expect("build the transport client");
 
+    let wiki = seed_wiki(&client, &base, "W").await;
+
     // A fresh registry, read over the authenticated GET (plain JSON, no envelope).
     let resp = client
         .get(format!("{base}/ontology"))
@@ -145,7 +147,7 @@ async fn live_ontology_declaration_round_trip() {
         &base,
         &envelope(
             "declareOntologyType",
-            serde_json::json!({ "caller": "shell:user:alice", "entity": "node", "name": "Person" }),
+            serde_json::json!({ "caller": "shell:user:alice", "wikiId": wiki, "entity": "node", "name": "Person" }),
         ),
     )
     .await;
@@ -192,7 +194,7 @@ async fn live_ontology_declaration_round_trip() {
         &base,
         &envelope(
             "declareOntologyType",
-            serde_json::json!({ "caller": "shell:user:alice", "entity": "node", "name": "Person" }),
+            serde_json::json!({ "caller": "shell:user:alice", "wikiId": wiki, "entity": "node", "name": "Person" }),
         ),
     )
     .await;
@@ -227,7 +229,7 @@ async fn live_ontology_declaration_round_trip() {
         &base,
         &envelope(
             "declareOntologyType",
-            serde_json::json!({ "caller": "shell:user:alice", "entity": "node", "name": "Content" }),
+            serde_json::json!({ "caller": "shell:user:alice", "wikiId": wiki, "entity": "node", "name": "Content" }),
         ),
     )
     .await;
@@ -240,7 +242,7 @@ async fn live_ontology_declaration_round_trip() {
         &base,
         &envelope(
             "declareOntologyType",
-            serde_json::json!({ "caller": "shell:user:alice", "entity": "widget", "name": "Person" }),
+            serde_json::json!({ "caller": "shell:user:alice", "wikiId": wiki, "entity": "widget", "name": "Person" }),
         ),
     )
     .await;
@@ -386,7 +388,7 @@ async fn live_ontology_property_and_instance_round_trip() {
         &base,
         "/ontology/types",
         "declareOntologyType",
-        serde_json::json!({ "caller": "c", "entity": "node", "name": "Person" }),
+        serde_json::json!({ "caller": "c", "wikiId": wiki_id, "entity": "node", "name": "Person" }),
     )
     .await;
     assert_eq!(status, 200, "declareOntologyType: {type_env}");
@@ -396,7 +398,7 @@ async fn live_ontology_property_and_instance_round_trip() {
         "/ontology/properties",
         "declareOntologyProperty",
         serde_json::json!({
-            "caller": "c", "entity": "node", "type": "Person",
+            "caller": "c", "wikiId": wiki_id, "entity": "node", "type": "Person",
             "name": "email", "valueType": "string", "required": true, "default": null
         }),
     )
@@ -454,7 +456,12 @@ async fn live_ontology_property_and_instance_round_trip() {
     // GET /ontology/instances page shape and projection.
     let resp = client
         .get(format!("{base}/ontology/instances"))
-        .query(&[("type", "Person"), ("page", "1"), ("pageSize", "20")])
+        .query(&[
+            ("wikiId", wiki_id.as_str()),
+            ("type", "Person"),
+            ("page", "1"),
+            ("pageSize", "20"),
+        ])
         .send()
         .await
         .expect("GET /ontology/instances");
@@ -496,7 +503,7 @@ async fn live_ontology_property_and_instance_round_trip() {
 
     let resp = client
         .get(format!("{base}/ontology/instances"))
-        .query(&[("type", "Person")])
+        .query(&[("wikiId", wiki_id.as_str()), ("type", "Person")])
         .send()
         .await
         .expect("GET /ontology/instances after rewrite");
@@ -538,13 +545,13 @@ async fn live_instance_page_at_u64_max_is_200_and_empty() {
         .build()
         .expect("build the transport client");
 
-    let doc_id = seed_document(&client, &base, &["n1"]).await;
+    let (wiki_id, doc_id) = seed_document(&client, &base, &["n1"]).await;
     let (status, type_env) = crud(
         &client,
         &base,
         "/ontology/types",
         "declareOntologyType",
-        serde_json::json!({ "caller": "c", "entity": "node", "name": "Person" }),
+        serde_json::json!({ "caller": "c", "wikiId": wiki_id, "entity": "node", "name": "Person" }),
     )
     .await;
     assert_eq!(status, 200, "declareOntologyType: {type_env}");
@@ -564,6 +571,7 @@ async fn live_instance_page_at_u64_max_is_200_and_empty() {
     let resp = client
         .get(format!("{base}/ontology/instances"))
         .query(&[
+            ("wikiId", wiki_id.as_str()),
             ("type", "Person"),
             ("page", "18446744073709551615"),
             ("pageSize", "20"),
@@ -662,13 +670,13 @@ async fn live_ontology_constraint_round_trip() {
         (
             "/ontology/types",
             "declareOntologyType",
-            serde_json::json!({ "caller": "c", "entity": "node", "name": "Person" }),
+            serde_json::json!({ "caller": "c", "wikiId": wiki_id, "entity": "node", "name": "Person" }),
         ),
         (
             "/ontology/properties",
             "declareOntologyProperty",
             serde_json::json!({
-                "caller": "c", "entity": "node", "type": "Person",
+                "caller": "c", "wikiId": wiki_id, "entity": "node", "type": "Person",
                 "name": "email", "valueType": "string", "required": false, "default": null
             }),
         ),
@@ -678,7 +686,7 @@ async fn live_ontology_constraint_round_trip() {
     }
 
     let constraint_args = serde_json::json!({
-        "caller": "c", "entity": "node", "type": "Person",
+        "caller": "c", "wikiId": wiki_id, "entity": "node", "type": "Person",
         "property": "email", "kind": "unique"
     });
     let (status, applied) = crud(
@@ -699,7 +707,10 @@ async fn live_ontology_constraint_round_trip() {
     assert_eq!(applied["payload"]["result"]["kind"], "unique");
     assert_eq!(
         applied["payload"]["result"]["name"],
-        "ont_node_person_email_unique"
+        format!(
+            "ont_node_{}_Person_email_unique",
+            gnosis::ontology::wiki_term(&wiki_id).expect("a wiki term")
+        )
     );
 
     // An identical redeclaration is the read-only no-op shape.
@@ -769,20 +780,24 @@ async fn live_ontology_constraint_round_trip() {
 /// Create a wiki with one document whose graph carries `nodes` (each a
 /// `Content` node) and a well-formed head/tail edge pair. Returns the document
 /// id. Shared by the O6 live legs.
-async fn seed_document(client: &reqwest::Client, base: &str, nodes: &[&str]) -> String {
+async fn seed_wiki(client: &reqwest::Client, base: &str, name: &str) -> String {
     let (status, wiki) = crud(
         client,
         base,
         "/wikis",
         "createWiki",
-        serde_json::json!({ "caller": "c", "name": "W" }),
+        serde_json::json!({ "caller": "c", "name": name }),
     )
     .await;
     assert_eq!(status, 200, "createWiki: {wiki}");
-    let wiki_id = wiki["payload"]["result"]["wiki_id"]
+    wiki["payload"]["result"]["wiki_id"]
         .as_str()
         .expect("a wiki id")
-        .to_string();
+        .to_string()
+}
+
+async fn seed_document(client: &reqwest::Client, base: &str, nodes: &[&str]) -> (String, String) {
+    let wiki_id = seed_wiki(client, base, "W").await;
     let (status, doc) = crud(
         client,
         base,
@@ -828,7 +843,7 @@ async fn seed_document(client: &reqwest::Client, base: &str, nodes: &[&str]) -> 
     )
     .await;
     assert_eq!(status, 200, "updateDocument: {updated}");
-    doc_id
+    (wiki_id, doc_id)
 }
 
 /// A client without the boot token (for the 401 halves).
@@ -905,8 +920,8 @@ async fn router_registrations_match_the_bijection() {
     let region = &bin[start..end];
     assert_eq!(
         region.matches(".route(").count(),
-        40,
-        "§3.1: the live router declares 40 registrations for the 46 rows"
+        41,
+        "§3.1: the live router declares 41 registrations for the 47 rows"
     );
 
     // --- every row: wrong verb with the token is 405 (never 404), and its own
@@ -969,7 +984,7 @@ async fn router_registrations_match_the_bijection() {
         );
         checked += 1;
     }
-    assert_eq!(checked, 46, "§3.1: all 46 rows are routed");
+    assert_eq!(checked, 47, "§3.1: all 47 rows are routed");
 
     // --- the closed surface: an unpinned path is 404 with the token ----------
     for path in ["/ontology/nope", "/graph/nope"] {
@@ -1006,25 +1021,25 @@ async fn ontology_routes_require_the_bearer_token() {
     let anon = unauthenticated_client();
     let wrong = bearer_client("00".repeat(32).as_str());
 
-    let doc_id = seed_document(&authed, &base, &["n1"]).await;
+    let (wiki_id, doc_id) = seed_document(&authed, &base, &["n1"]).await;
 
     // Land the declarations and the instance with the correct token, so each
     // route has a body that succeeds when replayed.
     let type_body = envelope(
         "declareOntologyType",
-        serde_json::json!({ "caller": "c", "entity": "node", "name": "Person" }),
+        serde_json::json!({ "caller": "c", "wikiId": wiki_id, "entity": "node", "name": "Person" }),
     );
     let property_body = envelope(
         "declareOntologyProperty",
         serde_json::json!({
-            "caller": "c", "entity": "node", "type": "Person",
+            "caller": "c", "wikiId": wiki_id, "entity": "node", "type": "Person",
             "name": "email", "valueType": "string", "required": false, "default": null
         }),
     );
     let constraint_body = envelope(
         "declareOntologyConstraint",
         serde_json::json!({
-            "caller": "c", "entity": "node", "type": "Person",
+            "caller": "c", "wikiId": wiki_id, "entity": "node", "type": "Person",
             "property": "email", "kind": "unique"
         }),
     );
@@ -1048,7 +1063,7 @@ async fn ontology_routes_require_the_bearer_token() {
         ),
         (
             "GET",
-            "/ontology/instances?type=Person&page=1&pageSize=20",
+            &format!("/ontology/instances?wikiId={wiki_id}&type=Person&page=1&pageSize=20"),
             None,
         ),
         ("POST", "/ontology/instances", Some(instance_body.clone())),
@@ -1120,19 +1135,19 @@ async fn live_ontology_roundtrip() {
     let (guard, base, token) = spawn_server().await;
     let authed = bearer_client(&token);
 
-    let doc_id = seed_document(&authed, &base, &["n1"]).await;
+    let (wiki_id, doc_id) = seed_document(&authed, &base, &["n1"]).await;
 
     for (path, method, args) in [
         (
             "/ontology/types",
             "declareOntologyType",
-            serde_json::json!({ "caller": "c", "entity": "node", "name": "Person" }),
+            serde_json::json!({ "caller": "c", "wikiId": wiki_id, "entity": "node", "name": "Person" }),
         ),
         (
             "/ontology/properties",
             "declareOntologyProperty",
             serde_json::json!({
-                "caller": "c", "entity": "node", "type": "Person",
+                "caller": "c", "wikiId": wiki_id, "entity": "node", "type": "Person",
                 "name": "email", "valueType": "string", "required": false, "default": null
             }),
         ),
@@ -1140,7 +1155,7 @@ async fn live_ontology_roundtrip() {
             "/ontology/constraints",
             "declareOntologyConstraint",
             serde_json::json!({
-                "caller": "c", "entity": "node", "type": "Person",
+                "caller": "c", "wikiId": wiki_id, "entity": "node", "type": "Person",
                 "property": "email", "kind": "unique"
             }),
         ),
@@ -1173,7 +1188,12 @@ async fn live_ontology_roundtrip() {
 
     let page: Value = authed
         .get(format!("{base}/ontology/instances"))
-        .query(&[("type", "Person"), ("page", "1"), ("pageSize", "20")])
+        .query(&[
+            ("wikiId", wiki_id.as_str()),
+            ("type", "Person"),
+            ("page", "1"),
+            ("pageSize", "20"),
+        ])
         .send()
         .await
         .expect("GET /ontology/instances")
@@ -1219,7 +1239,19 @@ async fn live_ontology_roundtrip() {
                 "relationshipTypes": 0,
                 "properties": 1,
                 "constraints": 1
-            }
+            },
+            "wikis": [{
+                "wikiId": wiki_id,
+                "version": 3,
+                "valid": true,
+                "term": gnosis::ontology::wiki_term(&wiki_id).expect("a wiki term"),
+                "counts": {
+                    "nodeTypes": 1,
+                    "relationshipTypes": 0,
+                    "properties": 1,
+                    "constraints": 1
+                }
+            }]
         }),
         "§6.5: the status route carries the ontology key"
     );
