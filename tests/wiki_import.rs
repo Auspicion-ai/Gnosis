@@ -1172,6 +1172,50 @@ fn rewrite_wiki_id(artifact: &mut Value, new: &str) {
         .expect("the artifact carries its head wiki_id")
         .to_string();
     rewrite_id(artifact, &old, new, &["wiki_id", "attests_wiki"]);
+    // **OW-S3b/H-2** — rebranding the artifact rebrands its registry too. The block is
+    // **this wiki's** registry, and the import requires its `wiki_id`/`wiki_term` to be
+    // the path wiki's and the term **recomputed** from it; a block still naming the old
+    // wiki is a block from another wiki and is refused `400` naming both. The `wiki_id`
+    // members above are rewritten by the walk (the key is `wiki_id`); the term is not an
+    // id, so it is re-derived here.
+    if artifact
+        .get("ontology")
+        .map(|block| !block.is_null())
+        .unwrap_or(false)
+    {
+        artifact["ontology"]["wiki_id"] = json!(new);
+        artifact["ontology"]["wiki_term"] = json!(term_of(new));
+    }
+}
+
+/// **OW-S3b/H-2** — the ontology term a wiki id normalises to, as the export's block
+/// spells it (a test copy of `src/ontology.rs::wiki_term`: no cell may call engine
+/// internals for a value the wire publishes, and the target wiki does not exist yet at
+/// fixture-assembly time).
+fn term_of(wiki_id: &str) -> String {
+    let lowered = wiki_id.to_ascii_lowercase();
+    let already = !lowered.is_empty()
+        && lowered
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        && !lowered.starts_with('_')
+        && !lowered.ends_with('_')
+        && !lowered.contains("__");
+    if already {
+        return lowered;
+    }
+    let mut out = String::new();
+    let mut last_underscore = false;
+    for ch in lowered.chars() {
+        if ch.is_ascii_lowercase() || ch.is_ascii_digit() {
+            out.push(ch);
+            last_underscore = false;
+        } else if !last_underscore {
+            out.push('_');
+            last_underscore = true;
+        }
+    }
+    out.trim_matches('_').to_string()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1697,15 +1741,15 @@ async fn wi1_the_success_body_is_the_f2_envelope_with_the_report_members() {
 
     assert_eq!(
         payload["dropped"]["annotations"],
-        json!("skipped-not-restored"),
-        "WI-9/§4.2 (OW-S2b/AR2-02): the artifact carries annotations as `instance` items and \
-         the stage-3 import skips them, so the field states the loss"
+        json!(0),
+        "§4.2/OW-15 (stage 3): `dropped.annotations` is the count of annotation rows the import \
+         could not restore — 0 here, because the two `instance` items landed"
     );
     assert_eq!(
         payload["dropped"]["instances"],
-        json!("skipped-not-restored"),
-        "WI-9/§4.2 (OW-S2b/AR2-02): the artifact carries instances and the stage-3 import \
-         skips them, so the field states the loss"
+        json!(0),
+        "§4.2/OW-15 (stage 3): `dropped.instances` is the count of rows the import could not \
+         restore — the retired `\"skipped-not-restored\"` string is gone and a clean restore is 0"
     );
     assert_eq!(
         payload["dropped"]["attestation_bindings"],
@@ -2998,18 +3042,27 @@ async fn wi8_a_wrong_wiki_citation_is_refused_naming_both_wikis() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// WI-9 — THE EXPORT NOW CARRIES THEM; THE IMPORT (STAGE 3) DOES NOT YET RESTORE THEM
+// WI-9 — THE DECLARATIONS AND THE INSTANCE ITEMS ARE RESTORED (stage 3, 2026-12-24)
 // ---------------------------------------------------------------------------------------------
 
-/// **WI-9 / INV-WI-7 / T-WI-18 / `ONTOLOGY-WIKI-SCOPED` (stage 3 pending).** Stage 2's export
-/// now carries the wiki's ontology definitions **and** its `instance` items (OW-14/OW-15), so
-/// the artifact names `Claim`. The import is still **stage 3's** — it does not yet restore
-/// either half: it **skips** the unknown `instance` kind and echoes the block. Therefore the
-/// restored wiki carries no `:Ont_*` instance rows, the target's registry is bit-identical
-/// across the import, and a custom constraint is **vacuously** satisfied. This cell is the
-/// dated record of that gap: stage 3 must change it to "they travel and are restored".
+/// **WI-9 (as superseded by OW-15, stage 3) / INV-WI-7 (as superseded) / T-WI-18 /
+/// `ONTOLOGY-WIKI-SCOPED`.** Stage 2's export carries the wiki's ontology definitions **and**
+/// its `instance` items (OW-14), so the artifact names `Claim`. The stage-3 import **restores
+/// both**: the restored wiki's per-wiki body carries the block's declaration set and version,
+/// the annotation row is in the per-wiki instance read, and `dropped.annotations`/
+/// `dropped.instances` are the retired-from-strings **count of rows that could not be restored**
+/// (`0`). The target's *own* wiki is untouched (the registry is per wiki, not store-global): its
+/// per-wiki body is identical across the import, and only the store-level read's **copy**
+/// counts gain the restored wiki's declaration. The custom constraint is **created** by the
+/// restore — no longer vacuous, and satisfied because the source row was.
+///
+/// *(The pre-stage-3 cell asserted the gap — no instance rows, a byte-identical store-level
+/// registry, a vacuously satisfied constraint. That assertion set is the dated record this
+/// cell replaces; it is the one cell the stage-3 amendment had to change. **OW-S3b/M-6:** the
+/// cell was renamed from `wi9_no_annotation_instance_rows_travel_and_a_custom_constraint_is_vacuous`,
+/// which named the negation of what it now asserts.)*
 #[tokio::test]
-async fn wi9_no_annotation_instance_rows_travel_and_a_custom_constraint_is_vacuous() {
+async fn wi9_the_annotations_and_the_declarations_travel_and_the_constraint_is_created() {
     // The source wiki is typed: a node type, a property, a constraint, and one instance.
     let src = Server::spawn().await;
     let _burn = src.create_wiki("burn").await;
@@ -3059,58 +3112,106 @@ async fn wi9_no_annotation_instance_rows_travel_and_a_custom_constraint_is_vacuo
         json!(1),
         "invariant of the fixture: the target registry has the type"
     );
+    let target_wiki_before = dst
+        .get(&format!("/wikis/{dst_wiki}/ontology"))
+        .await
+        .json_or_null();
 
     let payload = expect_import_200(
         &dst.import(&wiki, &artifact, "user:alice").await,
         "WI-9: the wiki restores over a registry that already declares its type",
     );
 
-    // 0. Stage 3 is not in this unit: the import **skips** the unknown `instance` kind and
-    //    still reports instances as not exported. The report is the honest gap.
+    // 0. Stage 3 knows the `instance` kind: nothing is skipped and `dropped.*` is the
+    //    **count of rows that could not be restored** — zero, because the row landed.
     assert_eq!(
         payload["skipped"]["kinds"],
-        json!(["instance"]),
-        "WI-12 (stage 2): the import does not yet know the `instance` kind, so it names it in \
-         `skipped.kinds`: {payload}"
+        json!([]),
+        "WI-12/OW-15 (stage 3): `instance` is a known kind, so nothing is skipped: {payload}"
+    );
+    assert_eq!(
+        payload["skipped"]["items"],
+        json!(0),
+        "WI-12/OW-15 (stage 3): no item of a genuine stage-2 artifact is skipped: {payload}"
     );
     assert_eq!(
         payload["dropped"]["instances"],
-        json!("skipped-not-restored"),
-        "WI-9 (OW-S2b/AR2-02): the artifact carried the instance and the import skipped it — \
-         the field states the loss; stage 3 restores it: {payload}"
+        json!(0),
+        "WI-9/OW-15: `dropped.instances` counts the rows the import could not restore; the \
+         retired `\"skipped-not-restored\"` string is gone: {payload}"
+    );
+    assert_eq!(
+        payload["dropped"]["annotations"],
+        json!(0),
+        "WI-9/OW-15: `dropped.annotations` tracks `dropped.instances` (annotations travel as \
+         `instance` items): {payload}"
     );
 
-    // 1. No ontology instance row exists for the restored wiki's nodes.
-    let page = dst.instance_page(&dst_wiki, "Claim").await;
+    // 1. The restored wiki carries the annotation row, at the artifact's own identity.
+    let page = dst.instance_page(&wiki, "Claim").await;
     assert_eq!(
         page["total"],
-        json!(0),
-        "WI-9/N-WI-5 (stage 3 pending): the import wrote no `:Ont_*` annotation row, so the \
-         type's instance page is empty after the restore: {page}"
+        json!(1),
+        "WI-9/OW-15 (stage 3): the restore wrote the `:Ont_*` annotation row, so the restored \
+         wiki's per-type instance page holds it: {page}"
+    );
+    assert_eq!(
+        page["items"][0]["identity"],
+        json!({ "documentId": doc, "nodeId": "n1" }),
+        "OW-14/OW-15: the row annotates the artifact's own identity: {page}"
     );
 
-    // 2. The registry is untouched: version, counts, validity and errors are identical.
+    // 2. The target's OWN wiki is untouched (the registry is per wiki) and only the
+    //    store-level read's **copy** counts gain the restored wiki's declarations.
+    assert_eq!(
+        dst.get(&format!("/wikis/{dst_wiki}/ontology"))
+            .await
+            .json_or_null(),
+        target_wiki_before,
+        "INV-WI-7 (as superseded, stage 3): the import touches no other wiki's registry"
+    );
     let after = dst.ontology().await;
-    for member in ["version", "counts", "valid", "errors"] {
+    for (member, restored) in [
+        ("nodeTypes", 1),
+        ("relationshipTypes", 0),
+        ("properties", 1),
+        ("constraints", 1),
+    ] {
         assert_eq!(
-            after[member], before[member],
-            "INV-WI-7: the registry's `{member}` is unchanged by the import; before {before}, \
-             after {after}"
+            after["counts"][member].as_u64().unwrap_or(0),
+            before["counts"][member].as_u64().unwrap_or(0) + restored,
+            "OW-13/C-6: the store-level `counts.{member}` counts declaration **copies**, so the \
+             restore adds exactly the artifact wiki's own declarations; before {before}, after \
+             {after}"
         );
     }
 
-    // 3. The custom constraint is vacuously satisfied: it constrains annotated instances only,
-    //    and the restored document carries none.
+    // 3. The restored wiki's own body is the block's: the version, the three declarations and
+    //    the created custom constraint. It is valid because the source row was.
+    let restored_wiki = dst
+        .get(&format!("/wikis/{wiki}/ontology"))
+        .await
+        .json_or_null();
     assert_eq!(
-        after["valid"],
-        json!(true),
-        "WI-9/ontology-surface §5.1: a custom constraint is label-scoped to annotations, so a \
-         graph alone cannot violate it: {after}"
+        restored_wiki["version"], artifact["ontology"]["version"],
+        "OW-15: the restored wiki's version is the block's: {restored_wiki}"
     );
     assert_eq!(
-        after["errors"],
+        restored_wiki["counts"],
+        json!({ "nodeTypes": 1, "relationshipTypes": 0, "properties": 1, "constraints": 1 }),
+        "OW-15: the block's four custom counts reproduce — including the constraint the restore \
+         actually created: {restored_wiki}"
+    );
+    assert_eq!(
+        restored_wiki["valid"],
+        json!(true),
+        "WI-9/ontology-surface §5.1: the created constraint is satisfied by the restored row, so \
+         the wiki is valid: {restored_wiki}"
+    );
+    assert_eq!(
+        restored_wiki["errors"],
         json!([]),
-        "WI-9: the import ran no revalidation and produced no constraint error: {after}"
+        "OW-15: a self-consistent restore reports no §6.4 finding: {restored_wiki}"
     );
 }
 
@@ -3585,8 +3686,9 @@ async fn wi11_edge_states_are_derived_once_over_the_completed_wiki() {
 // ---------------------------------------------------------------------------------------------
 
 /// **WI-12 / G5 / T-WI-12.** The format pair, the `counts` cross-check (the truncated artifact),
-/// the wiki name, duplicate document ids and the graph shape are checked before anything is
-/// written; an **empty** graph is the legal create state, and the paging members are ignored.
+/// the wiki name, duplicate document ids, the graph shape and the declaration log (M-3: an entry
+/// above the block's `version`, refused naming its version and `op`) are checked before anything
+/// is written; an **empty** graph is the legal create state, and the paging members are ignored.
 #[tokio::test]
 async fn wi12_the_artifact_is_validated_before_anything_is_written() {
     let src = Server::spawn().await;
@@ -3670,19 +3772,62 @@ async fn wi12_the_artifact_is_validated_before_anything_is_written() {
         "WI-12: two `doc-head` edges violate the store's shape rule"
     );
 
+    // (f) the declaration log is validated at decode: an entry whose `version` sits above the
+    //     block's own content token is a 400 naming the entry's version **and its `op`**
+    //     (REVISION 5/M-3 — both log refusals name the pair, so a reader can find the row).
+    let mut post_dated = artifact.clone();
+    let block_version = post_dated["ontology"]["version"]
+        .as_u64()
+        .unwrap_or_else(|| {
+            panic!(
+                "OW-14: the export's block carries a numeric `version`: {}",
+                post_dated["ontology"]
+            )
+        });
+    let ahead = block_version + 1;
+    post_dated["ontology"]["versions"]
+        .as_array_mut()
+        .expect("OW-14: the block carries a `versions` array")
+        .push(json!({
+            "version": ahead,
+            "op": "add",
+            "entity": "node",
+            "name": "PostDated",
+            "type": "PostDated",
+            "at": "2026-01-01T00:00:00Z",
+            "content_hash": "0123456789abcdef",
+        }));
+    let r = dst.import(&wiki, &post_dated, "user:alice").await;
+    let (code, message) = nested_refusal(&r, 400);
+    assert_eq!(
+        code, "validation_error",
+        "REVISION 5/M-3: the log is the wiki's declaration history, so an entry above the \
+         block's `version` is a validation refusal"
+    );
+    assert_mentions(
+        &message,
+        &ahead.to_string(),
+        "M-3: the refusal names the entry's version",
+    );
+    assert_mentions(
+        &message,
+        "add",
+        "M-3: and the entry's `op`, as the third-op arm names `remove`",
+    );
+
     // Nothing above wrote anything.
     assert_eq!(
         dst.wiki_status(&wiki).await,
         404,
-        "INV-WI-1: none of the five refusals wrote a wiki"
+        "INV-WI-1: none of the six refusals wrote a wiki"
     );
     assert_eq!(
         dst.document_status(&doc).await,
         404,
-        "INV-WI-1: none of the five refusals wrote a document"
+        "INV-WI-1: none of the six refusals wrote a document"
     );
 
-    // (f) an empty graph is the legal create state, and the import lands it empty.
+    // (g) an empty graph is the legal create state, and the import lands it empty.
     let mut empty_graph = artifact.clone();
     document_item_mut(&mut empty_graph, &doc)["document"]["graph"] =
         json!({ "nodes": [], "edges": [] });
@@ -3717,9 +3862,13 @@ async fn wi12_an_unknown_item_kind_is_skipped_and_named() {
     )
     .await;
     let mut artifact = src.export(&wiki).await;
+    // **Stage 3 (2026-12-24)** — `instance` is a *known* kind now, so this cell's unknown
+    // family is a kind no stage of the contract has landed: a `setting` item (the additive
+    // family OW-17 keeps out of the artifact). The rule under test is unchanged: an item the
+    // import does not recognise is skipped and named, never a refusal.
     items_mut(&mut artifact).push(json!({
-        "kind": "instance",
-        "instance": { "type": "Claim", "document_id": doc, "node_id": "n1", "properties": {} }
+        "kind": "setting",
+        "setting": { "key": "target", "settings": {} }
     }));
     // `counts` describes documents and facts only; an unknown kind is not one of them.
     set_counts(&mut artifact);
@@ -3737,7 +3886,7 @@ async fn wi12_an_unknown_item_kind_is_skipped_and_named() {
     );
     assert_eq!(
         payload["skipped"]["kinds"],
-        json!(["instance"]),
+        json!(["setting"]),
         "WI-12: `skipped.kinds` names the unknown kind"
     );
     assert_eq!(

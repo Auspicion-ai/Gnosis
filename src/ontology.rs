@@ -802,6 +802,14 @@ pub const REGISTRY_PROPERTIES_FIELD: &str = "properties";
 /// `op` vocabulary stays the closed `add`/`tombstone` pair.
 pub const REGISTRY_MIGRATIONS_FIELD: &str = "migrations";
 
+/// §6.1 — the `versions` log's **closed `op` vocabulary**, as one list.
+///
+/// The producer writes exactly these two tokens (the declaration write's `add`,
+/// the tombstone's `tombstone`); the import re-validates an artifact's log against
+/// the same list (**OW-S3b/M-3**), so a log entry carrying a third op is a
+/// malformed artifact rather than a silently restored history.
+pub const ONTOLOGY_VERSION_OPS: [&str; 2] = ["add", "tombstone"];
+
 /// The migration kinds v1 knows (§6.3): a hard remove of a custom type, from M2
 /// a **rename** (add-new + tombstone-old + move the instances), and from B1 the
 /// open-time **label-scope** migration (re-label the shared pre-A1

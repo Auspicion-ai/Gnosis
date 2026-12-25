@@ -44,7 +44,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::facts::FactView;
 use crate::ontology::{
@@ -149,24 +149,34 @@ pub struct ExportOntologyCounts {
 /// **snake_case** spelling (the `GET /ontology` body is camelCase and this is
 /// not it). Every field the import needs to replay the declaration travels,
 /// including the `forked` provenance flag (C-1/H-3).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+///
+/// **`ONTOLOGY-WIKI-SCOPED` stage 3 (2026-12-24).** The struct is `Deserialize`
+/// as well as `Serialize`: the import decodes the artifact's block into **these**
+/// types, so the two sides of the round trip cannot drift into two spellings of
+/// one member (`content_hash`, `wiki_id`, `forked`, `forked_at`). `serde(default)`
+/// on the members the producer *omits* when they are empty/false
+/// (`forked`/`forked_at`) is what makes an emitted block re-readable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExportTypeDeclaration {
     pub entity: OntologyEntity,
     pub name: String,
     pub content_hash: String,
     pub version: u64,
     pub at: String,
+    #[serde(default)]
     pub deprecated: bool,
     pub wiki_id: String,
+    #[serde(default)]
     pub forked: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forked_at: Option<String>,
 }
 
 /// OW-14/OW-15 — one property declaration in the block. The **definition**
 /// (`value_type`, `required`, `default`) is what distinguishes `Person.email`
-/// in one wiki from `Person.email` in another, so it travels.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// in one wiki from `Person.email` in another, so it travels. `Deserialize` for
+/// the import's decode of the same block (stage 3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExportPropertyDeclaration {
     pub entity: OntologyEntity,
     #[serde(rename = "type")]
@@ -174,18 +184,21 @@ pub struct ExportPropertyDeclaration {
     pub name: String,
     pub value_type: OntologyValueType,
     pub required: bool,
+    #[serde(default)]
     pub default: Option<serde_json::Value>,
     pub content_hash: String,
     pub version: u64,
     pub at: String,
     pub wiki_id: String,
+    #[serde(default)]
     pub forked: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forked_at: Option<String>,
 }
 
-/// OW-14/OW-15 — one constraint declaration in the block.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// OW-14/OW-15 — one constraint declaration in the block. `Deserialize` for the
+/// import's decode of the same block (stage 3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExportConstraintDeclaration {
     pub entity: OntologyEntity,
     #[serde(rename = "type")]
@@ -197,8 +210,9 @@ pub struct ExportConstraintDeclaration {
     pub version: u64,
     pub at: String,
     pub wiki_id: String,
+    #[serde(default)]
     pub forked: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forked_at: Option<String>,
 }
 
@@ -209,20 +223,21 @@ pub struct ExportConstraintDeclaration {
 /// nothing it is allowed to claim when the log is carried; omitting it would
 /// lose the op/at/content-hash history and make a post-import re-export differ
 /// from the artifact in a field the contract says is restored.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExportVersionEntry {
     pub version: u64,
     pub op: String,
     pub entity: OntologyEntity,
     pub name: String,
-    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
     pub type_name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub property: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
     pub at: String,
     pub content_hash: String,
+    #[serde(default)]
     pub wiki_id: String,
 }
 

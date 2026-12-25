@@ -170,7 +170,47 @@ the `P-1` correction, and the §14.15 appendix.
 > annotation item kinds.
 
 
-## `ONTOLOGY-WIKI-SCOPED` — **APPROVED AT GATE 1 (SIX `C` ITEMS DECIDED 2026-12-23) — STAGES 1–2 LANDED 2026-12-24; STAGE 3 PENDING**
+## `ONTOLOGY-WIKI-SCOPED` — **STAGES 1–3 ALL LANDED 2026-12-24 — THE ARC IS COMPLETE; the owed list is the only open work**
+
+**Status, in one place.** The ruling of 2026-12-23 (*"Ontologies should be wiki-specific
+anyway"*) is **implemented in full**: one registry per wiki with the format 3 → 4 fork
+(stage 1, `GET /wikis/:id/ontology` = row 47, `engine-wire-contract.md` **§14.16**); the
+export's per-wiki `ontology` block, the `(watermark, ontology_version)` pair and the
+`instance` item kind (stage 2, **§14.14**, `wiki-export-review.md` **REVISION 6**, errata
+**E7**); and the import's restore of the block **and** the `instance` rows (stage 3,
+**§14.15** clause 9, `wiki-import-review.md` **REVISION 5**, errata **E8**). The branch
+chain is `feat/ontology-wiki-scope` → `feat/ontology-export` → `feat/ontology-import`
+(nothing merged, nothing pushed; `main` @ `dfba5e5` carries settings, wiki-export and
+wiki-import only). ***(SESSION CLOSE, 2026-12-25 — the `nothing pushed` half is
+superseded in fact and is kept as the close-out-time record: all three branches and
+`docs/consumer-ontology-guide` are on `origin` at the SHAs the merge order names, and
+**the three PRs are prepared but not opened** (their bodies are written out; this
+environment has no `gh` and no API token). Nothing is merged. The resume point is
+`docs/session-handoff-2026-12-25.md`.)*** **The unit's own reviews are closed:** stage 1 cleared **4 CRITICAL /
+4 HIGH** and a delta CRITICAL/MEDIUM (S1b/S1c); stage 2 cleared its **CRITICAL** (the
+two-token `o1`/`o2` sandwich) and **2 HIGH** (S2b), then landed the provenance exception
+and the two consumer notes (S2c); stage 3 cleared **2 HIGH / 6 MEDIUM / 8 LOW** (OW-S3b)
+and its blind set found one more — a message that did not name the log entry's `op`
+(fixed, cell untouched). The blind sets are **17/17**, **17/17** and **12/12**, authored
+from the records alone.
+
+**What is owed (one list, with owners and triggers — nothing here is dropped).**
+
+| owed item | what it is | owner | trigger |
+| --- | --- | --- | --- |
+| **T-OW-28** | the **rename**'s wiki-scoped label move (hard remove + rename) is new code with no dedicated cell | the next ontology unit's test ledger | the next pass that touches rename/`hard_remove`, or the ontology cell ledger |
+| **T-OW-29** | fork **atomicity** beyond the file-level kill (a mid-fork failure's rollback) | the durable-store/fork revision | any change to the fork's transaction or OW-2's state table |
+| **T-OW-52** | the **file-level SIGKILL** cell for the fork | the durable/live battery | the next live or soak battery run |
+| **the hidden-shim signature migration** | the 332 landed call sites still use the `#[doc(hidden)]` single-wiki shims; the wire boundary is the `_in`/`_scoped` five (`§14.16` residual (d)/(f)) | the next wire-boundary pass | the first route that needs the `_in`/`_scoped` signature, or the shim-retirement unit |
+| **`EXPORT-INSTANCE-FAMILY-O-ANNOTATIONS`** | the export materialises the wiki's whole annotation family per page (`store.rs::export_wiki_instances_on`) | a later export/catalog unit | the first wiki whose instance page cost is measured above the document/fact page cost |
+| **`EXPORT-VALIDITY-WHOLE-STORE-SWEEP`** | a dirty per-wiki export runs the **whole-store** §6.4 sweep (`validity_snapshot_on`) | the same ontology/performance unit | a multi-wiki store with a dirty registry whose per-wiki export latency is budgeted |
+| **`IMPORT-VALIDITY-WHOLE-STORE-SWEEP-UNDER-LOCKS`** | the import's post-commit §6.4 sweep runs whole-store **while all three write guards are held** (`import_wiki` step 8b) | the same ontology/performance unit — fix with the export row | a budgeted multi-wiki **import** latency, or the first measurement that blames it |
+| **the provenance exception** | the flag-clearing declare is the **one block-visible write outside the version token** (OW-16/N-1, AR2-07): a `definitions:"inherited" → "own"` flip can appear on a page whose `ontology_version` did not move | the export's consumer contract (a dated note is on `wiki-export-review.md` REVISION 6) | any change to the provenance write, the token claim, or a consumer that compares `definitions` across pages |
+| **the `blind_should_have_settings` flake** | a flake was **reported** in `tests/blind_should_have_settings_greens.rs`; **not reproduced** in any 2026-12-24 run (the target is green in every recorded full-suite pass), so it is recorded as **unreproduced**, not fixed — see `docs/defects.md::BLIND-SHOULD-HAVE-SETTINGS-FLAKE` | the settings unit's next pass | the first red run of that target (attach the failing cell and the run) |
+
+**The gate-1 record (2026-12-23), kept as the dated record.** The rest of this section is
+the proposal as approved — the six `C` rulings, the contract's shape and the census — and
+its *"NO CODE IS AUTHORISED"* sentences are true only of that date.
 
 **What this row is.** The ruling of **2026-12-23** — *"Ontologies should be wiki-specific
 anyway"* — together with its **gate-1 contract, approved the same day**, recorded in
@@ -394,8 +434,9 @@ notes. **Named conditions owed to the close-out (not dropped):** **T-OW-28**
 **T-OW-29** (fork atomicity beyond the file-level kill); **T-OW-52** (the
 file-level SIGKILL cell); and **the hidden single-wiki shim signature
 migration** (the 332 landed call sites still use the `#[doc(hidden)]` shims; the
-wire boundary is the `_in`/`_scoped` five). These are recorded in §14.16
-residual (d)/(f), not silently closed.
+wire boundary is the `_in`/`_scoped` five). Each is carried, with owner and
+trigger, in this section's **owed list** above, and recorded in §14.16
+residual (d)/(f) — not silently closed.
 
 **LANDED — stage 2 (2026-12-24).** The export amendment and the `instance` item kind
 are implemented (commits `257d7d4`, `49c0106`, `381b86b` on `feat/ontology-export`;
@@ -413,20 +454,47 @@ order; the head's `counts` gains **`instances`**; the block carries the bounded
 sampled once, after the content — was cleared by the **`o1` → instance content →
 `o2`** sandwich; the two **HIGHs** are cleared (`dropped.*` is
 `"skipped-not-restored"`, AR2-02; the `version`/`versions` split is tested, AR2-03).
+***(SUPERSEDED IN FACT 2026-12-24 by stage 3 — `dropped.annotations`/`instances` are
+numeric counts (`0` on a clean restore) and the stage-2 string is retired; the sentence
+above is the stage-2-time record. Dated marker filed by `OW-S3b`/L-6.)***
 The provenance write is the **one** named block-visible exception outside the token
 (AR2-07, `engine-wire-contract.md` §14.16 clause 8 and `wiki-export-review.md`
 REVISION 6). The consumer appendix is `engine-wire-contract.md` **§14.14**
 (REVISION 6), with the dated **errata E7** for the blind set's seven readings in
 `docs/specs/ontology-wiki-scoped-review.md`.
-**Stage 3** (the import's restore of declarations **and** instances) remains
-**pending**: the import still skips the `instance` kind and reports
-`dropped.instances: "skipped-not-restored"`. **Recorded stage-2 residuals (not
-dropped):** `docs/defects.md::EXPORT-INSTANCE-FAMILY-O-ANNOTATIONS` and
+**Stage 3** (the import's restore of declarations **and** instances) has **LANDED —
+2026-12-24** (`ONTOLOGY-WIKI-SCOPED` stage 3, branch `feat/ontology-import`). The import
+now restores, in its **one transaction**, the artifact's `ontology` block (the
+ordinary declaration semantics with the content hashes **recomputed** against the
+target's wiki term, the **custom constraints actually created**) and the `instance`
+items (the ordinary instance write, the pinned order), taking `ontology.version`
+**from the block** and never recomputing it from `versions`. `dropped.annotations`/
+`dropped.instances` are **counts** now (`0` on a clean restore) — the stage-2 strings
+are retired — and the orphan arm is **refuse** (`400`, nothing written). The dated
+supersessions are `docs/specs/wiki-import-review.md` **REVISION 5** (`WI-9`,
+`INV-WI-7`, `INV-WI-4`'s last clause, `N-WI-5`, §10.1) and `engine-wire-contract.md`
+**§14.15 clause 9**. Stage 3's cells are `tests/ontology_import.rs` (**19** — the
+close-out's 14 plus the five the **`OW-S3b`** fix pass added on 2026-12-24, which cleared
+the unit review's **2 HIGH / 6 MEDIUM / 8 LOW**: a repeated `(entity, type, identity)`
+inside the artifact is now `400` naming all three (H-1), the block's `wiki_id`/
+`wiki_term` are required to agree with the path wiki and the **recomputed** term (H-2),
+the block's `valid`/`errors` are recomputed and `payload.valid` is the post-state verdict
+(M-1/M-2), the declaration log is validated at decode and an unrestorable entry keeps the
+artifact's hash (M-3), `dropped.*` is asserted as a numeric `0` (M-4), a value-type
+violation is proven to refuse inside the transaction (M-5), and the three amended cells
+whose names asserted their negation were renamed (M-6)). **`OW-S3b`'s one item recorded
+rather than fixed:** `docs/defects.md::IMPORT-VALIDITY-WHOLE-STORE-SWEEP-UNDER-LOCKS`.
+**Recorded stage-2 residuals (not dropped):**
+`docs/defects.md::EXPORT-INSTANCE-FAMILY-O-ANNOTATIONS` and
 `docs/defects.md::EXPORT-VALIDITY-WHOLE-STORE-SWEEP`; the four **stage-1** conditions
-(T-OW-28, T-OW-29, T-OW-52, the hidden-shim signature migration) remain open.
+(T-OW-28, T-OW-29, T-OW-52, the hidden-shim signature migration) remain open — every
+one of them, plus the import row, the provenance exception and the settings blind-set
+flake, is carried with its owner and trigger in this section's **owed list** above.
 **Census:** rows **47** (no route moved; the export stays row 45), export **item**
-kinds **2 → 3**; full suite **1661 / 0 / 4 over 91 result lines** (the new blind
-binary is the 91st).
+kinds **3**, no new `/changes` kind, no new §11 code; full suite **1692 / 0 / 4 over
+93 result lines** (5 unittests + **87** integration binaries + 1 doctest = 93; the
+stage-3 unit binary is the 86th and `OW-S3b` added cells to it, so the line count
+moved only when the blind target landed, 92 → 93).
 
 ## BATCHED WRITES — C1–C6 LANDED AND MERGED (2026-12-19)
 
